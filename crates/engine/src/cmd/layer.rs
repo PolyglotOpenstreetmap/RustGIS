@@ -3233,10 +3233,16 @@ fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
             // City models and OSM keep the file-wide report on their first layer. A feature-service
             // PBF has only one layer, so this flag does not transfer any report for it.
             #[cfg(not(target_arch = "wasm32"))]
-            let whole = is_city_model_path(path) || path.to_ascii_lowercase().ends_with(".pbf");
+            let whole =
+                is_city_model_path(path) || path.to_ascii_lowercase().ends_with(".pbf") || path.to_ascii_lowercase().ends_with(".osm");
             #[cfg(target_arch = "wasm32")]
             let whole = !path.to_ascii_lowercase().ends_with(".zip");
             return add_picked(s, p, &full, reads, whole, Vec::new(), None);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if path.to_ascii_lowercase().ends_with(".osm") {
+            let (full, reads) = osm_xml_file(path)?;
+            return add_picked(s, p, &full, reads, true, Vec::new(), None);
         }
         let meta = std::fs::metadata(path).map_err(|e| file_io_error(path, e))?;
         // A file the desktop app doesn't read ahead (a KML or KMZ, with its overlays; a LandXML;
@@ -3311,14 +3317,21 @@ fn past_read_as_added(path: &str, len: u64) -> Option<String> {
     (!ahead && len > floor).then(|| rustgis_data::io::file_size_error(path, floor))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn osm_xml_file(path: &str) -> LayersRead {
+    let full = std::path::absolute(path).unwrap_or_else(|_| path.into());
+    let reads = rustgis_data::io::read(rustgis_data::io::ReadInput::path(&full)).map_err(|e| e.to_string())?;
+    Ok((full.display().to_string(), reads))
+}
+
 /// Whether the desktop app reads a file of several layers whole ahead, off the UI thread
 /// ([`add_data_ahead`], [`read_layers_file`]): a ZIP, a city model, a GML, GPX or TopoJSON file,
-/// an OpenStreetMap extract (`.pbf`; a large one goes to GDAL instead where it is installed, and
+/// an OpenStreetMap extract (`.pbf` or `.osm`; a large one goes to GDAL instead where it is installed, and
 /// isn't read ahead, [`large_osm`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn read_ahead_whole(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    [".zip", ".gml", ".gpx", ".topojson", ".pbf"].iter().any(|e| lower.ends_with(e))
+    [".zip", ".gml", ".gpx", ".topojson", ".pbf", ".osm"].iter().any(|e| lower.ends_with(e))
         || (rustgis_data::io::is_multi_layer_name(path) && is_city_model_path(path))
 }
 
@@ -3345,6 +3358,9 @@ fn is_city_model_path(path: &str) -> bool {
 /// Reading the compressed file and inflating one ZIP member cannot be interrupted mid-read.
 #[cfg(not(target_arch = "wasm32"))]
 fn read_layers_file(p: &Value, path: &str) -> LayersRead {
+    if path.to_ascii_lowercase().ends_with(".osm") {
+        return osm_xml_file(path);
+    }
     let (full, bytes) = read_archive(path)?;
     let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty());
     let reads = match crs {
@@ -4136,7 +4152,9 @@ pub(crate) fn add_layers(
     if dxf {
         return add_reads(s, p, file_name, reads, overlays, zoom);
     }
-    let whole = rustgis_data::io::is_city_model(file_name, bytes) || rustgis_data::osm::looks_like_osm_pbf(bytes);
+    let whole = rustgis_data::io::is_city_model(file_name, bytes)
+        || rustgis_data::osm::looks_like_osm_pbf(bytes)
+        || file_name.to_ascii_lowercase().ends_with(".osm");
     add_picked(s, p, file_name, reads, whole, overlays, zoom)
 }
 
@@ -5362,9 +5380,15 @@ fn past_cap_shapefile(path: &str, p: &Value) -> Option<Value> {
 /// (country-size extracts): GDAL converts it once to a file read in place.
 #[cfg(not(target_arch = "wasm32"))]
 fn large_osm(path: &str) -> bool {
-    path.to_ascii_lowercase().ends_with(".pbf")
-        && std::fs::metadata(path).is_ok_and(|m| m.len() > rustgis_data::io::BYTES_FLOOR)
-        && rustgis_data::source::gdal::available()
+    let lower = path.to_ascii_lowercase();
+    let limit = if lower.ends_with(".osm") {
+        rustgis_data::osm::xml::MAX_BYTES as u64
+    } else if lower.ends_with(".pbf") {
+        rustgis_data::io::BYTES_FLOOR
+    } else {
+        return false;
+    };
+    std::fs::metadata(path).is_ok_and(|m| m.len() > limit) && rustgis_data::source::gdal::available()
 }
 
 /// Adds a file GDAL reads (KML, GPX, File Geodatabase, DXF…): each layer is converted once into an

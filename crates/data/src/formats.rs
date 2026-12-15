@@ -301,6 +301,12 @@ pub const FORMATS: &[Format] = &[
         ..READ
     },
     Format {
+        name: "OpenStreetMap XML",
+        extensions: &["osm"],
+        read: Some(ReadBackend::Native(Reader::new(vector_read::osm_xml, FirstLayer::Bytes).with_path(vector_read::osm_xml_path))),
+        ..LAYERS
+    },
+    Format {
         name: "PBF",
         extensions: &["pbf"],
         read: Some(ReadBackend::Native(Reader::new(vector_read::pbf, FirstLayer::Bytes))),
@@ -323,7 +329,6 @@ pub const FORMATS: &[Format] = &[
     Format { name: "DWG", extensions: &["dwg"], read: Some(ReadBackend::Gdal), ..READ },
     Format { name: "File Geodatabase", extensions: &["gdb"], read: Some(ReadBackend::Gdal), ..READ },
     Format { name: "MapInfo TAB", extensions: &["tab"], read: Some(ReadBackend::Gdal), ..READ },
-    Format { name: "OpenStreetMap XML", extensions: &["osm"], read: Some(ReadBackend::Gdal), ..READ },
     Format { name: "GeoJSON Sequence", extensions: &["geojsonl", "geojsons"], read: Some(ReadBackend::Gdal), ..READ },
     Format { name: "GMT", extensions: &["gmt"], read: Some(ReadBackend::Gdal), ..READ },
     Format { name: "DuckDB", extensions: &["duckdb", "ddb"], read: Some(ReadBackend::DuckDb), ..READ },

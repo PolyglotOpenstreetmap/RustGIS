@@ -1,0 +1,163 @@
+//! Detached map and table views for Add Data and Identify. The source XML stays untouched.
+use super::inspect::State;
+use super::model::{Action, Element, ObjectId, Snapshot};
+use super::xml;
+use crate::loss::{LossCode, Note};
+use crate::{DataError, Dataset, Field, FieldType, GeometryType, ReadReport, Result, Value};
+
+fn label(id: ObjectId) -> String {
+    match id {
+        ObjectId::Node(id) => format!("node {}", id.0),
+        ObjectId::Way(id) => format!("way {id}"),
+        ObjectId::Relation(id) => format!("relation {id}"),
+    }
+}
+
+fn state(s: State) -> &'static str {
+    match s {
+        State::Present => "present",
+        State::Missing => "missing",
+        State::Deleted => "deleted",
+        State::NoPosition => "no coordinates",
+        State::InvalidPosition => "invalid coordinates",
+    }
+}
+
+fn reference(id: ObjectId, position: usize, role: Option<&str>) -> String {
+    let mut line = format!("#{} {}", position + 1, label(id));
+    if let Some(role) = role {
+        line.push_str(&format!(" role={role:?}"));
+    }
+    line
+}
+
+fn parents(data: &Snapshot, id: ObjectId) -> Value {
+    lines(data.parents(id).map(|p| {
+        let role = match data.get(p.parent).map(|o| &o.element) {
+            Some(Element::Relation { members, .. }) => members.get(p.position).and_then(|m| m.role.as_deref()),
+            _ => None,
+        };
+        reference(p.parent, p.position, role)
+    }))
+}
+
+fn lines(values: impl Iterator<Item = String>) -> Value {
+    let mut text = String::new();
+    for line in values {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&line);
+    }
+    if text.is_empty() { Value::Null } else { Value::Text(text) }
+}
+
+pub(crate) fn read(stem: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>> {
+    let doc = xml::read(bytes)?;
+    let data = &doc.snapshot;
+    let layer = |name: &str, kind| {
+        let fields = ["name", "osm_object", "status", "tags", "parents", "members", "action", "version"]
+            .into_iter()
+            .map(|k| Field::new(k, FieldType::Text))
+            .collect();
+        Dataset::new(format!("{stem} {name}"), kind, fields)
+    };
+    let mut nodes = layer("nodes", GeometryType::Point);
+    let mut ways = layer("ways", GeometryType::Polyline);
+    let mut relations = layer("relations", GeometryType::None);
+    let mut incomplete = 0usize;
+    for object in data.objects() {
+        let id = object.id();
+        let view = data.inspect(id);
+        let mut status = state(view.state);
+        let target = match id {
+            ObjectId::Node(_) => &mut nodes,
+            ObjectId::Way(_) => &mut ways,
+            ObjectId::Relation(_) => &mut relations,
+        };
+        if view.state != State::Deleted
+            && !matches!(id, ObjectId::Relation(_))
+            && (view.geometry.is_none() || view.children.iter().any(|c| c.state != State::Present))
+        {
+            incomplete += 1;
+            if view.state == State::Present {
+                status = if view.geometry.is_some() { "partial trace" } else { "no trace" };
+            }
+        }
+        let title = object.tags.iter().find(|(k, _)| k == "name").map(|(_, v)| v.clone()).unwrap_or_else(|| label(id));
+        let tags = lines(object.tags.iter().map(|(k, v)| format!("{k}={v:?}")));
+        let members = lines(view.children.iter().map(|c| {
+            let mut line = reference(c.target, c.position, c.role);
+            if c.state != State::Present {
+                line.push_str(&format!(" ({})", state(c.state)));
+            }
+            line
+        }));
+        let action = match object.metadata.action {
+            Some(Action::Create) => "create",
+            Some(Action::Delete) => "delete",
+            Some(Action::Modify) => "modify",
+            None => "unchanged",
+        };
+        target.push_next(
+            view.geometry,
+            vec![
+                Value::Text(title),
+                Value::Text(label(id)),
+                Value::Text(status.into()),
+                tags,
+                parents(data, id),
+                members,
+                Value::Text(action.into()),
+                object.metadata.version.map(|n| Value::Text(n.to_string())).unwrap_or_default(),
+            ],
+        );
+    }
+    let mut layers: Vec<_> =
+        [nodes, ways, relations].into_iter().filter(|d| !d.features.is_empty()).map(|d| (d, ReadReport::default())).collect();
+    let Some((_, report)) = layers.first_mut() else {
+        return Err(DataError::Format(format!("{stem}: no OSM objects")));
+    };
+    report.messages.push(Note::plain(format!(
+        "{stem}: OSM inspection copies. GIS edits do not update the OSM file. Relations are tables. Closed ways are lines."
+    )));
+    if incomplete > 0 {
+        report.messages.push(Note::loss(
+            LossCode::DroppedGeometry,
+            format!("{stem}: {incomplete} OSM nodes or ways with missing or partial geometry. Inspect the status and members fields."),
+        ));
+    }
+    Ok(layers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn add_data_preserves_occurrences_and_gaps() -> Result<()> {
+        let layers = crate::io::read_layers("route.osm", include_bytes!("partial.osm"))?;
+        assert_eq!(layers.len(), 3);
+        let nodes = &layers[0].dataset;
+        assert_eq!(nodes.features.len(), 2);
+        assert!(nodes.features.geometry(0).is_some());
+        assert!(nodes.features.geometry(1).is_none());
+        let ways = &layers[1].dataset;
+        assert!(ways.features.geometry(0).is_none());
+        assert_eq!(ways.value(0, 4), &Value::Text("#1 relation 7 role=\"\"\n#3 relation 7".into()));
+        let table = &layers[2].dataset;
+        assert_eq!(table.geometry_type, GeometryType::None);
+        assert_eq!(table.value(0, 1), &Value::Text("relation 7".into()));
+        assert!(layers[0].report.messages.texts().any(|s| s.contains("partial geometry")));
+        Ok(())
+    }
+
+    #[test]
+    fn complete_extract_has_no_geometry_warning() -> Result<()> {
+        let layers = crate::io::read_layers("walk.OSM", include_bytes!("walk.osm"))?;
+        assert_eq!(layers.len(), 3);
+        assert!(layers[1].dataset.features.geometry(0).is_some());
+        assert_eq!(layers[0].report.messages.texts().count(), 1);
+        assert!(crate::io::read_layers("empty.osm", br#"<osm version="0.6"/>"#).is_err());
+        Ok(())
+    }
+}

@@ -8,7 +8,8 @@ use roxmltree::Node;
 use std::collections::BTreeMap;
 use std::str::FromStr;
 
-const MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum size of a native XML snapshot, in bytes.
+pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_NODES: u32 = 500_000;
 
 #[derive(Debug, Eq, PartialEq)]

@@ -1,0 +1,8 @@
+{"width":1280,"height":800,"pixelsPerPoint":1}
+{"cmd":"project.new","params":{"name":"OSM inspection"}}
+{"cmd":"layer.addData","params":{"path":"crates/data/src/osm/walk.osm"}}
+{"cmd":"map.zoomToExtent","params":{"extent":[4.3498,50.8474,4.3531,50.8494]}}
+{"steps":8}
+{"cmd":"ui.identify","params":{"lon":4.352,"lat":50.84805}}
+{"steps":6}
+{"shot":"osm-inspection.png"}

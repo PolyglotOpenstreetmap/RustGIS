@@ -512,6 +512,15 @@ pub(crate) fn dxf(input: BytesInput<'_>) -> Result<Vec<LayerRead>> {
     Ok(plain(crate::dxf::read(input.file_name, &input.bytes, &options)?))
 }
 
+pub(crate) fn osm_xml_path(path: &Path, _: ReadOptions<'_>) -> Result<Vec<LayerRead>> {
+    let bytes = read_bounded(path, &path.to_string_lossy(), max_bytes().min(crate::osm::xml::MAX_BYTES as u64))?;
+    Ok(plain(crate::osm::layers::read(stem(path, "layer"), &bytes)?))
+}
+
+pub(crate) fn osm_xml(input: BytesInput<'_>) -> Result<Vec<LayerRead>> {
+    Ok(plain(crate::osm::layers::read(input.stem(), &input.bytes)?))
+}
+
 pub(crate) fn pbf(input: BytesInput<'_>) -> Result<Vec<LayerRead>> {
     if crate::osm::looks_like_osm_pbf(&input.bytes) {
         Ok(plain(crate::osm::read(input.file_name, &input.bytes)?))
@@ -595,6 +604,7 @@ mod tests {
         gzip.write_all(csv).unwrap();
         let xlsx: &[u8] = include_bytes!("../../../engine/testdata/reading-losses/book-clean.xlsx");
         samples.extend([
+            ("osm", include_bytes!("../osm/walk.osm").to_vec()),
             ("geojson", br#"{"type":"Point","coordinates":[1,2]}"#.to_vec()),
             ("csv", csv.to_vec()),
             ("tsv", b"x\ty\n1\t2\n".to_vec()),
@@ -665,6 +675,21 @@ mod tests {
             };
             has_data(&file_name, layers);
         }
+    }
+
+    #[test]
+    fn osm_path_matches_add_data_bytes() {
+        let dir = SampleDirectory::new();
+        let path = dir.0.join("walk.osm");
+        let bytes = include_bytes!("../osm/walk.osm");
+        std::fs::write(&path, bytes).unwrap();
+        let layers = read(ReadInput::path(&path)).unwrap();
+        assert_eq!(layers.len(), 3);
+        assert_eq!(layers[0].dataset.name, "walk nodes");
+        assert_eq!(layers[1].dataset.features.len(), 2);
+        assert_eq!(layers[2].dataset.geometry_type, crate::GeometryType::None);
+        File::create(&path).unwrap().set_len(crate::osm::xml::MAX_BYTES as u64 + 1).unwrap();
+        assert!(read(ReadInput::path(&path)).is_err());
     }
 
     #[test]
