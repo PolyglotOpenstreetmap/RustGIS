@@ -1,6 +1,7 @@
 //! Native OpenStreetMap snapshot for editing. See <https://wiki.openstreetmap.org/wiki/Elements>.
 //! References are identities, so missing objects and cycles require no placeholder geometry.
 
+use super::topology::Parents;
 use std::collections::{BTreeMap, btree_map::Entry};
 
 /// Signed IDs allow local objects to use temporary negative identifiers.
@@ -76,6 +77,7 @@ impl Object {
 /// One current object per typed ID. References can resolve later, in any load order.
 #[derive(Debug, Default, Eq, PartialEq)]
 pub struct Snapshot {
+    pub(super) parents: Parents,
     objects: BTreeMap<ObjectId, Object>,
 }
 
@@ -85,6 +87,7 @@ impl Snapshot {
         match self.objects.entry(object.id()) {
             Entry::Occupied(entry) => Err(*entry.key()),
             Entry::Vacant(entry) => {
+                self.parents.index(&object);
                 entry.insert(object);
                 Ok(())
             }

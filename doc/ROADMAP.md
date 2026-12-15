@@ -48,11 +48,19 @@ testing save a small edited extract in JOSM, pass the bytes through read and wri
 then open a separate output copy in JOSM. Compare pending actions, downloaded areas,
 tags and repeated member positions without uploading. This manual check remains open.
 
-## 3. Topology and reverse references
+## 3. Topology and reverse references — local prototype
 
-Index node-to-way and object-to-relation occurrences including their positions, even
-for missing targets. Bound traversal of nested relations. Verify a repeated way returns
-both positions and a late download resolves a missing node without rewriting its parents.
+[Topology module](../crates/data/src/osm/topology.rs) indexes every way node and
+relation member on successful insertion. `snapshot.parents(id)` yields typed parent
+IDs and zero-based positions in deterministic order. Retrieve roles at those positions
+in the source relation. `snapshot.unresolved()` lists distinct missing targets. A
+late insertion resolves existing references without touching their parents.
+
+`snapshot.ancestors(id, max_occurrences)` walks parents breadth first and returns
+distinct IDs excluding the start. Every visit counts against the budget, even repeats
+and cycles. Check `truncated` before treating the result as complete. Coverage is
+limited to loaded objects. The index cannot establish that all parents were downloaded.
+When editing arrives, changes to lists must update the index in the same transaction.
 
 ## 4. Map and inspector
 
