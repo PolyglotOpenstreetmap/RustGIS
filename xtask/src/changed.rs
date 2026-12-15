@@ -57,6 +57,7 @@ fn is_non_code(file: &str) -> bool {
             | "LICENSE"
             | "README.md"
             | "ROADMAP.md"
+            | "doc/ROADMAP.md"
             | "SECURITY.md"
             | "THIRD-PARTY-LICENSES.txt"
             | "requirements_docs.txt"
@@ -456,6 +457,7 @@ mod tests {
         }
         // Non-code root files don't force the whole workspace when edited alone or alongside a crate.
         assert_eq!(select(&files(&["ROADMAP.md", "README.md"]), &ws, &reads), Selection::NoPackages);
+        assert_eq!(select(&files(&["doc/ROADMAP.md"]), &ws, &reads), Selection::NoPackages);
         assert_eq!(
             select(&files(&["crates/ui-egui/src/lib.rs", "ROADMAP.md"]), &ws, &reads),
             Selection::Packages { changed: names(&["rustgis-ui-egui"]), checked: names(&["rustgis", "rustgis-ui-egui", "rustgis-web"]) }
