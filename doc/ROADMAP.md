@@ -1,0 +1,100 @@
+# OpenStreetMap editing roadmap
+
+This is the PolyglotOpenstreetmap fork's plan. Upstream has made no commitment to it.
+Keep ordinary PBF and Overpass GIS imports working as they do today. Editing needs a
+native graph because a rendered feature cannot recover member order or node identity.
+
+## 1. Native snapshot — implemented locally
+
+[The model](../crates/data/src/osm/model.rs) follows the OSM
+[Elements specification](https://wiki.openstreetmap.org/wiki/Elements).
+It lives in rustgis_data::osm::model with no new dependencies. A snapshot holds one
+object per type and signed ID, including temporary negative IDs. Duplicate insertion
+returns the conflicting key and leaves the original intact. A future importer must
+surface conflicts to the user. This is a current snapshot, not an object history.
+
+Node coordinates are optional integer ten-millionths of a degree. Ordered vectors
+preserve node visits, member occurrences, roles and duplicate tags. Missing coordinates,
+an absent target and an explicit visibility flag are separate facts. Lookup never follows
+references recursively. Semantic validation belongs in later phases.
+
+Run `cargo test --locked -p rustgis-data --lib osm::model`. Check that equal numeric
+IDs coexist across types, coincident nodes remain distinct, and unresolved, cyclic
+and repeated references survive insertion. No file reader or editing UI uses this
+model yet.
+
+## 2. Local OSM XML interchange
+
+Read and write bounded .osm snapshots. Preserve versions, attribution, tags, references
+and roles. Specify handling of local edit markers and unsupported extensions before
+claiming round-trip support. Reject unsafe overwrites and report losses through RustGIS.
+Verify semantic equality after save and reload of a partial extract with negative IDs.
+Exercise malformed XML and resource limits separately.
+
+## 3. Topology and reverse references
+
+Index node-to-way and object-to-relation occurrences including their positions, even
+for missing targets. Bound traversal of nested relations. Verify a repeated way returns
+both positions and a late download resolves a missing node without rewriting its parents.
+
+## 4. Map and inspector
+
+Derive display layers and keep a mapping back to typed IDs. Add engine commands for
+inspection and parent/member navigation. Keep derived views protected from ordinary
+geometry edits. Select an incomplete relation without geometry and inspect every member.
+Capture screenshots and test equivalent headless command output.
+
+## 5. Tag editing
+
+Introduce reversible domain changes before enabling writes. Preview tag differences,
+retain unrecognized keys and require explicit resolution of duplicate keys. Change one
+node's name, undo it and compare the entire snapshot with its original state.
+
+## 6. Node and way editing
+
+Move, insert and detach nodes by ID. Preview affected objects before splits or joins.
+Defer operations with ambiguous relation effects until they can be resolved safely.
+Move one shared node and verify every referencing way updates while a coincident,
+independent node stays fixed.
+
+## 7. Ordered relation editing
+
+Insert, reorder, remove and change roles by occurrence. Preserve unknown roles and
+unresolved targets. Verify removing the second visit to a way leaves the first in place.
+Test split propagation in both traversal directions and allow cancellation before commit.
+
+## 8. Session history and local changes
+
+Integrate domain transactions with engine undo, redo, dirty state and local change export.
+Keep source versions for comparison. Test a multi-relation edit as one undo step,
+including index restoration, redo and rollback after failure.
+
+## 9. OSM API
+
+Add authenticated downloads, version reconciliation, conflict review and explicit
+changeset previews. Test stale versions, partial failures and temporary ID remapping
+against a mock server first. Require deliberate user action for any live upload.
+
+## 10. Public transport
+
+Write independent functional specifications and worked examples for PtStop,
+BundleSegment, Leg, Trip and Line before implementing each layer. Derive them from
+OSM alone and retain source occurrences and diagnostics. Verify incremental updates
+against a complete rebuild. PT corrections produce ordinary OSM transactions.
+Do not copy or translate PT Assistant code. Scheduling and real-time data stay outside
+the model.
+
+Compare separately sourced GTFS feeds with the derived model. Check provenance and
+licensing before proposing changes. Removing GTFS must leave all five layers unchanged.
+Benchmark optional DuckDB Spatial storage against in-memory lookups, edits and rebuilds
+before choosing persistence. Keep a browser-compatible path.
+
+## Upstream review
+
+First discuss a local OSM editing workflow with maintainers. Demonstrate the shared-node
+case and ask where native snapshots should live. Coordinate before substantial integration,
+new crates, dependencies or changes to project storage, core types or plugin contracts.
+Follow [CONTRIBUTING.md](../CONTRIBUTING.md) and [AGENTS.md](../AGENTS.md).
+Use background work with progress and cancellation for input-sized desktop operations.
+Run cargo xtask ci before committing, inspect real results and provide UI evidence
+for visible changes. Keep each proposed contribution independently reviewable.
