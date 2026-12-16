@@ -218,6 +218,18 @@ fn read_with(bytes: &[u8], lax: &mut Option<Lenient>) -> Result<Document> {
     }
     let input = std::str::from_utf8(bytes).map_err(|_| bad("expected UTF-8"))?;
     let nodes_limit = if lax.is_some() { MAX_LENIENT_NODES } else { MAX_NODES };
+    // roxmltree reserves a node for each `<` and an attribute for each `=` in the input before it
+    // applies `nodes_limit`, so a small file of those bytes (in a comment or an attribute value)
+    // could ask for over a gigabyte. Each element has at most two `<`, and no OSM file averages
+    // under eight bytes an attribute.
+    let (mut tags, mut equals) = (0usize, 0usize);
+    for b in input.bytes() {
+        tags += usize::from(b == b'<');
+        equals += usize::from(b == b'=');
+    }
+    if tags > 2 * nodes_limit as usize || equals > MAX_BYTES / 8 {
+        return Err(bad("more markup than an OSM snapshot of this size holds"));
+    }
     let tree =
         roxmltree::Document::parse_with_options(input, roxmltree::ParsingOptions { nodes_limit, ..Default::default() }).map_err(bad)?;
     for n in tree.descendants() {
@@ -511,6 +523,14 @@ mod tests {
     #[test]
     fn limits_and_numeric_edges() -> Result<()> {
         assert!(read(&vec![b' '; MAX_BYTES + 1]).is_err());
+        // Bytes the parser would reserve memory for without their being nodes or attributes.
+        for flood in [
+            format!("<osm version='0.6' generator='{}'/>", "=".repeat(MAX_BYTES / 2)),
+            format!("<osm version='0.6'><!--{}--></osm>", "<".repeat(MAX_BYTES / 2)),
+        ] {
+            assert!(read(flood.as_bytes()).is_err_and(|e| e.to_string().contains("more markup")));
+            assert!(read_lenient(flood.as_bytes()).is_err_and(|e| e.to_string().contains("more markup")));
+        }
         for v in [i64::MIN, -1, 0, 1, i64::MAX] {
             assert_eq!(fixed(&decimal(v), &mut None)?, v);
         }
