@@ -12,8 +12,16 @@ fn distance(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 
 pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: &egui::Response) {
     let panel = &app.osm_editor;
-    let Some(editor) = &panel.editor else { return };
+    let Some(editor) = panel.editor.clone() else { return };
     let data = &editor.document().snapshot;
+    let relation = panel.id.and_then(|id| data.get(id)).and_then(|o| match &o.element {
+        Element::Relation { members, .. } => Some(members.as_slice()),
+        _ => None,
+    });
+    let selected_id = match relation {
+        Some(members) => members.get(panel.slot.saturating_sub(1)).map(|m| m.target),
+        None => panel.id,
+    };
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0., ui.visuals().extreme_bg_color);
     let ink = Color32::from_rgb(35, 137, 219);
@@ -39,7 +47,7 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
         if o.metadata.action == Some(Action::Delete) || o.metadata.visible == Some(false) {
             continue;
         }
-        let selected = panel.id == Some(o.id());
+        let selected = selected_id == Some(o.id());
         let stroke = if selected { Stroke::new(4., accent) } else { Stroke::new(2.5, ink) };
         for pair in nodes.windows(2) {
             let (Some(a), Some(b)) = (locate(pair[0]), locate(pair[1])) else { continue };
@@ -60,7 +68,7 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
     for o in data.objects() {
         let Element::Node { id, .. } = o.element else { continue };
         let Some(p) = locate(id).filter(|p| rect.contains(*p)) else { continue };
-        let selected = panel.id == Some(o.id());
+        let selected = selected_id == Some(o.id());
         if let Some(mouse) = pointer {
             let d = p.distance(mouse);
             if d < nearest {
@@ -69,7 +77,7 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
             }
         }
         painter.circle_filled(p, 4., if selected { accent } else { ink });
-        if selected && panel.tool == Tool::Select && panel.job.is_none() {
+        if selected && relation.is_none() && panel.tool == Tool::Select && panel.job.is_none() {
             painter.circle_stroke(p, 8., Stroke::new(3., ink));
             let handle = ui.interact(
                 egui::Rect::from_center_size(p, egui::vec2(22., 22.)),
@@ -131,7 +139,18 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
     match panel.tool {
         Tool::Select => {
             if let Some(id) = node.map(ObjectId::Node).or(way) {
-                panel.focus(id);
+                if let Some(members) = relation {
+                    if let Some(slot) = relation::next_slot(members, id, panel.slot) {
+                        panel.slot = slot;
+                        panel.relation.reveal = true;
+                        panel.message.clear();
+                    } else {
+                        panel.target = label(id);
+                        panel.message = format!("{} is not a member. Ready to insert.", panel.target);
+                    }
+                } else {
+                    panel.focus(id);
+                }
             }
         }
         Tool::Point => {

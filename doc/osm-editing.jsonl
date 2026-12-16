@@ -16,14 +16,14 @@
 {"click": "Undo", "exact": true}
 {"steps": 4}
 {"shot": "osm-undone.png"}
-{"click": "New node", "exact": true}
+{"click": "Point (1)", "exact": true}
 {"steps": 4}
 {"pointer": [890, 350]}
 {"pointer": [890, 350], "pressed": true}
 {"pointer": [890, 350], "pressed": false}
 {"steps": 3}
 {"shot": "osm-new.png"}
-{"click": "Draw way", "exact": true}
+{"click": "Line (2)", "exact": true}
 {"steps": 4}
 {"click": "Snap", "exact": true}
 {"steps": 4}
@@ -52,54 +52,54 @@
 {"click": "Undo", "exact": true}
 {"steps": 4}
 {"shot": "osm-back.png"}
-{"pointer":[108,573]}
-{"pointer":[108,573],"pressed":true}
-{"pointer":[108,573],"pressed":false}
+{"pointer": [108, 597]}
+{"pointer": [108, 597], "pressed": true}
+{"pointer": [108, 597], "pressed": false}
 {"steps": 4}
 {"shot": "osm-redo.png"}
-{"pointer":[846,504],"pressed":true}
-{"pointer":[846,504],"pressed":false}
-{"steps":5}
-{"click":"Disconnect","exact":true}
-{"steps":5}
+{"pointer": [846, 504], "pressed": true}
+{"pointer": [846, 504], "pressed": false}
+{"steps": 5}
+{"click": "Disconnect", "exact": true}
+{"steps": 5}
 {"shot": "osm-detach.png"}
-{"click":"Undo","exact":true}
-{"steps":5}
-{"pointer":[846,504],"pressed":true}
-{"pointer":[846,504],"pressed":false}
-{"steps":5}
+{"click": "Undo", "exact": true}
+{"steps": 5}
+{"pointer": [846, 504], "pressed": true}
+{"pointer": [846, 504], "pressed": false}
+{"steps": 5}
 {"shot": "osm-selected.png"}
-{"pointer":[155,362],"pressed":true}
-{"pointer":[155,362],"pressed":false}
-{"key":"A","ctrl":true}
-{"type":"2"}
-{"key":"Enter"}
-{"steps":4}
-{"click":"Split here"}
-{"steps":4}
+{"pointer": [155, 386], "pressed": true}
+{"pointer": [155, 386], "pressed": false}
+{"key": "A", "ctrl": true}
+{"type": "2"}
+{"key": "Enter"}
+{"steps": 4}
+{"click": "Split here"}
+{"steps": 4}
 {"shot": "osm-review.png"}
-{"click":"Apply geometry"}
-{"steps":4}
+{"click": "Apply geometry"}
+{"steps": 4}
 {"shot": "osm-split.png"}
-{"pointer":[151,438],"pressed":true}
-{"pointer":[151,438],"pressed":false}
-{"type":"-3"}
-{"click":"Join ways"}
-{"steps":5}
-{"click":"Apply geometry"}
-{"steps":5}
+{"pointer": [151, 462], "pressed": true}
+{"pointer": [151, 462], "pressed": false}
+{"type": "-3"}
+{"click": "Join ways"}
+{"steps": 5}
+{"click": "Apply geometry"}
+{"steps": 5}
 {"shot": "osm-joined.png"}
-{"pointer":[890,350],"pressed":true}
-{"pointer":[890,350],"pressed":false}
-{"steps":5}
-{"click":"Merge into another node"}
-{"steps":6}
+{"pointer": [890, 350], "pressed": true}
+{"pointer": [890, 350], "pressed": false}
+{"steps": 5}
+{"click": "Merge into another node"}
+{"steps": 6}
 {"shot": "osm-mergeform.png"}
-{"pointer":[151,445],"pressed":true}
-{"pointer":[151,445],"pressed":false}
-{"type":"-6"}
-{"click":"Merge into node ID"}
-{"steps":5}
-{"click":"Apply geometry"}
-{"steps":5}
+{"pointer": [151, 469], "pressed": true}
+{"pointer": [151, 469], "pressed": false}
+{"type": "-6"}
+{"click": "Merge into node ID"}
+{"steps": 5}
+{"click": "Apply geometry"}
+{"steps": 5}
 {"shot": "osm-merged.png"}

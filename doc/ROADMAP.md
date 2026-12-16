@@ -122,7 +122,21 @@ each frame, so use small local extracts.
 
 ### 6c. Creation
 
-Choose **New node** and click once. For a way, choose **Draw way**, click
+Choose an interaction profile in the working copy. Both use the same snapshot,
+selection and undo stack. The profile lasts for this application session.
+Finish or cancel the current sketch or move before switching.
+
+| Profile | Selection | One new node | Way |
+| --- | --- | --- | --- |
+| iD (initial default) | Select | 1, then click | 2, click vertices, Enter |
+| JOSM | S | A, click empty space, Enter | A, click vertices, Enter |
+
+Backspace removes the last draft vertex. Escape cancels the draft or pending
+move. These are initial shortcuts inspired by each editor. The profiles do
+not yet cover all gestures, shortcuts or area tools. Run the [profile walkthrough](osm-profiles.jsonl)
+with the desktop `ui_shot` example.
+
+In iD mode choose **Point (1)** and click once. For a way, choose **Line (2)**, click
 vertices, then **Finish way**. **Back** removes a draft vertex. **Cancel**
 discards the draft. Finishing creates the way and all new nodes in one undo
 step. Temporary negative IDs skip both loaded IDs and unresolved references.
@@ -166,16 +180,42 @@ Run the [editing walkthrough](osm-editing.jsonl) from the repository root with
 
 ## 7. Ordered relation editing
 
+### 7a. Edit a single occurrence
+
 Local edits address individual occurrences by zero-based position. A move uses
 the final index as its destination. Insertions require a loaded, live target.
 Existing unresolved references remain available for inspection and repair.
 The desktop panel numbers positions from one. Select a position to change
 its role, move it up or down, insert a member or remove that occurrence.
-Split propagation remains open.
 
-Insert, reorder, remove and change roles by occurrence. Preserve unknown roles and
-unresolved targets. Verify removing the second visit to a way leaves the first in place.
-Test split propagation in both traversal directions and allow cancellation before commit.
+### 7b. Member list and map selection — desktop prototype
+
+Open the working copy of **walk.osm**, select Main path, expand **References**
+and follow the link to relation -1. Select the first row. The main path is
+highlighted and the role field reads `forward`. Click the highlighted line
+away from its nodes. Selection advances to visit #3 with role `backward`.
+Click the spur to select #2. Clicking an occurrence in the list highlights
+its node or way without changing membership. Use **Open member** to leave
+the relation and edit the selected object.
+
+Missing and deleted targets stay in the list. An absent role appears as
+a dash and an explicit empty role as `""`. Map selection only finds visible
+nodes and ways. Nested relations can be selected from the list.
+
+Click a nonmember to fill in its identity under **Insert member here**.
+Choose a position or **Append**, then set the insertion role and click
+**Insert member**. Selection alone never modifies membership. The role
+for an insertion is separate from the selected occurrence’s existing role.
+
+Run the [relation walkthrough](osm-relations.jsonl) from the repository root
+with `cargo run -p rustgis-ui-egui --example ui_shot -- doc/osm-relations.jsonl`.
+
+### 7c. Relation-aware splitting — planned
+
+Preview each affected occurrence in traversal order. Require a decision for
+ambiguous traversal, retain unresolved targets and unknown roles, and allow
+cancellation before committing both the split and membership edits together.
+Test repeated visits in opposite directions and restore them with one undo.
 
 ## 8. Session history and local changes
 
