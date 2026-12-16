@@ -53,7 +53,9 @@ fn lines(values: impl Iterator<Item = String>) -> Value {
 }
 
 pub(crate) fn read(stem: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>> {
-    let doc = xml::read(bytes)?;
+    // Lenient: these are inspection copies, never written back, so a file JOSM or Overpass wrote
+    // opens with what it loses counted below.
+    let (doc, lenient) = xml::read_lenient(bytes)?;
     let data = &doc.snapshot;
     let layer = |name: &str, kind| {
         let fields = ["name", "osm_object", "status", "tags", "parents", "members", "action", "version"]
@@ -132,6 +134,22 @@ pub(crate) fn read(stem: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)
     report.messages.push(Note::plain(format!(
         "{stem}: OSM inspection copies. GIS edits do not update the OSM file. Relations are tables. Closed ways are lines."
     )));
+    if lenient.rounded > 0 {
+        report.messages.push(Note::loss(
+            LossCode::ChangedRounded,
+            format!("{stem}: {} OSM node coordinates rounded to seven decimal places, the precision OSM stores.", lenient.rounded),
+        ));
+    }
+    if lenient.elements + lenient.attributes + lenient.text > 0 {
+        report.messages.push(Note::loss(
+            LossCode::DroppedElement,
+            format!(
+                "{stem}: {} XML elements, {} attributes and {} texts that are not OSM objects, tags or members were left out, \
+                 such as an Overpass note or a JOSM changeset.",
+                lenient.elements, lenient.attributes, lenient.text
+            ),
+        ));
+    }
     if incomplete > 0 {
         report.messages.push(Note::loss(
             LossCode::DroppedGeometry,
@@ -161,6 +179,25 @@ mod tests {
         assert!(layers[0].report.messages.texts().any(|s| s.contains("partial geometry")));
         // The deleted node and the relation table aren't counted: only the way without a trace.
         assert_eq!(layers.iter().map(|l| l.report.skipped).collect::<Vec<_>>(), [0, 1, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn josm_and_overpass_extras_are_said_not_refused() -> Result<()> {
+        let layers = crate::io::read_layers(
+            "export.osm",
+            br#"<osm version="0.6" generator="Overpass API"><note>From OSM.</note><meta osm_base="2026"/>
+            <node id="1" lat="50.84780123456" lon="4.35030987654"/></osm>"#,
+        )?;
+        let notes = &layers[0].report.messages;
+        let said = |code| notes.iter().filter(|n| n.loss == Some(code)).map(|n| n.text.clone()).collect::<Vec<_>>();
+        assert_eq!(
+            said(LossCode::ChangedRounded),
+            ["export: 2 OSM node coordinates rounded to seven decimal places, the precision OSM stores."]
+        );
+        assert_eq!(said(LossCode::DroppedElement).len(), 1);
+        assert!(said(LossCode::DroppedElement)[0].starts_with("export: 2 XML elements, 0 attributes and 0 texts"));
+        assert!(layers[0].dataset.features.geometry(0).is_some());
         Ok(())
     }
 

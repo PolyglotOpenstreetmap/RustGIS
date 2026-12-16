@@ -3327,8 +3327,8 @@ fn osm_xml_file(path: &str) -> LayersRead {
 }
 
 /// Whether GDAL takes a `.osm` file the native reader refused: an existing file, with GDAL installed.
-/// The native reader takes only what it can write back unchanged, so it refuses much that GDAL
-/// reads: coordinates past seven decimals (as JOSM writes), Overpass's `<note>` and `<meta>`.
+/// The native reader rounds and leaves out what JOSM and Overpass add, and says so; it still
+/// refuses a history file, a DTD or namespaces, and a file past its node limit.
 #[cfg(not(target_arch = "wasm32"))]
 fn osm_xml_to_gdal(path: &str) -> bool {
     Path::new(path).is_file() && rustgis_data::source::gdal::available()

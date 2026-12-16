@@ -38,7 +38,7 @@ Coordinates use exact decimal conversion to 1e-7 degrees. Output orders objects 
 type and ID and normalizes indentation, quoting and numeric spelling. Comments
 are omitted. Ordered tags, way nodes and relation members retain their own order.
 
-For local extracts the limits are 16 MiB and 500,000 XML nodes, including whitespace
+For local extracts the strict limits are 16 MiB and 500,000 XML nodes, including whitespace
 nodes on input. Unsupported elements, attributes, unknown actions, duplicate object
 identities, partial coordinate pairs and excess significant coordinate precision
 return a format error. OSMChange, history files and compressed input are out of scope.
@@ -81,9 +81,11 @@ of children and parents. Missing or invalid nodes break a trace. Closed ways are
 lines. Relation membership is available even when a relation has no geometry.
 
 The GIS layers are copies. Ordinary GIS edits do not update linked objects or
-the source file. On the desktop, a file the strict reader refuses (JOSM coordinates past
-seven decimals, Overpass `<note>` and `<meta>`) opens through GDAL when installed, with a
-notice and GDAL's layers; a lenient native read remains open. Native session storage, protected views, clickable references
+the source file. Add Data uses `xml::read_lenient`: it rounds JOSM coordinates past seven
+decimals and leaves out what is not an OSM object, tag or member (Overpass `<note>` and
+`<meta>`, a JOSM `<changeset>`), counting each in a notice. `xml::write` refuses such a
+document, so editing a JOSM file needs a lossless answer first. On the desktop, a file the
+lenient reader still refuses opens through GDAL when installed, with a notice. Native session storage, protected views, clickable references
 and editing controls remain open. No OSM upload is performed.
 
 Run the [headless example](osm-inspection.jsonl) from the repository root with
