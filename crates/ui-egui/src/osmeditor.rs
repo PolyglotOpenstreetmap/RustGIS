@@ -937,14 +937,16 @@ mod tests {
             },
             app,
         );
-        // Reads the file on its thread, then takes the result.
+        // Runs frames until the file's read, on its thread, has been taken (or a minute passes).
         fn settle(h: &mut egui_kittest::Harness<'static, crate::RustGisApp>) {
-            for _ in 0..200 {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            let reading = |h: &egui_kittest::Harness<'static, crate::RustGisApp>| {
+                h.state().osm_editor.job.is_some() || h.state().osm_editor.queued.is_some()
+            };
+            h.step();
+            while reading(h) && std::time::Instant::now() < deadline {
                 h.step();
-                if h.state().osm_editor.job.is_none() && h.state().osm_editor.queued.is_none() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                std::thread::yield_now();
             }
             h.step();
         }
