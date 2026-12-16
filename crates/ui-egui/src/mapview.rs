@@ -1306,7 +1306,7 @@ fn main_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             radius_panel(app, ui, rect);
         }
     }
-    #[cfg(not(any(target_arch = "wasm32",target_os="android",target_os="ios")))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
     if app.osm_editor.active() {
         // The usual paint path is suspended. Retire its outstanding frames so
         // a screenshot never waits for a project image the editor won't show.

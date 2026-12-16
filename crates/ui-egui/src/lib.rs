@@ -9734,7 +9734,13 @@ impl RustGisApp {
         #[cfg(not(target_arch = "wasm32"))]
         stacformula::dialog(self, &ctx);
         #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
-        self.osm_editor.show(&ctx);
+        {
+            self.osm_editor.show(&ctx);
+            if let Some(extent) = self.osm_editor.extent.take() {
+                self.ui.start_view = Some(extent);
+                ctx.request_repaint();
+            }
+        }
         layerchooser::show(self, &ctx);
         labelweights::show(self, &ctx);
         if !scriptwindow::owns_details(self, &ctx) {

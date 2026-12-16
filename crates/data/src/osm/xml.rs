@@ -284,7 +284,7 @@ fn decimal(v: i64) -> String {
     format!("{}{}.{:07}", if v < 0 { "-" } else { "" }, mag / 10_000_000, mag % 10_000_000)
 }
 
-fn attr(out: &mut String, key: &str, value: &str) -> Result<()> {
+pub(super) fn attr(out: &mut String, key: &str, value: &str) -> Result<()> {
     out.push(' ');
     out.push_str(key);
     out.push_str("=\"");
@@ -307,7 +307,7 @@ fn attr(out: &mut String, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn identity(id: ObjectId) -> (&'static str, i64) {
+pub(super) fn identity(id: ObjectId) -> (&'static str, i64) {
     match id {
         ObjectId::Node(NodeId(i)) => ("node", i),
         ObjectId::Way(i) => ("way", i),
@@ -348,82 +348,94 @@ pub fn write(doc: &Document) -> Result<Vec<u8>> {
         if count > MAX_NODES as usize {
             return Err(bad("output exceeds XML node limit"));
         }
-        let (kind, id) = identity(obj.id());
-        out.push('<');
-        out.push_str(kind);
-        attr(&mut out, "id", &id.to_string())?;
-        let m = &obj.metadata;
-        if let Some(action) = m.action {
-            attr(
-                &mut out,
-                "action",
-                match action {
-                    Action::Create => "create",
-                    Action::Modify => "modify",
-                    Action::Delete => "delete",
-                },
-            )?;
-        }
-        if let Some(v) = m.version {
-            attr(&mut out, "version", &v.to_string())?;
-        }
-        if let Some(v) = m.changeset {
-            attr(&mut out, "changeset", &v.to_string())?;
-        }
-        if let Some(v) = m.uid {
-            attr(&mut out, "uid", &v.to_string())?;
-        }
-        if let Some(v) = m.visible {
-            attr(&mut out, "visible", &v.to_string())?;
-        }
-        if let Some(v) = &m.user {
-            attr(&mut out, "user", v)?;
-        }
-        if let Some(v) = &m.timestamp {
-            attr(&mut out, "timestamp", v)?;
-        }
-        if let Element::Node { position: Some(p), .. } = &obj.element {
-            attr(&mut out, "lat", &decimal(p.lat_e7))?;
-            attr(&mut out, "lon", &decimal(p.lon_e7))?;
-        }
-        out.push('>');
-        match &obj.element {
-            Element::Node { .. } => {}
-            Element::Way { nodes, .. } => {
-                for node in nodes {
-                    out.push_str("<nd");
-                    attr(&mut out, "ref", &node.0.to_string())?;
-                    out.push_str("/>");
-                }
-            }
-            Element::Relation { members, .. } => {
-                for member in members {
-                    let (ty, target) = identity(member.target);
-                    out.push_str("<member");
-                    attr(&mut out, "type", ty)?;
-                    attr(&mut out, "ref", &target.to_string())?;
-                    if let Some(role) = &member.role {
-                        attr(&mut out, "role", role)?;
-                    }
-                    out.push_str("/>");
-                }
-            }
-        }
-        for (key, value) in &obj.tags {
-            out.push_str("<tag");
-            attr(&mut out, "k", key)?;
-            attr(&mut out, "v", value)?;
-            out.push_str("/>");
-        }
-        out.push_str("</");
-        out.push_str(kind);
-        out.push('>');
+        write_object(&mut out, obj, true)?;
     }
     out.push_str("</osm>");
     if out.len() > MAX_BYTES {
         return Err(bad("output exceeds 16 MiB"));
     }
     Ok(out.into_bytes())
+}
+
+pub(super) fn write_object(out: &mut String, obj: &Object, snapshot: bool) -> Result<()> {
+    let (kind, id) = identity(obj.id());
+    out.push('<');
+    out.push_str(kind);
+    attr(out, "id", &id.to_string())?;
+    let m = &obj.metadata;
+    if snapshot && let Some(action) = m.action {
+        attr(
+            out,
+            "action",
+            match action {
+                Action::Create => "create",
+                Action::Modify => "modify",
+                Action::Delete => "delete",
+            },
+        )?;
+    }
+    if !snapshot && id < 0 {
+        attr(out, "version", "0")?;
+    } else if let Some(v) = m.version {
+        attr(out, "version", &v.to_string())?;
+    }
+    if snapshot {
+        if let Some(v) = m.changeset {
+            attr(out, "changeset", &v.to_string())?;
+        }
+        if let Some(v) = m.uid {
+            attr(out, "uid", &v.to_string())?;
+        }
+        if let Some(v) = m.visible {
+            attr(out, "visible", &v.to_string())?;
+        }
+        if let Some(v) = &m.user {
+            attr(out, "user", v)?;
+        }
+        if let Some(v) = &m.timestamp {
+            attr(out, "timestamp", v)?;
+        }
+    }
+    if let Element::Node { position: Some(p), .. } = &obj.element {
+        attr(out, "lat", &decimal(p.lat_e7))?;
+        attr(out, "lon", &decimal(p.lon_e7))?;
+    }
+    out.push('>');
+    match &obj.element {
+        Element::Node { .. } => {}
+        Element::Way { nodes, .. } => {
+            for node in nodes {
+                out.push_str("<nd");
+                attr(out, "ref", &node.0.to_string())?;
+                out.push_str("/>");
+            }
+        }
+        Element::Relation { members, .. } => {
+            for member in members {
+                let (ty, target) = identity(member.target);
+                out.push_str("<member");
+                attr(out, "type", ty)?;
+                attr(out, "ref", &target.to_string())?;
+                if let Some(role) = &member.role {
+                    attr(out, "role", role)?;
+                }
+                out.push_str("/>");
+            }
+        }
+    }
+    for (key, value) in &obj.tags {
+        out.push_str("<tag");
+        attr(out, "k", key)?;
+        attr(out, "v", value)?;
+        out.push_str("/>");
+    }
+    out.push_str("</");
+    out.push_str(kind);
+    out.push('>');
+    if out.len() > MAX_BYTES {
+        return Err(bad("output exceeds 16 MiB"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -264,13 +264,50 @@ The local [Editor](../crates/data/src/osm/edit.rs) owns an XML document. Call
 the intended edits in order. Positions refer to the list after preceding operations
 in the batch. A failed operation discards the batch. Undo and redo exchange the
 affected objects and restore their source metadata. A no-op keeps redo available.
-History is in memory only and currently has no size limit. The working copy has its own
-undo, redo and unsaved indicator. Project integration,
-memory accounting and change export remain open.
 
-Integrate domain transactions with engine undo, redo, dirty state and local change export.
-Keep source versions for comparison. Test a multi-relation edit as one undo step,
-including index restoration, redo and rollback after failure.
+### 8a. Review and restore — desktop prototype
+
+After making an edit, click **Unsaved changes** beside **Save new copy**.
+Each row represents one typed object ID. Click a live object to inspect it.
+Hover over a change description to compare the previous and current summaries.
+A split can affect several objects even though it takes one undo step.
+An added node that is then undone disappears from the list.
+
+**Restore last saved or opened copy** reverts every listed change together.
+**Undo** recovers the edits. If you have not saved, restore returns to the
+initially loaded data. After saving a new copy, the checkpoint is the version
+written to that file. Cancelling a save or hitting an overwrite error leaves
+the checkpoint alone. Restore operates on memory and never rewrites a file.
+
+The editor retains the pre-edit value of each changed ID in addition to the
+undo history. The checkpoint survives undo followed by a different edit.
+The list compares complete objects including metadata and local action flags.
+This is a local comparison, not a list of changes relative to the OSM server.
+Run `cargo run -p rustgis-ui-egui --example ui_shot -- doc/osm-history.jsonl`
+to create a point, restore the original working copy and undo that restoration.
+
+### 8b. Session recovery and change export — desktop prototype
+
+Finish or cancel any pending gesture, then choose **Save session…** to write
+a new `.rgosm` file. After restarting, choose **Open OSM session…** on the
+Project start screen. Close any existing OSM working copy first. The session
+restores the working data, selected object, XML checkpoint and undo/redo stacks.
+**Unsaved changes** still compares against the last opened or saved XML copy.
+The session excludes imagery, project settings and interaction preferences.
+
+Keep session files private. They contain original object metadata and prior
+edits. A checksum detects accidental damage. The reader limits files to 32 MiB,
+10,000 history steps and 250,000 batch entries. Recovery is manual and covers
+only the last session you saved. Automatic recovery, project integration and
+in-memory history limits remain open.
+
+**Export changes…** writes a new `.osc` file for review. It includes pending
+OSM actions and temporary objects, including those from the original input.
+Saving XML or a session does not clear these actions. Export preserves source
+versions and ordered member lists, creates dependencies first and deletes
+parents first. Missing versions on changed existing objects and unresolved
+temporary references can block export. Positive references may point outside
+a partial extract. Export neither marks the session saved nor uploads data.
 
 ## 9. OSM API
 

@@ -62,7 +62,14 @@ fn save(editor: &Editor, path: &Path, cancel: &AtomicBool) -> Result<(), String>
     if &xml::read(&bytes).map_err(|e| e.to_string())? != editor.document() {
         return Err("OSM verification failed".into());
     }
-    let (file, ()) = io::stage_streamed_new(path, None, |w| w.write_all(&bytes)).map_err(|e| e.to_string())?;
+    write_new(path, &bytes, cancel)
+}
+
+fn write_new(path: &Path, bytes: &[u8], cancel: &AtomicBool) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".into());
+    }
+    let (file, ()) = io::stage_streamed_new(path, None, |w| w.write_all(bytes)).map_err(|e| e.to_string())?;
     if cancel.load(Ordering::Relaxed) {
         return Err("Cancelled".into());
     }
@@ -70,6 +77,9 @@ fn save(editor: &Editor, path: &Path, cancel: &AtomicBool) -> Result<(), String>
 }
 
 enum Done {
+    Resumed(Editor, ObjectId, Option<[f64; 4]>),
+    Session,
+    Export,
     Catalog(Vec<catalog::Entry>),
     Loaded(Editor),
     Saved,
@@ -108,7 +118,9 @@ pub(super) struct Panel {
     remove: bool,
     resolve: bool,
     message: String,
-    dirty: bool,
+    changes_open: bool,
+    session_saved: bool,
+    pub(super) extent: Option<[f64; 4]>,
     confirm: bool,
     visible: bool,
     proposed: Option<Position>,
@@ -116,8 +128,6 @@ pub(super) struct Panel {
     target: String,
     role: String,
     relation: relation::Selection,
-    cursor: usize,
-    saved: Option<usize>,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -155,7 +165,6 @@ impl Panel {
             }
             let document = xml::read(text.as_bytes()).map_err(|e| e.to_string())?;
             self.editor = Some(Arc::new(Editor::new(document)?));
-            self.saved = Some(0);
         }
         if self.editor.is_none() || self.source.is_empty() {
             self.source = source.into();
@@ -174,12 +183,12 @@ impl Panel {
             self.visible = true;
             return true;
         }
-        if !self.dirty {
+        if !self.needs_save() {
             return false;
         }
         self.visible = true;
         self.confirm = true;
-        self.message = "The OSM working copy has unsaved changes. Save a new copy or discard them, then close again.".into();
+        self.message.clear();
         true
     }
 
@@ -187,10 +196,7 @@ impl Panel {
     #[cfg(test)]
     pub(super) fn edit_for_test(&mut self) {
         let (Some(id), Some(editor)) = (self.id, self.editor.as_mut().and_then(Arc::get_mut)) else { return };
-        if editor.apply([Edit::Tag(id, "note".into(), Some("edited".into()))]).is_ok_and(|n| n > 0) {
-            self.cursor += 1;
-            self.dirty = true;
-        }
+        let _ = editor.apply([Edit::Tag(id, "note".into(), Some("edited".into()))]);
     }
 
     fn focus(&mut self, id: ObjectId) {
@@ -241,20 +247,52 @@ impl Panel {
                 }
                 Ok(Ok(Done::Loaded(editor))) if !job.cancel.load(Ordering::Relaxed) => {
                     self.editor = Some(Arc::new(editor));
-                    self.saved = Some(0);
                     self.message.clear();
                 }
                 Ok(Ok(Done::Loaded(_))) => self.message = "Cancelled".into(),
+                Ok(Ok(Done::Resumed(editor, id, extent))) if !job.cancel.load(Ordering::Relaxed) => {
+                    self.editor = Some(Arc::new(editor));
+                    self.focus(id);
+                    self.extent = extent;
+                    self.session_saved = true;
+                    self.message = "Session reopened. XML checkpoint and edit history restored.".into();
+                }
+                Ok(Ok(Done::Resumed(..))) => self.visible = false,
+                Ok(Ok(Done::Session)) => {
+                    self.session_saved = true;
+                    self.message = "Session saved. The XML checkpoint is unchanged.".into();
+                }
+                Ok(Ok(Done::Export)) => self.message = "Local change file written. No upload was made.".into(),
                 Ok(Ok(Done::Saved)) => {
-                    self.dirty = false;
-                    self.saved = Some(self.cursor);
+                    if let Some(editor) = self.editor.as_mut().and_then(Arc::get_mut) {
+                        editor.mark_saved();
+                    }
                     self.message = "Copy saved. Open it with Add Data to see the new values.".into();
                 }
                 Ok(Err(e)) => self.message = e,
                 Err(_) => self.message = "OSM operation failed".into(),
             }
         }
-        let Some(id) = self.id else { return };
+        if self.changes_open && self.job.is_none() {
+            self.changes_window(ctx);
+        }
+        let Some(id) = self.id else {
+            egui::Window::new(tl!("Open OSM session")).show(ctx, |ui| {
+                if let Some(job) = &self.job {
+                    ui.spinner();
+                    if ui.button(tl!("Cancel")).clicked() {
+                        job.cancel.store(true, Ordering::Relaxed);
+                    }
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                } else {
+                    ui.label(&self.message);
+                    if ui.button(tl!("Close")).clicked() {
+                        self.visible = false;
+                    }
+                }
+            });
+            return;
+        };
         egui::Window::new(tl!("OSM working copy"))
             .default_pos(egui::pos2(24., 190.))
             .default_size(egui::vec2(390., 520.))
@@ -271,6 +309,23 @@ impl Panel {
                     }
                     ctx.request_repaint_after(std::time::Duration::from_millis(100));
                     return;
+                }
+                // Asked only of unsaved edits: a save or an undo back to the saved state answers it.
+                self.confirm &= self.needs_save();
+                if self.confirm {
+                    ui.scroll_to_rect(ui.min_rect(), Some(egui::Align::Min));
+                    ui.label(tl!("The working copy has unsaved changes."));
+                    ui.horizontal(|ui| {
+                        if ui.button(tl!("Discard changes")).clicked() {
+                            *self = Self { profile: self.profile, snap: self.snap, ..Default::default() };
+                        }
+                        if ui.button(tl!("Keep editing")).clicked() {
+                            self.confirm = false;
+                        }
+                    });
+                    if !self.visible {
+                        return;
+                    }
                 }
                 if self.editor.is_none() {
                     ui.label(tl!("Choose the original .osm file to edit a separate copy. The live editor temporarily replaces the map."));
@@ -295,11 +350,12 @@ impl Panel {
                         {
                             self.start(ctx, true, move |cancel| save(&editor, Path::new(&path), cancel).map(|_| Done::Saved));
                         }
-                        if self.dirty {
-                            ui.strong(tl!("Unsaved changes"));
+                        if self.dirty() && ui.button(tl!("Unsaved changes")).clicked() {
+                            self.changes_open = true;
                         }
                     });
-                    ui.weak(tl!("Separate from project saves. Save the copy before quitting."));
+                    self.session_buttons(ui, ctx);
+                    ui.weak(tl!("Separate from project saves. Export does not save the session."));
                 }
                 if !self.message.is_empty() {
                     ui.label(&self.message);
@@ -307,19 +363,8 @@ impl Panel {
                 if self.job.is_some() {
                     return;
                 }
-                // Asked only of unsaved edits: a save or an undo back to the saved state answers it.
-                self.confirm &= self.dirty;
-                if self.confirm {
-                    ui.horizontal(|ui| {
-                        if ui.button(tl!("Discard changes")).clicked() {
-                            *self = Self { profile: self.profile, snap: self.snap, ..Default::default() };
-                        }
-                        if ui.button(tl!("Keep editing")).clicked() {
-                            self.confirm = false;
-                        }
-                    });
-                } else if ui.button(tl!("Close")).clicked() {
-                    if self.dirty || !self.vertices.is_empty() || self.proposed.is_some() {
+                if !self.confirm && ui.button(tl!("Close")).clicked() {
+                    if self.needs_save() {
                         self.confirm = true;
                     } else {
                         *self = Self { profile: self.profile, snap: self.snap, ..Default::default() };
@@ -629,11 +674,7 @@ impl Panel {
             match result {
                 Ok(0) => self.message = "No change".into(),
                 Ok(_) => {
-                    if self.saved.is_some_and(|n| n > self.cursor) {
-                        self.saved = None;
-                    }
-                    self.cursor = self.cursor.saturating_add(1);
-                    self.dirty = true;
+                    self.session_saved = false;
                     self.relation.loaded = None;
                     self.message = "Applied to working copy".into();
                     self.resolve = false;
@@ -649,12 +690,11 @@ impl Panel {
             let undo = ui.button(tl!("Undo")).clicked();
             let redo = ui.button(tl!("Redo")).clicked();
             if (undo && editor.undo()) || (redo && editor.redo()) {
+                self.session_saved = false;
                 self.key.clear();
                 self.value.clear();
                 self.remove = false;
                 self.resolve = false;
-                self.cursor = if undo { self.cursor.saturating_sub(1) } else { self.cursor.saturating_add(1) };
-                self.dirty = self.saved != Some(self.cursor);
                 self.proposed = None;
                 self.relation.loaded = None;
                 self.message.clear();
@@ -683,6 +723,15 @@ fn node_position(data: &Snapshot, id: NodeId) -> Option<Position> {
     (p.lon_e7.unsigned_abs() <= 1_800_000_000 && p.lat_e7.unsigned_abs() <= 900_000_000).then_some(p)
 }
 
+mod canvas;
+mod catalog;
+mod changes;
+mod files;
+mod imagery;
+mod interaction;
+mod relation;
+pub(super) use canvas::handle;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -697,14 +746,19 @@ mod tests {
         editor.apply([Edit::Tag(way, "name".into(), Some("Updated & checked".into()))])?;
         assert!(save(&editor, &path, &AtomicBool::new(true)).is_err());
         assert!(!path.exists());
+        assert_eq!(editor.changes().len(), 1);
         let cancel = AtomicBool::new(false);
         save(&editor, &path, &cancel)?;
+        editor.mark_saved();
+        assert_eq!(editor.changes().len(), 0);
         let saved = load(&path, way)?;
         assert_eq!(saved.document(), editor.document());
         assert!(editor.undo());
         assert!(save(&editor, &path, &cancel).is_err());
         assert_eq!(load(&path, way)?.document(), saved.document());
         assert_eq!(load(&source, way)?.document(), editor.document());
+        assert_eq!(editor.restore_saved(), 1);
+        assert_eq!(editor.document(), saved.document());
         Ok(())
     }
 
@@ -733,10 +787,3 @@ mod tests {
         Ok(())
     }
 }
-
-mod canvas;
-mod catalog;
-mod imagery;
-mod interaction;
-mod relation;
-pub(super) use canvas::handle;

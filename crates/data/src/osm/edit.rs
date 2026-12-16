@@ -80,23 +80,30 @@ impl Edit {
     }
 }
 
+mod change;
 mod geometry;
+mod session;
 pub use geometry::{Operation, Vertex, Visit};
+pub use session::MAX_SESSION_BYTES;
 type Batch = Vec<(ObjectId, Option<Object>)>;
 
 /// Exclusive ownership keeps the history synchronized with the document.
 pub struct Editor {
     document: Document,
+    baseline: BTreeMap<ObjectId, Option<Object>>,
     undo: Vec<Batch>,
     redo: Vec<Batch>,
 }
 
 impl Editor {
     pub fn new(document: Document) -> Result<Self, String> {
+        if document.lossy() {
+            return Err("Reopen a lossless OSM document to edit".into());
+        }
         if document.header().get("locked").is_some_and(|s| s != "false") {
             return Err("Locked OSM document".into());
         }
-        Ok(Self { document, undo: vec![], redo: vec![] })
+        Ok(Self { document, baseline: BTreeMap::new(), undo: vec![], redo: vec![] })
     }
     pub fn document(&self) -> &Document {
         &self.document
@@ -154,7 +161,39 @@ impl Editor {
     fn exchange(&mut self, batch: &mut Batch) {
         for (id, obj) in batch {
             self.document.snapshot.exchange(*id, obj);
+            // The batch now contains the previous value. Keep the first such
+            // value since save, including absence, until the object matches it.
+            let before = self.baseline.entry(*id).or_insert_with(|| obj.clone());
+            if before.as_ref() == self.document.snapshot.get(*id) {
+                self.baseline.remove(id);
+            }
         }
+    }
+
+    /// One row per changed ID, in typed ID order, relative to the last
+    /// verified save or initial load. None represents absence on that side.
+    pub fn changes(&self) -> impl ExactSizeIterator<Item = (ObjectId, Option<&Object>, Option<&Object>)> {
+        self.baseline.iter().map(|(id, old)| (*id, old.as_ref(), self.document.snapshot.get(*id)))
+    }
+
+    /// Call only after a successful durable copy operation. Keep both history stacks.
+    pub fn mark_saved(&mut self) {
+        self.baseline.clear();
+    }
+
+    /// Restore the last saved state in one reversible step, even when a new
+    /// edit after undo discarded the redo path to that state.
+    pub fn restore_saved(&mut self) -> usize {
+        let mut batch: Batch = std::mem::take(&mut self.baseline).into_iter().collect();
+        let count = batch.len();
+        if count > 0 {
+            for (id, old) in &mut batch {
+                self.document.snapshot.exchange(*id, old);
+            }
+            self.undo.push(batch);
+            self.redo.clear();
+        }
+        count
     }
 
     pub fn undo(&mut self) -> bool {
@@ -253,6 +292,45 @@ mod tests {
         assert_eq!(editor.document(), &source()?);
         assert!(editor.redo());
         assert_eq!(write(editor.document()).map_err(|e| format!("{e:?}"))?, saved);
+        Ok(())
+    }
+
+    #[test]
+    fn restoring_reviewed_split_is_undoable_after_diverging_from_save() -> Result<(), String> {
+        let mut editor = Editor::new(read(include_bytes!("walk.osm")).map_err(|e| e.to_string())?)?;
+        let visits = editor.split_preview(-2, 1)?;
+        let second = editor.geometry(Operation::RouteSplit { way: -2, at: 1, visits })?;
+        assert_eq!(editor.changes().len(), 3);
+        assert!(editor.changes().any(|(id, old, new)| id == second && old.is_none() && new.is_some()));
+        let saved = write(editor.document()).map_err(|e| e.to_string())?;
+        editor.mark_saved();
+        assert_eq!(editor.changes().len(), 0);
+        assert!(editor.undo());
+        assert_eq!(editor.changes().len(), 3);
+        assert!(editor.changes().any(|(id, old, new)| id == second && old.is_some() && new.is_none()));
+        editor.apply([Edit::Tag(ObjectId::Node(NodeId(-3)), "name".into(), Some("Diverged".into()))])?;
+        assert!(!editor.redo());
+        let diverged = write(editor.document()).map_err(|e| e.to_string())?;
+        assert_eq!(editor.restore_saved(), 4);
+        assert_eq!(editor.changes().len(), 0);
+        assert_eq!(write(editor.document()).map_err(|e| e.to_string())?, saved);
+        assert_eq!(editor.document().snapshot.parents(second).count(), 2);
+        assert!(editor.undo());
+        assert_eq!(write(editor.document()).map_err(|e| e.to_string())?, diverged);
+        assert_eq!(editor.changes().len(), 4);
+        assert!(editor.redo());
+        assert_eq!(editor.changes().len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn unchanged_restore_preserves_redo() -> Result<(), String> {
+        let mut editor = Editor::new(read(include_bytes!("walk.osm")).map_err(|e| e.to_string())?)?;
+        editor.geometry(Operation::Point(Position { lon_e7: 0, lat_e7: 0 }))?;
+        assert!(editor.undo());
+        assert_eq!(editor.restore_saved(), 0);
+        assert!(editor.redo());
+        assert_eq!(editor.changes().len(), 1);
         Ok(())
     }
 }
