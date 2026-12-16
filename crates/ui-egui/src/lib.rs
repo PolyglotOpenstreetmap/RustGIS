@@ -6326,9 +6326,9 @@ impl RustGisApp {
                 self.extensions.open = p.get("open").and_then(Value::as_bool).unwrap_or(!self.extensions.open);
             }
             "ui.installPlugin" => pluginsui::install_from_file(self, p.get("path").and_then(Value::as_str)),
-            // What a click with Explore does: identify there and show the popup.
             #[cfg(not(target_arch = "wasm32"))]
             "ui.osmTags" => self.osm_editor.select(p)?,
+            // What a click with Explore does: identify there and show the popup.
             "ui.identify" => {
                 // The engine checks the coordinates; the popup reuses them.
                 let (lon, lat) = (p.get("lon").cloned().unwrap_or(Value::Null), p.get("lat").cloned().unwrap_or(Value::Null));

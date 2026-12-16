@@ -454,31 +454,6 @@ impl Panel {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn edit_verify_save_and_refuse_overwrite() -> Result<(), String> {
-        let path = std::env::temp_dir().join(format!("rustgis-local-tag-{}.osm", std::process::id()));
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/src/osm/walk.osm");
-        let way = ObjectId::Way(-2);
-        let mut editor = load(&source, way)?;
-        editor.apply([Edit::Tag(way, "name".into(), Some("Updated & checked".into()))])?;
-        assert!(save(&editor, &path, &AtomicBool::new(true)).is_err());
-        assert!(!path.exists());
-        let cancel = AtomicBool::new(false);
-        save(&editor, &path, &cancel)?;
-        let saved = load(&path, way)?;
-        assert_eq!(saved.document(), editor.document());
-        assert!(editor.undo());
-        assert!(save(&editor, &path, &cancel).is_err());
-        assert_eq!(load(&path, way)?.document(), saved.document());
-        assert_eq!(load(&source, way)?.document(), editor.document());
-        std::fs::remove_file(path).map_err(|e| e.to_string())
-    }
-}
-
 fn node_position(data: &Snapshot, id: NodeId) -> Option<Position> {
     let obj = data.get(ObjectId::Node(id))?;
     if obj.metadata.action == Some(Action::Delete) || obj.metadata.visible == Some(false) {
@@ -534,5 +509,30 @@ pub(super) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
         && (-90.0..=90.).contains(&c.y)
     {
         app.osm_editor.proposed = Some(Position { lon_e7: (c.x * 1e7).round() as i64, lat_e7: (c.y * 1e7).round() as i64 });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edit_verify_save_and_refuse_overwrite() -> Result<(), String> {
+        let path = std::env::temp_dir().join(format!("rustgis-local-tag-{}.osm", std::process::id()));
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/src/osm/walk.osm");
+        let way = ObjectId::Way(-2);
+        let mut editor = load(&source, way)?;
+        editor.apply([Edit::Tag(way, "name".into(), Some("Updated & checked".into()))])?;
+        assert!(save(&editor, &path, &AtomicBool::new(true)).is_err());
+        assert!(!path.exists());
+        let cancel = AtomicBool::new(false);
+        save(&editor, &path, &cancel)?;
+        let saved = load(&path, way)?;
+        assert_eq!(saved.document(), editor.document());
+        assert!(editor.undo());
+        assert!(save(&editor, &path, &cancel).is_err());
+        assert_eq!(load(&path, way)?.document(), saved.document());
+        assert_eq!(load(&source, way)?.document(), editor.document());
+        std::fs::remove_file(path).map_err(|e| e.to_string())
     }
 }
