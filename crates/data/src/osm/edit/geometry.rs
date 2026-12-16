@@ -1,6 +1,9 @@
 //! Geometry transactions. Validate the entire plan before exchanging any objects.
+#[path = "route.rs"]
+mod route;
 use super::{Action, Batch, Editor, Element, NodeId, Object, ObjectId, Position};
 use crate::osm::model::{Metadata, Snapshot};
+pub use route::Visit;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -15,6 +18,7 @@ pub enum Operation {
     Disconnect { way: i64, at: usize },
     Merge { source: NodeId, keep: NodeId },
     Split { way: i64, at: usize },
+    RouteSplit { way: i64, at: usize, visits: Vec<Visit> },
     Join { way: i64, other: i64 },
     Reverse(i64),
 }
@@ -76,10 +80,14 @@ fn check(nodes: &[NodeId]) -> Result<(), String> {
 
 fn open(data: &Snapshot, way: i64) -> Result<(Object, Vec<NodeId>), String> {
     let id = ObjectId::Way(way);
-    let obj = live(data, id)?;
     if data.parents(id).next().is_some() {
         return Err("Resolve relation membership before changing way structure".into());
     }
+    complete(data, way)
+}
+
+fn complete(data: &Snapshot, way: i64) -> Result<(Object, Vec<NodeId>), String> {
+    let obj = live(data, ObjectId::Way(way))?;
     let Element::Way { nodes, .. } = &obj.element else { return Err("Expected way".into()) };
     check(nodes)?;
     if nodes.first() == nodes.last() {
@@ -209,8 +217,8 @@ impl Editor {
                 put(&mut batch, o);
                 ObjectId::Way(way)
             }
-            Operation::Split { way, at } => {
-                let (mut o, mut nodes) = open(data, way)?;
+            Operation::Split { way, at } | Operation::RouteSplit { way, at, .. } => {
+                let (mut o, mut nodes) = complete(data, way)?;
                 if at == 0 || at >= nodes.len() - 1 {
                     return Err("Split at an interior node".into());
                 }
@@ -219,6 +227,11 @@ impl Editor {
                 check(&nodes)?;
                 check(&tail)?;
                 let id = fresh(data, &mut 0, false)?;
+                let visits = match op {
+                    Operation::RouteSplit { visits, .. } => visits,
+                    _ => Vec::new(),
+                };
+                route::stage(data, way, id, &visits, &mut batch)?;
                 let mut right = created(Element::Way { id, nodes: tail });
                 right.tags = o.tags.clone();
                 o.element = Element::Way { id: way, nodes };

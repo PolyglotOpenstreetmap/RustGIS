@@ -70,6 +70,7 @@ fn save(editor: &Editor, path: &Path, cancel: &AtomicBool) -> Result<(), String>
 }
 
 enum Done {
+    Catalog(Vec<catalog::Entry>),
     Loaded(Editor),
     Saved,
 }
@@ -80,6 +81,7 @@ struct Job {
 
 #[derive(Default)]
 pub(super) struct Panel {
+    imagery: imagery::Background,
     tool: Tool,
     profile: interaction::Profile,
     vertices: Vec<Vertex>,
@@ -117,6 +119,10 @@ enum Tool {
 }
 
 impl Panel {
+    pub(super) fn imagery_pending(&self) -> bool {
+        self.imagery.pending
+    }
+
     pub(super) fn active(&self) -> bool {
         self.visible && self.editor.is_some()
     }
@@ -188,6 +194,10 @@ impl Panel {
             && let Some(job) = self.job.take()
         {
             match job.handle.join() {
+                Ok(Ok(Done::Catalog(rows))) => {
+                    self.message = format!("{} compatible imagery sources at the search centre.", rows.len());
+                    self.imagery.rows = rows;
+                }
                 Ok(Ok(Done::Loaded(editor))) if !job.cancel.load(Ordering::Relaxed) => {
                     self.editor = Some(Arc::new(editor));
                     self.saved = Some(0);
@@ -278,12 +288,44 @@ impl Panel {
     fn form(&mut self, ui: &mut egui::Ui, id: ObjectId) {
         let Some(editor) = self.editor.as_mut().and_then(Arc::get_mut) else { return };
         let data = &editor.document().snapshot;
-        if let Some((_, description)) = &self.review {
-            ui.label(description);
+        if let Some((op, description)) = &mut self.review {
+            ui.label(description.as_str());
+            let mut ready = true;
+            if let Operation::RouteSplit { visits, .. } = op {
+                ui.label(format!("{} loaded visits · first = retained ID, second = new ID", visits.len()));
+                egui::ScrollArea::vertical().id_salt("split-visits").max_height(190.).show_rows(
+                    ui,
+                    ui.spacing().interact_size.y,
+                    visits.len(),
+                    |ui, range| {
+                        for i in range {
+                            let Some(v) = visits.get_mut(i) else { continue };
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{} #{}", v.relation, v.index + 1));
+                                if matches!(v.role.as_deref(), Some("forward" | "backward")) {
+                                    ui.label(if v.backward == Some(true) {
+                                        "backward · second → first"
+                                    } else {
+                                        "forward · first → second"
+                                    });
+                                } else {
+                                    ui.selectable_value(&mut v.backward, Some(false), "1 → 2");
+                                    ui.selectable_value(&mut v.backward, Some(true), "2 → 1");
+                                    ui.add(egui::Label::new(format!("{:?}", v.role.as_deref().unwrap_or(""))).truncate());
+                                }
+                            });
+                        }
+                    },
+                );
+                ready = visits.iter().all(|v| v.backward.is_some());
+                if !ready {
+                    ui.label(tl!("Choose the traversal order for each undecided visit."));
+                }
+            }
             let mut accept = false;
             let mut cancel = false;
             ui.horizontal(|ui| {
-                accept = ui.button(tl!("Apply geometry")).clicked();
+                accept = ui.add_enabled(ready, egui::Button::new(tl!("Apply geometry"))).clicked();
                 cancel = ui.button(tl!("Cancel")).clicked();
             });
             if cancel {
@@ -411,10 +453,18 @@ impl Panel {
                     let at = self.slot.saturating_sub(1);
                     ui.horizontal_wrapped(|ui| {
                         if ui.button(tl!("Split here")).clicked() {
-                            self.review = Some((
-                                Operation::Split { way: *way, at },
-                                format!("Split way {way} at position {}. The first part retains the ID. Both parts keep the tags.", at + 1),
-                            ));
+                            match editor.split_preview(*way, at) {
+                                Ok(visits) => {
+                                    self.review = Some((
+                                        Operation::RouteSplit { way: *way, at, visits },
+                                        format!(
+                                            "Split way {way} at position {}. Both parts keep the tags. Only loaded relations are checked.",
+                                            at + 1
+                                        ),
+                                    ))
+                                }
+                                Err(e) => self.message = e,
+                            }
                         }
                         if ui.button(tl!("Disconnect")).clicked() {
                             self.operation = Some(Operation::Disconnect { way: *way, at });
@@ -616,6 +666,8 @@ fn node_position(data: &Snapshot, id: NodeId) -> Option<Position> {
 }
 
 mod canvas;
+mod catalog;
+mod imagery;
 mod interaction;
 mod relation;
 pub(super) use canvas::handle;

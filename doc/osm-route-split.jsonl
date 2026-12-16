@@ -1,0 +1,39 @@
+{"width": 1280, "height": 800, "pixelsPerPoint": 1}
+{"cmd": "project.new", "params": {"name": "OSM inspection"}}
+{"cmd": "layer.addData", "params": {"path": "doc/osm-grid.asc", "crs": "EPSG:4326"}}
+{"cmd": "layer.addData", "params": {"path": "crates/data/src/osm/walk.osm"}}
+{"cmd": "map.zoomToExtent", "params": {"extent": [4.3498, 50.8474, 4.3531, 50.8494]}}
+{"steps": 8}
+{"cmd": "ui.osmTags", "params": {"object": "way -2", "source": "walk.osm", "text": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<osm version=\"0.6\" generator=\"RustGIS synthetic example\" upload=\"never\">\n  <node id=\"-4\" lat=\"50.8478\" lon=\"4.3503\"><tag k=\"name\" v=\"West gate\"/></node>\n  <node id=\"-3\" lat=\"50.8482\" lon=\"4.3514\"><tag k=\"name\" v=\"Junction\"/></node>\n  <node id=\"-2\" lat=\"50.8479\" lon=\"4.3526\"><tag k=\"name\" v=\"East gate\"/></node>\n  <node id=\"-1\" lat=\"50.8490\" lon=\"4.3514\"><tag k=\"name\" v=\"North gate\"/></node>\n  <way id=\"-2\"><nd ref=\"-4\"/><nd ref=\"-3\"/><nd ref=\"-2\"/><tag k=\"highway\" v=\"footway\"/><tag k=\"name\" v=\"Main path\"/></way>\n  <way id=\"-1\"><nd ref=\"-3\"/><nd ref=\"-1\"/><tag k=\"highway\" v=\"footway\"/><tag k=\"name\" v=\"Spur\"/></way>\n  <relation id=\"-1\">\n    <member type=\"way\" ref=\"-2\" role=\"forward\"/>\n    <member type=\"way\" ref=\"-1\" role=\"\"/>\n    <member type=\"way\" ref=\"-2\" role=\"backward\"/>\n    <tag k=\"type\" v=\"route\"/><tag k=\"route\" v=\"foot\"/><tag k=\"name\" v=\"Demo walk\"/>\n  </relation>\n</osm>\n"}}
+{"steps": 5}
+{"steps": 4}
+{"click": "Way geometry", "exact": true}
+{"steps": 5}
+{"steps": 5}
+{"shot": "osm-route-grid.png"}
+{"pointer": [155, 390], "pressed": true}
+{"pointer": [155, 390], "pressed": false}
+{"key": "A", "ctrl": true}
+{"type": "2"}
+{"key": "Enter"}
+{"steps": 5}
+{"click": "Split here", "exact": true}
+{"steps": 5}
+{"steps": 5}
+{"shot": "osm-route-review.png"}
+{"click": "Cancel", "exact": true}
+{"steps": 5}
+{"steps": 5}
+{"shot": "osm-route-cancel.png"}
+{"click": "Split here", "exact": true}
+{"steps": 5}
+{"click": "Apply geometry", "exact": true}
+{"steps": 5}
+{"steps": 5}
+{"shot": "osm-route-split.png"}
+{"click":"Way geometry","exact":true}
+{"steps":12}
+{"click": "References", "exact": true}
+{"steps": 5}
+{"steps": 5}
+{"shot": "osm-route-parents.png"}

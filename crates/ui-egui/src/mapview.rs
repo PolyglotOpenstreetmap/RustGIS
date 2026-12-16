@@ -1308,7 +1308,20 @@ fn main_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     }
     #[cfg(not(target_arch = "wasm32"))]
     if app.osm_editor.active() {
+        // The usual paint path is suspended. Retire its outstanding frames so
+        // a screenshot never waits for a project image the editor won't show.
         app.map.popup = None;
+        if let Some((_, done)) = app.map.tilt_settle.take() {
+            app.session.map_mut().adopt_caches(&done.map);
+        } else if app.map.tilt_settle.busy() {
+            app.map.tilt_settle.cancel();
+        }
+        if let Some((_, done)) = app.map.motion_frame.take() {
+            app.session.map_mut().adopt_caches(&done.map);
+            app.map.motion_dropped = false;
+        } else if app.map.motion_frame.busy() {
+            app.map.motion_frame.cancel();
+        }
         if let Some(p) = resp.hover_pos() {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y + i.zoom_delta().ln() * 300.0);
             if scroll.abs() > 0.1 {
@@ -1322,6 +1335,7 @@ fn main_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             app.map.camera_moved = true;
         }
         crate::osmeditor::handle(app, ui, rect, &resp);
+        app.map.filling = app.osm_editor.imagery_pending();
         return;
     }
     interact(app, ui, &resp, rect);
