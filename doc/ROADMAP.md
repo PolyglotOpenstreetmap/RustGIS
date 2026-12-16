@@ -38,8 +38,10 @@ Coordinates use exact decimal conversion to 1e-7 degrees. Output orders objects 
 type and ID and normalizes indentation, quoting and numeric spelling. Comments
 are omitted. Ordered tags, way nodes and relation members retain their own order.
 
-For local extracts the strict limits are 16 MiB and 500,000 XML nodes, including whitespace
-nodes on input. Unsupported elements, attributes, unknown actions, duplicate object
+The strict reader takes a working copy as a stream of up to 1 GiB, so the file's text is
+never held whole. `xml::read_from` reads from a file and can be cancelled. Inspection copies
+for Add Data (`read_lenient`), API responses and change files stay limited to 16 MiB.
+Unsupported elements, attributes, unknown actions, duplicate object
 identities, partial coordinate pairs and excess significant coordinate precision
 return a format error. OSMChange, history files and compressed input are out of scope.
 
@@ -100,7 +102,7 @@ removals. Unrelated duplicate keys stay in their original positions.
 
 On desktop, choose **Edit → Manage Edits → OSM Editor** or search for
 **OSM Editor** in Command Search. Choose **Open OSM file…** and select
-an OSM XML file up to 16 MiB. Try `crates/data/src/osm/walk.osm` for a
+an OSM XML file up to 1 GiB. Try `crates/data/src/osm/walk.osm` for a
 small example. The editor fits the available nodes without requiring a GIS
 layer. The launcher also offers session recovery and API downloads. Clicking
 the ribbon button again keeps your current working copy and selection.
@@ -304,7 +306,7 @@ restores the working data, selected object, XML checkpoint and undo/redo stacks.
 The session excludes imagery, project settings and interaction preferences.
 
 Keep session files private. They contain original object metadata and prior
-edits. A checksum detects accidental damage. The reader limits files to 32 MiB,
+edits. A checksum detects accidental damage. The reader limits files to 1.5 GiB,
 10,000 history steps and 250,000 batch entries. Recovery is manual and covers
 only the last session you saved. Automatic recovery, project integration and
 in-memory history limits remain open.

@@ -70,14 +70,14 @@ impl Panel {
 
     pub(super) fn launcher_form(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, bounds: [f64; 4]) {
         ui.label(tl!("Choose a source for your working copy."));
-        if ui.button(tl!("Open OSM file…")).on_hover_text(tl!("Open an .osm XML file up to 16 MiB.")).clicked()
+        if ui.button(tl!("Open OSM file…")).on_hover_text(tl!("Open an .osm XML file up to 1 GiB.")).clicked()
             && let Some(path) = crate::dialogs::pick_open(&["osm"], "OpenStreetMap XML")
         {
             self.source = path.clone();
             self.origin = path.clone();
             self.message.clear();
             self.start(ctx, false, move |cancel| {
-                let editor = read_copy(Path::new(&path))?;
+                let editor = read_copy(Path::new(&path), cancel)?;
                 if cancel.load(Ordering::Relaxed) {
                     return Err("Cancelled".into());
                 }

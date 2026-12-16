@@ -4,16 +4,20 @@
 
 use super::model::{Action, Element, Member, Metadata, NodeId, Object, ObjectId, Position, Snapshot};
 use crate::{DataError, Result};
-use roxmltree::Node;
+use quick_xml::events::{BytesStart, Event};
+use quick_xml::{Reader, XmlVersion};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::io::{BufRead, Write};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Maximum size of a native XML snapshot, in bytes.
+/// Maximum size of an inspection copy ([`read_lenient`]), an API response and a change file, in
+/// bytes.
 pub const MAX_BYTES: usize = 16 * 1024 * 1024;
-const MAX_NODES: u32 = 500_000;
-/// A lenient read never writes its tree back, so indentation need not fit the writer's budget.
-/// The byte limit still bounds the tree.
-const MAX_LENIENT_NODES: u32 = 2_000_000;
+/// Maximum size of a working copy read or written, in bytes: a city extract. The file is read as
+/// a stream, so memory follows the objects kept, which have at most this much text.
+pub const MAX_COPY_BYTES: usize = 1024 * 1024 * 1024;
 /// Elements whose text a lenient read counts as left out. Text inside a skipped element goes with it.
 const KEPT: [&str; 8] = ["osm", "bounds", "node", "way", "relation", "tag", "nd", "member"];
 
@@ -67,33 +71,51 @@ fn bad(message: impl std::fmt::Display) -> DataError {
     DataError::Format(format!("OSM XML: {message}"))
 }
 
-fn required<'a>(n: Node<'a, '_>, key: &str) -> Result<&'a str> {
-    n.attribute(key).ok_or_else(|| bad(format!("missing {key} on <{}>", n.tag_name().name())))
-}
-
 fn parse<T: FromStr>(s: &str, key: &str) -> Result<T> {
     s.parse().map_err(|_| bad(format!("invalid {key}")))
 }
 
-fn optional<T: FromStr>(n: Node<'_, '_>, key: &str) -> Result<Option<T>> {
-    n.attribute(key).map(|s| parse(s, key)).transpose()
+fn missing(key: &str, element: &str) -> DataError {
+    bad(format!("missing {key} on <{element}>"))
+}
+
+fn foreign() -> DataError {
+    bad("unsupported XML content or namespace")
 }
 
 // `lax` is `None` for a strict read, which refuses what a lenient read counts there.
-fn check(n: Node<'_, '_>, keys: &[&str], leaf: bool, lax: &mut Option<Lenient>) -> Result<()> {
-    for a in n.attributes() {
-        if !keys.contains(&a.name()) {
-            match lax {
-                Some(l) => l.attributes += 1,
-                None => return Err(bad(format!("unsupported {} on <{}>", a.name(), n.tag_name().name()))),
-            }
-        }
-    }
-    let nested = if leaf { n.children().filter(Node::is_element).count() } else { 0 };
+fn extra(count: impl FnOnce(&mut Lenient), lax: &mut Option<Lenient>, refusal: impl FnOnce() -> DataError) -> Result<()> {
     match lax {
-        Some(l) => l.elements += nested,
-        None if nested > 0 => return Err(bad("unexpected nested element")),
-        None => {}
+        Some(l) => count(l),
+        None => return Err(refusal()),
+    }
+    Ok(())
+}
+
+/// Each attribute of an element with its value as the document means it (references resolved,
+/// white space normalized). Prefix declarations are not attributes; a default namespace, a
+/// prefixed attribute and a character OSM XML can't hold ([`attr`] refuses to write it) are refused.
+fn attributes<'a>(e: &'a BytesStart<'_>, mut each: impl FnMut(&'a str, Cow<'a, str>) -> Result<()>) -> Result<()> {
+    for a in e.attributes() {
+        let a = a.map_err(bad)?;
+        let key = a.key.0;
+        if key == "xmlns" {
+            if !a.value.trim().is_empty() {
+                return Err(foreign());
+            }
+            continue;
+        }
+        if key.starts_with("xmlns:") {
+            continue;
+        }
+        if key.contains(':') {
+            return Err(foreign());
+        }
+        let value = a.normalized_value(XmlVersion::Implicit1_0).map_err(bad)?;
+        if !super::tags::valid_text(&value) {
+            return Err(bad("invalid XML character"));
+        }
+        each(key, value)?;
     }
     Ok(())
 }
@@ -123,160 +145,343 @@ fn fixed(s: &str, lax: &mut Option<Lenient>) -> Result<i64> {
     Ok(value)
 }
 
-fn read_object(n: Node<'_, '_>, lax: &mut Option<Lenient>) -> Result<Object> {
-    let id = parse(required(n, "id")?, "id")?;
-    let mut element = match n.tag_name().name() {
-        "node" => {
-            let position = match (n.attribute("lon"), n.attribute("lat")) {
-                (None, None) => None,
-                (Some(x), Some(y)) => Some(Position { lon_e7: fixed(x, lax)?, lat_e7: fixed(y, lax)? }),
-                _ => return Err(bad("node needs both coordinates or neither")),
-            };
-            Element::Node { id: NodeId(id), position }
+/// What an open element is to the reader.
+#[derive(Clone, Copy, PartialEq)]
+enum Frame {
+    Root,
+    Bounds,
+    Object,
+    /// A tag, way node or member: nothing nests in it.
+    Leaf,
+    /// Left out by a lenient read, with all it holds.
+    Skipped,
+}
+
+const HEADER: [&str; 9] = ["version", "generator", "upload", "download", "locked", "copyright", "attribution", "license", "origin"];
+
+/// The document as it is read, one element at a time.
+struct Parser<'l> {
+    lax: &'l mut Option<Lenient>,
+    /// The open elements, and whether each one's name is one of [`KEPT`].
+    open: Vec<(Frame, bool)>,
+    /// Whether the root element has been seen: a document has one.
+    rooted: bool,
+    /// Whether the text being read has been counted: text is counted once up to the next element,
+    /// comment or processing instruction, however many pieces it arrives in.
+    counted: bool,
+    object: Option<Object>,
+    snapshot: Snapshot,
+    header: BTreeMap<String, String>,
+    bounds: Vec<Bounds>,
+}
+
+impl Parser<'_> {
+    fn start(&mut self, e: &BytesStart<'_>) -> Result<()> {
+        self.counted = false;
+        let name = e.name().0;
+        if name.contains(':') {
+            return Err(foreign());
         }
-        "way" => Element::Way { id, nodes: vec![] },
-        "relation" => Element::Relation { id, members: vec![] },
-        _ => return Err(bad("expected node, way, relation or bounds")),
-    };
-    for a in n.attributes() {
-        match a.name() {
-            "id" | "action" | "version" | "changeset" | "timestamp" | "uid" | "user" | "visible" => {}
-            "lat" | "lon" if matches!(element, Element::Node { .. }) => {}
-            key => match lax {
-                Some(l) => l.attributes += 1,
-                None => return Err(bad(format!("unsupported {key} on object {id}"))),
+        let frame = match self.open.last().map(|o| o.0) {
+            None => {
+                if std::mem::replace(&mut self.rooted, true) {
+                    return Err(bad("expected one root element"));
+                }
+                self.root(name, e)?;
+                Frame::Root
+            }
+            Some(Frame::Root) => match name {
+                "bounds" => {
+                    self.bound(e)?;
+                    Frame::Bounds
+                }
+                "node" | "way" | "relation" => {
+                    self.object = Some(object(name, e, self.lax)?);
+                    Frame::Object
+                }
+                _ => self.skip(e, || bad("expected node, way, relation or bounds"))?,
             },
+            Some(Frame::Object) => self.child(name, e)?,
+            Some(Frame::Bounds | Frame::Leaf) => self.skip(e, || bad("unexpected nested element"))?,
+            // Counted with the element that holds it; still checked for what no read takes.
+            Some(Frame::Skipped) => {
+                attributes(e, |_, _| Ok(()))?;
+                Frame::Skipped
+            }
+        };
+        self.open.push((frame, KEPT.contains(&name)));
+        Ok(())
+    }
+
+    fn end(&mut self) -> Result<()> {
+        self.counted = false;
+        if let Some((Frame::Object, _)) = self.open.pop()
+            && let Some(object) = self.object.take()
+        {
+            self.snapshot.insert(object).map_err(|id| bad(format!("duplicate {id:?}")))?;
+        }
+        Ok(())
+    }
+
+    /// An element a lenient read leaves out, counted once with what it holds.
+    fn skip(&mut self, e: &BytesStart<'_>, refusal: impl FnOnce() -> DataError) -> Result<Frame> {
+        attributes(e, |_, _| Ok(()))?;
+        extra(|l| l.elements += 1, self.lax, refusal)?;
+        Ok(Frame::Skipped)
+    }
+
+    /// Text, a character data section or a reference: `blank` is white space only.
+    fn text(&mut self, blank: bool) -> Result<()> {
+        if blank {
+            return Ok(());
+        }
+        match (self.open.last(), &mut *self.lax) {
+            (Some((_, kept)), Some(l)) => {
+                if *kept && !std::mem::replace(&mut self.counted, true) {
+                    l.text += 1;
+                }
+                Ok(())
+            }
+            _ => Err(foreign()),
         }
     }
-    let metadata = Metadata {
-        action: match n.attribute("action") {
-            None => None,
-            Some("create") => Some(Action::Create),
-            Some("modify") => Some(Action::Modify),
-            Some("delete") => Some(Action::Delete),
-            _ => return Err(bad("unknown edit action")),
-        },
-        version: optional(n, "version")?,
-        changeset: optional(n, "changeset")?,
-        timestamp: n.attribute("timestamp").map(str::to_owned),
-        uid: optional(n, "uid")?,
-        user: n.attribute("user").map(str::to_owned),
-        visible: optional(n, "visible")?,
-    };
-    let mut tags = vec![];
-    for child in n.children().filter(Node::is_element) {
-        match (child.tag_name().name(), &mut element) {
+
+    fn root(&mut self, name: &str, e: &BytesStart<'_>) -> Result<()> {
+        if name != "osm" {
+            return Err(bad("expected <osm version='0.6'>"));
+        }
+        let (header, lax) = (&mut self.header, &mut *self.lax);
+        attributes(e, |key, value| {
+            if HEADER.contains(&key) {
+                header.insert(key.to_owned(), value.into_owned());
+                return Ok(());
+            }
+            extra(|l| l.attributes += 1, lax, || bad(format!("unsupported {key} on <osm>")))
+        })?;
+        if self.header.get("version").map(String::as_str) != Some("0.6") {
+            return Err(bad("expected <osm version='0.6'>"));
+        }
+        Ok(())
+    }
+
+    fn bound(&mut self, e: &BytesStart<'_>) -> Result<()> {
+        let mut sides: [Option<String>; 4] = Default::default();
+        let mut origin = None;
+        let lax = &mut *self.lax;
+        attributes(e, |key, value| {
+            let Some(side) = ["minlat", "minlon", "maxlat", "maxlon"].iter().position(|k| *k == key) else {
+                if key == "origin" {
+                    origin = Some(value.into_owned());
+                    return Ok(());
+                }
+                return extra(|l| l.attributes += 1, lax, || bad(format!("unsupported {key} on <bounds>")));
+            };
+            if !parse::<f64>(&value, key)?.is_finite() {
+                return Err(bad("non-finite bounds"));
+            }
+            sides[side] = Some(value.into_owned());
+            Ok(())
+        })?;
+        let [minlat, minlon, maxlat, maxlon] = sides;
+        self.bounds.push(Bounds {
+            minlat: minlat.ok_or_else(|| missing("minlat", "bounds"))?,
+            minlon: minlon.ok_or_else(|| missing("minlon", "bounds"))?,
+            maxlat: maxlat.ok_or_else(|| missing("maxlat", "bounds"))?,
+            maxlon: maxlon.ok_or_else(|| missing("maxlon", "bounds"))?,
+            origin,
+        });
+        Ok(())
+    }
+
+    /// A tag, way node or member of the object being read; anything else is left out or refused.
+    fn child(&mut self, name: &str, e: &BytesStart<'_>) -> Result<Frame> {
+        let Some(object) = &mut self.object else { return Err(bad("unexpected nested element")) };
+        let lax = &mut *self.lax;
+        let unknown =
+            |key: &str, lax: &mut Option<Lenient>| extra(|l| l.attributes += 1, lax, || bad(format!("unsupported {key} on <{name}>")));
+        match (name, &mut object.element) {
             ("tag", _) => {
-                check(child, &["k", "v"], true, lax)?;
-                tags.push((required(child, "k")?.to_owned(), required(child, "v")?.to_owned()));
+                let (mut k, mut v) = (None, None);
+                attributes(e, |key, value| {
+                    match key {
+                        "k" => k = Some(value.into_owned()),
+                        "v" => v = Some(value.into_owned()),
+                        _ => unknown(key, lax)?,
+                    }
+                    Ok(())
+                })?;
+                object.tags.push((k.ok_or_else(|| missing("k", name))?, v.ok_or_else(|| missing("v", name))?));
             }
             ("nd", Element::Way { nodes, .. }) => {
-                check(child, &["ref"], true, lax)?;
-                nodes.push(NodeId(parse(required(child, "ref")?, "ref")?));
+                let mut target = None;
+                attributes(e, |key, value| {
+                    match key {
+                        "ref" => target = Some(parse(&value, "ref")?),
+                        _ => unknown(key, lax)?,
+                    }
+                    Ok(())
+                })?;
+                nodes.push(NodeId(target.ok_or_else(|| missing("ref", name))?));
             }
             ("member", Element::Relation { members, .. }) => {
-                check(child, &["type", "ref", "role"], true, lax)?;
-                let target = parse(required(child, "ref")?, "ref")?;
-                let target = match required(child, "type")? {
+                let (mut kind, mut target, mut role) = (None, None, None);
+                attributes(e, |key, value| {
+                    match key {
+                        "type" => kind = Some(value.into_owned()),
+                        "ref" => target = Some(parse::<i64>(&value, "ref")?),
+                        "role" => role = Some(value.into_owned()),
+                        _ => unknown(key, lax)?,
+                    }
+                    Ok(())
+                })?;
+                let target = target.ok_or_else(|| missing("ref", name))?;
+                let target = match kind.ok_or_else(|| missing("type", name))?.as_str() {
                     "node" => ObjectId::Node(NodeId(target)),
                     "way" => ObjectId::Way(target),
                     "relation" => ObjectId::Relation(target),
                     _ => return Err(bad("unknown member type")),
                 };
-                members.push(Member { target, role: child.attribute("role").map(str::to_owned) });
+                members.push(Member { target, role });
             }
-            (name, _) => match lax {
-                Some(l) => l.elements += 1,
-                None => return Err(bad(format!("unexpected <{name}> on object {id}"))),
-            },
+            _ => {
+                let id = identity(object.id()).1;
+                return self.skip(e, || bad(format!("unexpected <{name}> on object {id}")));
+            }
         }
+        Ok(Frame::Leaf)
     }
-    Ok(Object { element, tags, metadata })
 }
 
-/// Parse one bounded UTF-8 snapshot. A failure returns no partial document.
+/// A node, way or relation as its opening tag gives it; its children follow.
+fn object(name: &str, e: &BytesStart<'_>, lax: &mut Option<Lenient>) -> Result<Object> {
+    let node = name == "node";
+    let (mut id, mut lon, mut lat) = (None, None, None);
+    let mut metadata = Metadata::default();
+    attributes(e, |key, value| {
+        match key {
+            "id" => id = Some(parse::<i64>(&value, "id")?),
+            "action" => {
+                metadata.action = Some(match &*value {
+                    "create" => Action::Create,
+                    "modify" => Action::Modify,
+                    "delete" => Action::Delete,
+                    _ => return Err(bad("unknown edit action")),
+                })
+            }
+            "version" => metadata.version = Some(parse(&value, key)?),
+            "changeset" => metadata.changeset = Some(parse(&value, key)?),
+            "uid" => metadata.uid = Some(parse(&value, key)?),
+            "visible" => metadata.visible = Some(parse(&value, key)?),
+            "timestamp" => metadata.timestamp = Some(value.into_owned()),
+            "user" => metadata.user = Some(value.into_owned()),
+            "lon" if node => lon = Some(value),
+            "lat" if node => lat = Some(value),
+            _ => extra(|l| l.attributes += 1, lax, || bad(format!("unsupported {key} on <{name}>")))?,
+        }
+        Ok(())
+    })?;
+    let id = id.ok_or_else(|| missing("id", name))?;
+    let element = match name {
+        "way" => Element::Way { id, nodes: vec![] },
+        "relation" => Element::Relation { id, members: vec![] },
+        _ => {
+            let position = match (lon, lat) {
+                (None, None) => None,
+                (Some(x), Some(y)) => Some(Position { lon_e7: fixed(&x, lax)?, lat_e7: fixed(&y, lax)? }),
+                _ => return Err(bad("node needs both coordinates or neither")),
+            };
+            Element::Node { id: NodeId(id), position }
+        }
+    };
+    Ok(Object { element, tags: vec![], metadata })
+}
+
+/// Parse one UTF-8 snapshot held in memory, up to [`MAX_COPY_BYTES`]. A failure returns no
+/// partial document.
 pub fn read(bytes: &[u8]) -> Result<Document> {
-    read_with(bytes, &mut None)
+    read_with(bytes, MAX_COPY_BYTES, &mut None, None)
 }
 
-/// Parse a snapshot for inspection, keeping what [`read`] keeps and counting the rest instead of
-/// refusing it: coordinates past seven decimals are rounded (JOSM), and unknown elements,
-/// attributes and text are left out (Overpass `<note>` and `<meta>`, JOSM `<changeset>`).
+/// Parse a snapshot as it is read from `input`, up to [`MAX_COPY_BYTES`], without holding its
+/// text: a file is a working copy's source. Setting `cancel` stops the read with an error.
+pub fn read_from(input: impl BufRead, cancel: &AtomicBool) -> Result<Document> {
+    read_with(input, MAX_COPY_BYTES, &mut None, Some(cancel))
+}
+
+/// Parse a snapshot for inspection, up to [`MAX_BYTES`], keeping what [`read`] keeps and counting
+/// the rest instead of refusing it: coordinates past seven decimals are rounded (JOSM), and
+/// unknown elements, attributes and text are left out (Overpass `<note>` and `<meta>`, JOSM
+/// `<changeset>`).
 /// Still refused: a DTD, namespaces, duplicate identities, unreadable numbers and a node with
 /// one coordinate. [`write`] refuses the document when any count is not zero.
 pub fn read_lenient(bytes: &[u8]) -> Result<(Document, Lenient)> {
     let mut lax = Some(Lenient::default());
-    let mut doc = read_with(bytes, &mut lax)?;
+    let mut doc = read_with(bytes, MAX_BYTES, &mut lax, None)?;
     let lenient = lax.unwrap_or_default();
     doc.lossy = lenient != Lenient::default();
     Ok((doc, lenient))
 }
 
-fn read_with(bytes: &[u8], lax: &mut Option<Lenient>) -> Result<Document> {
-    if bytes.len() > MAX_BYTES {
-        return Err(bad("input exceeds 16 MiB"));
-    }
-    let input = std::str::from_utf8(bytes).map_err(|_| bad("expected UTF-8"))?;
-    let nodes_limit = if lax.is_some() { MAX_LENIENT_NODES } else { MAX_NODES };
-    // roxmltree reserves a node for each `<` and an attribute for each `=` in the input before it
-    // applies `nodes_limit`, so a small file of those bytes (in a comment or an attribute value)
-    // could ask for over a gigabyte. Each element has at most two `<`, and no OSM file averages
-    // under eight bytes an attribute.
-    let (mut tags, mut equals) = (0usize, 0usize);
-    for b in input.bytes() {
-        tags += usize::from(b == b'<');
-        equals += usize::from(b == b'=');
-    }
-    if tags > 2 * nodes_limit as usize || equals > MAX_BYTES / 8 {
-        return Err(bad("more markup than an OSM snapshot of this size holds"));
-    }
-    let tree =
-        roxmltree::Document::parse_with_options(input, roxmltree::ParsingOptions { nodes_limit, ..Default::default() }).map_err(bad)?;
-    for n in tree.descendants() {
-        let text = n.is_text() && n.text().is_some_and(|s| !s.trim().is_empty());
-        if n.tag_name().namespace().is_some() || n.attributes().any(|a| a.namespace().is_some()) {
-            return Err(bad("unsupported XML content or namespace"));
+fn read_with(input: impl BufRead, limit: usize, lax: &mut Option<Lenient>, cancel: Option<&AtomicBool>) -> Result<Document> {
+    // One byte past the limit says the input is longer, without reading the rest of it.
+    let mut reader = Reader::from_reader(input.take(limit as u64 + 1));
+    reader.config_mut().check_comments = true;
+    let mut parser = Parser {
+        lax,
+        open: vec![],
+        rooted: false,
+        counted: false,
+        object: None,
+        snapshot: Snapshot::default(),
+        header: BTreeMap::new(),
+        bounds: vec![],
+    };
+    let mut buf = Vec::new();
+    let mut events = 0u32;
+    let read = loop {
+        buf.clear();
+        events = events.wrapping_add(1);
+        if events.is_multiple_of(4096) && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(bad("cancelled"));
         }
-        match lax {
-            Some(l) if n.is_pi() => l.elements += 1,
-            Some(l) if text && n.parent().is_some_and(|p| KEPT.contains(&p.tag_name().name())) => l.text += 1,
-            None if n.is_pi() || text => return Err(bad("unsupported XML content or namespace")),
-            _ => {}
+        let step = match reader.read_event_into(&mut buf).map_err(bad) {
+            Ok(Event::Eof) => break Ok(()),
+            Ok(Event::Start(e)) => parser.start(&e),
+            Ok(Event::Empty(e)) => parser.start(&e).and_then(|()| parser.end()),
+            Ok(Event::End(_)) => parser.end(),
+            Ok(Event::Text(t)) => parser.text(t.trim().is_empty()),
+            Ok(Event::CData(t)) => parser.text(t.trim().is_empty()),
+            Ok(Event::GeneralRef(r)) => match r.resolve_char_ref().map_err(bad) {
+                Ok(Some(c)) => parser.text(c.is_whitespace()),
+                Ok(None) if ["lt", "gt", "amp", "apos", "quot"].contains(&&*r) => parser.text(false),
+                Ok(None) => Err(bad("unknown entity")),
+                Err(e) => Err(e),
+            },
+            Ok(Event::Comment(_)) => {
+                parser.counted = false;
+                Ok(())
+            }
+            Ok(Event::PI(_)) => {
+                parser.counted = false;
+                extra(|l| l.elements += 1, parser.lax, foreign)
+            }
+            Ok(Event::Decl(_)) => Ok(()),
+            Ok(Event::DocType(_)) => Err(foreign()),
+            Err(e) => Err(e),
+        };
+        if step.is_err() {
+            break step;
         }
+    };
+    // A document cut off at the limit fails wherever the cut falls: the limit is the reason.
+    if reader.into_inner().limit() == 0 {
+        return Err(bad(format!("input exceeds {} MiB", limit >> 20)));
     }
-    let root = tree.root_element();
-    if !root.has_tag_name("osm") || root.attribute("version") != Some("0.6") {
+    read?;
+    if !parser.open.is_empty() || !parser.rooted {
         return Err(bad("expected <osm version='0.6'>"));
     }
-    const HEADER: [&str; 9] = ["version", "generator", "upload", "download", "locked", "copyright", "attribution", "license", "origin"];
-    check(root, &HEADER, false, lax)?;
-    let header = root.attributes().filter(|a| HEADER.contains(&a.name())).map(|a| (a.name().to_owned(), a.value().to_owned())).collect();
-    let mut snapshot = Snapshot::default();
-    let mut bounds = vec![];
-    for n in root.children().filter(Node::is_element) {
-        if n.has_tag_name("bounds") {
-            check(n, &["minlat", "minlon", "maxlat", "maxlon", "origin"], true, lax)?;
-            let coord = |key: &str| -> Result<String> {
-                let value = required(n, key)?;
-                if !parse::<f64>(value, key)?.is_finite() {
-                    return Err(bad("non-finite bounds"));
-                }
-                Ok(value.to_owned())
-            };
-            bounds.push(Bounds {
-                minlat: coord("minlat")?,
-                minlon: coord("minlon")?,
-                maxlat: coord("maxlat")?,
-                maxlon: coord("maxlon")?,
-                origin: n.attribute("origin").map(str::to_owned),
-            });
-        } else if let Some(l) = lax.as_mut().filter(|_| !["node", "way", "relation"].contains(&n.tag_name().name())) {
-            l.elements += 1;
-        } else {
-            snapshot.insert(read_object(n, lax)?).map_err(|id| bad(format!("duplicate {id:?}")))?;
-        }
-    }
-    Ok(Document { snapshot, header, bounds, lossy: false })
+    Ok(Document { snapshot: parser.snapshot, header: parser.header, bounds: parser.bounds, lossy: false })
 }
 
 fn decimal(v: i64) -> String {
@@ -299,8 +504,8 @@ pub(super) fn attr(out: &mut String, key: &str, value: &str) -> Result<()> {
             '\0'..='\u{1f}' | '\u{fffe}' | '\u{ffff}' => return Err(bad("invalid XML character")),
             _ => out.push(c),
         }
-        if out.len() > MAX_BYTES {
-            return Err(bad("output exceeds 16 MiB"));
+        if out.len() > MAX_COPY_BYTES {
+            return Err(bad("output exceeds its size limit"));
         }
     }
     out.push('"');
@@ -316,45 +521,51 @@ pub(super) fn identity(id: ObjectId) -> (&'static str, i64) {
 }
 
 /// Serialize to memory only. Never opens or replaces a source file.
-/// Compact output avoids consuming the parser's node budget with indentation.
 pub fn write(doc: &Document) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    write_to(doc, &mut out)?;
+    Ok(out)
+}
+
+/// Serialize into `out` an object at a time, up to [`MAX_COPY_BYTES`], as [`write`] does. Compact
+/// output: no indentation.
+pub fn write_to(doc: &Document, out: &mut impl Write) -> Result<()> {
     if doc.lossy {
         return Err(bad("a lenient read left out or rounded content, so the document is not written"));
     }
-    let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?><osm");
+    let mut written = 0usize;
+    let mut flush = |text: &mut String| -> Result<()> {
+        written += text.len();
+        if written > MAX_COPY_BYTES {
+            return Err(bad(format!("output exceeds {} MiB", MAX_COPY_BYTES >> 20)));
+        }
+        out.write_all(text.as_bytes())?;
+        text.clear();
+        Ok(())
+    };
+    let mut text = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?><osm");
     for (key, value) in &doc.header {
-        attr(&mut out, key, value)?;
+        attr(&mut text, key, value)?;
     }
-    out.push('>');
-    let mut count = 2 + doc.bounds.len();
+    text.push('>');
     for b in &doc.bounds {
-        out.push_str("<bounds");
+        text.push_str("<bounds");
         for (k, v) in [("minlat", &b.minlat), ("minlon", &b.minlon), ("maxlat", &b.maxlat), ("maxlon", &b.maxlon)] {
-            attr(&mut out, k, v)?;
+            attr(&mut text, k, v)?;
         }
         if let Some(origin) = &b.origin {
-            attr(&mut out, "origin", origin)?;
+            attr(&mut text, "origin", origin)?;
         }
-        out.push_str("/>");
+        text.push_str("/>");
     }
     for obj in doc.snapshot.objects() {
-        count += 1
-            + obj.tags.len()
-            + match &obj.element {
-                Element::Node { .. } => 0,
-                Element::Way { nodes, .. } => nodes.len(),
-                Element::Relation { members, .. } => members.len(),
-            };
-        if count > MAX_NODES as usize {
-            return Err(bad("output exceeds XML node limit"));
+        write_object(&mut text, obj, true)?;
+        if text.len() >= 64 * 1024 {
+            flush(&mut text)?;
         }
-        write_object(&mut out, obj, true)?;
     }
-    out.push_str("</osm>");
-    if out.len() > MAX_BYTES {
-        return Err(bad("output exceeds 16 MiB"));
-    }
-    Ok(out.into_bytes())
+    text.push_str("</osm>");
+    flush(&mut text)
 }
 
 pub(super) fn write_object(out: &mut String, obj: &Object, snapshot: bool) -> Result<()> {
@@ -432,8 +643,8 @@ pub(super) fn write_object(out: &mut String, obj: &Object, snapshot: bool) -> Re
     out.push_str("</");
     out.push_str(kind);
     out.push('>');
-    if out.len() > MAX_BYTES {
-        return Err(bad("output exceeds 16 MiB"));
+    if out.len() > MAX_COPY_BYTES {
+        return Err(bad("output exceeds its size limit"));
     }
     Ok(())
 }
@@ -534,27 +745,79 @@ mod tests {
 
     #[test]
     fn limits_and_numeric_edges() -> Result<()> {
-        assert!(read(&vec![b' '; MAX_BYTES + 1]).is_err());
-        // Bytes the parser would reserve memory for without their being nodes or attributes.
+        // The limit is on the input, wherever the cut falls and however the read is asked for.
+        let small = b"<osm version='0.6'><node id='1'/><node id='2'/></osm>";
+        assert_eq!(read_with(&small[..], small.len(), &mut None, None)?.snapshot.objects().len(), 2);
+        for limit in [0, 10, 25, small.len() - 1] {
+            assert!(read_with(&small[..], limit, &mut None, None).is_err_and(|e| e.to_string().contains("input exceeds")), "{limit}");
+        }
+        assert!(read_lenient(&vec![b' '; MAX_BYTES + 1]).is_err_and(|e| e.to_string().contains("input exceeds 16 MiB")));
+        // Markup that is neither an object nor an attribute costs its own bytes and no more.
         for flood in [
             format!("<osm version='0.6' generator='{}'/>", "=".repeat(MAX_BYTES / 2)),
             format!("<osm version='0.6'><!--{}--></osm>", "<".repeat(MAX_BYTES / 2)),
         ] {
-            assert!(read(flood.as_bytes()).is_err_and(|e| e.to_string().contains("more markup")));
-            assert!(read_lenient(flood.as_bytes()).is_err_and(|e| e.to_string().contains("more markup")));
+            assert_eq!(read(flood.as_bytes())?.snapshot.objects().len(), 0);
         }
         for v in [i64::MIN, -1, 0, 1, i64::MAX] {
             assert_eq!(fixed(&decimal(v), &mut None)?, v);
         }
-        let mut doc = read(b"<osm version='0.6'/>")?;
-        doc.snapshot
-            .insert(Object {
-                element: Element::Way { id: 1, nodes: vec![NodeId(1); MAX_NODES as usize] },
-                metadata: Metadata::default(),
-                tags: vec![],
-            })
-            .map_err(|_| bad("duplicate"))?;
-        assert!(write(&doc).is_err());
         Ok(())
+    }
+
+    /// A read from a stream is the read of the same bytes in memory, a write to a stream the same
+    /// bytes, and a read asked to stop does.
+    #[test]
+    fn streams_read_and_write_as_memory_does() -> Result<()> {
+        let mut body = String::from("<osm version='0.6'>");
+        for id in 1..=20_000 {
+            body.push_str(&format!("<node id='{id}' lat='50.{id:05}' lon='4.1'><tag k='n' v='&amp; {id}'/></node>"));
+        }
+        body.push_str("<way id='1'><nd ref='1'/><nd ref='20000'/><nd ref='99'/></way></osm>");
+        let doc = read(body.as_bytes())?;
+        assert_eq!(doc.snapshot.objects().len(), 20_001);
+        let never = AtomicBool::new(false);
+        // A reader that hands over a few bytes at a time splits every element across reads.
+        assert_eq!(read_from(std::io::BufReader::with_capacity(7, body.as_bytes()), &never)?, doc);
+        let bytes = write(&doc)?;
+        let mut streamed = Vec::new();
+        write_to(&doc, &mut streamed)?;
+        assert!(bytes == streamed && read(&bytes)? == doc);
+        assert!(read_from(body.as_bytes(), &AtomicBool::new(true)).is_err_and(|e| e.to_string().contains("cancelled")));
+        Ok(())
+    }
+
+    /// What the tree parser refused and a stream of events would let by unless asked.
+    #[test]
+    fn refuses_what_is_not_one_well_formed_document() {
+        for input in [
+            &b"<osm version='0.6'/><osm version='0.6'/>"[..],
+            b"<osm version='0.6'>",
+            b"<osm version='0.6'><node id='1'>",
+            b"<osm version='0.6'></node></osm>",
+            b"<osm version='0.6'><node id='1' id='2'/></osm>",
+            b"<osm version='0.6'><node id='1'><tag k='a' v='&unknown;'/></node></osm>",
+            b"<osm version='0.6'><node id='1'><tag k='a' v='&#1;'/></node></osm>",
+            b"<osm version='0.6'><node id='1'><tag k='a' v='\xff'/></node></osm>",
+            b"<osm version='0.6'><node id='1'><tag k='a' v='\x01'/></node></osm>",
+            b"<osm version='0.6' xmlns='http://example.org'/>",
+            b"<osm version='0.6'><x:node id='1' xmlns:x='http://example.org'/></osm>",
+            b"<osm version='0.6'><node id='1' xml:lang='en'/></osm>",
+            b"<osm version='0.6'><!-- a -- b --></osm>",
+            b"stray<osm version='0.6'/>",
+            b"<osm version='0.6'/>stray",
+            b"",
+        ] {
+            let said = String::from_utf8_lossy(input);
+            assert!(read(input).is_err(), "strict: {said}");
+            assert!(read_lenient(input).is_err(), "lenient: {said}");
+            assert!(read_from(input, &AtomicBool::new(false)).is_err(), "stream: {said}");
+        }
+        // A prefix declared and never used names nothing, as before.
+        assert!(read(b"<osm version='0.6' xmlns:xsi='http://www.w3.org/2001/XMLSchema-instance'/>").is_ok());
+        // Text counts once however it is written, and only where it is not white space.
+        let text = b"<osm version='0.6'><node id='1'>a &amp; <![CDATA[b]]> c</node><node id='2'> &#32; </node><node id='3'>a<!-- -->b</node></osm>";
+        assert!(read(text).is_err());
+        assert_eq!(read_lenient(text).map(|(_, l)| l).ok(), Some(Lenient { text: 3, ..Default::default() }));
     }
 }
