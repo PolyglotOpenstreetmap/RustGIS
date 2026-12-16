@@ -81,6 +81,7 @@ struct Job {
 #[derive(Default)]
 pub(super) struct Panel {
     tool: Tool,
+    profile: interaction::Profile,
     vertices: Vec<Vertex>,
     operation: Option<Operation>,
     review: Option<(Operation, String)>,
@@ -102,6 +103,7 @@ pub(super) struct Panel {
     slot: usize,
     target: String,
     role: String,
+    relation: relation::Selection,
     cursor: usize,
     saved: Option<usize>,
 }
@@ -152,6 +154,7 @@ impl Panel {
         self.slot = 1;
         self.target.clear();
         self.role.clear();
+        self.relation = relation::Selection::default();
         self.id = Some(id);
         self.proposed = None;
         self.key.clear();
@@ -256,7 +259,7 @@ impl Panel {
                 if self.confirm {
                     ui.horizontal(|ui| {
                         if ui.button(tl!("Discard changes")).clicked() {
-                            *self = Self::default();
+                            *self = Self { profile: self.profile, snap: self.snap, ..Default::default() };
                         }
                         if ui.button(tl!("Keep editing")).clicked() {
                             self.confirm = false;
@@ -266,7 +269,7 @@ impl Panel {
                     if self.dirty || !self.vertices.is_empty() || self.proposed.is_some() {
                         self.confirm = true;
                     } else {
-                        *self = Self::default();
+                        *self = Self { profile: self.profile, snap: self.snap, ..Default::default() };
                     }
                 }
             });
@@ -293,39 +296,15 @@ impl Panel {
         }
         let mut next = None;
         let mut edit = None;
-        ui.horizontal_wrapped(|ui| {
-            if ui.selectable_label(self.tool == Tool::Select, tl!("Select")).clicked() {
-                self.vertices.clear();
-                self.tool = Tool::Select;
-            }
-            if ui.selectable_label(self.tool == Tool::Point, tl!("New node")).clicked() {
-                self.vertices.clear();
-                self.proposed = None;
-                self.tool = Tool::Point;
-            }
-            if ui.selectable_label(self.tool == Tool::Draw, tl!("Draw way")).clicked() {
-                self.proposed = None;
-                self.tool = Tool::Draw;
-            }
-            ui.checkbox(&mut self.snap, tl!("Snap"));
-        });
-        if self.tool == Tool::Draw {
-            ui.label(format!("{} / 2000 vertices · click to add", self.vertices.len()));
-            ui.horizontal(|ui| {
-                if ui.button(tl!("Back")).clicked() {
-                    self.vertices.pop();
-                }
-                if ui.add_enabled(self.vertices.len() >= 2, egui::Button::new(tl!("Finish way"))).clicked() {
-                    self.operation = Some(Operation::Draw(self.vertices.clone()));
-                }
-                if ui.button(tl!("Cancel")).clicked() {
-                    self.vertices.clear();
-                    self.tool = Tool::Select;
-                }
-            });
-        } else if self.tool == Tool::Point {
-            ui.label(tl!("Click to place a node. Snap reuses nearby nodes."));
-        }
+        interaction::toolbar(
+            ui,
+            &mut self.profile,
+            &mut self.tool,
+            &mut self.vertices,
+            &mut self.operation,
+            &mut self.snap,
+            self.proposed.is_some(),
+        );
         if self.tool == Tool::Draw && self.operation.is_none() {
             return;
         }
@@ -361,16 +340,21 @@ impl Panel {
                 ui.separator();
             }
             if let Element::Relation { id: relation, members } = &o.element {
-                ui.strong(tl!("Relation members"));
-                ui.horizontal(|ui| {
-                    ui.label(tl!("Position"));
-                    ui.add(egui::DragValue::new(&mut self.slot).range(1..=members.len() + 1));
-                    ui.label(format!("/ {}", members.len()));
-                });
+                let before = self.slot;
+                self.relation.list(ui, data, *relation, members, &mut self.slot);
+                if before != self.slot || self.relation.loaded != Some(self.slot) {
+                    self.role = members.get(self.slot.saturating_sub(1)).and_then(|m| m.role.clone()).unwrap_or_default();
+                    self.relation.loaded = Some(self.slot);
+                }
                 let at = self.slot.saturating_sub(1);
                 if let Some(current) = members.get(at) {
                     let role = current.role.as_deref().map(|s| format!("{s:?}")).unwrap_or_else(|| "—".into());
-                    ui.monospace(format!("#{}  {}  {role}", self.slot, label(current.target)));
+                    ui.horizontal(|ui| {
+                        ui.label(format!("#{}  {}  {role}", self.slot, label(current.target)));
+                        if ui.button(tl!("Open member")).clicked() {
+                            next = Some(current.target);
+                        }
+                    });
                     ui.horizontal(|ui| {
                         if ui.add_enabled(at > 0, egui::Button::new(tl!("Move up"))).clicked() {
                             edit = Some(Edit::MoveMember { relation: *relation, from: at, to: at.saturating_sub(1) });
@@ -397,7 +381,7 @@ impl Panel {
                     ui.text_edit_singleline(&mut self.target);
                     ui.horizontal(|ui| {
                         ui.label(tl!("Role"));
-                        ui.text_edit_singleline(&mut self.role);
+                        ui.text_edit_singleline(&mut self.relation.insert_role);
                     });
                     if ui.button(tl!("Insert member")).clicked() {
                         match identity(self.target.trim()) {
@@ -405,7 +389,7 @@ impl Panel {
                                 edit = Some(Edit::InsertMember {
                                     relation: *relation,
                                     at,
-                                    member: Member { target, role: Some(self.role.clone()) },
+                                    member: Member { target, role: Some(self.relation.insert_role.clone()) },
                                 })
                             }
                             Ok(_) => self.message = "Cannot insert a relation into itself".into(),
@@ -557,6 +541,7 @@ impl Panel {
                     }
                     self.cursor = self.cursor.saturating_add(1);
                     self.dirty = true;
+                    self.relation.loaded = None;
                     self.message = "Applied to working copy".into();
                     self.resolve = false;
                     ui.ctx().request_repaint();
@@ -578,6 +563,7 @@ impl Panel {
                 self.cursor = if undo { self.cursor.saturating_sub(1) } else { self.cursor.saturating_add(1) };
                 self.dirty = self.saved != Some(self.cursor);
                 self.proposed = None;
+                self.relation.loaded = None;
                 self.message.clear();
                 let data = &editor.document().snapshot;
                 if data.get(id).is_none_or(|o| o.metadata.action == Some(Action::Delete)) {
@@ -630,4 +616,6 @@ fn node_position(data: &Snapshot, id: NodeId) -> Option<Position> {
 }
 
 mod canvas;
+mod interaction;
+mod relation;
 pub(super) use canvas::handle;

@@ -1043,6 +1043,10 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
     if behind_a_dialog(app, ctx) {
         return;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.dialogs.open.is_none() && app.osm_editor.shortcut(ctx) {
+        return;
+    }
     // The repeat-use form is not modal: another pane or an unfinished sketch keeps Escape.
     let point_dialog_owns_escape = app.dialogs.open == Some("createPointXY")
         && match ctx.memory(|m| m.focused()) {
