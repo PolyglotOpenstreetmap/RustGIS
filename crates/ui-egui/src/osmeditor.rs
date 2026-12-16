@@ -298,8 +298,10 @@ impl Panel {
                 if self.job.is_some() {
                     return;
                 }
-                // Asked only of unsaved edits: a save or an undo back to the saved state answers it.
-                self.confirm &= self.dirty;
+                // Asked only while something would be lost: a save, an undo back to the saved
+                // state, or a cancelled draft answers it.
+                let pending = self.dirty || !self.vertices.is_empty() || self.proposed.is_some();
+                self.confirm &= pending;
                 if self.confirm {
                     ui.horizontal(|ui| {
                         if ui.button(tl!("Discard changes")).clicked() {
@@ -310,7 +312,7 @@ impl Panel {
                         }
                     });
                 } else if ui.button(tl!("Close")).clicked() {
-                    if self.dirty || !self.vertices.is_empty() || self.proposed.is_some() {
+                    if pending {
                         self.confirm = true;
                     } else {
                         *self = Self::default();
@@ -357,7 +359,7 @@ impl Panel {
             ui.checkbox(&mut self.snap, tl!("Snap"));
         });
         if self.tool == Tool::Draw {
-            ui.label(format!("{} / 2000 vertices · click to add", self.vertices.len()));
+            ui.label(crate::i18n::fmt("{n} / 2000 vertices · click to add", &[("n", &self.vertices.len().to_string())]));
             ui.horizontal(|ui| {
                 if ui.button(tl!("Back")).clicked() {
                     self.vertices.pop();
@@ -399,8 +401,8 @@ impl Panel {
                         ui.text_edit_singleline(&mut self.other);
                         if ui.button(tl!("Merge into node ID")).clicked() {
                             match self.other.trim().parse() {
-                                Ok(n) => self.review = Some((Operation::Merge { source: *node, keep: NodeId(n) },format!("Redirect {} loaded references to node {n} and retire node {}. Unloaded references cannot be checked.",data.parents(id).count(),node.0))),
-                                Err(_) => self.message = "Enter a numeric target node ID".into(),
+                                Ok(n) => self.review = Some((Operation::Merge { source: *node, keep: NodeId(n) },crate::i18n::fmt("Redirect {count} loaded references to node {keep} and retire node {node}. Unloaded references cannot be checked.", &[("count", &data.parents(id).count().to_string()), ("keep", &n.to_string()), ("node", &node.0.to_string())]))),
+                                Err(_) => self.message = tl!("Enter a numeric target node ID").into(),
                             }
                         }
                     });
@@ -476,7 +478,10 @@ impl Panel {
                         if ui.button(tl!("Split here")).clicked() {
                             self.review = Some((
                                 Operation::Split { way: *way, at },
-                                format!("Split way {way} at position {}. The first part retains the ID. Both parts keep the tags.", at + 1),
+                                crate::i18n::fmt(
+                                    "Split way {way} at position {at}. The first part retains the ID. Both parts keep the tags.",
+                                    &[("way", &way.to_string()), ("at", &(at + 1).to_string())],
+                                ),
                             ));
                         }
                         if ui.button(tl!("Disconnect")).clicked() {
@@ -493,12 +498,13 @@ impl Panel {
                             Ok(other) => {
                                 self.review = Some((
                                     Operation::Join { way: *way, other },
-                                    format!(
-                                        "Join way {other} into way {way} and retire way {other}. Only loaded references can be checked."
+                                    crate::i18n::fmt(
+                                        "Join way {other} into way {way} and retire way {other}. Only loaded references can be checked.",
+                                        &[("other", &i64::to_string(&other)), ("way", &way.to_string())],
                                     ),
                                 ))
                             }
-                            Err(_) => self.message = "Enter a numeric way ID".into(),
+                            Err(_) => self.message = tl!("Enter a numeric way ID").into(),
                         }
                     }
                 });

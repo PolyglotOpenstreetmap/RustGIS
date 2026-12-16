@@ -1339,8 +1339,8 @@ fn main_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             }
         }
         if resp.dragged() {
-            let d = resp.drag_delta();
-            pan(app, d.x as f64, d.y as f64, w, h);
+            // As on the map: the grabbed ground stays under the pointer, tilted or not.
+            drag_grabbed(app, rect, &resp, resp.drag_delta(), w, h);
             app.map.camera_moved = true;
         }
         crate::osmeditor::handle(app, ui, rect, &resp);
@@ -3042,6 +3042,24 @@ fn pan(app: &mut RustGisApp, dx: f64, dy: f64, w: f64, h: f64) {
     }
 }
 
+/// Moves the view by a pointer drag so what was grabbed stays under the pointer.
+fn drag_grabbed(app: &mut RustGisApp, rect: Rect, resp: &egui::Response, d: egui::Vec2, w: f64, h: f64) {
+    match (globe(app, rect), resp.interact_pointer_pos()) {
+        // The globe turns so the grabbed point stays under the pointer.
+        (Some(_), Some(p)) => {
+            let (x, y) = ((p.x - rect.min.x) as f64, (p.y - rect.min.y) as f64);
+            let m = app.session.map_mut();
+            Globe::drag_point(&mut m.camera, (x - d.x as f64, y - d.y as f64), (x, y), w, h);
+        }
+        // A tilted map moves so the grabbed ground stays under the pointer.
+        (None, Some(p)) => {
+            let (x, y) = ((p.x - rect.min.x) as f64, (p.y - rect.min.y) as f64);
+            app.session.map_mut().camera.drag_px((x - d.x as f64, y - d.y as f64), (x, y), w, h);
+        }
+        _ => pan(app, d.x as f64, d.y as f64, w, h),
+    }
+}
+
 /// The same drag pans while annotating and changes the viewing angle otherwise.
 fn navigation_drag(app: &mut RustGisApp, delta: egui::Vec2, w: f64, h: f64) {
     if crate::annotation::planar_navigation(app) {
@@ -4019,20 +4037,7 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
     if let Some((_, DragKind::Pan)) = app.map.drag {
         let d = resp.drag_delta();
         if d != egui::Vec2::ZERO {
-            match (globe(app, rect), resp.interact_pointer_pos()) {
-                // The globe turns so the grabbed point stays under the pointer.
-                (Some(_), Some(p)) => {
-                    let (x, y) = ((p.x - rect.min.x) as f64, (p.y - rect.min.y) as f64);
-                    let m = app.session.map_mut();
-                    Globe::drag_point(&mut m.camera, (x - d.x as f64, y - d.y as f64), (x, y), w, h);
-                }
-                // A tilted map moves so the grabbed ground stays under the pointer.
-                (None, Some(p)) => {
-                    let (x, y) = ((p.x - rect.min.x) as f64, (p.y - rect.min.y) as f64);
-                    app.session.map_mut().camera.drag_px((x - d.x as f64, y - d.y as f64), (x, y), w, h);
-                }
-                _ => pan(app, d.x as f64, d.y as f64, w, h),
-            }
+            drag_grabbed(app, rect, resp, d, w, h);
             app.map.camera_moved = true;
             app.map.last_interaction = time;
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
