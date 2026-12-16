@@ -2832,6 +2832,18 @@ fn layer_menu(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, reorder: bool) {
         let _ = app.run("layer.loadAll", json!({"layer": l.id}));
         ui.close();
     }
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    if crate::osmeditor::layer_file(l).is_some()
+        && ui
+            .button(tl!("Edit as OSM"))
+            .on_hover_text(tl!("Edit the file's nodes, ways and relations in a separate working copy, with JOSM or iD controls."))
+            .clicked()
+    {
+        if let Err(e) = app.run("ui.osmEdit", json!({"layer": l.id})) {
+            app.session.notify(e, true);
+        }
+        ui.close();
+    }
     if l.linked_file().is_some() && ui.button(tl!("Repair Data Source…")).clicked() {
         let _ = app.run("ui.dialog", json!({"name": "repairSource", "layer": l.id}));
         ui.close();

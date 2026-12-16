@@ -107,6 +107,12 @@ small example. The editor fits the available nodes without requiring a GIS
 layer. The launcher also offers session recovery and API downloads. Clicking
 the ribbon button again keeps your current working copy and selection.
 
+Two shorter routes skip the launcher. On the Project start screen choose
+**Open OSM file for editing…**. Or right-click a layer that Add Data read from
+an `.osm` file and choose **Edit as OSM**, which reads the layer's own file
+without a second prompt. PBF and Overpass imports, and files GDAL read, have
+no such entry.
+
 To start from an object in a map layer, identify it, choose **Edit OSM copy…**
 and select the original XML file. Select a tag, edit its value,
 preview the change and apply it. Use **References** to inspect related objects.
