@@ -66,6 +66,8 @@ pub(crate) fn read(stem: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)
     let mut ways = layer("ways", GeometryType::Polyline);
     let mut relations = layer("relations", GeometryType::None);
     let mut incomplete = 0usize;
+    // Node and way rows kept without any geometry, by layer ([`ReadReport::skipped`]).
+    let (mut pointless, mut traceless) = (0usize, 0usize);
     for object in data.objects() {
         let id = object.id();
         let view = data.inspect(id);
@@ -80,6 +82,12 @@ pub(crate) fn read(stem: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)
             && (view.geometry.is_none() || view.children.iter().any(|c| c.state != State::Present))
         {
             incomplete += 1;
+            if view.geometry.is_none() {
+                match id {
+                    ObjectId::Node(_) => pointless += 1,
+                    _ => traceless += 1,
+                }
+            }
             if view.state == State::Present {
                 status = if view.geometry.is_some() { "partial trace" } else { "no trace" };
             }
@@ -113,8 +121,11 @@ pub(crate) fn read(stem: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)
             ],
         );
     }
-    let mut layers: Vec<_> =
-        [nodes, ways, relations].into_iter().filter(|d| !d.features.is_empty()).map(|d| (d, ReadReport::default())).collect();
+    let mut layers: Vec<_> = [(nodes, pointless), (ways, traceless), (relations, 0)]
+        .into_iter()
+        .filter(|(d, _)| !d.features.is_empty())
+        .map(|(d, skipped)| (d, ReadReport { skipped, ..Default::default() }))
+        .collect();
     let Some((_, report)) = layers.first_mut() else {
         return Err(DataError::Format(format!("{stem}: no OSM objects")));
     };
@@ -148,6 +159,8 @@ mod tests {
         assert_eq!(table.geometry_type, GeometryType::None);
         assert_eq!(table.value(0, 1), &Value::Text("relation 7".into()));
         assert!(layers[0].report.messages.texts().any(|s| s.contains("partial geometry")));
+        // The deleted node and the relation table aren't counted: only the way without a trace.
+        assert_eq!(layers.iter().map(|l| l.report.skipped).collect::<Vec<_>>(), [0, 1, 0]);
         Ok(())
     }
 
@@ -157,6 +170,7 @@ mod tests {
         assert_eq!(layers.len(), 3);
         assert!(layers[1].dataset.features.geometry(0).is_some());
         assert_eq!(layers[0].report.messages.texts().count(), 1);
+        assert!(layers.iter().all(|l| l.report.skipped == 0));
         assert!(crate::io::read_layers("empty.osm", br#"<osm version="0.6"/>"#).is_err());
         Ok(())
     }

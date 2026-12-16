@@ -81,7 +81,9 @@ of children and parents. Missing or invalid nodes break a trace. Closed ways are
 lines. Relation membership is available even when a relation has no geometry.
 
 The GIS layers are copies. Ordinary GIS edits do not update linked objects or
-the source file. Native session storage, protected views, clickable references
+the source file. On the desktop, a file the strict reader refuses (JOSM coordinates past
+seven decimals, Overpass `<note>` and `<meta>`) opens through GDAL when installed, with a
+notice and GDAL's layers; a lenient native read remains open. Native session storage, protected views, clickable references
 and editing controls remain open. No OSM upload is performed.
 
 Run the [headless example](osm-inspection.jsonl) from the repository root with
