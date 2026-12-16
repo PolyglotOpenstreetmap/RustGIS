@@ -98,8 +98,15 @@ Run the [headless example](osm-inspection.jsonl) from the repository root with
 removing and explicitly resolving duplicate keys. Empty values are distinct from
 removals. Unrelated duplicate keys stay in their original positions.
 
-In the desktop prototype, identify an object, choose **Edit OSM copy…** and
-select the original XML file (up to 16 MiB). Select a tag, edit its value,
+On desktop, choose **Edit → Manage Edits → OSM Editor** or search for
+**OSM Editor** in Command Search. Choose **Open OSM file…** and select
+an OSM XML file up to 16 MiB. Try `crates/data/src/osm/walk.osm` for a
+small example. The editor fits the available nodes without requiring a GIS
+layer. The launcher also offers session recovery and API downloads. Clicking
+the ribbon button again keeps your current working copy and selection.
+
+To start from an object in a map layer, identify it, choose **Edit OSM copy…**
+and select the original XML file. Select a tag, edit its value,
 preview the change and apply it. Use **References** to inspect related objects.
 Use **Save new copy…** before quitting. The editor checks the exported XML by
 reading it back and refuses to overwrite an existing file. Project saves

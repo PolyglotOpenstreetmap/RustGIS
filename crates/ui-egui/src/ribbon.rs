@@ -3046,6 +3046,21 @@ fn edit_tab(app: &mut RustGisApp, ui: &mut Ui) {
             small(ui, app, "redo", "Redo", "Redo the change you undid.", "edit.redo", Value::Null, false);
             small(ui, app, "history", "Status", "Edits since the project was saved.", "ui.pane.editing", Value::Null, pane);
         });
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+        {
+            let active = app.osm_editor.active();
+            big(
+                ui,
+                app,
+                "vertices",
+                "OSM\nEditor",
+                "Open an OpenStreetMap file, resume a session or download data for editing.",
+                "ui.osmEditor",
+                Value::Null,
+                active,
+                false,
+            );
+        }
         // A layer loaded from PostGIS for editing saves its edits to its table, not the project
         // (desktop only: the browser doesn't reach databases).
         #[cfg(not(target_arch = "wasm32"))]
