@@ -80,7 +80,9 @@ impl Edit {
     }
 }
 
-type Batch = Vec<Object>;
+mod geometry;
+pub use geometry::{Operation, Vertex};
+type Batch = Vec<(ObjectId, Option<Object>)>;
 
 /// Exclusive ownership keeps the history synchronized with the document.
 pub struct Editor {
@@ -135,19 +137,23 @@ impl Editor {
 
     /// Returns the number of distinct changed objects. No-op edits preserve redo.
     pub fn apply(&mut self, edits: impl IntoIterator<Item = Edit>) -> Result<usize, String> {
-        let mut batch = self.preview(edits)?;
+        let changes = self.preview(edits)?;
+        Ok(self.commit(changes.into_iter().map(|o| (o.id(), Some(o))).collect()))
+    }
+
+    fn commit(&mut self, mut batch: Batch) -> usize {
         let count = batch.len();
         if count > 0 {
             self.exchange(&mut batch);
             self.undo.push(batch);
             self.redo.clear();
         }
-        Ok(count)
+        count
     }
 
     fn exchange(&mut self, batch: &mut Batch) {
-        for obj in batch {
-            self.document.snapshot.exchange(obj);
+        for (id, obj) in batch {
+            self.document.snapshot.exchange(*id, obj);
         }
     }
 
