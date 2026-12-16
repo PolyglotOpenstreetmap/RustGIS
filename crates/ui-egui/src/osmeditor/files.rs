@@ -60,6 +60,45 @@ fn output(editor: &Editor, id: ObjectId, path: &Path, session: bool, cancel: &At
 }
 
 impl Panel {
+    /// Only a user gesture in the launcher chooses a source. The command carries no path.
+    pub(crate) fn launch(&mut self, bounds: [f64; 4]) {
+        self.visible = true;
+        if self.editor.is_none() && self.job.is_none() {
+            *self = Self { visible: true, profile: self.profile, snap: self.snap, launcher: Some(bounds), ..Default::default() };
+        }
+    }
+
+    pub(super) fn launcher_form(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, bounds: [f64; 4]) {
+        ui.label(tl!("Choose a source for your working copy."));
+        if ui.button(tl!("Open OSM file…")).on_hover_text(tl!("Open an .osm XML file up to 16 MiB.")).clicked()
+            && let Some(path) = crate::dialogs::pick_open(&["osm"], "OpenStreetMap XML")
+        {
+            self.source = path.clone();
+            self.origin = path.clone();
+            self.message.clear();
+            self.start(ctx, false, move |cancel| {
+                let editor = read_copy(Path::new(&path))?;
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Cancelled".into());
+                }
+                let data = &editor.document().snapshot;
+                let id = data
+                    .objects()
+                    .find(|o| o.metadata.visible != Some(false) && o.metadata.action != Some(Action::Delete))
+                    .or_else(|| data.objects().next())
+                    .ok_or("The OSM file contains no objects")?
+                    .id();
+                Ok(opened(editor, id))
+            });
+        }
+        if ui.button(tl!("Open OSM session…")).clicked() {
+            self.resume_dialog(ctx);
+        }
+        if ui.button(tl!("Download OSM data…")).clicked() {
+            self.download_dialog(bounds);
+        }
+    }
+
     pub(super) fn needs_save(&self) -> bool {
         (self.dirty() && !self.session_saved) || !self.vertices.is_empty() || self.proposed.is_some()
     }

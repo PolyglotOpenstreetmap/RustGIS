@@ -6327,6 +6327,11 @@ impl RustGisApp {
             }
             "ui.installPlugin" => pluginsui::install_from_file(self, p.get("path").and_then(Value::as_str)),
             #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+            "ui.osmEditor" => {
+                let e = rustgis_engine::cmd::workspace::view_extent(&self.session);
+                self.osm_editor.launch([e.min_x, e.min_y, e.max_x, e.max_y]);
+            }
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
             "ui.osmTags" => self.osm_editor.select(p)?,
             // What a click with Explore does: identify there and show the popup.
             "ui.identify" => {

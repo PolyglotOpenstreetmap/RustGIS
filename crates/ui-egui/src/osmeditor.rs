@@ -37,7 +37,7 @@ fn label(id: ObjectId) -> String {
     }
 }
 
-fn load(path: &Path, id: ObjectId) -> Result<Editor, String> {
+fn read_copy(path: &Path) -> Result<Editor, String> {
     open_guard::check(path).map_err(|e| e.to_string())?;
     if !path.is_file() {
         return Err("Choose a regular OSM XML file".into());
@@ -45,10 +45,15 @@ fn load(path: &Path, id: ObjectId) -> Result<Editor, String> {
     let mut bytes = Vec::new();
     std::fs::File::open(path).and_then(|f| f.take(xml::MAX_BYTES as u64 + 1).read_to_end(&mut bytes)).map_err(|e| e.to_string())?;
     let doc = xml::read(&bytes).map_err(|e| e.to_string())?;
-    if doc.snapshot.get(id).is_none() {
+    Editor::new(doc)
+}
+
+fn load(path: &Path, id: ObjectId) -> Result<Editor, String> {
+    let editor = read_copy(path)?;
+    if editor.document().snapshot.get(id).is_none() {
         return Err(format!("This file does not contain {}", label(id)));
     }
-    Editor::new(doc)
+    Ok(editor)
 }
 
 fn save(editor: &Editor, path: &Path, cancel: &AtomicBool) -> Result<(), String> {
@@ -102,6 +107,7 @@ fn same_file(a: &str, b: &str) -> bool {
 #[derive(Default)]
 pub(super) struct Panel {
     publish: publish::Publish,
+    launcher: Option<[f64; 4]>,
     download: Option<download::Request>,
     incoming: Option<download::Incoming>,
     imagery: imagery::Background,
@@ -167,6 +173,7 @@ impl Panel {
             self.message = "Close the current OSM copy before switching files.".into();
             return Ok(());
         }
+        self.launcher = None;
         self.download = None;
         // A small inline snapshot can be used by the headless UI harness without file access.
         if let Some(text) = p["text"].as_str() {
@@ -280,7 +287,9 @@ impl Panel {
                     self.editor = Some(Arc::new(editor));
                     self.focus(id);
                     self.extent = extent;
-                    if self.download.take().is_some() {
+                    if self.launcher.take().is_some() {
+                        self.message = tl!("Editing a separate copy. Save a new file to keep your changes.").into();
+                    } else if self.download.take().is_some() {
                         self.message = "Downloaded from OpenStreetMap. Parent relations and nested members may be missing.".into();
                     } else {
                         self.session_saved = true;
@@ -308,22 +317,38 @@ impl Panel {
             self.changes_window(ctx);
         }
         let Some(id) = self.id else {
-            let title = if self.download.is_some() { tl!("Download OSM data") } else { tl!("Open OSM session") };
-            egui::Window::new(title).show(ctx, |ui| {
-                if let Some(job) = &self.job {
-                    ui.spinner();
-                    if ui.button(tl!("Cancel")).clicked() {
-                        job.cancel.store(true, Ordering::Relaxed);
+            let title = if self.launcher.is_some() {
+                tl!("OSM Editor")
+            } else if self.download.is_some() {
+                tl!("Download OSM data")
+            } else {
+                tl!("Open OSM session")
+            };
+            egui::Window::new(title).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).default_width(340.).show(
+                ctx,
+                |ui| {
+                    if let Some(job) = &self.job {
+                        ui.spinner();
+                        if ui.button(tl!("Cancel")).clicked() {
+                            job.cancel.store(true, Ordering::Relaxed);
+                        }
+                        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                    } else {
+                        if let Some(bounds) = self.launcher {
+                            self.launcher_form(ui, ctx, bounds);
+                        } else {
+                            self.download_form(ui, ctx);
+                        }
+                        if !self.message.is_empty() {
+                            ui.label(&self.message);
+                        }
+                        ui.separator();
+                        if ui.button(tl!("Close")).clicked() {
+                            self.visible = false;
+                        }
                     }
-                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
-                } else {
-                    self.download_form(ui, ctx);
-                    ui.label(&self.message);
-                    if ui.button(tl!("Close")).clicked() {
-                        self.visible = false;
-                    }
-                }
-            });
+                },
+            );
             return;
         };
         egui::Window::new(tl!("OSM working copy"))
@@ -786,6 +811,47 @@ pub(super) use canvas::handle;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn osm_ribbon_opens_file_and_preserves_edits() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let mut app = crate::RustGisApp::with_sample();
+        app.start(&Default::default()).unwrap();
+        app.ui.tab = "Edit".into();
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1280.0, 800.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut crate::RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        for _ in 0..3 {
+            h.step();
+        }
+        h.get_by_role_and_label(Role::Button, "OSM Editor").click();
+        for _ in 0..4 {
+            h.step();
+        }
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/src/osm/walk.osm");
+        crate::dialogs::PICKED.with(|p| p.replace(Some(source.display().to_string())));
+        h.get_by_role_and_label(Role::Button, "Open OSM file…").click();
+        for _ in 0..64 {
+            h.step();
+            if h.state().osm_editor.active() {
+                break;
+            }
+        }
+        assert!(h.state().osm_editor.active(), "{}", h.state().osm_editor.message);
+        h.state_mut().osm_editor.edit_for_test();
+        let id = h.state().osm_editor.id;
+        h.get_by_role_and_label(Role::Button, "OSM Editor").click();
+        for _ in 0..3 {
+            h.step();
+        }
+        assert!(h.state().osm_editor.needs_save());
+        assert_eq!(h.state().osm_editor.id, id);
+    }
 
     #[test]
     fn edit_verify_save_and_refuse_overwrite() -> Result<(), String> {
