@@ -403,6 +403,31 @@ against a complete rebuild. PT corrections produce ordinary OSM transactions.
 Do not copy or translate PT Assistant code. Scheduling and real-time data stay outside
 the model.
 
+### 10a. PtStop — read-only library prototype
+
+[PtStop specification and examples](PTSTOP.md) describes the provisional
+pairing rule. Call `rustgis_data::osm::pt::route_stops(&snapshot, relation_id)`
+for a selected route. Each visit borrows its original member or pair. The
+result also records other members and issues by their source slots. Rebuild
+after an edit or undo. No persistent PT identity or cache is introduced.
+
+Review the pairing rules with mappers before relying on them for further
+layers. Open questions include platforms grouped in stop areas, multiple
+boarding positions per platform and legacy tagging. Test with anonymized
+or appropriately licensed route examples before adding editor actions.
+
+### 10b–10e. Remaining layers — planned
+
+| Phase | Layer | First design question |
+| --- | --- | --- |
+| 10b | BundleSegment | How should shared and repeated traversals retain their direction and source way occurrences? |
+| 10c | Leg | Which evidence connects consecutive visits when a route has gaps or branches? |
+| 10d | Trip | How should an ordered route traversal represent loops and partial routes without schedules? |
+| 10e | Line | Which OSM evidence groups variants when route masters are missing or inconsistent? |
+
+Document the answer and worked examples for each layer before implementing
+it. Leave ambiguous associations visible for mapper review.
+
 Compare separately sourced GTFS feeds with the derived model. Check provenance and
 licensing before proposing changes. Removing GTFS must leave all five layers unchanged.
 Benchmark optional DuckDB Spatial storage against in-memory lookups, edits and rebuilds
