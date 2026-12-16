@@ -17,9 +17,24 @@ pub(super) struct Parents(BTreeMap<ObjectId, BTreeSet<Occurrence>>);
 impl Parents {
     pub(super) fn index(&mut self, object: &Object) {
         let parent = object.id();
-        let mut add = |position, target| {
+        Self::references(object, |position, target| {
             self.0.entry(target).or_default().insert(Occurrence { parent, position });
-        };
+        });
+    }
+
+    pub(super) fn remove(&mut self, object: &Object) {
+        let parent = object.id();
+        Self::references(object, |position, target| {
+            if let Some(entries) = self.0.get_mut(&target) {
+                entries.remove(&Occurrence { parent, position });
+                if entries.is_empty() {
+                    self.0.remove(&target);
+                }
+            }
+        });
+    }
+
+    fn references(object: &Object, mut add: impl FnMut(usize, ObjectId)) {
         match &object.element {
             Element::Node { .. } => {}
             Element::Way { nodes, .. } => {

@@ -1323,6 +1323,8 @@ fn main_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 
     if !app.map.hide_overlays {
         overlays(app, ui, &ui.painter_at(rect), rect, &t);
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+        crate::osmeditor::handle(app, ui, rect);
         popup(app, ui, rect);
     }
 }
@@ -5143,6 +5145,8 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
     } else {
         info["layer"].as_str().unwrap_or("").to_string()
     };
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    let mut edit_osm = false;
     let mut attrs = info["attributes"].as_object().cloned().unwrap_or_default();
     match info["pixelState"].as_str() {
         Some("pending") if info["overviewPending"] == true => {
@@ -5358,6 +5362,10 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                     .show(ui, |ui| {
                         egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 14, top: 6, bottom: 12 }).show(ui, |ui| {
+                            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+                            if attrs.contains_key("osm_object") && attrs.contains_key("parents") && attrs.contains_key("tags") {
+                                edit_osm = ui.button(tl!("Edit OSM copy…")).clicked();
+                            }
                             // The values take the width the names leave, so the stripes reach the scrollbar.
                             let name_w = attrs
                                 .keys()
@@ -5423,6 +5431,13 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
     if let (true, Some(url)) = (load_picture, &web_picture) {
         app.map.pictures.accept(url, crate::popupmedia::fetch);
         ui.ctx().request_repaint();
+    }
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    if edit_osm && let Some((id, _)) = shown {
+        let path = app.session.map().layer(id).and_then(|l| l.dataset.source.clone());
+        if app.run("ui.osmTags", serde_json::json!({"object":attrs.get("osm_object"),"source":path})).is_ok() {
+            close = true;
+        }
     }
     // Zooms to the feature shown, found by its id, as Zoom To Selection does: the selection and
     // the undo history are left as they are.

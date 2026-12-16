@@ -285,7 +285,19 @@ pub(crate) fn unanswered(app: &RustGisApp) -> bool {
 /// Each frame, before anything draws: a request to close the window (its close button, the
 /// system's Quit, or `ui.quit`) waits while the project has unsaved changes, and the dialog asks.
 pub(crate) fn close_requested(app: &mut RustGisApp, ctx: &egui::Context) {
-    if !ctx.input(|i| i.viewport().close_requested()) || app.save_prompt.closing {
+    if !ctx.input(|i| i.viewport().close_requested()) {
+        return;
+    }
+    // The OSM working copy is no part of the project, so Save and Don't Save say nothing of it:
+    // its own panel asks first, and the close goes on once it is saved or discarded.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    if app.osm_editor.holds_close() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        // An answer already given about the project doesn't cover what it changes meanwhile.
+        (app.quit_requested, app.save_prompt.closing) = (false, false);
+        return;
+    }
+    if app.save_prompt.closing {
         return;
     }
     // Text still being typed in the Format pane is an unsaved change too (#4062).
@@ -617,6 +629,30 @@ mod tests {
         frames(&mut h, 2);
         click(&mut h, "Don't Save");
         assert!(h.state().quit_requested && !asking(&h));
+        close_window(&mut h);
+        assert!(!close_cancelled(&h), "the window closes");
+    }
+
+    /// Closing the window waits while the OSM working copy has unsaved edits, whatever the
+    /// project's state: its panel asks, and the window closes once they are discarded.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    #[test]
+    fn closing_waits_for_an_unsaved_osm_working_copy() {
+        let mut h = launch();
+        frames(&mut h, 2);
+        let text = "<osm version='0.6'><node id='1' lat='1' lon='2'/></osm>";
+        h.state_mut().run("ui.osmTags", json!({"object": "node 1", "text": text})).unwrap();
+        frames(&mut h, 2);
+        // Opened and unchanged: nothing to lose.
+        close_window(&mut h);
+        assert!(!close_cancelled(&h));
+        h.state_mut().osm_editor.edit_for_test();
+        h.state_mut().run("ui.quit", Value::Null).unwrap();
+        close_window(&mut h);
+        assert!(close_cancelled(&h) && !h.state().quit_requested && !asking(&h));
+        frames(&mut h, 2);
+        assert!(h.query_by_label_contains("unsaved changes").is_some());
+        click(&mut h, "Discard changes");
         close_window(&mut h);
         assert!(!close_cancelled(&h), "the window closes");
     }
