@@ -1,4 +1,4 @@
-//! Desktop working copy. A map attribute can suggest an ID but never grant access to a file.
+//! Desktop working copy, where the system's file dialogs are (not the browser or a phone). A map attribute can suggest an ID but never grant access to a file.
 use rustgis_engine::data::{
     io, open_guard,
     osm::{
@@ -77,6 +77,13 @@ enum Done {
 struct Job {
     handle: JoinHandle<Result<Done, String>>,
     cancel: Arc<AtomicBool>,
+    /// Writing a copy, which closing the window would cut short; a load only reads.
+    saving: bool,
+}
+
+/// Whether two layer sources name one file: the same text, or the same file by another spelling.
+fn same_file(a: &str, b: &str) -> bool {
+    a == b || (!a.is_empty() && !b.is_empty() && std::fs::canonicalize(a).is_ok_and(|a| std::fs::canonicalize(b).is_ok_and(|b| a == b)))
 }
 
 #[derive(Default)]
@@ -90,7 +97,10 @@ pub(super) struct Panel {
     other: String,
     snap: bool,
     id: Option<ObjectId>,
+    /// The file the copy was read from, as the user picked it: shown, never compared.
     source: String,
+    /// The source of the layer the copy was opened from, which a later request is compared with.
+    origin: String,
     editor: Option<Arc<Editor>>,
     job: Option<Job>,
     key: String,
@@ -103,11 +113,16 @@ pub(super) struct Panel {
     visible: bool,
     proposed: Option<Position>,
     slot: usize,
+    /// The position picked in a way's geometry tools, apart from `slot` (where a node is inserted,
+    /// one past the end included): each keeps its own range.
+    vertex: usize,
     target: String,
     role: String,
     relation: relation::Selection,
     cursor: usize,
     saved: Option<usize>,
+    /// The confirmation was just raised: the form above it scrolls, so it is brought into view once.
+    reveal: bool,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -134,7 +149,7 @@ impl Panel {
         if self.job.is_some() {
             return Err("An OSM operation is running".into());
         }
-        if self.editor.is_some() && self.source != source {
+        if self.editor.is_some() && !same_file(&self.origin, source) {
             self.message = "Close the current OSM copy before switching files.".into();
             return Ok(());
         }
@@ -147,9 +162,40 @@ impl Panel {
             self.editor = Some(Arc::new(Editor::new(document)?));
             self.saved = Some(0);
         }
-        self.source = source.into();
+        if self.editor.is_none() || self.source.is_empty() {
+            self.source = source.into();
+        }
+        self.origin = source.into();
         self.focus(id);
         Ok(())
+    }
+
+    /// Whether the working copy holds edits that no saved copy has: a request to close the window
+    /// waits on it ([`crate::saveprompt::close_requested`]), as quitting would discard them. The
+    /// panel then asks to save a new copy or discard the changes; a save being written keeps it too.
+    pub(super) fn holds_close(&mut self) -> bool {
+        // The save's own result says what follows: saved, or failed with the edits still unsaved.
+        if self.job.as_ref().is_some_and(|job| job.saving) {
+            self.visible = true;
+            return true;
+        }
+        if !self.dirty {
+            return false;
+        }
+        self.visible = true;
+        (self.confirm, self.reveal) = (true, true);
+        self.message = "The OSM working copy has unsaved changes. Save a new copy or discard them, then close again.".into();
+        true
+    }
+
+    /// Applies one tag edit to the loaded copy, as the form does.
+    #[cfg(test)]
+    pub(super) fn edit_for_test(&mut self) {
+        let (Some(id), Some(editor)) = (self.id, self.editor.as_mut().and_then(Arc::get_mut)) else { return };
+        if editor.apply([Edit::Tag(id, "note".into(), Some("edited".into()))]).is_ok_and(|n| n > 0) {
+            self.cursor += 1;
+            self.dirty = true;
+        }
     }
 
     fn focus(&mut self, id: ObjectId) {
@@ -158,6 +204,7 @@ impl Panel {
         self.vertices.clear();
         self.other.clear();
         self.slot = 1;
+        self.vertex = 1;
         self.target.clear();
         self.role.clear();
         self.relation = relation::Selection::default();
@@ -171,7 +218,7 @@ impl Panel {
         self.message.clear();
     }
 
-    fn start(&mut self, ctx: &egui::Context, task: impl FnOnce(&AtomicBool) -> Result<Done, String> + Send + 'static) {
+    fn start(&mut self, ctx: &egui::Context, saving: bool, task: impl FnOnce(&AtomicBool) -> Result<Done, String> + Send + 'static) {
         let guard = open_guard::current();
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
@@ -181,7 +228,7 @@ impl Panel {
             ctx.request_repaint();
             result
         }) {
-            Ok(handle) => self.job = Some(Job { handle, cancel }),
+            Ok(handle) => self.job = Some(Job { handle, cancel, saving }),
             Err(e) => self.message = e.to_string(),
         }
     }
@@ -237,7 +284,7 @@ impl Panel {
                         && let Some(path) = crate::dialogs::pick_open(&["osm"], "OpenStreetMap XML")
                     {
                         self.source = path.clone();
-                        self.start(ctx, move |_| load(Path::new(&path), id).map(Done::Loaded));
+                        self.start(ctx, false, move |_| load(Path::new(&path), id).map(Done::Loaded));
                     }
                 } else {
                     self.form(ui, id);
@@ -252,7 +299,7 @@ impl Panel {
                             && let Some(path) = crate::dialogs::pick_save("edited.osm", &["osm"], "OpenStreetMap XML")
                             && let Some(editor) = self.editor.clone()
                         {
-                            self.start(ctx, move |cancel| save(&editor, Path::new(&path), cancel).map(|_| Done::Saved));
+                            self.start(ctx, true, move |cancel| save(&editor, Path::new(&path), cancel).map(|_| Done::Saved));
                         }
                         if self.dirty {
                             ui.strong(tl!("Unsaved changes"));
@@ -266,8 +313,12 @@ impl Panel {
                 if self.job.is_some() {
                     return;
                 }
+                // Asked only while something would be lost: a save, an undo back to the saved
+                // state, or a cancelled draft answers it.
+                let pending = self.dirty || !self.vertices.is_empty() || self.proposed.is_some();
+                self.confirm &= pending;
                 if self.confirm {
-                    ui.horizontal(|ui| {
+                    let row = ui.horizontal(|ui| {
                         if ui.button(tl!("Discard changes")).clicked() {
                             *self = Self { profile: self.profile, snap: self.snap, ..Default::default() };
                         }
@@ -275,9 +326,12 @@ impl Panel {
                             self.confirm = false;
                         }
                     });
+                    if std::mem::take(&mut self.reveal) {
+                        row.response.scroll_to_me(Some(egui::Align::BOTTOM));
+                    }
                 } else if ui.button(tl!("Close")).clicked() {
-                    if self.dirty || !self.vertices.is_empty() || self.proposed.is_some() {
-                        self.confirm = true;
+                    if pending {
+                        (self.confirm, self.reveal) = (true, true);
                     } else {
                         *self = Self { profile: self.profile, snap: self.snap, ..Default::default() };
                     }
@@ -373,8 +427,8 @@ impl Panel {
                         ui.text_edit_singleline(&mut self.other);
                         if ui.button(tl!("Merge into node ID")).clicked() {
                             match self.other.trim().parse() {
-                                Ok(n) => self.review = Some((Operation::Merge { source: *node, keep: NodeId(n) },format!("Redirect {} loaded references to node {n} and retire node {}. Unloaded references cannot be checked.",data.parents(id).count(),node.0))),
-                                Err(_) => self.message = "Enter a numeric target node ID".into(),
+                                Ok(n) => self.review = Some((Operation::Merge { source: *node, keep: NodeId(n) },crate::i18n::fmt("Redirect {count} loaded references to node {keep} and retire node {node}. Unloaded references cannot be checked.", &[("count", &data.parents(id).count().to_string()), ("keep", &n.to_string()), ("node", &node.0.to_string())]))),
+                                Err(_) => self.message = tl!("Enter a numeric target node ID").into(),
                             }
                         }
                     });
@@ -445,21 +499,21 @@ impl Panel {
                 ui.collapsing(tl!("Way geometry"), |ui| {
                     ui.horizontal(|ui| {
                         ui.label(tl!("Node position"));
-                        ui.add(egui::DragValue::new(&mut self.slot).range(1..=nodes.len().max(1)));
-                        if let Some(n) = nodes.get(self.slot.saturating_sub(1)) {
+                        ui.add(egui::DragValue::new(&mut self.vertex).range(1..=nodes.len().max(1)));
+                        if let Some(n) = nodes.get(self.vertex.saturating_sub(1)) {
                             ui.monospace(format!("node {}", n.0));
                         }
                     });
-                    let at = self.slot.saturating_sub(1);
+                    let at = self.vertex.saturating_sub(1);
                     ui.horizontal_wrapped(|ui| {
                         if ui.button(tl!("Split here")).clicked() {
                             match editor.split_preview(*way, at) {
                                 Ok(visits) => {
                                     self.review = Some((
                                         Operation::RouteSplit { way: *way, at, visits },
-                                        format!(
-                                            "Split way {way} at position {}. Both parts keep the tags. Only loaded relations are checked.",
-                                            at + 1
+                                        crate::i18n::fmt(
+                                            "Split way {way} at position {at}. Both parts keep the tags. Only loaded relations are checked.",
+                                            &[("way", &way.to_string()), ("at", &(at + 1).to_string())],
                                         ),
                                     ))
                                 }
@@ -480,12 +534,13 @@ impl Panel {
                             Ok(other) => {
                                 self.review = Some((
                                     Operation::Join { way: *way, other },
-                                    format!(
-                                        "Join way {other} into way {way} and retire way {other}. Only loaded references can be checked."
+                                    crate::i18n::fmt(
+                                        "Join way {other} into way {way} and retire way {other}. Only loaded references can be checked.",
+                                        &[("other", &i64::to_string(&other)), ("way", &way.to_string())],
                                     ),
                                 ))
                             }
-                            Err(_) => self.message = "Enter a numeric way ID".into(),
+                            Err(_) => self.message = tl!("Enter a numeric way ID").into(),
                         }
                     }
                 });
@@ -631,31 +686,6 @@ impl Panel {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn edit_verify_save_and_refuse_overwrite() -> Result<(), String> {
-        let path = std::env::temp_dir().join(format!("rustgis-local-tag-{}.osm", std::process::id()));
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/src/osm/walk.osm");
-        let way = ObjectId::Way(-2);
-        let mut editor = load(&source, way)?;
-        editor.apply([Edit::Tag(way, "name".into(), Some("Updated & checked".into()))])?;
-        assert!(save(&editor, &path, &AtomicBool::new(true)).is_err());
-        assert!(!path.exists());
-        let cancel = AtomicBool::new(false);
-        save(&editor, &path, &cancel)?;
-        let saved = load(&path, way)?;
-        assert_eq!(saved.document(), editor.document());
-        assert!(editor.undo());
-        assert!(save(&editor, &path, &cancel).is_err());
-        assert_eq!(load(&path, way)?.document(), saved.document());
-        assert_eq!(load(&source, way)?.document(), editor.document());
-        std::fs::remove_file(path).map_err(|e| e.to_string())
-    }
-}
-
 fn node_position(data: &Snapshot, id: NodeId) -> Option<Position> {
     let obj = data.get(ObjectId::Node(id))?;
     if obj.metadata.action == Some(Action::Delete) || obj.metadata.visible == Some(false) {
@@ -671,3 +701,54 @@ mod imagery;
 mod interaction;
 mod relation;
 pub(super) use canvas::handle;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edit_verify_save_and_refuse_overwrite() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let path = dir.path().join("edited.osm");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/src/osm/walk.osm");
+        let way = ObjectId::Way(-2);
+        let mut editor = load(&source, way)?;
+        editor.apply([Edit::Tag(way, "name".into(), Some("Updated & checked".into()))])?;
+        assert!(save(&editor, &path, &AtomicBool::new(true)).is_err());
+        assert!(!path.exists());
+        let cancel = AtomicBool::new(false);
+        save(&editor, &path, &cancel)?;
+        let saved = load(&path, way)?;
+        assert_eq!(saved.document(), editor.document());
+        assert!(editor.undo());
+        assert!(save(&editor, &path, &cancel).is_err());
+        assert_eq!(load(&path, way)?.document(), saved.document());
+        assert_eq!(load(&source, way)?.document(), editor.document());
+        Ok(())
+    }
+
+    #[test]
+    fn a_request_from_the_same_file_is_taken_by_another_spelling() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let file = dir.path().join("a.osm");
+        std::fs::write(&file, "<osm version='0.6'/>").map_err(|e| e.to_string())?;
+        let (plain, dotted) = (file.display().to_string(), dir.path().join(".").join("a.osm").display().to_string());
+        assert!(same_file(&plain, &dotted) && same_file("", ""));
+        assert!(!same_file(&plain, &dir.path().join("b.osm").display().to_string()) && !same_file(&plain, ""));
+        // A copy read from a picked file keeps the layer it was opened from.
+        let text = "<osm version='0.6'><node id='1' lat='1' lon='2'/><node id='2' lat='1' lon='2'/></osm>";
+        let mut panel = Panel::default();
+        panel.select(&serde_json::json!({"object": "node 1", "source": plain, "text": text}))?;
+        panel.source = "/picked/elsewhere.osm".into();
+        panel.select(&serde_json::json!({"object": "node 2", "source": dotted}))?;
+        assert_eq!((panel.id, panel.message.as_str()), (Some(ObjectId::Node(NodeId(2))), ""));
+        panel.select(&serde_json::json!({"object": "node 1", "source": "/other/file.osm"}))?;
+        assert_eq!(panel.id, Some(ObjectId::Node(NodeId(2))));
+        assert!(panel.message.contains("Close the current OSM copy"));
+        // Closing waits on a save being written and on unsaved edits, not on an unchanged copy.
+        assert!(!panel.holds_close());
+        panel.edit_for_test();
+        assert!(panel.holds_close() && panel.confirm);
+        Ok(())
+    }
+}

@@ -29,6 +29,12 @@ fn live(data: &Snapshot, id: ObjectId) -> Result<&Object, String> {
         .ok_or_else(|| format!("Missing or deleted {id:?}"))
 }
 
+/// Whether a parent still counts: a deleted way or relation keeps its references for export,
+/// but shares nothing and is left as it is.
+fn active(data: &Snapshot, id: ObjectId) -> bool {
+    live(data, id).is_ok()
+}
+
 fn position(data: &Snapshot, node: NodeId) -> Result<Position, String> {
     match live(data, ObjectId::Node(node))?.element {
         Element::Node { position: Some(p), .. } => valid(p),
@@ -136,7 +142,7 @@ impl Editor {
                 let mut o = live(data, ObjectId::Way(way))?.clone();
                 let Element::Way { nodes, .. } = &mut o.element else { return Err("Expected way".into()) };
                 let old = *nodes.get(at).ok_or("Choose a node position")?;
-                if !data.parents(ObjectId::Node(old)).any(|p| matches!(p.parent,ObjectId::Way(w) if w!=way)) {
+                if !data.parents(ObjectId::Node(old)).any(|p| matches!(p.parent, ObjectId::Way(w) if w != way) && active(data, p.parent)) {
                     return Err("Node is not shared with another way".into());
                 }
                 let n = add(position(data, old)?)?;
@@ -177,7 +183,7 @@ impl Editor {
                 if Some(&target) != data.get(target.id()) {
                     put(&mut batch, target);
                 }
-                for parent in data.parents(id).map(|p| p.parent).collect::<BTreeSet<_>>() {
+                for parent in data.parents(id).map(|p| p.parent).filter(|p| active(data, *p)).collect::<BTreeSet<_>>() {
                     let mut o = live(data, parent)?.clone();
                     match &mut o.element {
                         Element::Way { nodes, .. } => {
@@ -355,6 +361,25 @@ mod tests {
         assert!(e.undo() && e.undo());
         assert_eq!(e.document(), editor()?.document());
         Ok(())
+    }
+
+    #[test]
+    fn deleted_parents_neither_share_a_node_nor_block_a_merge() -> Result<(), String> {
+        let doc = read(
+            br#"<osm version="0.6">
+          <node id="1" lat="1" lon="1"/><node id="2" lat="2" lon="2"/><node id="3" lat="3" lon="3"/>
+          <way id="1"><nd ref="1"/><nd ref="2"/></way>
+          <way id="2" action="delete"><nd ref="2"/><nd ref="3"/></way></osm>"#,
+        )
+        .map_err(|e| e.to_string())?;
+        let tombstone = doc.snapshot.get(ObjectId::Way(2)).cloned();
+        let mut e = Editor::new(doc)?;
+        // Node 2 is on the deleted way too, which isn't sharing it.
+        assert!(e.geometry(Operation::Disconnect { way: 1, at: 1 }).is_err());
+        // Node 3 is only on the deleted way: it merges, and the tombstone keeps its references.
+        e.geometry(Operation::Merge { source: NodeId(3), keep: NodeId(1) })?;
+        assert_eq!(e.document().snapshot.get(ObjectId::Way(2)), tombstone.as_ref());
+        roundtrip(&e)
     }
 
     #[test]

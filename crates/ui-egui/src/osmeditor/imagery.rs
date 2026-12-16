@@ -159,7 +159,7 @@ impl Background {
             && let Some(path) = crate::dialogs::pick_open(&["geojson", "json"], "Editor Layer Index")
         {
             self.rows.clear();
-            app.osm_editor.start(ui.ctx(), move |cancel| {
+            app.osm_editor.start(ui.ctx(), false, move |cancel| {
                 use std::io::Read;
                 let path = std::path::Path::new(&path);
                 super::open_guard::check(path).map_err(|e| e.to_string())?;

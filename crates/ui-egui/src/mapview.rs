@@ -773,6 +773,22 @@ impl MapView {
         self.invalidate();
     }
 
+    /// While something else is drawn in the map's place (the OSM canvas), nothing takes the frames
+    /// its workers draw or the tiles it waits for: they are stopped and let go untaken, so
+    /// [`MapView::drawing`] doesn't stay true, and the map is drawn afresh when it shows again.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    fn retire_hidden_work(&mut self) {
+        if !(self.tilt_settle.busy() || self.motion_frame.busy() || self.filling) {
+            return;
+        }
+        self.invalidate();
+        let relay = self.motion_frame.relay.clone();
+        self.motion_frame = Default::default();
+        self.motion_frame.relay = relay;
+        self.motion_dropped = false;
+        self.filling = false;
+    }
+
     /// Forces a re-render on the next frame; also drops the GPU frame (the backend toggle
     /// relies on it).
     pub fn invalidate(&mut self) {
@@ -1306,22 +1322,17 @@ fn main_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             radius_panel(app, ui, rect);
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
     if app.osm_editor.active() {
         // The usual paint path is suspended. Retire its outstanding frames so
         // a screenshot never waits for a project image the editor won't show.
         app.map.popup = None;
-        if let Some((_, done)) = app.map.tilt_settle.take() {
-            app.session.map_mut().adopt_caches(&done.map);
-        } else if app.map.tilt_settle.busy() {
-            app.map.tilt_settle.cancel();
+        // The status bar reads the pointer's place here as on the map; none of the map's tools run.
+        app.map.pointer_lonlat = resp.hover_pos().and_then(|p| screen_to_lonlat(app, rect, p));
+        if let Some(c) = app.map.pointer_lonlat.filter(|c| c.is_finite()) {
+            app.map.kept_lonlat = Some((c, app.session.map().instance_id(), app.session.opened));
         }
-        if let Some((_, done)) = app.map.motion_frame.take() {
-            app.session.map_mut().adopt_caches(&done.map);
-            app.map.motion_dropped = false;
-        } else if app.map.motion_frame.busy() {
-            app.map.motion_frame.cancel();
-        }
+        app.map.retire_hidden_work();
         if let Some(p) = resp.hover_pos() {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y + i.zoom_delta().ln() * 300.0);
             if scroll.abs() > 0.1 {
@@ -1330,8 +1341,8 @@ fn main_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             }
         }
         if resp.dragged() {
-            let d = resp.drag_delta();
-            pan(app, d.x as f64, d.y as f64, w, h);
+            // As on the map: the grabbed ground stays under the pointer, tilted or not.
+            drag_grabbed(app, rect, &resp, resp.drag_delta(), w, h);
             app.map.camera_moved = true;
         }
         crate::osmeditor::handle(app, ui, rect, &resp);
@@ -1355,7 +1366,6 @@ fn main_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 
     if !app.map.hide_overlays {
         overlays(app, ui, &ui.painter_at(rect), rect, &t);
-
         popup(app, ui, rect);
     }
 }
@@ -3035,6 +3045,24 @@ fn pan(app: &mut RustGisApp, dx: f64, dy: f64, w: f64, h: f64) {
     }
 }
 
+/// Moves the view by a pointer drag so what was grabbed stays under the pointer.
+fn drag_grabbed(app: &mut RustGisApp, rect: Rect, resp: &egui::Response, d: egui::Vec2, w: f64, h: f64) {
+    match (globe(app, rect), resp.interact_pointer_pos()) {
+        // The globe turns so the grabbed point stays under the pointer.
+        (Some(_), Some(p)) => {
+            let (x, y) = ((p.x - rect.min.x) as f64, (p.y - rect.min.y) as f64);
+            let m = app.session.map_mut();
+            Globe::drag_point(&mut m.camera, (x - d.x as f64, y - d.y as f64), (x, y), w, h);
+        }
+        // A tilted map moves so the grabbed ground stays under the pointer.
+        (None, Some(p)) => {
+            let (x, y) = ((p.x - rect.min.x) as f64, (p.y - rect.min.y) as f64);
+            app.session.map_mut().camera.drag_px((x - d.x as f64, y - d.y as f64), (x, y), w, h);
+        }
+        _ => pan(app, d.x as f64, d.y as f64, w, h),
+    }
+}
+
 /// The same drag pans while annotating and changes the viewing angle otherwise.
 fn navigation_drag(app: &mut RustGisApp, delta: egui::Vec2, w: f64, h: f64) {
     if crate::annotation::planar_navigation(app) {
@@ -4012,20 +4040,7 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
     if let Some((_, DragKind::Pan)) = app.map.drag {
         let d = resp.drag_delta();
         if d != egui::Vec2::ZERO {
-            match (globe(app, rect), resp.interact_pointer_pos()) {
-                // The globe turns so the grabbed point stays under the pointer.
-                (Some(_), Some(p)) => {
-                    let (x, y) = ((p.x - rect.min.x) as f64, (p.y - rect.min.y) as f64);
-                    let m = app.session.map_mut();
-                    Globe::drag_point(&mut m.camera, (x - d.x as f64, y - d.y as f64), (x, y), w, h);
-                }
-                // A tilted map moves so the grabbed ground stays under the pointer.
-                (None, Some(p)) => {
-                    let (x, y) = ((p.x - rect.min.x) as f64, (p.y - rect.min.y) as f64);
-                    app.session.map_mut().camera.drag_px((x - d.x as f64, y - d.y as f64), (x, y), w, h);
-                }
-                _ => pan(app, d.x as f64, d.y as f64, w, h),
-            }
+            drag_grabbed(app, rect, resp, d, w, h);
             app.map.camera_moved = true;
             app.map.last_interaction = time;
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -5176,7 +5191,7 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
     } else {
         info["layer"].as_str().unwrap_or("").to_string()
     };
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
     let mut edit_osm = false;
     let mut attrs = info["attributes"].as_object().cloned().unwrap_or_default();
     match info["pixelState"].as_str() {
@@ -5393,7 +5408,7 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                     .show(ui, |ui| {
                         egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 14, top: 6, bottom: 12 }).show(ui, |ui| {
-                            #[cfg(not(target_arch = "wasm32"))]
+                            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
                             if attrs.contains_key("osm_object") && attrs.contains_key("parents") && attrs.contains_key("tags") {
                                 edit_osm = ui.button(tl!("Edit OSM copy…")).clicked();
                             }
@@ -5463,7 +5478,7 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
         app.map.pictures.accept(url, crate::popupmedia::fetch);
         ui.ctx().request_repaint();
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
     if edit_osm && let Some((id, _)) = shown {
         let path = app.session.map().layer(id).and_then(|l| l.dataset.source.clone());
         if app.run("ui.osmTags", serde_json::json!({"object":attrs.get("osm_object"),"source":path})).is_ok() {
@@ -6669,6 +6684,17 @@ fn clear_selection_quietly(app: &mut RustGisApp) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A map hidden behind the OSM canvas lets go of the work nothing will take, so it isn't
+    /// said to be drawing for as long as the canvas shows.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    #[test]
+    fn a_hidden_map_lets_its_pending_work_go() {
+        let mut map = MapView { filling: true, ..Default::default() };
+        assert!(map.drawing());
+        map.retire_hidden_work();
+        assert!(!map.drawing() && map.key.is_none());
+    }
 
     /// Play turns from a keyframe saved without a bearing (#4497) at the camera's bearing as Play
     /// started, step after step, as the export does from the camera's bearing as it starts: the

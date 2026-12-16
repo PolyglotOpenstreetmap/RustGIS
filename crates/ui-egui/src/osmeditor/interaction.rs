@@ -86,7 +86,7 @@ pub(super) fn toolbar(
         });
     });
     if *tool == Tool::Draw {
-        ui.label(format!("{} / 2000 vertices · click to add", vertices.len()));
+        ui.label(crate::i18n::fmt("{n} / 2000 vertices · click to add", &[("n", &vertices.len().to_string())]));
         if *profile == Profile::Josm {
             ui.weak(tl!("Enter finishes a single new node or a way. S selects. Esc cancels."));
         }
