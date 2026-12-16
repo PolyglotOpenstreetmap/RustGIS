@@ -85,7 +85,8 @@ the source file. Add Data uses `xml::read_lenient`: it rounds JOSM coordinates p
 decimals and leaves out what is not an OSM object, tag or member (Overpass `<note>` and
 `<meta>`, a JOSM `<changeset>`), counting each in a notice. `xml::write` refuses such a
 document, so editing a JOSM file needs a lossless answer first. On the desktop, a file the
-lenient reader still refuses opens through GDAL when installed, with a notice. The separate working copy below supports reference navigation and editing.
+lenient reader still refuses opens through GDAL when installed, with a notice.
+The separate working copy below supports reference navigation and editing.
 Native project storage and protected GIS views remain open. No OSM upload is performed.
 
 Run the [headless example](osm-inspection.jsonl) from the repository root with

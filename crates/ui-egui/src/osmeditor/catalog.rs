@@ -25,7 +25,9 @@ fn polygon(coords: &Value, x: f64, y: f64) -> bool {
 
 pub(super) struct Entry {
     pub params: Value,
-    pub terms: String,
+    /// The index's `permission_osm` and `license_url`, as given: worded where they are shown.
+    pub permission: Option<String>,
+    pub license: Option<String>,
 }
 
 pub(super) fn search(bytes: &[u8], x: f64, y: f64, cancel: &AtomicBool) -> Result<Vec<Entry>, String> {
@@ -72,12 +74,8 @@ pub(super) fn search(bytes: &[u8], x: f64, y: f64, cancel: &AtomicBool) -> Resul
         }
         let params = json!({"name":name,"url":url,"attribution":credit,"kind":"raster","anonymous":true,
             "minZoom":p["min_zoom"].as_u64().unwrap_or(0).min(24),"maxZoom":p["max_zoom"].as_u64().unwrap_or(19).min(24)});
-        let terms = format!(
-            "OSM permission: {} · {}",
-            p["permission_osm"].as_str().unwrap_or("unspecified"),
-            p["license_url"].as_str().unwrap_or("Check provider terms")
-        );
-        rows.push(Entry { params, terms });
+        let given = |key: &str| p[key].as_str().map(str::to_owned);
+        rows.push(Entry { params, permission: given("permission_osm"), license: given("license_url") });
     }
     Ok(rows)
 }

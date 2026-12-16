@@ -131,6 +131,9 @@ pub(super) struct Panel {
     visible: bool,
     proposed: Option<Position>,
     slot: usize,
+    /// The position picked in a way's geometry tools, apart from `slot` (where a node is inserted,
+    /// one past the end included): each keeps its own range.
+    vertex: usize,
     target: String,
     role: String,
     relation: relation::Selection,
@@ -212,6 +215,7 @@ impl Panel {
         self.vertices.clear();
         self.other.clear();
         self.slot = 1;
+        self.vertex = 1;
         self.target.clear();
         self.role.clear();
         self.relation = relation::Selection::default();
@@ -261,10 +265,12 @@ impl Panel {
                         self.review_download(doc);
                     }
                 }
-                Ok(Ok(Done::Catalog(rows))) => {
-                    self.message = format!("{} compatible imagery sources at the search centre.", rows.len());
+                Ok(Ok(Done::Catalog(rows))) if !job.cancel.load(Ordering::Relaxed) => {
+                    self.message =
+                        crate::i18n::fmt("{n} compatible imagery sources at the search centre.", &[("n", &rows.len().to_string())]);
                     self.imagery.rows = rows;
                 }
+                Ok(Ok(Done::Catalog(_))) => self.message = tl!("Cancelled").into(),
                 Ok(Ok(Done::Loaded(editor))) if !job.cancel.load(Ordering::Relaxed) => {
                     self.editor = Some(Arc::new(editor));
                     self.message.clear();
@@ -293,7 +299,8 @@ impl Panel {
                     }
                     self.message = "Copy saved. Open it with Add Data to see the new values.".into();
                 }
-                Ok(Err(e)) => self.message = e,
+                // A job's own error is worded off the UI thread, where no language is set.
+                Ok(Err(e)) => self.message = crate::i18n::t(&e).to_owned(),
                 Err(_) => self.message = "OSM operation failed".into(),
             }
         }
@@ -421,7 +428,7 @@ impl Panel {
             ui.label(description.as_str());
             let mut ready = true;
             if let Operation::RouteSplit { visits, .. } = op {
-                ui.label(format!("{} loaded visits · first = retained ID, second = new ID", visits.len()));
+                ui.label(crate::i18n::fmt("{n} loaded visits · first = retained ID, second = new ID", &[("n", &visits.len().to_string())]));
                 egui::ScrollArea::vertical().id_salt("split-visits").max_height(190.).show_rows(
                     ui,
                     ui.spacing().interact_size.y,
@@ -433,9 +440,9 @@ impl Panel {
                                 ui.label(format!("{} #{}", v.relation, v.index + 1));
                                 if matches!(v.role.as_deref(), Some("forward" | "backward")) {
                                     ui.label(if v.backward == Some(true) {
-                                        "backward · second → first"
+                                        tl!("backward · second → first")
                                     } else {
-                                        "forward · first → second"
+                                        tl!("forward · first → second")
                                     });
                                 } else {
                                     ui.selectable_value(&mut v.backward, Some(false), "1 → 2");
@@ -502,8 +509,8 @@ impl Panel {
                         ui.text_edit_singleline(&mut self.other);
                         if ui.button(tl!("Merge into node ID")).clicked() {
                             match self.other.trim().parse() {
-                                Ok(n) => self.review = Some((Operation::Merge { source: *node, keep: NodeId(n) },format!("Redirect {} loaded references to node {n} and retire node {}. Unloaded references cannot be checked.",data.parents(id).count(),node.0))),
-                                Err(_) => self.message = "Enter a numeric target node ID".into(),
+                                Ok(n) => self.review = Some((Operation::Merge { source: *node, keep: NodeId(n) },crate::i18n::fmt("Redirect {count} loaded references to node {keep} and retire node {node}. Unloaded references cannot be checked.", &[("count", &data.parents(id).count().to_string()), ("keep", &n.to_string()), ("node", &node.0.to_string())]))),
+                                Err(_) => self.message = tl!("Enter a numeric target node ID").into(),
                             }
                         }
                     });
@@ -574,21 +581,21 @@ impl Panel {
                 ui.collapsing(tl!("Way geometry"), |ui| {
                     ui.horizontal(|ui| {
                         ui.label(tl!("Node position"));
-                        ui.add(egui::DragValue::new(&mut self.slot).range(1..=nodes.len().max(1)));
-                        if let Some(n) = nodes.get(self.slot.saturating_sub(1)) {
+                        ui.add(egui::DragValue::new(&mut self.vertex).range(1..=nodes.len().max(1)));
+                        if let Some(n) = nodes.get(self.vertex.saturating_sub(1)) {
                             ui.monospace(format!("node {}", n.0));
                         }
                     });
-                    let at = self.slot.saturating_sub(1);
+                    let at = self.vertex.saturating_sub(1);
                     ui.horizontal_wrapped(|ui| {
                         if ui.button(tl!("Split here")).clicked() {
                             match editor.split_preview(*way, at) {
                                 Ok(visits) => {
                                     self.review = Some((
                                         Operation::RouteSplit { way: *way, at, visits },
-                                        format!(
-                                            "Split way {way} at position {}. Both parts keep the tags. Only loaded relations are checked.",
-                                            at + 1
+                                        crate::i18n::fmt(
+                                            "Split way {way} at position {at}. Both parts keep the tags. Only loaded relations are checked.",
+                                            &[("way", &way.to_string()), ("at", &(at + 1).to_string())],
                                         ),
                                     ))
                                 }
@@ -609,12 +616,13 @@ impl Panel {
                             Ok(other) => {
                                 self.review = Some((
                                     Operation::Join { way: *way, other },
-                                    format!(
-                                        "Join way {other} into way {way} and retire way {other}. Only loaded references can be checked."
+                                    crate::i18n::fmt(
+                                        "Join way {other} into way {way} and retire way {other}. Only loaded references can be checked.",
+                                        &[("other", &i64::to_string(&other)), ("way", &way.to_string())],
                                     ),
                                 ))
                             }
-                            Err(_) => self.message = "Enter a numeric way ID".into(),
+                            Err(_) => self.message = tl!("Enter a numeric way ID").into(),
                         }
                     }
                 });

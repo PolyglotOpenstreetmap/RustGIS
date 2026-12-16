@@ -81,23 +81,9 @@ impl Panel {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn download_cannot_replace_the_working_copy() -> Result<(), String> {
-        let mut panel = Panel::default();
-        panel.download_dialog([0.; 4]);
-        let request = panel.download.as_mut().ok_or("Missing download dialog")?;
-        request.number = "-1".into();
-        assert!(request.object().is_err());
-        request.number = "12".into();
-        assert_eq!(request.object()?, ObjectId::Relation(12));
-        panel.select(&serde_json::json!({"object":"node 1","text":"<osm version='0.6'><node id='1' lat='1' lon='2'/></osm>"}))?;
-        panel.edit_for_test();
-        panel.download_dialog([0.; 4]);
-        assert!(panel.download.is_none() && panel.needs_save());
-        Ok(())
+fn identity_positive(id: ObjectId) -> bool {
+    match id {
+        ObjectId::Node(NodeId(i)) | ObjectId::Way(i) | ObjectId::Relation(i) => i > 0,
     }
 }
 
@@ -182,8 +168,22 @@ impl Panel {
     }
 }
 
-fn identity_positive(id: ObjectId) -> bool {
-    match id {
-        ObjectId::Node(NodeId(i)) | ObjectId::Way(i) | ObjectId::Relation(i) => i > 0,
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn download_cannot_replace_the_working_copy() -> Result<(), String> {
+        let mut panel = Panel::default();
+        panel.download_dialog([0.; 4]);
+        let request = panel.download.as_mut().ok_or("Missing download dialog")?;
+        request.number = "-1".into();
+        assert!(request.object().is_err());
+        request.number = "12".into();
+        assert_eq!(request.object()?, ObjectId::Relation(12));
+        panel.select(&serde_json::json!({"object":"node 1","text":"<osm version='0.6'><node id='1' lat='1' lon='2'/></osm>"}))?;
+        panel.edit_for_test();
+        panel.download_dialog([0.; 4]);
+        assert!(panel.download.is_none() && panel.needs_save());
+        Ok(())
     }
 }
