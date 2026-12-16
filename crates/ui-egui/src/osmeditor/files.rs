@@ -13,6 +13,10 @@ fn resume(path: &Path, cancel: &AtomicBool) -> Result<Done, String> {
         return Err("Cancelled".into());
     }
     let (editor, id) = Editor::resume(&bytes)?;
+    Ok(opened(editor, id))
+}
+
+pub(super) fn opened(editor: Editor, id: ObjectId) -> Done {
     let data = &editor.document().snapshot;
     let mut bounds: Option<[f64; 4]> = None;
     for o in data.objects() {
@@ -33,7 +37,7 @@ fn resume(path: &Path, cancel: &AtomicBool) -> Result<Done, String> {
         b[2] = (b[2] + 0.0003).min(180.);
         b[3] = (b[3] + 0.0003).min(90.);
     }
-    Ok(Done::Resumed(editor, id, bounds))
+    Done::Opened(editor, id, bounds)
 }
 
 fn output(editor: &Editor, id: ObjectId, path: &Path, session: bool, cancel: &AtomicBool) -> Result<Done, String> {
@@ -125,7 +129,7 @@ mod tests {
         assert!(!path.exists());
         output(&editor, id, &path, true, &cancel)?;
         drop(editor);
-        let Done::Resumed(mut editor, selected, Some(_)) = resume(&path, &cancel)? else { return Err("Session lost".into()) };
+        let Done::Opened(mut editor, selected, Some(_)) = resume(&path, &cancel)? else { return Err("Session lost".into()) };
         assert_eq!(selected, id);
         assert!(output(&editor, id, &path, true, &cancel).is_err());
         output(&editor, id, &osc, false, &cancel)?;

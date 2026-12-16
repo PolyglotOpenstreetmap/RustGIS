@@ -311,9 +311,37 @@ a partial extract. Export neither marks the session saved nor uploads data.
 
 ## 9. OSM API
 
-Add authenticated downloads, version reconciliation, conflict review and explicit
-changeset previews. Test stale versions, partial failures and temporary ID remapping
-against a mock server first. Require deliberate user action for any live upload.
+### 9a. Public object downloads — desktop prototype
+
+On the Project start screen choose **Download OSM object…**. Select Node,
+Way or Relation, enter a positive numeric OSM ID and click **Download**.
+Close any existing working copy first. A successful download selects the
+requested object in a new local working copy and fits the available nodes.
+Edit, save a session or export changes as in Phase 8.
+
+The desktop sends one public GET request to `api.openstreetmap.org` using
+OSM API 0.6. Nodes use `/node/{id}`. Ways and relations use `/way/{id}/full`
+and `/relation/{id}/full`. The latter can omit nested dependencies. Parent
+relations outside the response remain unknown. For route work, download the
+route itself. Downloading a way alone cannot establish every route using it.
+
+Requests have a 30-second timeout and a 16 MiB decoded XML limit. The client
+does not follow redirects, retry automatically or fetch missing objects.
+Cancelling discards the result. A pending network read can take until timeout.
+The local mock server test covers repeated route members and missing geometry.
+No account, credentials or uploads are involved.
+
+### 9b. Expand and reconcile working data — planned
+
+Add bounded area and missing-member downloads. Compare versions by typed ID
+before merging. Preserve local edits and show conflicts, including ordered
+relation changes. Test stale versions and partial failures against a mock server.
+
+### 9c. Account and changeset workflow — planned
+
+Add OAuth 2.0, authenticated requests and explicit changeset previews. Test
+temporary ID remapping and interrupted uploads against a mock server first.
+Require deliberate user action for any live upload.
 
 ## 10. Public transport
 

@@ -77,7 +77,7 @@ fn write_new(path: &Path, bytes: &[u8], cancel: &AtomicBool) -> Result<(), Strin
 }
 
 enum Done {
-    Resumed(Editor, ObjectId, Option<[f64; 4]>),
+    Opened(Editor, ObjectId, Option<[f64; 4]>),
     Session,
     Export,
     Catalog(Vec<catalog::Entry>),
@@ -98,6 +98,7 @@ fn same_file(a: &str, b: &str) -> bool {
 
 #[derive(Default)]
 pub(super) struct Panel {
+    download: Option<download::Request>,
     imagery: imagery::Background,
     tool: Tool,
     profile: interaction::Profile,
@@ -158,6 +159,7 @@ impl Panel {
             self.message = "Close the current OSM copy before switching files.".into();
             return Ok(());
         }
+        self.download = None;
         // A small inline snapshot can be used by the headless UI harness without file access.
         if let Some(text) = p["text"].as_str() {
             if self.editor.is_some() || text.len() > 65536 {
@@ -250,14 +252,18 @@ impl Panel {
                     self.message.clear();
                 }
                 Ok(Ok(Done::Loaded(_))) => self.message = "Cancelled".into(),
-                Ok(Ok(Done::Resumed(editor, id, extent))) if !job.cancel.load(Ordering::Relaxed) => {
+                Ok(Ok(Done::Opened(editor, id, extent))) if !job.cancel.load(Ordering::Relaxed) => {
                     self.editor = Some(Arc::new(editor));
                     self.focus(id);
                     self.extent = extent;
-                    self.session_saved = true;
-                    self.message = "Session reopened. XML checkpoint and edit history restored.".into();
+                    if self.download.take().is_some() {
+                        self.message = "Downloaded from OpenStreetMap. Parent relations and nested members may be missing.".into();
+                    } else {
+                        self.session_saved = true;
+                        self.message = "Session reopened. XML checkpoint and edit history restored.".into();
+                    }
                 }
-                Ok(Ok(Done::Resumed(..))) => self.visible = false,
+                Ok(Ok(Done::Opened(..))) => self.visible = false,
                 Ok(Ok(Done::Session)) => {
                     self.session_saved = true;
                     self.message = "Session saved. The XML checkpoint is unchanged.".into();
@@ -277,7 +283,8 @@ impl Panel {
             self.changes_window(ctx);
         }
         let Some(id) = self.id else {
-            egui::Window::new(tl!("Open OSM session")).show(ctx, |ui| {
+            let title = if self.download.is_some() { tl!("Download OSM object") } else { tl!("Open OSM session") };
+            egui::Window::new(title).show(ctx, |ui| {
                 if let Some(job) = &self.job {
                     ui.spinner();
                     if ui.button(tl!("Cancel")).clicked() {
@@ -285,6 +292,7 @@ impl Panel {
                     }
                     ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 } else {
+                    self.download_form(ui, ctx);
                     ui.label(&self.message);
                     if ui.button(tl!("Close")).clicked() {
                         self.visible = false;
@@ -726,6 +734,7 @@ fn node_position(data: &Snapshot, id: NodeId) -> Option<Position> {
 mod canvas;
 mod catalog;
 mod changes;
+mod download;
 mod files;
 mod imagery;
 mod interaction;
