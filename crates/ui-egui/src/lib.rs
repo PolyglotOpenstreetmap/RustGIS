@@ -6327,8 +6327,14 @@ impl RustGisApp {
             }
             "ui.installPlugin" => pluginsui::install_from_file(self, p.get("path").and_then(Value::as_str)),
             #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+            "ui.osmEditor" => {
+                let e = rustgis_engine::cmd::workspace::view_extent(&self.session);
+                self.osm_editor.launch([e.min_x, e.min_y, e.max_x, e.max_y]);
+            }
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
             "ui.osmTags" => self.osm_editor.select(p)?,
-            // A whole .osm file as a working copy: a layer read from one, a path, or a file asked for.
+            // A whole .osm file as a working copy: the file a layer was read from, or one asked for.
+            // The command carries no path of its own.
             #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
             "ui.osmEdit" => {
                 let path = match p.get("layer").filter(|v| !v.is_null()) {
@@ -6337,9 +6343,10 @@ impl RustGisApp {
                         let layer = self.session.map().layer(id).ok_or("Unknown layer")?;
                         Some(osmeditor::layer_file(layer).ok_or("This layer was not read from an .osm file")?)
                     }
-                    None => p.get("path").and_then(Value::as_str).map(str::to_owned),
+                    None => None,
                 };
-                if self.osm_editor.open_file(path)? {
+                let e = rustgis_engine::cmd::workspace::view_extent(&self.session);
+                if self.osm_editor.open_file(path, [e.min_x, e.min_y, e.max_x, e.max_y]) {
                     self.ui.backstage = false;
                 }
             }

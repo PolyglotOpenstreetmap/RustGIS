@@ -14,6 +14,7 @@ pub mod edit;
 pub mod inspect;
 pub(crate) mod layers;
 pub mod model;
+pub mod pt;
 pub mod tags;
 pub mod topology;
 pub mod xml;

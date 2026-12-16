@@ -98,16 +98,21 @@ Run the [headless example](osm-inspection.jsonl) from the repository root with
 removing and explicitly resolving duplicate keys. Empty values are distinct from
 removals. Unrelated duplicate keys stay in their original positions.
 
-In the desktop prototype there are three ways into the working copy (XML up to 16 MiB):
+On desktop, choose **Edit → Manage Edits → OSM Editor** or search for
+**OSM Editor** in Command Search. Choose **Open OSM file…** and select
+an OSM XML file up to 16 MiB. Try `crates/data/src/osm/walk.osm` for a
+small example. The editor fits the available nodes without requiring a GIS
+layer. The launcher also offers session recovery and API downloads. Clicking
+the ribbon button again keeps your current working copy and selection.
 
-- On the Project start screen choose **Open OSM file for editing…** and pick an `.osm` file.
-- Right-click a layer that Add Data read from an `.osm` file and choose **Edit as OSM**.
-  The layer's own file is read. No second file prompt appears.
-- Identify an object, choose **Edit OSM copy…** and select the original XML file.
+Two shorter routes skip the launcher. On the Project start screen choose
+**Open OSM file for editing…**. Or right-click a layer that Add Data read from
+an `.osm` file and choose **Edit as OSM**, which reads the layer's own file
+without a second prompt. PBF and Overpass imports, and files GDAL read, have
+no such entry.
 
-The first two select the file's first object. Both run the `ui.osmEdit` command. PBF and
-Overpass imports, and files GDAL read, have no **Edit as OSM** entry. The strict reader
-still refuses what `xml::write` cannot reproduce. Select a tag, edit its value,
+To start from an object in a map layer, identify it, choose **Edit OSM copy…**
+and select the original XML file. Select a tag, edit its value,
 preview the change and apply it. Use **References** to inspect related objects.
 Use **Save new copy…** before quitting. The editor checks the exported XML by
 reading it back and refuses to overwrite an existing file. Project saves
@@ -410,6 +415,31 @@ OSM alone and retain source occurrences and diagnostics. Verify incremental upda
 against a complete rebuild. PT corrections produce ordinary OSM transactions.
 Do not copy or translate PT Assistant code. Scheduling and real-time data stay outside
 the model.
+
+### 10a. PtStop — read-only library prototype
+
+[PtStop specification and examples](PTSTOP.md) describes the provisional
+pairing rule. Call `rustgis_data::osm::pt::route_stops(&snapshot, relation_id)`
+for a selected route. Each visit borrows its original member or pair. The
+result also records other members and issues by their source slots. Rebuild
+after an edit or undo. No persistent PT identity or cache is introduced.
+
+Review the pairing rules with mappers before relying on them for further
+layers. Open questions include platforms grouped in stop areas, multiple
+boarding positions per platform and legacy tagging. Test with anonymized
+or appropriately licensed route examples before adding editor actions.
+
+### 10b–10e. Remaining layers — planned
+
+| Phase | Layer | First design question |
+| --- | --- | --- |
+| 10b | BundleSegment | How should shared and repeated traversals retain their direction and source way occurrences? |
+| 10c | Leg | Which evidence connects consecutive visits when a route has gaps or branches? |
+| 10d | Trip | How should an ordered route traversal represent loops and partial routes without schedules? |
+| 10e | Line | Which OSM evidence groups variants when route masters are missing or inconsistent? |
+
+Document the answer and worked examples for each layer before implementing
+it. Leave ambiguous associations visible for mapper review.
 
 Compare separately sourced GTFS feeds with the derived model. Check provenance and
 licensing before proposing changes. Removing GTFS must leave all five layers unchanged.

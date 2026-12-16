@@ -16,13 +16,19 @@ fn resume(path: &Path, cancel: &AtomicBool) -> Result<Done, String> {
     Ok(opened(editor, id))
 }
 
-/// A whole `.osm` file as a working copy, with its first object selected.
+/// A whole `.osm` file as a working copy, with its first object that is not deleted selected.
 pub(super) fn open(path: &Path, cancel: &AtomicBool) -> Result<Done, String> {
-    let editor = Editor::new(document(path)?)?;
+    let editor = read_copy(path)?;
     if cancel.load(Ordering::Relaxed) {
         return Err("Cancelled".into());
     }
-    let id = editor.document().snapshot.objects().next().ok_or("This OSM file has no objects")?.id();
+    let data = &editor.document().snapshot;
+    let id = data
+        .objects()
+        .find(|o| o.metadata.visible != Some(false) && o.metadata.action != Some(Action::Delete))
+        .or_else(|| data.objects().next())
+        .ok_or("The OSM file contains no objects")?
+        .id();
     Ok(opened(editor, id))
 }
 
@@ -70,38 +76,54 @@ fn output(editor: &Editor, id: ObjectId, path: &Path, session: bool, cancel: &At
 }
 
 impl Panel {
-    pub(super) fn needs_save(&self) -> bool {
-        (self.dirty() && !self.session_saved) || !self.vertices.is_empty() || self.proposed.is_some()
+    /// Only a user gesture in the launcher chooses a source. The command carries no path.
+    pub(crate) fn launch(&mut self, bounds: [f64; 4]) {
+        self.visible = true;
+        if self.editor.is_none() && self.job.is_none() {
+            *self = Self { visible: true, profile: self.profile, snap: self.snap, launcher: Some(bounds), ..Default::default() };
+        }
     }
 
-    /// Opens an `.osm` file as a working copy without an object picked first: `layer` names a
-    /// layer read from the file, `path` the file itself, and neither asks for one. `Ok(false)` is
-    /// a cancelled file dialog.
-    pub(crate) fn open_file(&mut self, path: Option<String>) -> Result<bool, String> {
-        if self.job.is_some() {
-            self.visible = true;
-            return Err("An OSM operation is running".into());
-        }
-        if self.editor.is_some() {
+    /// Opens an `.osm` file as a working copy, past the launcher: `path` is the source of a layer
+    /// the user chose to edit, and without one the file is asked for. A file that can't be read
+    /// leaves the launcher open with the reason. `false` is a cancelled file dialog.
+    pub(crate) fn open_file(&mut self, path: Option<String>, bounds: [f64; 4]) -> bool {
+        if self.editor.is_some() || self.job.is_some() {
             self.visible = true;
             // The copy already open is the one asked for: show it, edits and all.
-            if !path.as_deref().is_some_and(|p| self.file && same_file(&self.origin, p)) {
+            if !path.as_deref().is_some_and(|p| self.editor.is_some() && same_file(&self.origin, p)) {
                 self.message = "Close the current OSM working copy before opening another file.".into();
             }
-            return Ok(true);
+            return true;
         }
-        let Some(path) = path.or_else(|| crate::dialogs::pick_open(&["osm"], "OpenStreetMap XML")) else { return Ok(false) };
-        *self = Self {
-            visible: true,
-            file: true,
-            source: path.clone(),
-            origin: path.clone(),
-            queued: Some(path),
-            profile: self.profile,
-            snap: self.snap,
-            ..Default::default()
-        };
-        Ok(true)
+        let Some(path) = path.or_else(|| crate::dialogs::pick_open(&["osm"], "OpenStreetMap XML")) else { return false };
+        self.launch(bounds);
+        self.source = path.clone();
+        self.origin = path.clone();
+        self.queued = Some(path);
+        true
+    }
+
+    pub(super) fn launcher_form(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, bounds: [f64; 4]) {
+        ui.label(tl!("Choose a source for your working copy."));
+        if ui.button(tl!("Open OSM file…")).on_hover_text(tl!("Open an .osm XML file up to 16 MiB.")).clicked()
+            && let Some(path) = crate::dialogs::pick_open(&["osm"], "OpenStreetMap XML")
+        {
+            self.source = path.clone();
+            self.origin = path.clone();
+            self.message.clear();
+            self.start(ctx, false, move |cancel| open(Path::new(&path), cancel));
+        }
+        if ui.button(tl!("Open OSM session…")).clicked() {
+            self.resume_dialog(ctx);
+        }
+        if ui.button(tl!("Download OSM data…")).clicked() {
+            self.download_dialog(bounds);
+        }
+    }
+
+    pub(super) fn needs_save(&self) -> bool {
+        (self.dirty() && !self.session_saved) || !self.vertices.is_empty() || self.proposed.is_some()
     }
 
     pub(crate) fn resume_dialog(&mut self, ctx: &egui::Context) -> bool {
