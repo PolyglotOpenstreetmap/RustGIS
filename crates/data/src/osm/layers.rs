@@ -53,7 +53,9 @@ fn lines(values: impl Iterator<Item = String>) -> Value {
 }
 
 pub(crate) fn read(stem: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>> {
-    let doc = xml::read(bytes)?;
+    // Lenient: these are inspection copies, never written back, so a file JOSM or Overpass wrote
+    // opens with what it loses counted below.
+    let (doc, lenient) = xml::read_lenient(bytes)?;
     let data = &doc.snapshot;
     let layer = |name: &str, kind| {
         let fields = ["name", "osm_object", "status", "tags", "parents", "members", "action", "version"]
@@ -66,6 +68,8 @@ pub(crate) fn read(stem: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)
     let mut ways = layer("ways", GeometryType::Polyline);
     let mut relations = layer("relations", GeometryType::None);
     let mut incomplete = 0usize;
+    // Node and way rows kept without any geometry, by layer ([`ReadReport::skipped`]).
+    let (mut pointless, mut traceless) = (0usize, 0usize);
     for object in data.objects() {
         let id = object.id();
         let view = data.inspect(id);
@@ -80,6 +84,12 @@ pub(crate) fn read(stem: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)
             && (view.geometry.is_none() || view.children.iter().any(|c| c.state != State::Present))
         {
             incomplete += 1;
+            if view.geometry.is_none() {
+                match id {
+                    ObjectId::Node(_) => pointless += 1,
+                    _ => traceless += 1,
+                }
+            }
             if view.state == State::Present {
                 status = if view.geometry.is_some() { "partial trace" } else { "no trace" };
             }
@@ -113,14 +123,33 @@ pub(crate) fn read(stem: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)
             ],
         );
     }
-    let mut layers: Vec<_> =
-        [nodes, ways, relations].into_iter().filter(|d| !d.features.is_empty()).map(|d| (d, ReadReport::default())).collect();
+    let mut layers: Vec<_> = [(nodes, pointless), (ways, traceless), (relations, 0)]
+        .into_iter()
+        .filter(|(d, _)| !d.features.is_empty())
+        .map(|(d, skipped)| (d, ReadReport { skipped, ..Default::default() }))
+        .collect();
     let Some((_, report)) = layers.first_mut() else {
         return Err(DataError::Format(format!("{stem}: no OSM objects")));
     };
     report.messages.push(Note::plain(format!(
         "{stem}: OSM inspection copies. GIS edits do not update the OSM file. Relations are tables. Closed ways are lines."
     )));
+    if lenient.rounded > 0 {
+        report.messages.push(Note::loss(
+            LossCode::ChangedRounded,
+            format!("{stem}: {} OSM node coordinates rounded to seven decimal places, the precision OSM stores.", lenient.rounded),
+        ));
+    }
+    if lenient.elements + lenient.attributes + lenient.text > 0 {
+        report.messages.push(Note::loss(
+            LossCode::DroppedElement,
+            format!(
+                "{stem}: {} XML elements, {} attributes and {} texts that are not OSM objects, tags or members were left out, \
+                 such as an Overpass note or a JOSM changeset.",
+                lenient.elements, lenient.attributes, lenient.text
+            ),
+        ));
+    }
     if incomplete > 0 {
         report.messages.push(Note::loss(
             LossCode::DroppedGeometry,
@@ -148,6 +177,27 @@ mod tests {
         assert_eq!(table.geometry_type, GeometryType::None);
         assert_eq!(table.value(0, 1), &Value::Text("relation 7".into()));
         assert!(layers[0].report.messages.texts().any(|s| s.contains("partial geometry")));
+        // The deleted node and the relation table aren't counted: only the way without a trace.
+        assert_eq!(layers.iter().map(|l| l.report.skipped).collect::<Vec<_>>(), [0, 1, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn josm_and_overpass_extras_are_said_not_refused() -> Result<()> {
+        let layers = crate::io::read_layers(
+            "export.osm",
+            br#"<osm version="0.6" generator="Overpass API"><note>From OSM.</note><meta osm_base="2026"/>
+            <node id="1" lat="50.84780123456" lon="4.35030987654"/></osm>"#,
+        )?;
+        let notes = &layers[0].report.messages;
+        let said = |code| notes.iter().filter(|n| n.loss == Some(code)).map(|n| n.text.clone()).collect::<Vec<_>>();
+        assert_eq!(
+            said(LossCode::ChangedRounded),
+            ["export: 2 OSM node coordinates rounded to seven decimal places, the precision OSM stores."]
+        );
+        assert_eq!(said(LossCode::DroppedElement).len(), 1);
+        assert!(said(LossCode::DroppedElement)[0].starts_with("export: 2 XML elements, 0 attributes and 0 texts"));
+        assert!(layers[0].dataset.features.geometry(0).is_some());
         Ok(())
     }
 
@@ -157,6 +207,7 @@ mod tests {
         assert_eq!(layers.len(), 3);
         assert!(layers[1].dataset.features.geometry(0).is_some());
         assert_eq!(layers[0].report.messages.texts().count(), 1);
+        assert!(layers.iter().all(|l| l.report.skipped == 0));
         assert!(crate::io::read_layers("empty.osm", br#"<osm version="0.6"/>"#).is_err());
         Ok(())
     }
