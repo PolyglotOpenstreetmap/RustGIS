@@ -1,4 +1,4 @@
-//! Desktop working copy. A map attribute can suggest an ID but never grant access to a file.
+//! Desktop working copy, where the system's file dialogs are (not the browser or a phone). A map attribute can suggest an ID but never grant access to a file.
 use rustgis_engine::data::{
     io, open_guard,
     osm::{
@@ -77,6 +77,13 @@ enum Done {
 struct Job {
     handle: JoinHandle<Result<Done, String>>,
     cancel: Arc<AtomicBool>,
+    /// Writing a copy, which closing the window would cut short; a load only reads.
+    saving: bool,
+}
+
+/// Whether two layer sources name one file: the same text, or the same file by another spelling.
+fn same_file(a: &str, b: &str) -> bool {
+    a == b || (!a.is_empty() && !b.is_empty() && std::fs::canonicalize(a).is_ok_and(|a| std::fs::canonicalize(b).is_ok_and(|b| a == b)))
 }
 
 #[derive(Default)]
@@ -90,7 +97,10 @@ pub(super) struct Panel {
     other: String,
     snap: bool,
     id: Option<ObjectId>,
+    /// The file the copy was read from, as the user picked it: shown, never compared.
     source: String,
+    /// The source of the layer the copy was opened from, which a later request is compared with.
+    origin: String,
     editor: Option<Arc<Editor>>,
     job: Option<Job>,
     key: String,
@@ -134,7 +144,7 @@ impl Panel {
         if self.job.is_some() {
             return Err("An OSM operation is running".into());
         }
-        if self.editor.is_some() && self.source != source {
+        if self.editor.is_some() && !same_file(&self.origin, source) {
             self.message = "Close the current OSM copy before switching files.".into();
             return Ok(());
         }
@@ -147,9 +157,40 @@ impl Panel {
             self.editor = Some(Arc::new(Editor::new(document)?));
             self.saved = Some(0);
         }
-        self.source = source.into();
+        if self.editor.is_none() || self.source.is_empty() {
+            self.source = source.into();
+        }
+        self.origin = source.into();
         self.focus(id);
         Ok(())
+    }
+
+    /// Whether the working copy holds edits that no saved copy has: a request to close the window
+    /// waits on it ([`crate::saveprompt::close_requested`]), as quitting would discard them. The
+    /// panel then asks to save a new copy or discard the changes; a save being written keeps it too.
+    pub(super) fn holds_close(&mut self) -> bool {
+        // The save's own result says what follows: saved, or failed with the edits still unsaved.
+        if self.job.as_ref().is_some_and(|job| job.saving) {
+            self.visible = true;
+            return true;
+        }
+        if !self.dirty {
+            return false;
+        }
+        self.visible = true;
+        self.confirm = true;
+        self.message = "The OSM working copy has unsaved changes. Save a new copy or discard them, then close again.".into();
+        true
+    }
+
+    /// Applies one tag edit to the loaded copy, as the form does.
+    #[cfg(test)]
+    pub(super) fn edit_for_test(&mut self) {
+        let (Some(id), Some(editor)) = (self.id, self.editor.as_mut().and_then(Arc::get_mut)) else { return };
+        if editor.apply([Edit::Tag(id, "note".into(), Some("edited".into()))]).is_ok_and(|n| n > 0) {
+            self.cursor += 1;
+            self.dirty = true;
+        }
     }
 
     fn focus(&mut self, id: ObjectId) {
@@ -171,7 +212,7 @@ impl Panel {
         self.message.clear();
     }
 
-    fn start(&mut self, ctx: &egui::Context, task: impl FnOnce(&AtomicBool) -> Result<Done, String> + Send + 'static) {
+    fn start(&mut self, ctx: &egui::Context, saving: bool, task: impl FnOnce(&AtomicBool) -> Result<Done, String> + Send + 'static) {
         let guard = open_guard::current();
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
@@ -181,7 +222,7 @@ impl Panel {
             ctx.request_repaint();
             result
         }) {
-            Ok(handle) => self.job = Some(Job { handle, cancel }),
+            Ok(handle) => self.job = Some(Job { handle, cancel, saving }),
             Err(e) => self.message = e.to_string(),
         }
     }
@@ -237,7 +278,7 @@ impl Panel {
                         && let Some(path) = crate::dialogs::pick_open(&["osm"], "OpenStreetMap XML")
                     {
                         self.source = path.clone();
-                        self.start(ctx, move |_| load(Path::new(&path), id).map(Done::Loaded));
+                        self.start(ctx, false, move |_| load(Path::new(&path), id).map(Done::Loaded));
                     }
                 } else {
                     self.form(ui, id);
@@ -252,7 +293,7 @@ impl Panel {
                             && let Some(path) = crate::dialogs::pick_save("edited.osm", &["osm"], "OpenStreetMap XML")
                             && let Some(editor) = self.editor.clone()
                         {
-                            self.start(ctx, move |cancel| save(&editor, Path::new(&path), cancel).map(|_| Done::Saved));
+                            self.start(ctx, true, move |cancel| save(&editor, Path::new(&path), cancel).map(|_| Done::Saved));
                         }
                         if self.dirty {
                             ui.strong(tl!("Unsaved changes"));
@@ -266,6 +307,8 @@ impl Panel {
                 if self.job.is_some() {
                     return;
                 }
+                // Asked only of unsaved edits: a save or an undo back to the saved state answers it.
+                self.confirm &= self.dirty;
                 if self.confirm {
                     ui.horizontal(|ui| {
                         if ui.button(tl!("Discard changes")).clicked() {
@@ -631,13 +674,23 @@ impl Panel {
     }
 }
 
+fn node_position(data: &Snapshot, id: NodeId) -> Option<Position> {
+    let obj = data.get(ObjectId::Node(id))?;
+    if obj.metadata.action == Some(Action::Delete) || obj.metadata.visible == Some(false) {
+        return None;
+    }
+    let Element::Node { position: Some(p), .. } = obj.element else { return None };
+    (p.lon_e7.unsigned_abs() <= 1_800_000_000 && p.lat_e7.unsigned_abs() <= 900_000_000).then_some(p)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn edit_verify_save_and_refuse_overwrite() -> Result<(), String> {
-        let path = std::env::temp_dir().join(format!("rustgis-local-tag-{}.osm", std::process::id()));
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let path = dir.path().join("edited.osm");
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/src/osm/walk.osm");
         let way = ObjectId::Way(-2);
         let mut editor = load(&source, way)?;
@@ -652,17 +705,33 @@ mod tests {
         assert!(save(&editor, &path, &cancel).is_err());
         assert_eq!(load(&path, way)?.document(), saved.document());
         assert_eq!(load(&source, way)?.document(), editor.document());
-        std::fs::remove_file(path).map_err(|e| e.to_string())
+        Ok(())
     }
-}
 
-fn node_position(data: &Snapshot, id: NodeId) -> Option<Position> {
-    let obj = data.get(ObjectId::Node(id))?;
-    if obj.metadata.action == Some(Action::Delete) || obj.metadata.visible == Some(false) {
-        return None;
+    #[test]
+    fn a_request_from_the_same_file_is_taken_by_another_spelling() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let file = dir.path().join("a.osm");
+        std::fs::write(&file, "<osm version='0.6'/>").map_err(|e| e.to_string())?;
+        let (plain, dotted) = (file.display().to_string(), dir.path().join(".").join("a.osm").display().to_string());
+        assert!(same_file(&plain, &dotted) && same_file("", ""));
+        assert!(!same_file(&plain, &dir.path().join("b.osm").display().to_string()) && !same_file(&plain, ""));
+        // A copy read from a picked file keeps the layer it was opened from.
+        let text = "<osm version='0.6'><node id='1' lat='1' lon='2'/><node id='2' lat='1' lon='2'/></osm>";
+        let mut panel = Panel::default();
+        panel.select(&serde_json::json!({"object": "node 1", "source": plain, "text": text}))?;
+        panel.source = "/picked/elsewhere.osm".into();
+        panel.select(&serde_json::json!({"object": "node 2", "source": dotted}))?;
+        assert_eq!((panel.id, panel.message.as_str()), (Some(ObjectId::Node(NodeId(2))), ""));
+        panel.select(&serde_json::json!({"object": "node 1", "source": "/other/file.osm"}))?;
+        assert_eq!(panel.id, Some(ObjectId::Node(NodeId(2))));
+        assert!(panel.message.contains("Close the current OSM copy"));
+        // Closing waits on a save being written and on unsaved edits, not on an unchanged copy.
+        assert!(!panel.holds_close());
+        panel.edit_for_test();
+        assert!(panel.holds_close() && panel.confirm);
+        Ok(())
     }
-    let Element::Node { position: Some(p), .. } = obj.element else { return None };
-    (p.lon_e7.unsigned_abs() <= 1_800_000_000 && p.lat_e7.unsigned_abs() <= 900_000_000).then_some(p)
 }
 
 mod canvas;
