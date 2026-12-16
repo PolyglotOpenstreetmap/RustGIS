@@ -161,10 +161,11 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
             }
         }
         Tool::Draw => {
-            if let Some(v) = snap.map(Vertex::Existing).or_else(|| coord.map(Vertex::New)) {
-                if panel.vertices.len() < 2000 && panel.vertices.last() != Some(&v) {
-                    panel.vertices.push(v);
-                }
+            if let Some(v) = snap.map(Vertex::Existing).or_else(|| coord.map(Vertex::New))
+                && panel.vertices.len() < 2000
+                && panel.vertices.last() != Some(&v)
+            {
+                panel.vertices.push(v);
             }
         }
     }
