@@ -1,0 +1,252 @@
+//! Reversible edits to a local document. Undo stores only the exchanged objects.
+use super::model::{Action, Element, Member, NodeId, Object, ObjectId, Position};
+use super::{tags, xml::Document};
+use std::collections::BTreeMap;
+
+pub enum Edit {
+    Tag(ObjectId, String, Option<String>),
+    ResolveDuplicates(ObjectId, String, Option<String>),
+    Move(NodeId, Position),
+    InsertNode {
+        way: i64,
+        at: usize,
+        node: NodeId,
+    },
+    InsertMember {
+        relation: i64,
+        at: usize,
+        member: Member,
+    },
+    RemoveMember {
+        relation: i64,
+        at: usize,
+    },
+    /// The destination is the final zero-based position.
+    MoveMember {
+        relation: i64,
+        from: usize,
+        to: usize,
+    },
+    Role {
+        relation: i64,
+        at: usize,
+        role: Option<String>,
+    },
+}
+
+impl Edit {
+    fn id(&self) -> ObjectId {
+        match self {
+            Self::Tag(id, ..) | Self::ResolveDuplicates(id, ..) => *id,
+            Self::Move(id, _) => ObjectId::Node(*id),
+            Self::InsertNode { way, .. } => ObjectId::Way(*way),
+            Self::InsertMember { relation, .. }
+            | Self::RemoveMember { relation, .. }
+            | Self::MoveMember { relation, .. }
+            | Self::Role { relation, .. } => ObjectId::Relation(*relation),
+        }
+    }
+
+    fn stage(self, obj: &mut Object) -> Result<(), String> {
+        if let Self::InsertMember { member: Member { role: Some(role), .. }, .. } | Self::Role { role: Some(role), .. } = &self
+            && !tags::valid_text(role)
+        {
+            return Err("The member role contains a character that OSM XML cannot represent.".into());
+        }
+        match (self, &mut obj.element) {
+            (Self::Tag(_, key, value), _) => *obj = tags::set_tag(obj, &key, value.as_deref())?,
+            (Self::ResolveDuplicates(_, key, value), _) => *obj = tags::resolve_duplicates(obj, &key, value.as_deref())?,
+            (Self::Move(_, p), Element::Node { position, .. }) => {
+                if p.lon_e7.unsigned_abs() > 1_800_000_000 || p.lat_e7.unsigned_abs() > 900_000_000 {
+                    return Err("Position outside WGS84 bounds".into());
+                }
+                *position = Some(p);
+            }
+            (Self::InsertNode { at, node, .. }, Element::Way { nodes, .. }) if at <= nodes.len() => nodes.insert(at, node),
+            (Self::InsertMember { at, member, .. }, Element::Relation { members, .. }) if at <= members.len() => members.insert(at, member),
+            (Self::RemoveMember { at, .. }, Element::Relation { members, .. }) if at < members.len() => {
+                members.remove(at);
+            }
+            (Self::MoveMember { from, to, .. }, Element::Relation { members, .. }) if from < members.len() && to < members.len() => {
+                let m = members.remove(from);
+                members.insert(to, m);
+            }
+            (Self::Role { at, role, .. }, Element::Relation { members, .. }) => {
+                members.get_mut(at).ok_or("Missing member")?.role = role;
+            }
+            _ => return Err("Invalid OSM edit position".into()),
+        }
+        Ok(())
+    }
+}
+
+type Batch = Vec<Object>;
+
+/// Exclusive ownership keeps the history synchronized with the document.
+pub struct Editor {
+    document: Document,
+    undo: Vec<Batch>,
+    redo: Vec<Batch>,
+}
+
+impl Editor {
+    pub fn new(document: Document) -> Result<Self, String> {
+        if document.header().get("locked").is_some_and(|s| s != "false") {
+            return Err("Locked OSM document".into());
+        }
+        Ok(Self { document, undo: vec![], redo: vec![] })
+    }
+    pub fn document(&self) -> &Document {
+        &self.document
+    }
+    pub fn into_document(self) -> Document {
+        self.document
+    }
+
+    /// Apply in order to private copies. An error leaves both history stacks intact.
+    pub fn preview(&self, edits: impl IntoIterator<Item = Edit>) -> Result<Vec<Object>, String> {
+        let mut staged = BTreeMap::new();
+        let data = &self.document.snapshot;
+        for edit in edits {
+            let id = edit.id();
+            let original = data.get(id).ok_or_else(|| format!("Missing {id:?}"))?;
+            if original.metadata.action == Some(Action::Delete) || original.metadata.visible == Some(false) {
+                return Err(format!("Deleted {id:?}"));
+            }
+            let target = match &edit {
+                Edit::InsertNode { node, .. } => Some(ObjectId::Node(*node)),
+                Edit::InsertMember { member, .. } => Some(member.target),
+                _ => None,
+            };
+            if let Some(target) = target {
+                let linked = data.get(target).ok_or_else(|| format!("Missing {target:?}"))?;
+                if linked.metadata.visible == Some(false) || linked.metadata.action == Some(Action::Delete) {
+                    return Err(format!("Deleted {target:?}"));
+                }
+            }
+            edit.stage(staged.entry(id).or_insert_with(|| original.clone()))?;
+        }
+        staged.retain(|id, obj| data.get(*id) != Some(obj));
+        for obj in staged.values_mut() {
+            obj.metadata.action.get_or_insert(Action::Modify);
+        }
+        Ok(staged.into_values().collect())
+    }
+
+    /// Returns the number of distinct changed objects. No-op edits preserve redo.
+    pub fn apply(&mut self, edits: impl IntoIterator<Item = Edit>) -> Result<usize, String> {
+        let mut batch = self.preview(edits)?;
+        let count = batch.len();
+        if count > 0 {
+            self.exchange(&mut batch);
+            self.undo.push(batch);
+            self.redo.clear();
+        }
+        Ok(count)
+    }
+
+    fn exchange(&mut self, batch: &mut Batch) {
+        for obj in batch {
+            self.document.snapshot.exchange(obj);
+        }
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(mut batch) = self.undo.pop() else { return false };
+        self.exchange(&mut batch);
+        self.redo.push(batch);
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(mut batch) = self.redo.pop() else { return false };
+        self.exchange(&mut batch);
+        self.undo.push(batch);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Geometry;
+    use crate::osm::xml::{read, write};
+
+    #[test]
+    fn move_shared_node_and_insert_reference() -> Result<(), String> {
+        let doc = read(
+            br#"<osm version="0.6">
+          <node id="1" lat="1" lon="2"/><node id="2" lat="1" lon="2"/>
+          <way id="1"><nd ref="1"/><nd ref="2"/></way>
+          <way id="2"><nd ref="1"/><nd ref="2"/></way></osm>"#,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        let original = write(&doc).map_err(|e| format!("{e:?}"))?;
+        let mut editor = Editor::new(doc)?;
+        let p = Position { lat_e7: 30_000_000, lon_e7: 40_000_000 };
+        assert_eq!(editor.apply([Edit::Move(NodeId(1), p), Edit::InsertNode { way: 1, at: 2, node: NodeId(1) }])?, 2);
+        let s = &editor.document().snapshot;
+        assert_eq!(s.parents(ObjectId::Node(NodeId(1))).count(), 3);
+        for id in [1, 2] {
+            let Some(Geometry::Line(parts)) = s.inspect(ObjectId::Way(id)).geometry else { return Err("missing trace".into()) };
+            assert_eq!(parts[0][0], rustgis_geom::Coord::new(4., 3.));
+            assert_eq!(parts[0][1], rustgis_geom::Coord::new(2., 1.));
+        }
+        assert!(editor.undo());
+        assert_eq!(write(editor.document()).map_err(|e| format!("{e:?}"))?, original);
+        assert_eq!(editor.document().snapshot.parents(ObjectId::Node(NodeId(1))).count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn preview_and_rejected_edits_leave_history_untouched() -> Result<(), String> {
+        let doc = read(include_bytes!("partial.osm")).map_err(|e| format!("{e:?}"))?;
+        let mut editor = Editor::new(doc)?;
+        let way = ObjectId::Way(7);
+        let tag = || Edit::Tag(way, "name".into(), Some("Local".into()));
+        let preview = editor.preview([tag()])?;
+        assert_eq!(preview[0].metadata.action, Some(Action::Create));
+        assert!(!editor.undo());
+        assert_eq!(editor.apply([tag()])?, 1);
+        assert!(editor.undo());
+        assert_eq!(editor.apply([Edit::Tag(way, "name".into(), None)])?, 0);
+        assert!(editor.apply([Edit::Role { relation: 7, at: 0, role: Some("\0".into()) }]).is_err());
+        assert!(editor.apply([Edit::InsertNode { way: 7, at: 0, node: NodeId(8) }]).is_err());
+        assert!(editor.redo());
+        assert!(editor.undo());
+        editor.apply([Edit::InsertMember { relation: 7, at: 1, member: Member { target: way, role: None } }])?;
+        assert!(!editor.redo());
+        assert_eq!(editor.document().snapshot.parents(way).map(|p| p.position).collect::<Vec<_>>(), [0, 1, 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn edit_one_occurrence_and_undo_across_xml() -> Result<(), String> {
+        let source = || read(include_bytes!("partial.osm")).map_err(|e| format!("{e:?}"));
+        let mut editor = Editor::new(source()?)?;
+        let id = ObjectId::Node(NodeId(-1));
+        assert!(editor.apply([Edit::Tag(id, "name".into(), None)]).is_err());
+        let edits = [
+            Edit::ResolveDuplicates(id, "name".into(), Some("Gare".into())),
+            Edit::RemoveMember { relation: 7, at: 2 },
+            Edit::MoveMember { relation: 7, from: 1, to: 0 },
+            Edit::Role { relation: 7, at: 0, role: Some("stop_entry_only".into()) },
+        ];
+        assert_eq!(editor.apply(edits)?, 2);
+        let s = &editor.document().snapshot;
+        let way = ObjectId::Way(7);
+        assert_eq!(s.parents(way).map(|p| p.position).collect::<Vec<_>>(), [1]);
+        assert_eq!(s.inspect(ObjectId::Relation(7)).children[0].role, Some("stop_entry_only"));
+        let saved = write(editor.document()).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(&read(&saved).map_err(|e| format!("{e:?}"))?, editor.document());
+        assert!(editor.undo());
+        assert_eq!(editor.document(), &source()?);
+        assert!(
+            editor.apply([Edit::Tag(way, "foo".into(), Some("bar".into())), Edit::RemoveMember { relation: 7, at: usize::MAX }]).is_err()
+        );
+        assert_eq!(editor.document(), &source()?);
+        assert!(editor.redo());
+        assert_eq!(write(editor.document()).map_err(|e| format!("{e:?}"))?, saved);
+        Ok(())
+    }
+}

@@ -60,7 +60,7 @@ late insertion resolves existing references without touching their parents.
 distinct IDs excluding the start. Every visit counts against the budget, even repeats
 and cycles. Check `truncated` before treating the result as complete. Coverage is
 limited to loaded objects. The index cannot establish that all parents were downloaded.
-When editing arrives, changes to lists must update the index in the same transaction.
+Local edits, undo and redo update the index in the same transaction.
 
 ## 4. Map and inspector — detached GIS views
 
@@ -89,11 +89,25 @@ Run the [headless example](osm-inspection.jsonl) from the repository root with
 
 ## 5. Tag editing
 
-Introduce reversible domain changes before enabling writes. Preview tag differences,
-retain unrecognized keys and require explicit resolution of duplicate keys. Change one
-node's name, undo it and compare the entire snapshot with its original state.
+[Tag previews](../crates/data/src/osm/tags.rs) and local edits support setting,
+removing and explicitly resolving duplicate keys. Empty values are distinct from
+removals. Unrelated duplicate keys stay in their original positions.
+
+In the desktop prototype, identify an object, choose **Edit OSM copy…** and
+select the original XML file (up to 16 MiB). Select a tag, edit its value,
+preview the change and apply it. Use **References** to inspect related objects.
+Use **Save new copy…** before quitting. The editor checks the exported XML by
+reading it back and refuses to overwrite an existing file. Project saves
+exclude this working copy. Reopen the exported file to refresh the GIS layers.
 
 ## 6. Node and way editing
+
+Local edits move a node by identity or insert an existing node into a way.
+The shared-node regression checks the geometry of both parent ways after a move.
+Drag the selected node’s blue handle and apply the preview or cancel it.
+The overlay previews up to 256 incident occurrences over the original map.
+For a way, enter an existing node ID and choose its insertion position.
+New object creation, detach, split and join remain open.
 
 Move, insert and detach nodes by ID. Preview affected objects before splits or joins.
 Defer operations with ambiguous relation effects until they can be resolved safely.
@@ -102,11 +116,27 @@ independent node stays fixed.
 
 ## 7. Ordered relation editing
 
+Local edits address individual occurrences by zero-based position. A move uses
+the final index as its destination. Insertions require a loaded, live target.
+Existing unresolved references remain available for inspection and repair.
+The desktop panel numbers positions from one. Select a position to change
+its role, move it up or down, insert a member or remove that occurrence.
+Split propagation remains open.
+
 Insert, reorder, remove and change roles by occurrence. Preserve unknown roles and
 unresolved targets. Verify removing the second visit to a way leaves the first in place.
 Test split propagation in both traversal directions and allow cancellation before commit.
 
 ## 8. Session history and local changes
+
+The local [Editor](../crates/data/src/osm/edit.rs) owns an XML document. Call
+`preview` to obtain changed objects without touching history, then `apply` with
+the intended edits in order. Positions refer to the list after preceding operations
+in the batch. A failed operation discards the batch. Undo and redo exchange the
+affected objects and restore their source metadata. A no-op keeps redo available.
+History is in memory only and currently has no size limit. The working copy has its own
+undo, redo and unsaved indicator. Project integration,
+memory accounting and change export remain open.
 
 Integrate domain transactions with engine undo, redo, dirty state and local change export.
 Keep source versions for comparison. Test a multi-relation edit as one undo step,

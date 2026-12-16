@@ -94,6 +94,17 @@ impl Snapshot {
         }
     }
 
+    // Edits can only exchange existing objects of identical identity.
+    pub(super) fn exchange(&mut self, other: &mut Object) {
+        if let Some(current) = self.objects.get_mut(&other.id()) {
+            if current.element != other.element {
+                self.parents.remove(current);
+                self.parents.index(other);
+            }
+            std::mem::swap(current, other);
+        }
+    }
+
     pub fn get(&self, id: ObjectId) -> Option<&Object> {
         self.objects.get(&id)
     }

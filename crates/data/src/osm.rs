@@ -8,9 +8,11 @@
 //! the format's 32 MiB, and the nodes kept are capped (large extracts belong to GDAL or a
 //! database). Node coordinates are kept at OSM's own precision (1e-7°) to save memory.
 
+pub mod edit;
 pub mod inspect;
 pub(crate) mod layers;
 pub mod model;
+pub mod tags;
 pub mod topology;
 pub mod xml;
 

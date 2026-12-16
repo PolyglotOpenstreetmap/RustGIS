@@ -142,6 +142,8 @@ mod scriptcomplete;
 mod scriptfind;
 mod scriptwindow;
 pub use scriptfind::FindChords;
+#[cfg(not(target_arch = "wasm32"))]
+mod osmeditor;
 mod searchbox;
 mod serviceui;
 mod sessionlog;
@@ -2013,6 +2015,8 @@ pub struct RustGisApp {
     pub(crate) annotation: annotation::State,
     pub ui: UiState,
     pub map: mapview::MapView,
+    #[cfg(not(target_arch = "wasm32"))]
+    osm_editor: osmeditor::Panel,
     pub dialogs: dialogs::Dialogs,
     /// The Query tab's preview and the last UI pass that requested it.
     definition_query_count: Option<(u64, matchcount::Count)>,
@@ -2434,6 +2438,8 @@ impl RustGisApp {
             annotation: annotation::State::default(),
             ui,
             map: mapview::MapView::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            osm_editor: Default::default(),
             dialogs: dialogs::Dialogs::default(),
             definition_query_count: None,
             gp: panes::GpForm::default(),
@@ -6321,6 +6327,8 @@ impl RustGisApp {
             }
             "ui.installPlugin" => pluginsui::install_from_file(self, p.get("path").and_then(Value::as_str)),
             // What a click with Explore does: identify there and show the popup.
+            #[cfg(not(target_arch = "wasm32"))]
+            "ui.osmTags" => self.osm_editor.select(p)?,
             "ui.identify" => {
                 // The engine checks the coordinates; the popup reuses them.
                 let (lon, lat) = (p.get("lon").cloned().unwrap_or(Value::Null), p.get("lat").cloned().unwrap_or(Value::Null));
@@ -9725,6 +9733,8 @@ impl RustGisApp {
         // The Custom formula dialog of a STAC card: its own window, open while its listing is.
         #[cfg(not(target_arch = "wasm32"))]
         stacformula::dialog(self, &ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.osm_editor.show(&ctx);
         layerchooser::show(self, &ctx);
         labelweights::show(self, &ctx);
         if !scriptwindow::owns_details(self, &ctx) {
