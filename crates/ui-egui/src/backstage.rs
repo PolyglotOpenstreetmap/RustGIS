@@ -142,6 +142,16 @@ fn start(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             app.ui.backstage = false;
         }
     });
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    if ui.button(tl!("Open OSM session…")).clicked() && app.osm_editor.resume_dialog(ui.ctx()) {
+        app.ui.backstage = false;
+    }
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    if ui.button(tl!("Download OSM data…")).clicked() {
+        let e = rustgis_engine::cmd::workspace::view_extent(&app.session);
+        app.osm_editor.download_dialog([e.min_x, e.min_y, e.max_x, e.max_y]);
+        app.ui.backstage = false;
+    }
     if app.opens_files() {
         ui.add_space(28.0);
         recent_projects(app, ui, t);

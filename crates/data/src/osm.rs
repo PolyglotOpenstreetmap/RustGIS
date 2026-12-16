@@ -8,6 +8,8 @@
 //! the format's 32 MiB, and the nodes kept are capped (large extracts belong to GDAL or a
 //! database). Node coordinates are kept at OSM's own precision (1e-7°) to save memory.
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod api;
 pub mod edit;
 pub mod inspect;
 pub(crate) mod layers;

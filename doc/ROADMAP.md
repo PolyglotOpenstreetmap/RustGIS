@@ -265,19 +265,134 @@ The local [Editor](../crates/data/src/osm/edit.rs) owns an XML document. Call
 the intended edits in order. Positions refer to the list after preceding operations
 in the batch. A failed operation discards the batch. Undo and redo exchange the
 affected objects and restore their source metadata. A no-op keeps redo available.
-History is in memory only and currently has no size limit. The working copy has its own
-undo, redo and unsaved indicator. Project integration,
-memory accounting and change export remain open.
 
-Integrate domain transactions with engine undo, redo, dirty state and local change export.
-Keep source versions for comparison. Test a multi-relation edit as one undo step,
-including index restoration, redo and rollback after failure.
+### 8a. Review and restore — desktop prototype
+
+After making an edit, click **Unsaved changes** beside **Save new copy**.
+Each row represents one typed object ID. Click a live object to inspect it.
+Hover over a change description to compare the previous and current summaries.
+A split can affect several objects even though it takes one undo step.
+An added node that is then undone disappears from the list.
+
+**Restore last saved or opened copy** reverts every listed change together.
+**Undo** recovers the edits. If you have not saved, restore returns to the
+initially loaded data. After saving a new copy, the checkpoint is the version
+written to that file. Cancelling a save or hitting an overwrite error leaves
+the checkpoint alone. Restore operates on memory and never rewrites a file.
+
+The editor retains the pre-edit value of each changed ID in addition to the
+undo history. The checkpoint survives undo followed by a different edit.
+The list compares complete objects including metadata and local action flags.
+This is a local comparison, not a list of changes relative to the OSM server.
+Run `cargo run -p rustgis-ui-egui --example ui_shot -- doc/osm-history.jsonl`
+to create a point, restore the original working copy and undo that restoration.
+
+### 8b. Session recovery and change export — desktop prototype
+
+Finish or cancel any pending gesture, then choose **Save session…** to write
+a new `.rgosm` file. After restarting, choose **Open OSM session…** on the
+Project start screen. Close any existing OSM working copy first. The session
+restores the working data, selected object, XML checkpoint and undo/redo stacks.
+**Unsaved changes** still compares against the last opened or saved XML copy.
+The session excludes imagery, project settings and interaction preferences.
+
+Keep session files private. They contain original object metadata and prior
+edits. A checksum detects accidental damage. The reader limits files to 32 MiB,
+10,000 history steps and 250,000 batch entries. Recovery is manual and covers
+only the last session you saved. Automatic recovery, project integration and
+in-memory history limits remain open.
+
+**Export changes…** writes a new `.osc` file for review. It includes pending
+OSM actions and temporary objects, including those from the original input.
+Saving XML or a session does not clear these actions. Export preserves source
+versions and ordered member lists, creates dependencies first and deletes
+parents first. Missing versions on changed existing objects and unresolved
+temporary references can block export. Positive references may point outside
+a partial extract. Export neither marks the session saved nor uploads data.
 
 ## 9. OSM API
 
-Add authenticated downloads, version reconciliation, conflict review and explicit
-changeset previews. Test stale versions, partial failures and temporary ID remapping
-against a mock server first. Require deliberate user action for any live upload.
+### 9a. Public object downloads — desktop prototype
+
+On the Project start screen choose **Download OSM data…**. Select Node,
+Way or Relation, enter a positive numeric OSM ID and click **Download**.
+Close any existing working copy first. A successful download selects the
+requested object in a new local working copy and fits the available nodes.
+Edit, save a session or export changes as in Phase 8.
+
+The desktop sends one public GET request to `api.openstreetmap.org` using
+OSM API 0.6. Nodes use `/node/{id}`. Ways and relations use `/way/{id}/full`
+and `/relation/{id}/full`. The latter can omit nested dependencies. Parent
+relations outside the response remain unknown. For route work, download the
+route itself. Downloading a way alone cannot establish every route using it.
+
+Requests have a 30-second timeout and a 16 MiB decoded XML limit. The client
+does not follow redirects, retry automatically or fetch missing objects.
+Cancelling discards the result. A pending network read can take until timeout.
+The local mock server test covers repeated route members and missing geometry.
+No account, credentials or uploads are involved.
+
+### 9b. Area downloads and version reconciliation — desktop prototype
+
+On the Project start screen choose **Download OSM data…** and **Area**. The
+initial west, south, east and north values come from the map view in WGS84.
+Edit them or zoom in before opening the dialog. The API map endpoint accepts
+a box up to 0.25 square degrees. Split boxes crossing the date line manually.
+For dense areas, use a smaller box if the server or local XML limits reject it.
+
+In a working copy, expand **Update from OpenStreetMap**. Refresh the selected
+object or click one unresolved positive ID. Review the counts before applying.
+Older versions are ignored. New objects and newer unedited versions can be
+applied together. An object absent from a response stays in the working copy.
+For each conflict, expand the ID to compare tags, metadata and ordered
+references. Local data wins by default. Check the replacement box only when
+the entire server object should replace the local one. Keeping local edits
+also keeps their original version. A stale version can still fail on upload.
+
+Apply creates one undoable edit, including the topology index updates. Cancel
+discards the response. A missing or deleted server object requires manual
+review. The editor never infers deletion from a partial response. Field-level
+merging and automatic acquisition of parent relations remain open.
+
+### 9c. Account and changeset workflow — desktop prototype
+
+**The upload button writes to the public OpenStreetMap database.** Use the
+local mock tests for development. Preview works offline without an account.
+
+1. Save a private session if you want to retain the pre-upload history. Open
+   **OpenStreetMap changeset** and enter a meaningful public comment.
+2. Select **Preview changeset**. Check the complete OSMChange document,
+   including any pending edits present before the file was opened. Use
+   **Back to editing** to revise it. Documents with upload restrictions are
+   blocked. Check source licensing and unloaded dependencies separately.
+3. For an intended upload, supply a registered public OpenStreetMap OAuth 2.0
+   client ID with redirect URI `urn:ietf:wg:oauth:2.0:oob` and `write_api`
+   permission. The fork ships no client ID. Choose **Authorize editing in
+   browser**, verify the account and paste the one-time authorization code
+   into the editor. Never paste a password, token or client secret.
+4. Choose **Complete sign-in**, preview again, check the permission box and
+   select **Upload to live OpenStreetMap** only when ready to publish.
+
+Authorization uses PKCE with S256. The editor holds the token in memory for
+one upload attempt. Signing out drops the local token. Revoke the grant on
+OpenStreetMap if necessary. Neither sessions nor project files store it.
+
+The client creates one changeset, inserts its ID into the reviewed objects,
+submits one diff and attempts closure even on failure. A complete `diffResult`
+must confirm every typed ID and version. The editor then rebuilds all
+references and the parent index, updates the selection and starts a fresh
+history. Save a new local copy. Older files still contain pending edits.
+
+On an error, keep the local data, inspect your OSM account and check the
+reported changeset before reopening or retrying. An interrupted response can
+mean the server accepted the edit. The current working copy blocks further
+upload attempts after an error. If closure was unconfirmed, check the open
+changeset. Never replay a previous session blindly.
+
+The tests use loopback HTTP with simulated credentials and responses. Live
+OAuth provider compatibility and writes have not been verified. See the
+[OSM API 0.6 specification](https://wiki.openstreetmap.org/wiki/API_v0.6)
+and [OAuth documentation](https://wiki.openstreetmap.org/wiki/OAuth).
 
 ## 10. Public transport
 

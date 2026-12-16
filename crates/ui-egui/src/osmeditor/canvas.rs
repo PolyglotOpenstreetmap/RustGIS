@@ -130,7 +130,7 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
     }
     let coord = pointer.and_then(inverse);
     let panel = &mut app.osm_editor;
-    if panel.job.is_some() || panel.review.is_some() {
+    if panel.job.is_some() || panel.incoming.is_some() || panel.publish.reviewing() || panel.review.is_some() {
         return;
     }
     if let Some(p) = drag {
