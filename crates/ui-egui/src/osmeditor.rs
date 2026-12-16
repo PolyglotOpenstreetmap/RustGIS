@@ -77,6 +77,8 @@ fn write_new(path: &Path, bytes: &[u8], cancel: &AtomicBool) -> Result<(), Strin
 }
 
 enum Done {
+    Authorized(rustgis_engine::data::osm::api::Account),
+    Uploaded(rustgis_engine::data::osm::api::Receipt),
     Incoming(xml::Document),
     Opened(Editor, ObjectId, Option<[f64; 4]>),
     Session,
@@ -99,6 +101,7 @@ fn same_file(a: &str, b: &str) -> bool {
 
 #[derive(Default)]
 pub(super) struct Panel {
+    publish: publish::Publish,
     download: Option<download::Request>,
     incoming: Option<download::Incoming>,
     imagery: imagery::Background,
@@ -244,7 +247,15 @@ impl Panel {
         if self.job.as_ref().is_some_and(|job| job.handle.is_finished())
             && let Some(job) = self.job.take()
         {
+            self.publish.uploading = false;
             match job.handle.join() {
+                Ok(Ok(Done::Authorized(account))) => {
+                    if !job.cancel.load(Ordering::Relaxed) {
+                        self.publish.signed_in(account);
+                        self.message = "Signed in for one upload.".into();
+                    }
+                }
+                Ok(Ok(Done::Uploaded(receipt))) => self.uploaded(receipt),
                 Ok(Ok(Done::Incoming(doc))) => {
                     if !job.cancel.load(Ordering::Relaxed) {
                         self.review_download(doc);
@@ -286,7 +297,7 @@ impl Panel {
                 Err(_) => self.message = "OSM operation failed".into(),
             }
         }
-        if self.changes_open && self.job.is_none() {
+        if self.changes_open && self.job.is_none() && self.incoming.is_none() && !self.publish.reviewing() {
             self.changes_window(ctx);
         }
         let Some(id) = self.id else {
@@ -318,6 +329,11 @@ impl Panel {
                 ui.add(egui::Label::new(egui::RichText::new(&self.source).weak()).truncate()).on_hover_text(&self.source);
                 if let Some(job) = &self.job {
                     ui.spinner();
+                    if self.publish.uploading {
+                        ui.label(tl!("Uploading changeset. Wait for the server response."));
+                        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                        return;
+                    }
                     ui.label(tl!("Processing OSM copy…"));
                     if ui.button(tl!("Cancel")).clicked() {
                         job.cancel.store(true, Ordering::Relaxed);
@@ -351,6 +367,10 @@ impl Panel {
                         self.start(ctx, false, move |_| load(Path::new(&path), id).map(Done::Loaded));
                     }
                 } else {
+                    if self.publish.reviewing() {
+                        self.preview_form(ui, ctx);
+                        return;
+                    }
                     if self.incoming.is_some() {
                         self.merge_form(ui);
                         return;
@@ -375,6 +395,7 @@ impl Panel {
                     });
                     self.session_buttons(ui, ctx);
                     self.update_buttons(ui, ctx, id);
+                    self.publish_controls(ui, ctx);
                     ui.weak(tl!("Separate from project saves. Export does not save the session."));
                 }
                 if !self.message.is_empty() {
@@ -750,6 +771,7 @@ mod download;
 mod files;
 mod imagery;
 mod interaction;
+mod publish;
 mod relation;
 pub(super) use canvas::handle;
 

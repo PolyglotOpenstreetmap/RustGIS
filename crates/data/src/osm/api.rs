@@ -1,5 +1,8 @@
 //! OSM API 0.6 downloads. No recursive fetches.
+mod account;
+mod upload;
 use super::{model::ObjectId, xml};
+pub use account::{Account, Authorization};
 use std::{
     io::Read,
     sync::{
@@ -8,6 +11,7 @@ use std::{
     },
     time::Duration,
 };
+pub use upload::{Preview, Receipt};
 
 fn url(id: ObjectId) -> Result<String, String> {
     let (kind, raw) = xml::identity(id);
