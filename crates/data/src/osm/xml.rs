@@ -8,8 +8,27 @@ use roxmltree::Node;
 use std::collections::BTreeMap;
 use std::str::FromStr;
 
-const MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum size of a native XML snapshot, in bytes.
+pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_NODES: u32 = 500_000;
+/// A lenient read never writes its tree back, so indentation need not fit the writer's budget.
+/// The byte limit still bounds the tree.
+const MAX_LENIENT_NODES: u32 = 2_000_000;
+/// Elements whose text a lenient read counts as left out. Text inside a skipped element goes with it.
+const KEPT: [&str; 8] = ["osm", "bounds", "node", "way", "relation", "tag", "nd", "member"];
+
+/// What [`read_lenient`] changed or left out, as counts. All zero for a file [`read`] also accepts.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Lenient {
+    /// Coordinates with more than seven decimal places, rounded half away from zero.
+    pub rounded: usize,
+    /// Unknown elements and processing instructions, each counted once with what it holds.
+    pub elements: usize,
+    /// Unknown attributes on kept elements.
+    pub attributes: usize,
+    /// Text directly inside kept elements.
+    pub text: usize,
+}
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct Document {
@@ -17,6 +36,8 @@ pub struct Document {
     // Preserve root policies such as upload='never' and download='never'.
     header: BTreeMap<String, String>,
     bounds: Vec<Bounds>,
+    // A lenient read that changed or left something out. Writing would make the loss permanent.
+    lossy: bool,
 }
 
 /// Keep the original decimal strings, including precision beyond node precision.
@@ -36,6 +57,10 @@ impl Document {
     pub fn bounds(&self) -> &[Bounds] {
         &self.bounds
     }
+    /// Whether [`read_lenient`] changed or left out content. [`write`] refuses such a document.
+    pub fn lossy(&self) -> bool {
+        self.lossy
+    }
 }
 
 fn bad(message: impl std::fmt::Display) -> DataError {
@@ -54,37 +79,57 @@ fn optional<T: FromStr>(n: Node<'_, '_>, key: &str) -> Result<Option<T>> {
     n.attribute(key).map(|s| parse(s, key)).transpose()
 }
 
-fn check(n: Node<'_, '_>, keys: &[&str], leaf: bool) -> Result<()> {
+// `lax` is `None` for a strict read, which refuses what a lenient read counts there.
+fn check(n: Node<'_, '_>, keys: &[&str], leaf: bool, lax: &mut Option<Lenient>) -> Result<()> {
     for a in n.attributes() {
         if !keys.contains(&a.name()) {
-            return Err(bad(format!("unsupported {} on <{}>", a.name(), n.tag_name().name())));
+            match lax {
+                Some(l) => l.attributes += 1,
+                None => return Err(bad(format!("unsupported {} on <{}>", a.name(), n.tag_name().name()))),
+            }
         }
     }
-    if leaf && n.children().any(|c| c.is_element()) {
-        return Err(bad("unexpected nested element"));
+    let nested = if leaf { n.children().filter(Node::is_element).count() } else { 0 };
+    match lax {
+        Some(l) => l.elements += nested,
+        None if nested > 0 => return Err(bad("unexpected nested element")),
+        None => {}
     }
     Ok(())
 }
 
-// Avoid float rounding and reject extra significant digits rather than truncating.
-fn fixed(s: &str) -> Result<i64> {
+// Avoid float rounding. A strict read rejects extra significant digits; a lenient read rounds
+// them half away from zero, as JOSM writes up to eleven decimals, and counts the coordinate.
+fn fixed(s: &str, lax: &mut Option<Lenient>) -> Result<i64> {
+    let precision = || bad("expected decimal coordinates at 1e-7 degree precision");
+    let negative = s.starts_with('-');
     let unsigned = s.strip_prefix(['-', '+']).unwrap_or(s);
     let (whole, frac) = unsigned.split_once('.').unwrap_or((unsigned, ""));
     let frac = frac.trim_end_matches('0');
-    if whole.is_empty() || frac.len() > 7 || !whole.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit()) {
-        return Err(bad("expected decimal coordinates at 1e-7 degree precision"));
+    if whole.is_empty() || !whole.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit()) {
+        return Err(precision());
     }
-    let digits = format!("{}{whole}{frac:0<7}", if s.starts_with('-') { "-" } else { "" });
-    parse(&digits, "coordinate")
+    // All ASCII digits, so any byte offset is a character boundary.
+    let (kept, extra) = frac.split_at_checked(7).unwrap_or((frac, ""));
+    let value: i64 = parse(&format!("{}{whole}{kept:0<7}", if negative { "-" } else { "" }), "coordinate")?;
+    if extra.is_empty() {
+        return Ok(value);
+    }
+    let Some(l) = lax else { return Err(precision()) };
+    l.rounded += 1;
+    if extra.as_bytes().first().is_some_and(|b| *b >= b'5') {
+        return value.checked_add(if negative { -1 } else { 1 }).ok_or_else(precision);
+    }
+    Ok(value)
 }
 
-fn read_object(n: Node<'_, '_>) -> Result<Object> {
+fn read_object(n: Node<'_, '_>, lax: &mut Option<Lenient>) -> Result<Object> {
     let id = parse(required(n, "id")?, "id")?;
     let mut element = match n.tag_name().name() {
         "node" => {
             let position = match (n.attribute("lon"), n.attribute("lat")) {
                 (None, None) => None,
-                (Some(x), Some(y)) => Some(Position { lon_e7: fixed(x)?, lat_e7: fixed(y)? }),
+                (Some(x), Some(y)) => Some(Position { lon_e7: fixed(x, lax)?, lat_e7: fixed(y, lax)? }),
                 _ => return Err(bad("node needs both coordinates or neither")),
             };
             Element::Node { id: NodeId(id), position }
@@ -97,7 +142,10 @@ fn read_object(n: Node<'_, '_>) -> Result<Object> {
         match a.name() {
             "id" | "action" | "version" | "changeset" | "timestamp" | "uid" | "user" | "visible" => {}
             "lat" | "lon" if matches!(element, Element::Node { .. }) => {}
-            key => return Err(bad(format!("unsupported {key} on object {id}"))),
+            key => match lax {
+                Some(l) => l.attributes += 1,
+                None => return Err(bad(format!("unsupported {key} on object {id}"))),
+            },
         }
     }
     let metadata = Metadata {
@@ -119,15 +167,15 @@ fn read_object(n: Node<'_, '_>) -> Result<Object> {
     for child in n.children().filter(Node::is_element) {
         match (child.tag_name().name(), &mut element) {
             ("tag", _) => {
-                check(child, &["k", "v"], true)?;
+                check(child, &["k", "v"], true, lax)?;
                 tags.push((required(child, "k")?.to_owned(), required(child, "v")?.to_owned()));
             }
             ("nd", Element::Way { nodes, .. }) => {
-                check(child, &["ref"], true)?;
+                check(child, &["ref"], true, lax)?;
                 nodes.push(NodeId(parse(required(child, "ref")?, "ref")?));
             }
             ("member", Element::Relation { members, .. }) => {
-                check(child, &["type", "ref", "role"], true)?;
+                check(child, &["type", "ref", "role"], true, lax)?;
                 let target = parse(required(child, "ref")?, "ref")?;
                 let target = match required(child, "type")? {
                     "node" => ObjectId::Node(NodeId(target)),
@@ -137,7 +185,10 @@ fn read_object(n: Node<'_, '_>) -> Result<Object> {
                 };
                 members.push(Member { target, role: child.attribute("role").map(str::to_owned) });
             }
-            (name, _) => return Err(bad(format!("unexpected <{name}> on object {id}"))),
+            (name, _) => match lax {
+                Some(l) => l.elements += 1,
+                None => return Err(bad(format!("unexpected <{name}> on object {id}"))),
+            },
         }
     }
     Ok(Object { element, tags, metadata })
@@ -145,32 +196,66 @@ fn read_object(n: Node<'_, '_>) -> Result<Object> {
 
 /// Parse one bounded UTF-8 snapshot. A failure returns no partial document.
 pub fn read(bytes: &[u8]) -> Result<Document> {
+    read_with(bytes, &mut None)
+}
+
+/// Parse a snapshot for inspection, keeping what [`read`] keeps and counting the rest instead of
+/// refusing it: coordinates past seven decimals are rounded (JOSM), and unknown elements,
+/// attributes and text are left out (Overpass `<note>` and `<meta>`, JOSM `<changeset>`).
+/// Still refused: a DTD, namespaces, duplicate identities, unreadable numbers and a node with
+/// one coordinate. [`write`] refuses the document when any count is not zero.
+pub fn read_lenient(bytes: &[u8]) -> Result<(Document, Lenient)> {
+    let mut lax = Some(Lenient::default());
+    let mut doc = read_with(bytes, &mut lax)?;
+    let lenient = lax.unwrap_or_default();
+    doc.lossy = lenient != Lenient::default();
+    Ok((doc, lenient))
+}
+
+fn read_with(bytes: &[u8], lax: &mut Option<Lenient>) -> Result<Document> {
     if bytes.len() > MAX_BYTES {
         return Err(bad("input exceeds 16 MiB"));
     }
     let input = std::str::from_utf8(bytes).map_err(|_| bad("expected UTF-8"))?;
-    let tree = roxmltree::Document::parse_with_options(input, roxmltree::ParsingOptions { nodes_limit: MAX_NODES, ..Default::default() })
-        .map_err(bad)?;
+    let nodes_limit = if lax.is_some() { MAX_LENIENT_NODES } else { MAX_NODES };
+    // roxmltree reserves a node for each `<` and an attribute for each `=` in the input before it
+    // applies `nodes_limit`, so a small file of those bytes (in a comment or an attribute value)
+    // could ask for over a gigabyte. Each element has at most two `<`, and no OSM file averages
+    // under eight bytes an attribute.
+    let (mut tags, mut equals) = (0usize, 0usize);
+    for b in input.bytes() {
+        tags += usize::from(b == b'<');
+        equals += usize::from(b == b'=');
+    }
+    if tags > 2 * nodes_limit as usize || equals > MAX_BYTES / 8 {
+        return Err(bad("more markup than an OSM snapshot of this size holds"));
+    }
+    let tree =
+        roxmltree::Document::parse_with_options(input, roxmltree::ParsingOptions { nodes_limit, ..Default::default() }).map_err(bad)?;
     for n in tree.descendants() {
-        if n.is_pi()
-            || (n.is_text() && n.text().is_some_and(|s| !s.trim().is_empty()))
-            || n.tag_name().namespace().is_some()
-            || n.attributes().any(|a| a.namespace().is_some())
-        {
+        let text = n.is_text() && n.text().is_some_and(|s| !s.trim().is_empty());
+        if n.tag_name().namespace().is_some() || n.attributes().any(|a| a.namespace().is_some()) {
             return Err(bad("unsupported XML content or namespace"));
+        }
+        match lax {
+            Some(l) if n.is_pi() => l.elements += 1,
+            Some(l) if text && n.parent().is_some_and(|p| KEPT.contains(&p.tag_name().name())) => l.text += 1,
+            None if n.is_pi() || text => return Err(bad("unsupported XML content or namespace")),
+            _ => {}
         }
     }
     let root = tree.root_element();
     if !root.has_tag_name("osm") || root.attribute("version") != Some("0.6") {
         return Err(bad("expected <osm version='0.6'>"));
     }
-    check(root, &["version", "generator", "upload", "download", "locked", "copyright", "attribution", "license", "origin"], false)?;
-    let header = root.attributes().map(|a| (a.name().to_owned(), a.value().to_owned())).collect();
+    const HEADER: [&str; 9] = ["version", "generator", "upload", "download", "locked", "copyright", "attribution", "license", "origin"];
+    check(root, &HEADER, false, lax)?;
+    let header = root.attributes().filter(|a| HEADER.contains(&a.name())).map(|a| (a.name().to_owned(), a.value().to_owned())).collect();
     let mut snapshot = Snapshot::default();
     let mut bounds = vec![];
     for n in root.children().filter(Node::is_element) {
         if n.has_tag_name("bounds") {
-            check(n, &["minlat", "minlon", "maxlat", "maxlon", "origin"], true)?;
+            check(n, &["minlat", "minlon", "maxlat", "maxlon", "origin"], true, lax)?;
             let coord = |key: &str| -> Result<String> {
                 let value = required(n, key)?;
                 if !parse::<f64>(value, key)?.is_finite() {
@@ -185,11 +270,13 @@ pub fn read(bytes: &[u8]) -> Result<Document> {
                 maxlon: coord("maxlon")?,
                 origin: n.attribute("origin").map(str::to_owned),
             });
+        } else if let Some(l) = lax.as_mut().filter(|_| !["node", "way", "relation"].contains(&n.tag_name().name())) {
+            l.elements += 1;
         } else {
-            snapshot.insert(read_object(n)?).map_err(|id| bad(format!("duplicate {id:?}")))?;
+            snapshot.insert(read_object(n, lax)?).map_err(|id| bad(format!("duplicate {id:?}")))?;
         }
     }
-    Ok(Document { snapshot, header, bounds })
+    Ok(Document { snapshot, header, bounds, lossy: false })
 }
 
 fn decimal(v: i64) -> String {
@@ -231,6 +318,9 @@ fn identity(id: ObjectId) -> (&'static str, i64) {
 /// Serialize to memory only. Never opens or replaces a source file.
 /// Compact output avoids consuming the parser's node budget with indentation.
 pub fn write(doc: &Document) -> Result<Vec<u8>> {
+    if doc.lossy {
+        return Err(bad("a lenient read left out or rounded content, so the document is not written"));
+    }
     let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?><osm");
     for (key, value) in &doc.header {
         attr(&mut out, key, value)?;
@@ -390,10 +480,59 @@ mod tests {
     }
 
     #[test]
+    fn lenient_reads_what_josm_and_overpass_write() -> Result<()> {
+        // JOSM: up to eleven decimals, and a changeset element. Overpass: note, meta, `out center`
+        // and `out geom` additions.
+        let input = br#"<?xml version="1.0"?><?style x?><osm version="0.6" generator="Overpass API" future="1">
+          <note>The data included in this document is from www.openstreetmap.org.</note>
+          <meta osm_base="2026-12-15T00:00:00Z"/>
+          <changeset id="1" open="false"/>
+          <node id="-1" action="modify" lat="50.84780125" lon="-4.35030984999" extra="1"/>
+          <node id="2" lat="1.5" lon="-0.00000005">stray</node>
+          <way id="1"><center lat="50.1" lon="4.1"/><nd ref="-1" lat="50.8" lon="4.3"/><nd ref="2"/></way>
+          <relation id="1"><member type="way" ref="1" role="x"><nd lat="1" lon="2"/></member></relation>
+        </osm>"#;
+        assert!(read(input).is_err());
+        let (doc, lenient) = read_lenient(input)?;
+        assert_eq!(lenient, Lenient { rounded: 3, elements: 6, attributes: 4, text: 1 });
+        assert!(doc.lossy() && write(&doc).is_err());
+        assert!(!doc.header().contains_key("future"));
+        let position = |id| match doc.snapshot.get(ObjectId::Node(NodeId(id))).map(|o| &o.element) {
+            Some(Element::Node { position, .. }) => *position,
+            _ => None,
+        };
+        assert_eq!(position(-1), Some(Position { lat_e7: 508478013, lon_e7: -43503098 }));
+        assert_eq!(position(2), Some(Position { lat_e7: 15000000, lon_e7: -1 }));
+        let way = doc.snapshot.get(ObjectId::Way(1)).ok_or_else(|| bad("missing way"))?;
+        assert_eq!(way.element, Element::Way { id: 1, nodes: vec![NodeId(-1), NodeId(2)] });
+        // A file the strict reader takes reads the same, with nothing counted, and can be written.
+        let clean = include_bytes!("partial.osm");
+        let (doc, lenient) = read_lenient(clean)?;
+        assert_eq!((lenient, &doc), (Lenient::default(), &read(clean)?));
+        write(&doc)?;
+        // Still refused: what can't be read as OSM at all.
+        for body in
+            ["<node id='1'/><node id='1'/>", "<node id='2' lat='0'/>", "<node id='1' lat='x' lon='0'/>", "<way id='1' action='unknown'/>"]
+        {
+            assert!(read_lenient(format!("<osm version='0.6'>{body}</osm>").as_bytes()).is_err(), "{body}");
+        }
+        assert!(read_lenient(b"<!DOCTYPE osm [<!ENTITY x 'test'>]><osm version='0.6'/>").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn limits_and_numeric_edges() -> Result<()> {
         assert!(read(&vec![b' '; MAX_BYTES + 1]).is_err());
+        // Bytes the parser would reserve memory for without their being nodes or attributes.
+        for flood in [
+            format!("<osm version='0.6' generator='{}'/>", "=".repeat(MAX_BYTES / 2)),
+            format!("<osm version='0.6'><!--{}--></osm>", "<".repeat(MAX_BYTES / 2)),
+        ] {
+            assert!(read(flood.as_bytes()).is_err_and(|e| e.to_string().contains("more markup")));
+            assert!(read_lenient(flood.as_bytes()).is_err_and(|e| e.to_string().contains("more markup")));
+        }
         for v in [i64::MIN, -1, 0, 1, i64::MAX] {
-            assert_eq!(fixed(&decimal(v))?, v);
+            assert_eq!(fixed(&decimal(v), &mut None)?, v);
         }
         let mut doc = read(b"<osm version='0.6'/>")?;
         doc.snapshot

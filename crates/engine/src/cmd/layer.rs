@@ -3229,6 +3229,10 @@ fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
             if let Some(crs) = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty()) {
                 super::say_crs_note(s, crs);
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            if path.to_ascii_lowercase().ends_with(".osm") {
+                return add_osm_xml(s, p, path, read);
+            }
             let (full, reads) = read?;
             // City models and OSM keep the file-wide report on their first layer. A feature-service
             // PBF has only one layer, so this flag does not transfer any report for it.
@@ -3237,6 +3241,10 @@ fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
             #[cfg(target_arch = "wasm32")]
             let whole = !path.to_ascii_lowercase().ends_with(".zip");
             return add_picked(s, p, &full, reads, whole, Vec::new(), None);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if path.to_ascii_lowercase().ends_with(".osm") {
+            return add_osm_xml(s, p, path, osm_xml_file(path));
         }
         let meta = std::fs::metadata(path).map_err(|e| file_io_error(path, e))?;
         // A file the desktop app doesn't read ahead (a KML or KMZ, with its overlays; a LandXML;
@@ -3311,14 +3319,43 @@ fn past_read_as_added(path: &str, len: u64) -> Option<String> {
     (!ahead && len > floor).then(|| rustgis_data::io::file_size_error(path, floor))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn osm_xml_file(path: &str) -> LayersRead {
+    let full = std::path::absolute(path).unwrap_or_else(|_| path.into());
+    let reads = rustgis_data::io::read(rustgis_data::io::ReadInput::path(&full)).map_err(|e| e.to_string())?;
+    Ok((full.display().to_string(), reads))
+}
+
+/// Whether GDAL takes a `.osm` file the native reader refused: an existing file, with GDAL installed.
+/// The native reader rounds and leaves out what JOSM and Overpass add, and says so; it still
+/// refuses a history file, a DTD or namespaces, and a file past its node limit.
+#[cfg(not(target_arch = "wasm32"))]
+fn osm_xml_to_gdal(path: &str) -> bool {
+    Path::new(path).is_file() && rustgis_data::source::gdal::available()
+}
+
+/// Adds a `.osm` file from the native read of it: its inspection layers, or, refused there,
+/// GDAL's layers where GDAL is installed, as before the native reader, saying why.
+#[cfg(not(target_arch = "wasm32"))]
+fn add_osm_xml(s: &mut Session, p: &Value, path: &str, read: LayersRead) -> CmdResult {
+    match read {
+        Ok((full, reads)) => add_picked(s, p, &full, reads, true, Vec::new(), None),
+        Err(e) if osm_xml_to_gdal(path) => {
+            s.notify(format!("{path}: opened through GDAL, with its layers, not as OSM inspection layers ({e})"), false);
+            add_gdal(s, p, path)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Whether the desktop app reads a file of several layers whole ahead, off the UI thread
 /// ([`add_data_ahead`], [`read_layers_file`]): a ZIP, a city model, a GML, GPX or TopoJSON file,
-/// an OpenStreetMap extract (`.pbf`; a large one goes to GDAL instead where it is installed, and
+/// an OpenStreetMap extract (`.pbf` or `.osm`; a large one goes to GDAL instead where it is installed, and
 /// isn't read ahead, [`large_osm`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn read_ahead_whole(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    [".zip", ".gml", ".gpx", ".topojson", ".pbf"].iter().any(|e| lower.ends_with(e))
+    [".zip", ".gml", ".gpx", ".topojson", ".pbf", ".osm"].iter().any(|e| lower.ends_with(e))
         || (rustgis_data::io::is_multi_layer_name(path) && is_city_model_path(path))
 }
 
@@ -3345,6 +3382,9 @@ fn is_city_model_path(path: &str) -> bool {
 /// Reading the compressed file and inflating one ZIP member cannot be interrupted mid-read.
 #[cfg(not(target_arch = "wasm32"))]
 fn read_layers_file(p: &Value, path: &str) -> LayersRead {
+    if path.to_ascii_lowercase().ends_with(".osm") {
+        return osm_xml_file(path);
+    }
     let (full, bytes) = read_archive(path)?;
     let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty());
     let reads = match crs {
@@ -4136,7 +4176,9 @@ pub(crate) fn add_layers(
     if dxf {
         return add_reads(s, p, file_name, reads, overlays, zoom);
     }
-    let whole = rustgis_data::io::is_city_model(file_name, bytes) || rustgis_data::osm::looks_like_osm_pbf(bytes);
+    let whole = rustgis_data::io::is_city_model(file_name, bytes)
+        || rustgis_data::osm::looks_like_osm_pbf(bytes)
+        || file_name.to_ascii_lowercase().ends_with(".osm");
     add_picked(s, p, file_name, reads, whole, overlays, zoom)
 }
 
@@ -4638,6 +4680,17 @@ fn listed_layers(s: &mut Session, p: &Value) -> CmdResult {
     #[cfg(not(target_arch = "wasm32"))]
     if large_osm(path) {
         let layers = rustgis_data::source::gdal::layers(Path::new(path)).map_err(err)?;
+        return Ok(json!({"count": layers.len(), "layers": layers}));
+    }
+    // A `.osm` file within the native reader's size: read by its bounded reader, so no more of a
+    // larger file is held than that; one it refuses is listed by GDAL, which Add Data opens it with.
+    #[cfg(not(target_arch = "wasm32"))]
+    if path.to_ascii_lowercase().ends_with(".osm") {
+        let layers: Vec<String> = match osm_xml_file(path) {
+            Ok((_, reads)) => reads.into_iter().map(|l| l.dataset.name).collect(),
+            Err(_) if osm_xml_to_gdal(path) => rustgis_data::source::gdal::layers(Path::new(path)).map_err(err)?,
+            Err(e) => return Err(e),
+        };
         return Ok(json!({"count": layers.len(), "layers": layers}));
     }
     // A DXF drawing's own layers (the ones it draws on), picked with "layer".
@@ -5362,9 +5415,15 @@ fn past_cap_shapefile(path: &str, p: &Value) -> Option<Value> {
 /// (country-size extracts): GDAL converts it once to a file read in place.
 #[cfg(not(target_arch = "wasm32"))]
 fn large_osm(path: &str) -> bool {
-    path.to_ascii_lowercase().ends_with(".pbf")
-        && std::fs::metadata(path).is_ok_and(|m| m.len() > rustgis_data::io::BYTES_FLOOR)
-        && rustgis_data::source::gdal::available()
+    let lower = path.to_ascii_lowercase();
+    let limit = if lower.ends_with(".osm") {
+        rustgis_data::osm::xml::MAX_BYTES as u64
+    } else if lower.ends_with(".pbf") {
+        rustgis_data::io::BYTES_FLOOR
+    } else {
+        return false;
+    };
+    std::fs::metadata(path).is_ok_and(|m| m.len() > limit) && rustgis_data::source::gdal::available()
 }
 
 /// Adds a file GDAL reads (KML, GPX, File Geodatabase, DXF…): each layer is converted once into an
@@ -12166,6 +12225,37 @@ mod tests {
         assert!(super::json_city_model_head(text.as_bytes()));
         let large_extension = format!("{{\"features\":[\"{}", "x".repeat(64 << 10));
         assert!(super::json_city_model_head(large_extension.as_bytes().get(..64 << 10).unwrap()));
+    }
+
+    /// A `.osm` file lists and adds its three inspection layers, and one past the native reader's
+    /// size is refused at listing without being read whole (GDAL lists it where it is installed).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn osm_xml_lists_and_adds_its_inspection_layers() {
+        struct Dir(std::path::PathBuf);
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = Dir(std::env::temp_dir().join(format!("rustgis-osm-xml-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("walk.osm");
+        std::fs::write(&path, include_bytes!("../../../data/src/osm/walk.osm")).unwrap();
+        let mut s = crate::Session::new(Default::default());
+        let out = s.run("info.fileLayers", &serde_json::json!({"path": path})).unwrap();
+        assert_eq!(out["layers"], serde_json::json!(["walk nodes", "walk ways", "walk relations"]));
+        let before = s.map().layers.len();
+        s.run("layer.addData", &serde_json::json!({"path": path})).unwrap();
+        // The nodes and the ways; the relations are a standalone table.
+        assert_eq!(s.map().layers.len(), before + 2);
+        // With GDAL installed, GDAL lists the larger file instead.
+        if !rustgis_data::source::gdal::available() {
+            let big = dir.0.join("big.osm");
+            std::fs::File::create(&big).unwrap().set_len(rustgis_data::osm::xml::MAX_BYTES as u64 + 1).unwrap();
+            assert!(s.run("info.fileLayers", &serde_json::json!({"path": big})).is_err());
+        }
     }
 
     /// Listing GeoJSON never reads its full payload merely to rule out a city model.

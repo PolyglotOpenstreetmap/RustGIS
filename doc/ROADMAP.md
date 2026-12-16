@@ -38,7 +38,7 @@ Coordinates use exact decimal conversion to 1e-7 degrees. Output orders objects 
 type and ID and normalizes indentation, quoting and numeric spelling. Comments
 are omitted. Ordered tags, way nodes and relation members retain their own order.
 
-For local extracts the limits are 16 MiB and 500,000 XML nodes, including whitespace
+For local extracts the strict limits are 16 MiB and 500,000 XML nodes, including whitespace
 nodes on input. Unsupported elements, attributes, unknown actions, duplicate object
 identities, partial coordinate pairs and excess significant coordinate precision
 return a format error. OSMChange, history files and compressed input are out of scope.
@@ -62,12 +62,34 @@ and cycles. Check `truncated` before treating the result as complete. Coverage i
 limited to loaded objects. The index cannot establish that all parents were downloaded.
 When editing arrives, changes to lists must update the index in the same transaction.
 
-## 4. Map and inspector
+## 4. Map and inspector — detached GIS views
 
-Derive display layers and keep a mapping back to typed IDs. Add engine commands for
-inspection and parent/member navigation. Keep derived views protected from ordinary
-geometry edits. Select an incomplete relation without geometry and inspect every member.
-Capture screenshots and test equivalent headless command output.
+Choose **Add Data** and open [walk.osm](../crates/data/src/osm/walk.osm), a
+synthetic example near Brussels. It has four nodes, two ways and one relation.
+Use **Identify** to click the main path between West gate and Junction. In
+`parents`, relation -1 appears at positions #1 and #3 with different roles.
+Inspect the junction to see its two parent ways. Open the **walk relations**
+table for the ordered members. Display positions start at 1. Library indices start at 0.
+Use [partial.osm](../crates/data/src/osm/partial.osm) to check a gap caused by
+missing node 99. The way retains its row and references without a connecting line.
+
+The [reader](../crates/data/src/osm/layers.rs) uses the existing Add Data and
+Identify commands. Select an imagery basemap separately if desired. An object's
+`osm_object` field includes its type. The `tags` field keeps repeated keys.
+The [library inspector](../crates/data/src/osm/inspect.rs) resolves one level
+of children and parents. Missing or invalid nodes break a trace. Closed ways are
+lines. Relation membership is available even when a relation has no geometry.
+
+The GIS layers are copies. Ordinary GIS edits do not update linked objects or
+the source file. Add Data uses `xml::read_lenient`: it rounds JOSM coordinates past seven
+decimals and leaves out what is not an OSM object, tag or member (Overpass `<note>` and
+`<meta>`, a JOSM `<changeset>`), counting each in a notice. `xml::write` refuses such a
+document, so editing a JOSM file needs a lossless answer first. On the desktop, a file the
+lenient reader still refuses opens through GDAL when installed, with a notice. Native session storage, protected views, clickable references
+and editing controls remain open. No OSM upload is performed.
+
+Run the [headless example](osm-inspection.jsonl) from the repository root with
+`cargo run -p rustgis-ui-egui --example ui_shot -- doc/osm-inspection.jsonl`.
 
 ## 5. Tag editing
 

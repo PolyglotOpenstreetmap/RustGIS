@@ -19,7 +19,8 @@ Formats](data-formats.md).
 | LiDAR point clouds: LAS, LAZ, COPC (an evenly spread sample) | Yes | No |
 | Geotagged photos (JPEG with EXIF GPS): points with their thumbnails | Yes | No |
 | Esri File Geodatabase (`.gdb` folder; 3D multipatches as footprints) | Yes (desktop) | No |
-| Through GDAL: AutoCAD DWG, MapInfo TAB, OpenStreetMap XML, File Geodatabases RustGIS can't read itself… | Yes (desktop, when GDAL is installed) | No |
+| OpenStreetMap 0.6 XML (`.osm`), inspection layers up to 16 MiB | Yes | No |
+| Through GDAL: AutoCAD DWG, MapInfo TAB, File Geodatabases RustGIS can't read itself… | Yes (desktop, when GDAL is installed) | No |
 | PostgreSQL/PostGIS databases, read live (large tables a view at a time) | Yes (desktop and phones) | No |
 | MySQL and MariaDB databases, read live (large tables a view at a time) | Yes (desktop and phones) | No |
 | SQL Server and Azure SQL databases, read live (large tables a view at a time) | Yes (desktop and phones) | No |
@@ -388,7 +389,7 @@ Features**.
 
 When [GDAL](https://gdal.org) is installed (its `ogr2ogr` and `ogrinfo` programs on the `PATH`,
 or the folder holding them in `RUSTGIS_GDAL_BIN`; GDAL 3.8 or later), the desktop app also opens
-the vector formats GDAL reads: DWG, MapInfo TAB, OpenStreetMap XML, File Geodatabases RustGIS
+the vector formats GDAL reads: DWG, MapInfo TAB, OpenStreetMap XML over 16 MiB or refused by the native reader, File Geodatabases RustGIS
 can't read itself (compressed ones, or ones with raster fields)
 and more. RustGIS doesn't link to GDAL: each layer is converted once, by `ogr2ogr`, into a
 FlatGeobuf with a spatial index in the layer's own coordinate system (in WGS 84, with a notice,

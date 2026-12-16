@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<osm version="0.6" generator="RustGIS synthetic example" upload="never">
+  <node id="-4" lat="50.8478" lon="4.3503"><tag k="name" v="West gate"/></node>
+  <node id="-3" lat="50.8482" lon="4.3514"><tag k="name" v="Junction"/></node>
+  <node id="-2" lat="50.8479" lon="4.3526"><tag k="name" v="East gate"/></node>
+  <node id="-1" lat="50.8490" lon="4.3514"><tag k="name" v="North gate"/></node>
+  <way id="-2"><nd ref="-4"/><nd ref="-3"/><nd ref="-2"/><tag k="highway" v="footway"/><tag k="name" v="Main path"/></way>
+  <way id="-1"><nd ref="-3"/><nd ref="-1"/><tag k="highway" v="footway"/><tag k="name" v="Spur"/></way>
+  <relation id="-1">
+    <member type="way" ref="-2" role="forward"/>
+    <member type="way" ref="-1" role=""/>
+    <member type="way" ref="-2" role="backward"/>
+    <tag k="type" v="route"/><tag k="route" v="foot"/><tag k="name" v="Demo walk"/>
+  </relation>
+</osm>
