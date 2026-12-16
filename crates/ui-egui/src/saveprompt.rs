@@ -290,10 +290,11 @@ pub(crate) fn close_requested(app: &mut RustGisApp, ctx: &egui::Context) {
     }
     // The OSM working copy is no part of the project, so Save and Don't Save say nothing of it:
     // its own panel asks first, and the close goes on once it is saved or discarded.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
     if app.osm_editor.holds_close() {
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        app.quit_requested = false;
+        // An answer already given about the project doesn't cover what it changes meanwhile.
+        (app.quit_requested, app.save_prompt.closing) = (false, false);
         return;
     }
     if app.save_prompt.closing {
@@ -634,7 +635,7 @@ mod tests {
 
     /// Closing the window waits while the OSM working copy has unsaved edits, whatever the
     /// project's state: its panel asks, and the window closes once they are discarded.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
     #[test]
     fn closing_waits_for_an_unsaved_osm_working_copy() {
         let mut h = launch();

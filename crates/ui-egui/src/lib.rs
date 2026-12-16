@@ -142,7 +142,7 @@ mod scriptcomplete;
 mod scriptfind;
 mod scriptwindow;
 pub use scriptfind::FindChords;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 mod osmeditor;
 mod searchbox;
 mod serviceui;
@@ -2015,7 +2015,7 @@ pub struct RustGisApp {
     pub(crate) annotation: annotation::State,
     pub ui: UiState,
     pub map: mapview::MapView,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
     osm_editor: osmeditor::Panel,
     pub dialogs: dialogs::Dialogs,
     /// The Query tab's preview and the last UI pass that requested it.
@@ -2438,7 +2438,7 @@ impl RustGisApp {
             annotation: annotation::State::default(),
             ui,
             map: mapview::MapView::default(),
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
             osm_editor: Default::default(),
             dialogs: dialogs::Dialogs::default(),
             definition_query_count: None,
@@ -6326,7 +6326,7 @@ impl RustGisApp {
                 self.extensions.open = p.get("open").and_then(Value::as_bool).unwrap_or(!self.extensions.open);
             }
             "ui.installPlugin" => pluginsui::install_from_file(self, p.get("path").and_then(Value::as_str)),
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
             "ui.osmTags" => self.osm_editor.select(p)?,
             // What a click with Explore does: identify there and show the popup.
             "ui.identify" => {
@@ -9733,7 +9733,7 @@ impl RustGisApp {
         // The Custom formula dialog of a STAC card: its own window, open while its listing is.
         #[cfg(not(target_arch = "wasm32"))]
         stacformula::dialog(self, &ctx);
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
         self.osm_editor.show(&ctx);
         layerchooser::show(self, &ctx);
         labelweights::show(self, &ctx);
