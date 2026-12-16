@@ -241,10 +241,12 @@ impl Panel {
             && let Some(job) = self.job.take()
         {
             match job.handle.join() {
-                Ok(Ok(Done::Catalog(rows))) => {
-                    self.message = format!("{} compatible imagery sources at the search centre.", rows.len());
+                Ok(Ok(Done::Catalog(rows))) if !job.cancel.load(Ordering::Relaxed) => {
+                    self.message =
+                        crate::i18n::fmt("{n} compatible imagery sources at the search centre.", &[("n", &rows.len().to_string())]);
                     self.imagery.rows = rows;
                 }
+                Ok(Ok(Done::Catalog(_))) => self.message = tl!("Cancelled").into(),
                 Ok(Ok(Done::Loaded(editor))) if !job.cancel.load(Ordering::Relaxed) => {
                     self.editor = Some(Arc::new(editor));
                     self.saved = Some(0);
@@ -256,7 +258,8 @@ impl Panel {
                     self.saved = Some(self.cursor);
                     self.message = "Copy saved. Open it with Add Data to see the new values.".into();
                 }
-                Ok(Err(e)) => self.message = e,
+                // A job's own error is worded off the UI thread, where no language is set.
+                Ok(Err(e)) => self.message = crate::i18n::t(&e).to_owned(),
                 Err(_) => self.message = "OSM operation failed".into(),
             }
         }
@@ -346,7 +349,7 @@ impl Panel {
             ui.label(description.as_str());
             let mut ready = true;
             if let Operation::RouteSplit { visits, .. } = op {
-                ui.label(format!("{} loaded visits · first = retained ID, second = new ID", visits.len()));
+                ui.label(crate::i18n::fmt("{n} loaded visits · first = retained ID, second = new ID", &[("n", &visits.len().to_string())]));
                 egui::ScrollArea::vertical().id_salt("split-visits").max_height(190.).show_rows(
                     ui,
                     ui.spacing().interact_size.y,
@@ -358,9 +361,9 @@ impl Panel {
                                 ui.label(format!("{} #{}", v.relation, v.index + 1));
                                 if matches!(v.role.as_deref(), Some("forward" | "backward")) {
                                     ui.label(if v.backward == Some(true) {
-                                        "backward · second → first"
+                                        tl!("backward · second → first")
                                     } else {
-                                        "forward · first → second"
+                                        tl!("forward · first → second")
                                     });
                                 } else {
                                     ui.selectable_value(&mut v.backward, Some(false), "1 → 2");

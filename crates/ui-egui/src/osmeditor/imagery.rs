@@ -30,6 +30,8 @@ struct Key {
     projection: Projection,
     size: [f32; 3],
     tone: [f32; 2],
+    /// The tile cache's generation: a tile that arrives or is retried redraws an unmoved view.
+    tiles: u64,
 }
 
 #[derive(Default)]
@@ -53,7 +55,7 @@ fn adjust(bytes: &mut [u8], [brightness, contrast]: [f32; 2]) {
     }
     let lookup: [u8; 256] =
         std::array::from_fn(|i| ((i as f32 - 127.5) * (1. + contrast) + 127.5 + 255. * brightness).round().clamp(0., 255.) as u8);
-    for pixel in bytes.chunks_exact_mut(4) {
+    for pixel in bytes.as_chunks_mut::<4>().0 {
         let alpha = pixel[3];
         for channel in &mut pixel[..3] {
             *channel = lookup[*channel as usize].min(alpha);
@@ -99,12 +101,18 @@ impl Background {
                     )
                     .clicked();
                 if !self.rows.is_empty() {
-                    ui.collapsing(format!("{} sources at search centre", self.rows.len()), |ui| {
+                    ui.collapsing(crate::i18n::fmt("{n} sources at search centre", &[("n", &self.rows.len().to_string())]), |ui| {
                         egui::ScrollArea::vertical().max_height(180.).show(ui, |ui| {
                             for row in &self.rows {
                                 ui.strong(row.params["name"].as_str().unwrap_or_default());
                                 ui.label(row.params["attribution"].as_str().unwrap_or_default());
-                                ui.label(&row.terms);
+                                ui.label(crate::i18n::fmt(
+                                    "OSM permission: {permission} · {terms}",
+                                    &[
+                                        ("permission", row.permission.as_deref().unwrap_or(tl!("unspecified"))),
+                                        ("terms", row.license.as_deref().unwrap_or(tl!("Check provider terms"))),
+                                    ],
+                                ));
                                 ui.label(row.params["url"].as_str().unwrap_or_default());
                                 if ui.button(tl!("Add online layer to project")).clicked() {
                                     add = Some(row.params.clone());
@@ -177,14 +185,15 @@ impl Background {
             return;
         }
         if let Some(params) = add {
-            let key = identity(("tile", params["url"].as_str().unwrap_or_default(), params["name"].as_str().unwrap_or_default()));
             match app.run("map.addTiles", params) {
-                Ok(_) => {
-                    self.selected = Some(key);
+                Ok(added) => {
+                    // The layer as stored: its name may have been tidied, and its place is the command's to say.
+                    let stored = added["index"].as_u64().and_then(|i| app.session.map().tiles.get(i as usize));
+                    self.selected = stored.map(|t| identity(("tile", &t.url, &t.name)));
                     self.hidden = false;
                     self.rows.clear();
                 }
-                Err(e) => app.osm_editor.message = e,
+                Err(e) => app.osm_editor.message = e.to_string(),
             }
             return;
         }
@@ -211,6 +220,7 @@ impl Background {
             projection: map.projection.clone(),
             size: [rect.width(), rect.height(), ppp],
             tone: self.tone,
+            tiles: render::rustgis_tiles::cache::generation(),
         };
         if self.key.as_ref() != Some(&key) {
             let mut bg = Map::new("OSM imagery");
@@ -239,7 +249,7 @@ impl Background {
                 self.image = Some(ui.ctx().load_texture("osm-background", image, egui::TextureOptions::LINEAR));
             }
             self.credit = frame.attribution.join(" | ");
-            self.notice = if frame.tile_errors.is_empty() { String::new() } else { " · imagery incomplete".into() };
+            self.notice = if frame.tile_errors.is_empty() { String::new() } else { tl!(" · imagery incomplete").into() };
             if frame.tiles_pending || frame.data_pending {
                 self.pending = true;
                 self.key = None;

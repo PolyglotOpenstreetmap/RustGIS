@@ -23,9 +23,13 @@ impl Panel {
             return false;
         }
         let pressed = |key| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key));
-        if pressed(Key::Escape) {
+        // Escape is taken only while there is something of the editor's to cancel; otherwise it
+        // is the app's own.
+        let cancellable = !self.vertices.is_empty() || self.proposed.is_some() || self.operation.is_some() || self.tool != Tool::Select;
+        if cancellable && pressed(Key::Escape) {
             self.vertices.clear();
             self.proposed = None;
+            self.operation = None;
             self.tool = Tool::Select;
             return true;
         }
@@ -101,6 +105,7 @@ pub(super) fn toolbar(
             }
             if ui.button(tl!("Cancel")).clicked() {
                 vertices.clear();
+                *operation = None;
                 *tool = Tool::Select;
             }
         });
