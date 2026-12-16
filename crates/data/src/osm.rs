@@ -9,6 +9,7 @@
 //! database). Node coordinates are kept at OSM's own precision (1e-7°) to save memory.
 
 pub mod model;
+pub mod topology;
 pub mod xml;
 
 use std::collections::HashMap;
