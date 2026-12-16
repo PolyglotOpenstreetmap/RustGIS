@@ -143,6 +143,15 @@ fn start(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         }
     });
     #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    if ui
+        .button(tl!("Open OSM file for editing…"))
+        .on_hover_text(tl!("Edit an .osm file's nodes, ways and relations in a separate working copy, with JOSM or iD controls."))
+        .clicked()
+        && let Err(e) = app.run("ui.osmEdit", Value::Null)
+    {
+        app.session.notify(e, true);
+    }
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
     if ui.button(tl!("Open OSM session…")).clicked() && app.osm_editor.resume_dialog(ui.ctx()) {
         app.ui.backstage = false;
     }

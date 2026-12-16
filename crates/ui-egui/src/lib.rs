@@ -6328,6 +6328,21 @@ impl RustGisApp {
             "ui.installPlugin" => pluginsui::install_from_file(self, p.get("path").and_then(Value::as_str)),
             #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
             "ui.osmTags" => self.osm_editor.select(p)?,
+            // A whole .osm file as a working copy: a layer read from one, a path, or a file asked for.
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+            "ui.osmEdit" => {
+                let path = match p.get("layer").filter(|v| !v.is_null()) {
+                    Some(v) => {
+                        let id = serde_json::from_value(v.clone()).map_err(|_| "Unknown layer")?;
+                        let layer = self.session.map().layer(id).ok_or("Unknown layer")?;
+                        Some(osmeditor::layer_file(layer).ok_or("This layer was not read from an .osm file")?)
+                    }
+                    None => p.get("path").and_then(Value::as_str).map(str::to_owned),
+                };
+                if self.osm_editor.open_file(path)? {
+                    self.ui.backstage = false;
+                }
+            }
             // What a click with Explore does: identify there and show the popup.
             "ui.identify" => {
                 // The engine checks the coordinates; the popup reuses them.

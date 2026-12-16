@@ -16,6 +16,16 @@ fn resume(path: &Path, cancel: &AtomicBool) -> Result<Done, String> {
     Ok(opened(editor, id))
 }
 
+/// A whole `.osm` file as a working copy, with its first object selected.
+pub(super) fn open(path: &Path, cancel: &AtomicBool) -> Result<Done, String> {
+    let editor = Editor::new(document(path)?)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".into());
+    }
+    let id = editor.document().snapshot.objects().next().ok_or("This OSM file has no objects")?.id();
+    Ok(opened(editor, id))
+}
+
 pub(super) fn opened(editor: Editor, id: ObjectId) -> Done {
     let data = &editor.document().snapshot;
     let mut bounds: Option<[f64; 4]> = None;
@@ -62,6 +72,36 @@ fn output(editor: &Editor, id: ObjectId, path: &Path, session: bool, cancel: &At
 impl Panel {
     pub(super) fn needs_save(&self) -> bool {
         (self.dirty() && !self.session_saved) || !self.vertices.is_empty() || self.proposed.is_some()
+    }
+
+    /// Opens an `.osm` file as a working copy without an object picked first: `layer` names a
+    /// layer read from the file, `path` the file itself, and neither asks for one. `Ok(false)` is
+    /// a cancelled file dialog.
+    pub(crate) fn open_file(&mut self, path: Option<String>) -> Result<bool, String> {
+        if self.job.is_some() {
+            self.visible = true;
+            return Err("An OSM operation is running".into());
+        }
+        if self.editor.is_some() {
+            self.visible = true;
+            // The copy already open is the one asked for: show it, edits and all.
+            if !path.as_deref().is_some_and(|p| self.file && same_file(&self.origin, p)) {
+                self.message = "Close the current OSM working copy before opening another file.".into();
+            }
+            return Ok(true);
+        }
+        let Some(path) = path.or_else(|| crate::dialogs::pick_open(&["osm"], "OpenStreetMap XML")) else { return Ok(false) };
+        *self = Self {
+            visible: true,
+            file: true,
+            source: path.clone(),
+            origin: path.clone(),
+            queued: Some(path),
+            profile: self.profile,
+            snap: self.snap,
+            ..Default::default()
+        };
+        Ok(true)
     }
 
     pub(crate) fn resume_dialog(&mut self, ctx: &egui::Context) -> bool {

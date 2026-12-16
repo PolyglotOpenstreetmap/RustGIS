@@ -98,8 +98,16 @@ Run the [headless example](osm-inspection.jsonl) from the repository root with
 removing and explicitly resolving duplicate keys. Empty values are distinct from
 removals. Unrelated duplicate keys stay in their original positions.
 
-In the desktop prototype, identify an object, choose **Edit OSM copy…** and
-select the original XML file (up to 16 MiB). Select a tag, edit its value,
+In the desktop prototype there are three ways into the working copy (XML up to 16 MiB):
+
+- On the Project start screen choose **Open OSM file for editing…** and pick an `.osm` file.
+- Right-click a layer that Add Data read from an `.osm` file and choose **Edit as OSM**.
+  The layer's own file is read. No second file prompt appears.
+- Identify an object, choose **Edit OSM copy…** and select the original XML file.
+
+The first two select the file's first object. Both run the `ui.osmEdit` command. PBF and
+Overpass imports, and files GDAL read, have no **Edit as OSM** entry. The strict reader
+still refuses what `xml::write` cannot reproduce. Select a tag, edit its value,
 preview the change and apply it. Use **References** to inspect related objects.
 Use **Save new copy…** before quitting. The editor checks the exported XML by
 reading it back and refuses to overwrite an existing file. Project saves

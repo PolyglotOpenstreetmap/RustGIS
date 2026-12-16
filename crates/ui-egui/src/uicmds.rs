@@ -159,6 +159,7 @@ pub(crate) const UI_COMMANDS: &[UiCommand] = &[
     UiCommand::new("ui.openItem"),
     UiCommand::new("ui.openUrl"),
     // The local OSM editor reads and writes files, so it is desktop only.
+    UiCommand { web: false, ..UiCommand::new("ui.osmEdit") },
     UiCommand { web: false, ..UiCommand::new("ui.osmTags") },
     UiCommand::new("ui.pane.catalog"),
     UiCommand { shortcut: Shortcut::Portable, ..UiCommand::new("ui.pane.contents") },
