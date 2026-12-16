@@ -116,8 +116,8 @@ wheel. Click a node or way to select it. Drag the selected node’s blue handle
 and apply or cancel the preview. In the example, moving Junction changes all
 three incident segments. Missing nodes interrupt the line.
 
-Closing the editor returns to the original GIS layers. Basemaps and other
-project layers are hidden in the editor. Rendering currently scans the extract
+Closing the editor returns to the original GIS layers. The editor can show one
+reference image beneath the working geometry (see 6f). Rendering currently scans the extract
 each frame, so use small local extracts.
 
 ### 6c. Creation
@@ -161,7 +161,7 @@ stay together.
 ### 6e. Structural way edits
 
 Use a newly drawn open way with three vertices for the following checks.
-The example’s original ways belong to a route and are protected.
+The example’s original ways belong to a route and require a split review.
 
 1. Choose position 2 in **Way geometry**, then **Split here** and **Apply geometry**.
    Both halves retain the split node and tags. The first retains the original ID.
@@ -170,13 +170,40 @@ The example’s original ways belong to a route and are protected.
    tags and meet end to start. A join that creates a ring is refused.
 3. **Reverse** changes node order. Inspect **References** and undo to compare.
 
-Split, join and reverse require complete open ways without loaded parent
-relations. Reverse accepts a limited set of tags to avoid changing direction
-semantics. Relation-aware propagation belongs to phase 7. Only loaded references
+Split, join and reverse require complete open ways. Join and reverse
+require no loaded parent relations. Reverse accepts a limited set of tags to avoid changing direction
+semantics. Route split propagation is described in 7c. Only loaded references
 are known. Check the original extract before using the exported copy.
 
 Run the [editing walkthrough](osm-editing.jsonl) from the repository root with
 `cargo run -p rustgis-ui-egui --example ui_shot -- doc/osm-editing.jsonl`.
+
+### 6f. Tracing imagery — desktop prototype
+
+Add a georeferenced raster with **Add Data**, or add imagery through
+**Home → Add → Basemap → Add Tile Layer**. In the working copy expand
+**OSM imagery** at the top right. Choose a visible project raster or a
+compatible raster tile source. Project vector layers stay hidden so the
+original OSM geometry cannot be mistaken for the current edit. This view
+uses the flat map camera. Globe imagery is unsupported.
+
+**Hide imagery**, opacity, brightness and contrast affect the working canvas.
+On Web Mercator maps the east and north controls shift the image in approximate
+ground metres without moving nodes. Offsets are remembered separately for each
+source and 0.1° map-centre cell while the copy is open. Crossing a cell boundary
+can change the applied offset. Reset the correction before checking another
+alignment. These visual settings are not written to the project or XML.
+
+To find regional sources, download the [Editor Layer Index GeoJSON](https://osmlab.github.io/editor-layer-index/imagery.geojson).
+Pan to the area and choose **Search local Editor Layer Index…**. This searches
+a local file up to 16 MiB at the current centre. Repeat the search after moving.
+Only supported HTTPS photo and historical photo TMS templates with attribution
+text are listed. The picker skips unsupported placeholders, WMS and entries
+requiring special configuration. Verify the provider, URL, licence and tracing
+permissions before using a source. The directory cannot grant permission.
+**Add online layer to project** adds an anonymous raster tile layer using
+RustGIS’s normal map command. This changes the GIS project and can contact
+the provider. It does not modify the OSM snapshot.
 
 ## 7. Ordered relation editing
 
@@ -210,12 +237,26 @@ for an insertion is separate from the selected occurrence’s existing role.
 Run the [relation walkthrough](osm-relations.jsonl) from the repository root
 with `cargo run -p rustgis-ui-egui --example ui_shot -- doc/osm-relations.jsonl`.
 
-### 7c. Relation-aware splitting — planned
+### 7c. Relation-aware splitting — desktop prototype
 
-Preview each affected occurrence in traversal order. Require a decision for
-ambiguous traversal, retain unresolved targets and unknown roles, and allow
-cancellation before committing both the split and membership edits together.
-Test repeated visits in opposite directions and restore them with one undo.
+Select Main path (way -2) in **walk.osm**, expand **Way geometry**, choose
+position 2 and **Split here**. Review each loaded relation ID and one-based
+position. The first half keeps the way ID. The second gets a new temporary ID.
+The original visit at #1 becomes first then second. The return at #3 becomes
+second then first. Both copies keep the original role. Empty, absent or
+unrecognized roles require an explicit traversal order for every occurrence.
+The choice controls order only. It never rewrites the original role.
+
+**Cancel** leaves the document unchanged. **Apply geometry** updates the ways,
+all reviewed route members and their reverse references together. One undo
+restores the original snapshot. Parents other than live relations with a
+single `type=route` tag block the operation. In particular, turn restrictions
+require a different policy. Only loaded references can be checked.
+
+Run `cargo run -p rustgis-ui-egui --example ui_shot -- doc/osm-route-split.jsonl`
+for a combined walkthrough over a small synthetic grid. Run the same command with
+`doc/osm-imagery.jsonl` to shift the grid 20 metres east while keeping the route
+fixed. Neither walkthrough needs a network connection.
 
 ## 8. Session history and local changes
 

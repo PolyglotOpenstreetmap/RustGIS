@@ -1043,7 +1043,7 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
     if behind_a_dialog(app, ctx) {
         return;
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
     if app.dialogs.open.is_none() && app.osm_editor.shortcut(ctx) {
         return;
     }

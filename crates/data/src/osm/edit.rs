@@ -81,7 +81,7 @@ impl Edit {
 }
 
 mod geometry;
-pub use geometry::{Operation, Vertex};
+pub use geometry::{Operation, Vertex, Visit};
 type Batch = Vec<(ObjectId, Option<Object>)>;
 
 /// Exclusive ownership keeps the history synchronized with the document.

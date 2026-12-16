@@ -1324,6 +1324,8 @@ fn main_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     }
     #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
     if app.osm_editor.active() {
+        // The usual paint path is suspended. Retire its outstanding frames so
+        // a screenshot never waits for a project image the editor won't show.
         app.map.popup = None;
         // The status bar reads the pointer's place here as on the map; none of the map's tools run.
         app.map.pointer_lonlat = resp.hover_pos().and_then(|p| screen_to_lonlat(app, rect, p));
@@ -1344,6 +1346,7 @@ fn main_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             app.map.camera_moved = true;
         }
         crate::osmeditor::handle(app, ui, rect, &resp);
+        app.map.filling = app.osm_editor.imagery_pending();
         return;
     }
     interact(app, ui, &resp, rect);

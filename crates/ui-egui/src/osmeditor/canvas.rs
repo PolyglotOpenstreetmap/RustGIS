@@ -11,6 +11,9 @@ fn distance(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 }
 
 pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: &egui::Response) {
+    let mut background = std::mem::take(&mut app.osm_editor.imagery);
+    background.paint(app, ui, rect);
+    app.osm_editor.imagery = background;
     let panel = &app.osm_editor;
     let Some(editor) = panel.editor.clone() else { return };
     let data = &editor.document().snapshot;
@@ -23,7 +26,7 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
         None => panel.id,
     };
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0., ui.visuals().extreme_bg_color);
+
     let ink = Color32::from_rgb(35, 137, 219);
     let accent = Color32::from_rgb(231, 126, 29);
     let pointer = resp.hover_pos().or_else(|| resp.interact_pointer_pos()).filter(|p| rect.contains(*p));
@@ -127,7 +130,7 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
     }
     let coord = pointer.and_then(inverse);
     let panel = &mut app.osm_editor;
-    if panel.job.is_some() {
+    if panel.job.is_some() || panel.review.is_some() {
         return;
     }
     if let Some(p) = drag {
