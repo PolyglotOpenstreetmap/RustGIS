@@ -1,4 +1,6 @@
-//! Desktop working copy, where the system's file dialogs are (not the browser or a phone). A map attribute can suggest an ID but never grant access to a file.
+//! Desktop working copy, where the system's file dialogs are (not the browser or a phone). A map
+//! attribute can suggest an ID but never grant access to a file: a copy is read from a file the user
+//! picked, or from the source of a layer the user chose to edit ([`Panel::open_file`]).
 use rustgis_engine::data::{
     io, open_guard,
     osm::{
@@ -99,6 +101,16 @@ struct Job {
     saving: bool,
 }
 
+/// The `.osm` file a layer was read from by the OSM reader, which a working copy can be made of:
+/// its rows name OSM objects, as the Identify popup's Edit OSM copy asks. Not a PBF or Overpass
+/// import, nor a file GDAL read.
+pub(super) fn layer_file(layer: &rustgis_engine::map::Layer) -> Option<String> {
+    let data = &layer.dataset;
+    let path = data.source.as_ref()?;
+    let osm = Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("osm"));
+    (osm && ["osm_object", "parents", "tags"].iter().all(|f| data.field_index(f).is_some())).then(|| path.clone())
+}
+
 /// Whether two layer sources name one file: the same text, or the same file by another spelling.
 fn same_file(a: &str, b: &str) -> bool {
     a == b || (!a.is_empty() && !b.is_empty() && std::fs::canonicalize(a).is_ok_and(|a| std::fs::canonicalize(b).is_ok_and(|b| a == b)))
@@ -125,6 +137,8 @@ pub(super) struct Panel {
     origin: String,
     editor: Option<Arc<Editor>>,
     job: Option<Job>,
+    /// An `.osm` file to open as a working copy, read when the panel is next shown.
+    queued: Option<String>,
     key: String,
     value: String,
     remove: bool,
@@ -254,6 +268,9 @@ impl Panel {
     pub(super) fn show(&mut self, ctx: &egui::Context) {
         if !self.visible {
             return;
+        }
+        if let Some(path) = self.queued.take() {
+            self.start(ctx, false, move |cancel| files::open(Path::new(&path), cancel));
         }
         if self.job.as_ref().is_some_and(|job| job.handle.is_finished())
             && let Some(job) = self.job.take()
@@ -902,5 +919,61 @@ mod tests {
         panel.edit_for_test();
         assert!(panel.holds_close() && panel.confirm);
         Ok(())
+    }
+
+    /// A working copy is reached past the launcher: from a layer read from an `.osm` file, with
+    /// no second file prompt, and from a file asked for on the start screen.
+    #[test]
+    fn a_layer_or_a_picked_file_opens_as_a_working_copy() {
+        use crate::RustGisApp;
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::with_sample();
+        app.start(&Default::default()).unwrap();
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1400.0, 860.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        // Runs frames until the file's read, on its thread, has been taken (or a minute passes).
+        fn settle(h: &mut egui_kittest::Harness<'static, crate::RustGisApp>) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            let reading = |h: &egui_kittest::Harness<'static, crate::RustGisApp>| {
+                h.state().osm_editor.job.is_some() || h.state().osm_editor.queued.is_some()
+            };
+            h.step();
+            while reading(h) && std::time::Instant::now() < deadline {
+                h.step();
+                std::thread::yield_now();
+            }
+            h.step();
+        }
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/src/osm/walk.osm").display().to_string();
+        // The sample's own layers were not read from an .osm file.
+        let other = h.state().session.map().layers[0].id;
+        assert!(h.state_mut().run("ui.osmEdit", serde_json::json!({"layer": other})).is_err());
+        assert!(!h.state().osm_editor.visible);
+
+        h.state_mut().run("layer.addData", serde_json::json!({"path": source})).unwrap();
+        let layer = h.state().session.map().layers.iter().find(|l| layer_file(l).is_some()).map(|l| l.id).expect("an OSM layer");
+        h.state_mut().run("ui.osmEdit", serde_json::json!({"layer": layer})).unwrap();
+        settle(&mut h);
+        assert!(h.state().osm_editor.active(), "{}", h.state().osm_editor.message);
+        assert!(h.query_by_label("JOSM").is_some() && h.query_by_label("iD").is_some());
+        // Asked for again, the copy already open is shown as it is.
+        h.state_mut().run("ui.osmEdit", serde_json::json!({"layer": layer})).unwrap();
+        assert!(h.state().osm_editor.active() && !h.state().osm_editor.message.contains("Close the current"));
+
+        // From the start screen: the file dialog's answer is the file opened.
+        h.state_mut().osm_editor = Panel::default();
+        h.state_mut().run("ui.osmEdit", Value::Null).unwrap();
+        assert!(!h.state().osm_editor.visible, "a cancelled dialog opens nothing");
+        crate::dialogs::PICKED.with(|p| *p.borrow_mut() = Some(source));
+        h.state_mut().run("ui.osmEdit", Value::Null).unwrap();
+        settle(&mut h);
+        assert!(h.state().osm_editor.active() && !h.state().ui.backstage);
+        assert!(!h.state().osm_editor.needs_save());
     }
 }

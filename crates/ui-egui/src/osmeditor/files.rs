@@ -16,6 +16,22 @@ fn resume(path: &Path, cancel: &AtomicBool) -> Result<Done, String> {
     Ok(opened(editor, id))
 }
 
+/// A whole `.osm` file as a working copy, with its first object that is not deleted selected.
+pub(super) fn open(path: &Path, cancel: &AtomicBool) -> Result<Done, String> {
+    let editor = read_copy(path)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".into());
+    }
+    let data = &editor.document().snapshot;
+    let id = data
+        .objects()
+        .find(|o| o.metadata.visible != Some(false) && o.metadata.action != Some(Action::Delete))
+        .or_else(|| data.objects().next())
+        .ok_or("The OSM file contains no objects")?
+        .id();
+    Ok(opened(editor, id))
+}
+
 pub(super) fn opened(editor: Editor, id: ObjectId) -> Done {
     let data = &editor.document().snapshot;
     let mut bounds: Option<[f64; 4]> = None;
@@ -68,6 +84,26 @@ impl Panel {
         }
     }
 
+    /// Opens an `.osm` file as a working copy, past the launcher: `path` is the source of a layer
+    /// the user chose to edit, and without one the file is asked for. A file that can't be read
+    /// leaves the launcher open with the reason. `false` is a cancelled file dialog.
+    pub(crate) fn open_file(&mut self, path: Option<String>, bounds: [f64; 4]) -> bool {
+        if self.editor.is_some() || self.job.is_some() {
+            self.visible = true;
+            // The copy already open is the one asked for: show it, edits and all.
+            if !path.as_deref().is_some_and(|p| self.editor.is_some() && same_file(&self.origin, p)) {
+                self.message = "Close the current OSM working copy before opening another file.".into();
+            }
+            return true;
+        }
+        let Some(path) = path.or_else(|| crate::dialogs::pick_open(&["osm"], "OpenStreetMap XML")) else { return false };
+        self.launch(bounds);
+        self.source = path.clone();
+        self.origin = path.clone();
+        self.queued = Some(path);
+        true
+    }
+
     pub(super) fn launcher_form(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, bounds: [f64; 4]) {
         ui.label(tl!("Choose a source for your working copy."));
         if ui.button(tl!("Open OSM file…")).on_hover_text(tl!("Open an .osm XML file up to 16 MiB.")).clicked()
@@ -76,20 +112,7 @@ impl Panel {
             self.source = path.clone();
             self.origin = path.clone();
             self.message.clear();
-            self.start(ctx, false, move |cancel| {
-                let editor = read_copy(Path::new(&path))?;
-                if cancel.load(Ordering::Relaxed) {
-                    return Err("Cancelled".into());
-                }
-                let data = &editor.document().snapshot;
-                let id = data
-                    .objects()
-                    .find(|o| o.metadata.visible != Some(false) && o.metadata.action != Some(Action::Delete))
-                    .or_else(|| data.objects().next())
-                    .ok_or("The OSM file contains no objects")?
-                    .id();
-                Ok(opened(editor, id))
-            });
+            self.start(ctx, false, move |cancel| open(Path::new(&path), cancel));
         }
         if ui.button(tl!("Open OSM session…")).clicked() {
             self.resume_dialog(ctx);
