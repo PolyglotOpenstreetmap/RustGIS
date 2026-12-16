@@ -126,6 +126,29 @@ impl Panel {
         Ok(())
     }
 
+    /// Whether the working copy holds edits that no saved copy has: a request to close the window
+    /// waits on it ([`crate::saveprompt::close_requested`]), as quitting would discard them. The
+    /// panel then asks to save a new copy or discard the changes; a save being written keeps it too.
+    pub(super) fn holds_close(&mut self) -> bool {
+        if !self.dirty {
+            return false;
+        }
+        self.visible = true;
+        self.confirm = true;
+        self.message = "The OSM working copy has unsaved changes. Save a new copy or discard them, then close again.".into();
+        true
+    }
+
+    /// Applies one tag edit to the loaded copy, as the form does.
+    #[cfg(test)]
+    pub(super) fn edit_for_test(&mut self) {
+        let (Some(id), Some(editor)) = (self.id, self.editor.as_mut().and_then(Arc::get_mut)) else { return };
+        if editor.apply([Edit::Tag(id, "note".into(), Some("edited".into()))]).is_ok_and(|n| n > 0) {
+            self.cursor += 1;
+            self.dirty = true;
+        }
+    }
+
     fn focus(&mut self, id: ObjectId) {
         self.slot = 1;
         self.target.clear();
