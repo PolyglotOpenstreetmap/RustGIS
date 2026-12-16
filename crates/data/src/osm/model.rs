@@ -21,9 +21,18 @@ pub struct Position {
     pub lat_e7: i64,
 }
 
+/// Pending local edit, independent of server visibility.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Action {
+    Create,
+    Modify,
+    Delete,
+}
+
 /// Preserve absent metadata separately from explicit zero and false values.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Metadata {
+    pub action: Option<Action>,
     pub version: Option<u64>,
     pub changeset: Option<i64>,
     pub timestamp: Option<String>,
@@ -65,7 +74,7 @@ impl Object {
 }
 
 /// One current object per typed ID. References can resolve later, in any load order.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Eq, PartialEq)]
 pub struct Snapshot {
     objects: BTreeMap<ObjectId, Object>,
 }

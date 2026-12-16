@@ -4,7 +4,7 @@ This is the PolyglotOpenstreetmap fork's plan. Upstream has made no commitment t
 Keep ordinary PBF and Overpass GIS imports working as they do today. Editing needs a
 native graph because a rendered feature cannot recover member order or node identity.
 
-## 1. Native snapshot — implemented locally
+## 1. Native snapshot — implemented
 
 [The model](../crates/data/src/osm/model.rs) follows the OSM
 [Elements specification](https://wiki.openstreetmap.org/wiki/Elements).
@@ -20,16 +20,33 @@ references recursively. Semantic validation belongs in later phases.
 
 Run `cargo test --locked -p rustgis-data --lib osm::model`. Check that equal numeric
 IDs coexist across types, coincident nodes remain distinct, and unresolved, cyclic
-and repeated references survive insertion. No file reader or editing UI uses this
-model yet.
+and repeated references survive insertion. The XML reader uses this model. Map editing is still planned.
 
-## 2. Local OSM XML interchange
+## 2. Local OSM XML interchange — library implemented
 
-Read and write bounded .osm snapshots. Preserve versions, attribution, tags, references
-and roles. Specify handling of local edit markers and unsupported extensions before
-claiming round-trip support. Reject unsafe overwrites and report losses through RustGIS.
-Verify semantic equality after save and reload of a partial extract with negative IDs.
-Exercise malformed XML and resource limits separately.
+[XML module](../crates/data/src/osm/xml.rs) · [Synthetic partial extract](../crates/data/src/osm/partial.osm)
+
+Use `rustgis_data::osm::xml::read(&bytes)` to load a UTF-8 OSM 0.6 snapshot.
+Inspect `document.snapshot`, `document.header()` and `document.bounds()`.
+Call `rustgis_data::osm::xml::write(&document)` to produce a new byte buffer.
+Neither operation opens a file. A future save command should use a new destination
+by default and verify a successful write before replacing any existing file.
+
+The reader retains multiple bounds, root upload and download policies, attribution,
+versions, user metadata, visibility and pending create, modify and delete actions.
+Coordinates use exact decimal conversion to 1e-7 degrees. Output orders objects by
+type and ID and normalizes indentation, quoting and numeric spelling. Comments
+are omitted. Ordered tags, way nodes and relation members retain their own order.
+
+For local extracts the limits are 16 MiB and 500,000 XML nodes, including whitespace
+nodes on input. Unsupported elements, attributes, unknown actions, duplicate object
+identities, partial coordinate pairs and excess significant coordinate precision
+return a format error. OSMChange, history files and compressed input are out of scope.
+
+Run `cargo test --locked -p rustgis-data --lib osm::`. For manual interoperability
+testing save a small edited extract in JOSM, pass the bytes through read and write,
+then open a separate output copy in JOSM. Compare pending actions, downloaded areas,
+tags and repeated member positions without uploading. This manual check remains open.
 
 ## 3. Topology and reverse references
 

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<osm version="0.6" generator="RustGIS test" upload="never" download="never">
+  <bounds minlat="50" minlon="-1" maxlat="51" maxlon="1" origin="local"/>
+  <bounds minlat="51" minlon="0" maxlat="52" maxlon="1.123456789"/>
+  <node id="-1" lat="50.8500001" lon="-0.0000001" action="modify">
+    <tag k="name" v="Liège &amp; &quot;Nord&quot;&#10;&#9;&#13;&lt;"/>
+    <tag k="name" v="duplicate"/>
+  </node>
+  <node id="8" action="delete" visible="false" version="4"/>
+  <way id="7" action="create"><nd ref="-1"/><nd ref="99"/><nd ref="-1"/></way>
+  <relation id="7" version="3" action="modify" changeset="123" timestamp="2025-01-01T00:00:00Z" uid="5" user="A &amp; B">
+    <member type="way" ref="7" role=""/>
+    <member type="node" ref="-1" role="stop"/>
+    <member type="way" ref="7"/>
+    <member type="relation" ref="7" role="nested"/>
+    <tag k="type" v="route"/>
+  </relation>
+</osm>
