@@ -82,6 +82,8 @@ impl Edit {
 
 mod change;
 mod geometry;
+mod reconcile;
+pub use reconcile::Review;
 mod session;
 pub use geometry::{Operation, Vertex, Visit};
 pub use session::MAX_SESSION_BYTES;

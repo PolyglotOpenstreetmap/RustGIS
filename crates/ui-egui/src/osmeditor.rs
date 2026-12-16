@@ -77,6 +77,7 @@ fn write_new(path: &Path, bytes: &[u8], cancel: &AtomicBool) -> Result<(), Strin
 }
 
 enum Done {
+    Incoming(xml::Document),
     Opened(Editor, ObjectId, Option<[f64; 4]>),
     Session,
     Export,
@@ -99,6 +100,7 @@ fn same_file(a: &str, b: &str) -> bool {
 #[derive(Default)]
 pub(super) struct Panel {
     download: Option<download::Request>,
+    incoming: Option<download::Incoming>,
     imagery: imagery::Background,
     tool: Tool,
     profile: interaction::Profile,
@@ -243,6 +245,11 @@ impl Panel {
             && let Some(job) = self.job.take()
         {
             match job.handle.join() {
+                Ok(Ok(Done::Incoming(doc))) => {
+                    if !job.cancel.load(Ordering::Relaxed) {
+                        self.review_download(doc);
+                    }
+                }
                 Ok(Ok(Done::Catalog(rows))) => {
                     self.message = format!("{} compatible imagery sources at the search centre.", rows.len());
                     self.imagery.rows = rows;
@@ -283,7 +290,7 @@ impl Panel {
             self.changes_window(ctx);
         }
         let Some(id) = self.id else {
-            let title = if self.download.is_some() { tl!("Download OSM object") } else { tl!("Open OSM session") };
+            let title = if self.download.is_some() { tl!("Download OSM data") } else { tl!("Open OSM session") };
             egui::Window::new(title).show(ctx, |ui| {
                 if let Some(job) = &self.job {
                     ui.spinner();
@@ -344,6 +351,10 @@ impl Panel {
                         self.start(ctx, false, move |_| load(Path::new(&path), id).map(Done::Loaded));
                     }
                 } else {
+                    if self.incoming.is_some() {
+                        self.merge_form(ui);
+                        return;
+                    }
                     self.form(ui, id);
                     ui.separator();
                     ui.horizontal(|ui| {
@@ -363,6 +374,7 @@ impl Panel {
                         }
                     });
                     self.session_buttons(ui, ctx);
+                    self.update_buttons(ui, ctx, id);
                     ui.weak(tl!("Separate from project saves. Export does not save the session."));
                 }
                 if !self.message.is_empty() {

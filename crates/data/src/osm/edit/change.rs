@@ -50,7 +50,9 @@ impl Editor {
         let data = &self.document.snapshot;
         let mut original = BTreeMap::new();
         for (id, o) in self.undo.iter().flatten() {
-            original.entry(*id).or_insert(o.as_ref());
+            if let Some(o) = o {
+                original.entry((*id, o.metadata.version)).or_insert(o);
+            }
         }
         let mut create = BTreeMap::new();
         let mut modify = vec![];
@@ -72,13 +74,13 @@ impl Editor {
                 return Err(format!("Invalid ID for {id:?}"));
             }
             let version = o.metadata.version.filter(|v| *v > 0).ok_or_else(|| format!("{id:?} needs its original version"))?;
-            if let Some(Some(old)) = original.get(&id) {
-                if old.metadata.version != Some(version) {
-                    return Err(format!("Changed source version on {id:?}"));
-                }
-                if old.metadata.action.is_none() && action == Some(Action::Modify) && old.element == o.element && old.tags == o.tags {
-                    continue;
-                }
+            if let Some(old) = original.get(&(id, Some(version)))
+                && old.metadata.action.is_none()
+                && action == Some(Action::Modify)
+                && old.element == o.element
+                && old.tags == o.tags
+            {
+                continue;
             }
             if action == Some(Action::Delete) {
                 delete.insert(id, o);

@@ -1,4 +1,4 @@
-//! One public OSM API 0.6 object per explicit request. No recursive fetches.
+//! OSM API 0.6 downloads. No recursive fetches.
 use super::{model::ObjectId, xml};
 use std::{
     io::Read,
@@ -18,7 +18,7 @@ fn url(id: ObjectId) -> Result<String, String> {
     Ok(format!("https://api.openstreetmap.org/api/0.6/{kind}/{raw}{suffix}"))
 }
 
-fn response(id: ObjectId, status: u16, mut body: impl Read, cancel: &AtomicBool) -> Result<xml::Document, String> {
+fn response(id: Option<ObjectId>, status: u16, mut body: impl Read, cancel: &AtomicBool) -> Result<xml::Document, String> {
     match status {
         200 => {}
         404 => return Err("OSM object not found".into()),
@@ -42,7 +42,7 @@ fn response(id: ObjectId, status: u16, mut body: impl Read, cancel: &AtomicBool)
         bytes.extend_from_slice(&buf[..count]);
     }
     let doc = xml::read(&bytes).map_err(|e| e.to_string())?;
-    if doc.snapshot.get(id).is_none() {
+    if doc.snapshot.objects().len() == 0 || id.is_some_and(|id| doc.snapshot.get(id).is_none()) {
         return Err("Requested object missing from OSM response".into());
     }
     for o in doc.snapshot.objects() {
@@ -60,6 +60,28 @@ fn response(id: ObjectId, status: u16, mut body: impl Read, cancel: &AtomicBool)
 /// Download a node or a way/relation with the dependencies supplied by OSM.
 /// A relation may still have missing descendants. Call on a worker thread.
 pub fn download(id: ObjectId, cancel: &AtomicBool) -> Result<xml::Document, String> {
+    fetch(client(), &url(id)?, Some(id), cancel)
+}
+
+fn map_url([w, s, e, n]: [f64; 4]) -> Result<String, String> {
+    if !((-180.0..=180.0).contains(&w)
+        && (-90.0..=90.0).contains(&s)
+        && w < e
+        && e <= 180.0
+        && s < n
+        && n <= 90.0
+        && (e - w) * (n - s) <= 0.25)
+    {
+        return Err("Choose a WGS84 area up to 0.25 square degrees without crossing the date line".into());
+    }
+    Ok(format!("https://api.openstreetmap.org/api/0.6/map?bbox={w},{s},{e},{n}"))
+}
+
+pub fn area(bounds: [f64; 4], cancel: &AtomicBool) -> Result<xml::Document, String> {
+    fetch(client(), &map_url(bounds)?, None, cancel)
+}
+
+fn client() -> &'static ureq::Agent {
     static CLIENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
         ureq::Agent::config_builder()
             .tls_config(crate::http::tls_config())
@@ -70,11 +92,10 @@ pub fn download(id: ObjectId, cancel: &AtomicBool) -> Result<xml::Document, Stri
             .build()
             .into()
     });
-    let endpoint = url(id)?;
-    fetch(&CLIENT, &endpoint, id, cancel)
+    &CLIENT
 }
 
-fn fetch(client: &ureq::Agent, endpoint: &str, id: ObjectId, cancel: &AtomicBool) -> Result<xml::Document, String> {
+fn fetch(client: &ureq::Agent, endpoint: &str, id: Option<ObjectId>, cancel: &AtomicBool) -> Result<xml::Document, String> {
     if cancel.load(Ordering::Relaxed) {
         return Err("Cancelled".into());
     }
@@ -95,6 +116,10 @@ mod tests {
         assert!(url(ObjectId::Relation(3))?.ends_with("/relation/3/full"));
         assert!(url(ObjectId::Way(-1)).is_err());
         assert!(url(ObjectId::Relation(0)).is_err());
+        assert!(map_url([4., 50., 4.1, 50.1])?.ends_with("bbox=4,50,4.1,50.1"));
+        for b in [[0., 0., 1., 1.], [1., 0., 0., 1.], [0., 0., f64::NAN, 1.], [0., 90., 1., 91.]] {
+            assert!(map_url(b).is_err());
+        }
         Ok(())
     }
 
@@ -126,7 +151,7 @@ mod tests {
         })?;
         let client = ureq::Agent::config_builder().proxy(None).timeout_global(Some(Duration::from_secs(5))).build().into();
         let id = ObjectId::Relation(3);
-        let doc = fetch(&client, &endpoint, id, &AtomicBool::new(false))?;
+        let doc = fetch(&client, &endpoint, Some(id), &AtomicBool::new(false))?;
         server.join().map_err(|_| "mock server failed")??;
         let o = doc.snapshot.get(id).ok_or("missing relation")?;
         assert_eq!(o.metadata.version, Some(9));
@@ -151,15 +176,15 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let good = br#"<osm version="0.6"><way id="1" version="5"/></osm>"#;
         for code in [301, 404, 410, 429, 500, 509] {
-            assert!(response(id, code, &good[..], &cancel).is_err());
+            assert!(response(Some(id), code, &good[..], &cancel).is_err());
         }
-        assert!(response(id, 200, &good[..], &AtomicBool::new(true)).is_err());
-        assert!(response(id, 200, &good[..30], &cancel).is_err());
-        assert!(response(ObjectId::Relation(1), 200, &good[..], &cancel).is_err());
+        assert!(response(Some(id), 200, &good[..], &AtomicBool::new(true)).is_err());
+        assert!(response(Some(id), 200, &good[..30], &cancel).is_err());
+        assert!(response(Some(ObjectId::Relation(1)), 200, &good[..], &cancel).is_err());
         for attrs in ["", "version='0'", "version='1' action='modify'", "version='2' visible='false'"] {
             let xml = format!("<osm version='0.6'><way id='1' {attrs}/></osm>");
-            assert!(response(id, 200, xml.as_bytes(), &cancel).is_err());
+            assert!(response(Some(id), 200, xml.as_bytes(), &cancel).is_err());
         }
-        assert!(response(id, 200, std::io::repeat(0), &cancel).is_err());
+        assert!(response(Some(id), 200, std::io::repeat(0), &cancel).is_err());
     }
 }
