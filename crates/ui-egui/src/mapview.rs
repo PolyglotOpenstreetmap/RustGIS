@@ -1306,6 +1306,24 @@ fn main_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             radius_panel(app, ui, rect);
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.osm_editor.active() {
+        app.map.popup = None;
+        if let Some(p) = resp.hover_pos() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y + i.zoom_delta().ln() * 300.0);
+            if scroll.abs() > 0.1 {
+                zoom(app, (f64::from(scroll) * 0.0028).exp(), f64::from(p.x - rect.min.x), f64::from(p.y - rect.min.y), w, h);
+                app.map.camera_moved = true;
+            }
+        }
+        if resp.dragged() {
+            let d = resp.drag_delta();
+            pan(app, d.x as f64, d.y as f64, w, h);
+            app.map.camera_moved = true;
+        }
+        crate::osmeditor::handle(app, ui, rect, &resp);
+        return;
+    }
     interact(app, ui, &resp, rect);
 
     let paper = theme_paper(app.session.map(), &t);
@@ -1323,8 +1341,7 @@ fn main_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 
     if !app.map.hide_overlays {
         overlays(app, ui, &ui.painter_at(rect), rect, &t);
-        #[cfg(not(target_arch = "wasm32"))]
-        crate::osmeditor::handle(app, ui, rect);
+
         popup(app, ui, rect);
     }
 }

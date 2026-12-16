@@ -81,8 +81,8 @@ of children and parents. Missing or invalid nodes break a trace. Closed ways are
 lines. Relation membership is available even when a relation has no geometry.
 
 The GIS layers are copies. Ordinary GIS edits do not update linked objects or
-the source file. Native session storage, protected views, clickable references
-and editing controls remain open. No OSM upload is performed.
+the source file. The separate working copy below supports reference navigation and editing.
+Native project storage and protected GIS views remain open. No OSM upload is performed.
 
 Run the [headless example](osm-inspection.jsonl) from the repository root with
 `cargo run -p rustgis-ui-egui --example ui_shot -- doc/osm-inspection.jsonl`.
@@ -100,19 +100,64 @@ Use **Save new copy…** before quitting. The editor checks the exported XML by
 reading it back and refuses to overwrite an existing file. Project saves
 exclude this working copy. Reopen the exported file to refresh the GIS layers.
 
-## 6. Node and way editing
+## 6. Node and way editing — desktop prototype
 
-Local edits move a node by identity or insert an existing node into a way.
-The shared-node regression checks the geometry of both parent ways after a move.
-Drag the selected node’s blue handle and apply the preview or cancel it.
-The overlay previews up to 256 incident occurrences over the original map.
-For a way, enter an existing node ID and choose its insertion position.
-New object creation, detach, split and join remain open.
+### 6b. Live geometry
 
-Move, insert and detach nodes by ID. Preview affected objects before splits or joins.
-Defer operations with ambiguous relation effects until they can be resolved safely.
-Move one shared node and verify every referencing way updates while a coincident,
-independent node stays fixed.
+Open the working copy as in phase 5. A dedicated editing canvas temporarily
+replaces the main map. It draws and selects from the working snapshot after
+each edit, undo and redo. Pan by dragging the background and zoom with the
+wheel. Click a node or way to select it. Drag the selected node’s blue handle
+and apply or cancel the preview. In the example, moving Junction changes all
+three incident segments. Missing nodes interrupt the line.
+
+Closing the editor returns to the original GIS layers. Basemaps and other
+project layers are hidden in the editor. Rendering currently scans the extract
+each frame, so use small local extracts.
+
+### 6c. Creation
+
+Choose **New node** and click once. For a way, choose **Draw way**, click
+vertices, then **Finish way**. **Back** removes a draft vertex. **Cancel**
+discards the draft. Finishing creates the way and all new nodes in one undo
+step. Temporary negative IDs skip both loaded IDs and unresolved references.
+Ways accept 2 to 2000 vertices. To insert a node by ID on a selected way,
+use **Insert existing node**.
+
+### 6d. Snapping and shared nodes
+
+Enable **Snap** to reuse a nearby existing node when placing a point or
+drawing a way. The orange ring marks a target within ten screen points.
+Snapping does not insert a node into a segment. With snapping off, overlapping
+points retain distinct IDs.
+
+**Merge into another node** retains the entered target’s position and redirects
+loaded references, including repeated relation members in their original slots.
+Conflicting tags and ways containing both nodes block the merge. Check the
+reference count before applying. In **Way geometry**, **Disconnect** replaces
+the chosen shared occurrence with an untagged node at the same position.
+The old node retains its tags and other memberships. A ring’s paired endpoints
+stay together.
+
+### 6e. Structural way edits
+
+Use a newly drawn open way with three vertices for the following checks.
+The example’s original ways belong to a route and are protected.
+
+1. Choose position 2 in **Way geometry**, then **Split here** and **Apply geometry**.
+   Both halves retain the split node and tags. The first retains the original ID.
+2. Select the first half, enter the second way’s ID and choose **Join ways**.
+   Check the retained ID before applying. The ways must have identical ordered
+   tags and meet end to start. A join that creates a ring is refused.
+3. **Reverse** changes node order. Inspect **References** and undo to compare.
+
+Split, join and reverse require complete open ways without loaded parent
+relations. Reverse accepts a limited set of tags to avoid changing direction
+semantics. Relation-aware propagation belongs to phase 7. Only loaded references
+are known. Check the original extract before using the exported copy.
+
+Run the [editing walkthrough](osm-editing.jsonl) from the repository root with
+`cargo run -p rustgis-ui-egui --example ui_shot -- doc/osm-editing.jsonl`.
 
 ## 7. Ordered relation editing
 

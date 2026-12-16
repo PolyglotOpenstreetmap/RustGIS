@@ -94,15 +94,17 @@ impl Snapshot {
         }
     }
 
-    // Edits can only exchange existing objects of identical identity.
-    pub(super) fn exchange(&mut self, other: &mut Object) {
-        if let Some(current) = self.objects.get_mut(&other.id()) {
-            if current.element != other.element {
-                self.parents.remove(current);
-                self.parents.index(other);
-            }
-            std::mem::swap(current, other);
+    // A missing value represents creation or removal in reversible history.
+    pub(super) fn exchange(&mut self, id: ObjectId, value: &mut Option<Object>) {
+        let old = self.objects.remove(&id);
+        if let Some(obj) = &old {
+            self.parents.remove(obj);
         }
+        if let Some(new) = value.take() {
+            self.parents.index(&new);
+            self.objects.insert(id, new);
+        }
+        *value = old;
     }
 
     pub fn get(&self, id: ObjectId) -> Option<&Object> {

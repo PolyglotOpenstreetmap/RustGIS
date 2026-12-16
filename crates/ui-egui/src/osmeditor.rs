@@ -2,7 +2,7 @@
 use rustgis_engine::data::{
     io, open_guard,
     osm::{
-        edit::{Edit, Editor},
+        edit::{Edit, Editor, Operation, Vertex},
         model::{Action, Element, Member, NodeId, ObjectId, Position, Snapshot},
         xml,
     },
@@ -80,6 +80,12 @@ struct Job {
 
 #[derive(Default)]
 pub(super) struct Panel {
+    tool: Tool,
+    vertices: Vec<Vertex>,
+    operation: Option<Operation>,
+    review: Option<(Operation, String)>,
+    other: String,
+    snap: bool,
     id: Option<ObjectId>,
     source: String,
     editor: Option<Arc<Editor>>,
@@ -100,7 +106,19 @@ pub(super) struct Panel {
     saved: Option<usize>,
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum Tool {
+    #[default]
+    Select,
+    Point,
+    Draw,
+}
+
 impl Panel {
+    pub(super) fn active(&self) -> bool {
+        self.visible && self.editor.is_some()
+    }
+
     pub(super) fn select(&mut self, p: &Value) -> Result<(), String> {
         let id = identity(p["object"].as_str().unwrap_or_default())?;
         let source = p["source"].as_str().unwrap_or_default();
@@ -127,6 +145,10 @@ impl Panel {
     }
 
     fn focus(&mut self, id: ObjectId) {
+        self.tool = Tool::Select;
+        self.review = None;
+        self.vertices.clear();
+        self.other.clear();
         self.slot = 1;
         self.target.clear();
         self.role.clear();
@@ -197,7 +219,7 @@ impl Panel {
                     return;
                 }
                 if self.editor.is_none() {
-                    ui.label(tl!("Choose the original .osm file to edit a separate copy. The map stays unchanged."));
+                    ui.label(tl!("Choose the original .osm file to edit a separate copy. The live editor temporarily replaces the map."));
                     if ui.button(tl!("Choose OSM file…")).clicked()
                         && let Some(path) = crate::dialogs::pick_open(&["osm"], "OpenStreetMap XML")
                     {
@@ -208,7 +230,12 @@ impl Panel {
                     self.form(ui, id);
                     ui.separator();
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(self.proposed.is_none(), egui::Button::new(tl!("Save new copy…"))).clicked()
+                        if ui
+                            .add_enabled(
+                                self.review.is_none() && self.proposed.is_none() && self.vertices.is_empty(),
+                                egui::Button::new(tl!("Save new copy…")),
+                            )
+                            .clicked()
                             && let Some(path) = crate::dialogs::pick_save("edited.osm", &["osm"], "OpenStreetMap XML")
                             && let Some(editor) = self.editor.clone()
                         {
@@ -236,7 +263,7 @@ impl Panel {
                         }
                     });
                 } else if ui.button(tl!("Close")).clicked() {
-                    if self.dirty {
+                    if self.dirty || !self.vertices.is_empty() || self.proposed.is_some() {
                         self.confirm = true;
                     } else {
                         *self = Self::default();
@@ -248,8 +275,60 @@ impl Panel {
     fn form(&mut self, ui: &mut egui::Ui, id: ObjectId) {
         let Some(editor) = self.editor.as_mut().and_then(Arc::get_mut) else { return };
         let data = &editor.document().snapshot;
+        if let Some((_, description)) = &self.review {
+            ui.label(description);
+            let mut accept = false;
+            let mut cancel = false;
+            ui.horizontal(|ui| {
+                accept = ui.button(tl!("Apply geometry")).clicked();
+                cancel = ui.button(tl!("Cancel")).clicked();
+            });
+            if cancel {
+                self.review = None;
+            }
+            if !accept {
+                return;
+            }
+            self.operation = self.review.take().map(|(op, _)| op);
+        }
         let mut next = None;
         let mut edit = None;
+        ui.horizontal_wrapped(|ui| {
+            if ui.selectable_label(self.tool == Tool::Select, tl!("Select")).clicked() {
+                self.vertices.clear();
+                self.tool = Tool::Select;
+            }
+            if ui.selectable_label(self.tool == Tool::Point, tl!("New node")).clicked() {
+                self.vertices.clear();
+                self.proposed = None;
+                self.tool = Tool::Point;
+            }
+            if ui.selectable_label(self.tool == Tool::Draw, tl!("Draw way")).clicked() {
+                self.proposed = None;
+                self.tool = Tool::Draw;
+            }
+            ui.checkbox(&mut self.snap, tl!("Snap"));
+        });
+        if self.tool == Tool::Draw {
+            ui.label(format!("{} / 2000 vertices · click to add", self.vertices.len()));
+            ui.horizontal(|ui| {
+                if ui.button(tl!("Back")).clicked() {
+                    self.vertices.pop();
+                }
+                if ui.add_enabled(self.vertices.len() >= 2, egui::Button::new(tl!("Finish way"))).clicked() {
+                    self.operation = Some(Operation::Draw(self.vertices.clone()));
+                }
+                if ui.button(tl!("Cancel")).clicked() {
+                    self.vertices.clear();
+                    self.tool = Tool::Select;
+                }
+            });
+        } else if self.tool == Tool::Point {
+            ui.label(tl!("Click to place a node. Snap reuses nearby nodes."));
+        }
+        if self.tool == Tool::Draw && self.operation.is_none() {
+            return;
+        }
         if let Some(o) = data.get(id) {
             ui.separator();
             if let Element::Node { id: node, position: Some(p) } = &o.element {
@@ -268,9 +347,16 @@ impl Panel {
                     });
                 } else {
                     ui.weak(tl!("Drag the blue handle to preview a move."));
-                    if data.parents(id).nth(256).is_some() {
-                        ui.label(tl!("Preview limited to the first 256 parent occurrences."));
-                    }
+                    ui.collapsing(tl!("Merge into another node"), |ui| {
+                        ui.label(tl!("Keep target position and redirect all loaded references."));
+                        ui.text_edit_singleline(&mut self.other);
+                        if ui.button(tl!("Merge into node ID")).clicked() {
+                            match self.other.trim().parse() {
+                                Ok(n) => self.review = Some((Operation::Merge { source: *node, keep: NodeId(n) },format!("Redirect {} loaded references to node {n} and retire node {}. Unloaded references cannot be checked.",data.parents(id).count(),node.0))),
+                                Err(_) => self.message = "Enter a numeric target node ID".into(),
+                            }
+                        }
+                    });
                 }
                 ui.separator();
             }
@@ -330,6 +416,45 @@ impl Panel {
                 ui.separator();
             }
             if let Element::Way { id: way, nodes } = &o.element {
+                ui.collapsing(tl!("Way geometry"), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(tl!("Node position"));
+                        ui.add(egui::DragValue::new(&mut self.slot).range(1..=nodes.len().max(1)));
+                        if let Some(n) = nodes.get(self.slot.saturating_sub(1)) {
+                            ui.monospace(format!("node {}", n.0));
+                        }
+                    });
+                    let at = self.slot.saturating_sub(1);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(tl!("Split here")).clicked() {
+                            self.review = Some((
+                                Operation::Split { way: *way, at },
+                                format!("Split way {way} at position {}. The first part retains the ID. Both parts keep the tags.", at + 1),
+                            ));
+                        }
+                        if ui.button(tl!("Disconnect")).clicked() {
+                            self.operation = Some(Operation::Disconnect { way: *way, at });
+                        }
+                        if ui.button(tl!("Reverse")).clicked() {
+                            self.operation = Some(Operation::Reverse(*way));
+                        }
+                    });
+                    ui.label(tl!("Other way ID (retain selected way)"));
+                    ui.text_edit_singleline(&mut self.other);
+                    if ui.button(tl!("Join ways")).clicked() {
+                        match self.other.trim().parse() {
+                            Ok(other) => {
+                                self.review = Some((
+                                    Operation::Join { way: *way, other },
+                                    format!(
+                                        "Join way {other} into way {way} and retire way {other}. Only loaded references can be checked."
+                                    ),
+                                ))
+                            }
+                            Err(_) => self.message = "Enter a numeric way ID".into(),
+                        }
+                    }
+                });
                 ui.collapsing(tl!("Insert existing node"), |ui| {
                     ui.horizontal(|ui| {
                         ui.label(tl!("Position"));
@@ -415,8 +540,16 @@ impl Panel {
         } else {
             ui.label(tl!("Object missing from this extract."));
         }
-        if let Some(edit) = edit {
-            match editor.apply([edit]) {
+        let outcome = if let Some(op) = self.operation.take() {
+            Some(editor.geometry(op).map(|id| {
+                next = Some(id);
+                1
+            }))
+        } else {
+            edit.map(|e| editor.apply([e]))
+        };
+        if let Some(result) = outcome {
+            match result {
                 Ok(0) => self.message = "No change".into(),
                 Ok(_) => {
                     if self.saved.is_some_and(|n| n > self.cursor) {
@@ -426,11 +559,15 @@ impl Panel {
                     self.dirty = true;
                     self.message = "Applied to working copy".into();
                     self.resolve = false;
+                    ui.ctx().request_repaint();
                 }
                 Err(e) => self.message = e,
             }
         }
         ui.horizontal(|ui| {
+            if !self.vertices.is_empty() {
+                ui.disable();
+            }
             let undo = ui.button(tl!("Undo")).clicked();
             let redo = ui.button(tl!("Redo")).clicked();
             if (undo && editor.undo()) || (redo && editor.redo()) {
@@ -442,6 +579,10 @@ impl Panel {
                 self.dirty = self.saved != Some(self.cursor);
                 self.proposed = None;
                 self.message.clear();
+                let data = &editor.document().snapshot;
+                if data.get(id).is_none_or(|o| o.metadata.action == Some(Action::Delete)) {
+                    next = data.objects().find(|o| o.metadata.action != Some(Action::Delete)).map(|o| o.id());
+                }
             }
         });
         if let Some(n) = next {
@@ -488,51 +629,5 @@ fn node_position(data: &Snapshot, id: NodeId) -> Option<Position> {
     (p.lon_e7.unsigned_abs() <= 1_800_000_000 && p.lat_e7.unsigned_abs() <= 900_000_000).then_some(p)
 }
 
-/// Draw only immediate incident segments. Missing neighbours never cause a bridge.
-pub(super) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect) {
-    use crate::mapview::{lonlat_to_screen, screen_to_lonlat};
-    use rustgis_engine::geom::Coord;
-    let panel = &app.osm_editor;
-    if !panel.visible || panel.job.is_some() {
-        return;
-    }
-    let (Some(ObjectId::Node(node)), Some(editor)) = (panel.id, &panel.editor) else { return };
-    let data = &editor.document().snapshot;
-    let Some(origin) = node_position(data, node) else { return };
-    let project = |p: Position| lonlat_to_screen(app, rect, Coord::new(p.lon_e7 as f64 / 1e7, p.lat_e7 as f64 / 1e7));
-    let Some(center) = project(panel.proposed.unwrap_or(origin)).filter(|p| rect.contains(*p)) else { return };
-    let response = ui.interact(
-        egui::Rect::from_center_size(center, egui::vec2(22., 22.)),
-        ui.scope_id().with(("osm-node", node)),
-        egui::Sense::drag(),
-    );
-    let painter = ui.painter_at(rect);
-    let ink = egui::Color32::from_rgb(0, 104, 197);
-    for occurrence in data.parents(ObjectId::Node(node)).take(256) {
-        let Some(parent) = data.get(occurrence.parent) else { continue };
-        if parent.metadata.action == Some(Action::Delete) || parent.metadata.visible == Some(false) {
-            continue;
-        }
-        let Element::Way { nodes, .. } = &parent.element else { continue };
-        let at = occurrence.position;
-        for i in [at.checked_sub(1), at.checked_add(1)].into_iter().flatten() {
-            if let Some(other) = nodes.get(i).filter(|n| **n != node)
-                && let Some(p) = node_position(data, *other).and_then(project)
-                && p.distance(center) < rect.width().max(rect.height()) * 2.
-            {
-                painter.line_segment([center, p], egui::Stroke::new(2.5, ink));
-            }
-        }
-    }
-    painter.circle_filled(center, 9., egui::Color32::WHITE);
-    painter.circle_stroke(center, 8., egui::Stroke::new(3., ink));
-    painter.circle_filled(center, 3., ink);
-    if response.dragged()
-        && let Some(pointer) = response.interact_pointer_pos().filter(|p| rect.contains(*p))
-        && let Some(c) = screen_to_lonlat(app, rect, pointer)
-        && (-180.0..=180.).contains(&c.x)
-        && (-90.0..=90.).contains(&c.y)
-    {
-        app.osm_editor.proposed = Some(Position { lon_e7: (c.x * 1e7).round() as i64, lat_e7: (c.y * 1e7).round() as i64 });
-    }
-}
+mod canvas;
+pub(super) use canvas::handle;
