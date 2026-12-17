@@ -132,8 +132,11 @@ and apply or cancel the preview. In the example, moving Junction changes all
 three incident segments. Missing nodes interrupt the line.
 
 Closing the editor returns to the original GIS layers. The editor can show one
-reference image beneath the working geometry (see 6f). Rendering currently scans the extract
-each frame, so use small local extracts.
+reference image beneath the working geometry (see 6f). The canvas asks the snapshot's
+[spatial index](../crates/data/src/osm/spatial.rs) for what the view shows, so a frame costs
+what is on screen. With more than 8,000 nodes in view it draws and picks ways only, and the
+selected node keeps its handle. With more than 80,000 it shows where the data lies and asks
+you to zoom in. The index is updated with each edit, undo and redo.
 
 ### 6c. Creation
 

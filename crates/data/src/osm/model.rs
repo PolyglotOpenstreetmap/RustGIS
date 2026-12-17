@@ -1,6 +1,7 @@
 //! Native OpenStreetMap snapshot for editing. See <https://wiki.openstreetmap.org/wiki/Elements>.
 //! References are identities, so missing objects and cycles require no placeholder geometry.
 
+use super::spatial::Spatial;
 use super::topology::Parents;
 use std::collections::{BTreeMap, btree_map::Entry};
 
@@ -75,11 +76,21 @@ impl Object {
 }
 
 /// One current object per typed ID. References can resolve later, in any load order.
-#[derive(Debug, Default, Eq, PartialEq)]
+#[derive(Debug, Default)]
 pub struct Snapshot {
     pub(super) parents: Parents,
+    pub(super) spatial: Spatial,
     objects: BTreeMap<ObjectId, Object>,
 }
+
+/// Two snapshots are equal when their objects are: both indexes follow from the objects.
+impl PartialEq for Snapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.objects == other.objects
+    }
+}
+
+impl Eq for Snapshot {}
 
 impl Snapshot {
     /// Returns the conflicting ID without overwriting the first object.
@@ -88,7 +99,9 @@ impl Snapshot {
             Entry::Occupied(entry) => Err(*entry.key()),
             Entry::Vacant(entry) => {
                 self.parents.index(&object);
+                let id = object.id();
                 entry.insert(object);
+                self.placed(id);
                 Ok(())
             }
         }
@@ -96,6 +109,7 @@ impl Snapshot {
 
     // A missing value represents creation or removal in reversible history.
     pub(super) fn exchange(&mut self, id: ObjectId, value: &mut Option<Object>) {
+        self.displaced(id);
         let old = self.objects.remove(&id);
         if let Some(obj) = &old {
             self.parents.remove(obj);
@@ -103,6 +117,11 @@ impl Snapshot {
         if let Some(new) = value.take() {
             self.parents.index(&new);
             self.objects.insert(id, new);
+            self.placed(id);
+        }
+        // A node that moved, came or went changes the box of each way through it.
+        if let ObjectId::Node(node) = id {
+            self.node_changed(node);
         }
         *value = old;
     }
