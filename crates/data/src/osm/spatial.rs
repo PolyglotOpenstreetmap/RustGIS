@@ -201,7 +201,6 @@ impl Snapshot {
     }
 
     /// The index as built from nothing, which the one kept in step must equal.
-    #[cfg(test)]
     pub(super) fn respaced(&self) -> Spatial {
         let mut fresh = Spatial::default();
         for o in self.objects() {
