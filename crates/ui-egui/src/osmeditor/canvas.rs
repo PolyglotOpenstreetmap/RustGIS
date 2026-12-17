@@ -2,7 +2,16 @@
 use super::*;
 use crate::mapview::{lonlat_to_screen, screen_to_lonlat};
 use egui::{Color32, Pos2, Stroke};
+use rustgis_engine::data::osm::spatial::Area;
 use rustgis_engine::geom::Coord;
+
+/// Above this many nodes in the cells a view touches, node dots are left out: ways are drawn and
+/// picked, and the selected node keeps its handle.
+const DOTS: usize = 8_000;
+/// Above this many, nothing is drawn object by object: where the data lies is shown instead.
+const LINES: usize = 80_000;
+/// The side, in screen points, of a block of the overview.
+const BLOCK: f32 = 12.;
 
 fn distance(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     let v = b - a;
@@ -45,7 +54,49 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
     let mut way = None;
     let mut nearest = 10.;
     let mut line_distance = 6.;
-    for o in data.objects() {
+    // What the view shows is asked of the snapshot's index, so a frame costs what is on screen.
+    // A view whose corners are not all on the map, or which wraps round it, asks for everything.
+    let corners = [rect.left_top(), rect.right_top(), rect.left_bottom(), rect.right_bottom()].map(inverse);
+    let view = match (corners, inverse(rect.center())) {
+        ([Some(a), Some(b), Some(c), Some(d)], Some(mid)) => {
+            let all = [a, b, c, d];
+            let (west, east) = (all.iter().map(|p| p.lon_e7).min().unwrap_or(0), all.iter().map(|p| p.lon_e7).max().unwrap_or(0));
+            let (south, north) = (all.iter().map(|p| p.lat_e7).min().unwrap_or(0), all.iter().map(|p| p.lat_e7).max().unwrap_or(0));
+            if (west..=east).contains(&mid.lon_e7) && (south..=north).contains(&mid.lat_e7) {
+                Area { west: west as i32, south: south as i32, east: east as i32, north: north as i32 }
+            } else {
+                Area::WORLD
+            }
+        }
+        _ => Area::WORLD,
+    };
+    let crowd: usize = data.crowd(view).map(|(_, n)| n).sum();
+    if crowd > LINES {
+        // Too much to draw or pick an object at a time: blocks say where it is, darker where denser.
+        let mut blocks = std::collections::BTreeMap::<(i32, i32), usize>::new();
+        for (cell, n) in data.crowd(view) {
+            let mid = Position { lon_e7: (cell.west as i64 + cell.east as i64) / 2, lat_e7: (cell.south as i64 + cell.north as i64) / 2 };
+            if let Some(p) = project(mid).filter(|p| rect.contains(*p)) {
+                *blocks.entry(((p.x / BLOCK).floor() as i32, (p.y / BLOCK).floor() as i32)).or_default() += n;
+            }
+        }
+        let most = blocks.values().copied().max().unwrap_or(1).max(1) as f32;
+        for ((x, y), n) in blocks {
+            let shade = 40. + 160. * (n as f32 / most).sqrt();
+            let block = egui::Rect::from_min_size(egui::pos2(x as f32 * BLOCK, y as f32 * BLOCK), egui::vec2(BLOCK, BLOCK));
+            painter.rect_filled(block, 0., Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), shade as u8));
+        }
+        painter.text(
+            rect.center_top() + egui::vec2(0., 44.),
+            egui::Align2::CENTER_TOP,
+            crate::i18n::fmt("{n} nodes in view. Zoom in to see and edit them.", &[("n", &crowd.to_string())]),
+            egui::FontId::proportional(14.),
+            ui.visuals().strong_text_color(),
+        );
+        return;
+    }
+    for id in data.ways_in(view) {
+        let Some(o) = data.get(ObjectId::Way(id)) else { continue };
         let Element::Way { nodes, .. } = &o.element else { continue };
         if o.metadata.action == Some(Action::Delete) || o.metadata.visible == Some(false) {
             continue;
@@ -68,8 +119,14 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
         }
     }
     let mut drag = None;
-    for o in data.objects() {
-        let Element::Node { id, .. } = o.element else { continue };
+    // Crowded: only the selected node, which keeps its handle and label.
+    let chosen = match selected_id {
+        Some(ObjectId::Node(n)) => Some(n),
+        _ => None,
+    };
+    let dots: Box<dyn Iterator<Item = NodeId>> = if crowd > DOTS { Box::new(chosen.into_iter()) } else { Box::new(data.nodes_in(view)) };
+    for id in dots {
+        let Some(o) = data.get(ObjectId::Node(id)) else { continue };
         let Some(p) = locate(id).filter(|p| rect.contains(*p)) else { continue };
         let selected = selected_id == Some(o.id());
         if let Some(mouse) = pointer {

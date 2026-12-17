@@ -6338,8 +6338,9 @@ impl RustGisApp {
             #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
             "ui.osmEdit" => {
                 let path = match p.get("layer").filter(|v| !v.is_null()) {
-                    Some(v) => {
-                        let id = serde_json::from_value(v.clone()).map_err(|_| "Unknown layer")?;
+                    // By ID or by name, as the engine's layer commands take it.
+                    Some(_) => {
+                        let id = self.session.layer_id(p)?;
                         let layer = self.session.map().layer(id).ok_or("Unknown layer")?;
                         Some(osmeditor::layer_file(layer).ok_or("This layer was not read from an .osm file")?)
                     }
