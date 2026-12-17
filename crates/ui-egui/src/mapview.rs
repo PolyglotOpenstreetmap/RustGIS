@@ -5637,6 +5637,28 @@ fn navigator(app: &mut RustGisApp, ui: &mut Ui, p: &egui::Painter, rect: Rect, t
 const NEW_TAB_W: f32 = 22.0;
 
 /// Model Designer's view tab, while it is open: its model's name.
+/// The name on the OSM working copy's tab while a copy is open, on the desktop.
+fn osm_tab_name(app: &RustGisApp) -> Option<String> {
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    return crate::osmeditor::tab_name(app).map(str::to_string);
+    #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+    {
+        let _ = app;
+        None
+    }
+}
+
+/// Whether the OSM working copy is the view shown, in the map's place.
+fn osm_in_view(app: &RustGisApp) -> bool {
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    return app.osm_editor.active();
+    #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+    {
+        let _ = app;
+        false
+    }
+}
+
 fn model_tab_name(app: &RustGisApp) -> Option<String> {
     app.mb.open.then(|| if app.mb.name.trim().is_empty() { tl!("Untitled model").to_string() } else { app.mb.name.trim().to_string() })
 }
@@ -5685,11 +5707,19 @@ fn view_tabs(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let room = (r.width() - 6.0 - 4.0 - NEW_TAB_W - 4.0 - detach_w).max(60.0);
     let p = &app.session.project;
     let model = model_tab_name(app);
-    let in_view = if app.mb.shown() { (2, 0) } else { layout.map_or((0, p.active_map), |i| (1, i)) };
+    let osm = osm_tab_name(app);
+    let in_view = if app.mb.shown() {
+        (2, 0)
+    } else if osm_in_view(app) {
+        (3, 0)
+    } else {
+        layout.map_or((0, p.active_map), |i| (1, i))
+    };
     // Where the tab in view starts in the row, and how wide it is: it moves when a tab before it
     // changes width, even when the row's total width doesn't (two names swapped across it).
     let tabs = p.maps.iter().enumerate().map(|(i, m)| ((0, i), &m.name));
     let tabs = tabs.chain(p.layouts.iter().enumerate().map(|(i, l)| ((1, i), &l.name))).chain(model.iter().map(|n| ((2, 0), n)));
+    let tabs = tabs.chain(osm.iter().map(|n| ((3, 0), n)));
     let (mut start, mut span) = (0.0, (0.0, 0.0));
     for (tab, n) in tabs {
         let w = view_tab_w(ui, n, room) + 2.0;
@@ -5735,13 +5765,14 @@ fn view_tabs(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     }
 }
 
-/// The view tabs in a row: maps, layouts, then Model Designer, each at most `most` wide. The one in
+/// The view tabs in a row: maps, layouts, Model Designer, then the OSM working copy, each at most `most` wide. The one in
 /// view scrolls into sight while `follow` says so. The map or layout whose close button was clicked, to confirm.
 fn view_tab_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, follow: bool, most: f32) -> Option<Deletion> {
     let names: Vec<String> = app.session.project.maps.iter().map(|m| m.name.clone()).collect();
     // The map's tab is the one in view while the layout is in a window of its own.
     let layout_here = app.session.active_layout.is_some() && !crate::layoutview::detached(app);
-    let active = if layout_here || app.mb.shown() { usize::MAX } else { app.session.project.active_map };
+    let osm_here = osm_in_view(app);
+    let active = if layout_here || app.mb.shown() || osm_here { usize::MAX } else { app.session.project.active_map };
     // A tab's close button asks to delete its map or layout.
     let mut close: Option<Deletion> = None;
     let mut map_tabs = Vec::with_capacity(names.len());
@@ -5777,6 +5808,9 @@ fn view_tab_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, follow: bool, mos
         }
         if resp.clicked() && !is {
             app.mb.active = false;
+            // The OSM working copy stays open on its own tab; the map gets its camera back.
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+            crate::osmeditor::leave(app);
             // A layout in its window stays open beside the map.
             if layout_here {
                 let _ = app.run("layout.close", Value::Null);
@@ -5874,6 +5908,41 @@ fn view_tab_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, follow: bool, mos
         }
         if resp.clicked() && !is {
             let _ = app.run("ui.modelDesigner", Value::Null);
+        }
+    }
+    // The OSM working copy, last: it is no part of the project.
+    if let Some(n) = osm_tab_name(app) {
+        let tr = alloc_view_tab(ui, view_tab_w(ui, &n, most));
+        let resp = ui.interact(tr, egui::Id::unique("osmtab"), Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &n));
+        let is = osm_here;
+        if is && follow {
+            crate::ribbon::scroll_tab_into_view(ui, tr);
+        }
+        if is {
+            ui.painter().rect_filled(tr, CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }, t.ribbon);
+            ui.painter().rect_filled(
+                Rect::from_min_max(tr.min, pos2(tr.max.x, tr.min.y + 2.0)),
+                CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 },
+                t.accent,
+            );
+        } else if resp.contains_pointer() {
+            ui.painter().rect_filled(tr, CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }, t.hover);
+        }
+        icons::paint(
+            ui.painter(),
+            Rect::from_center_size(pos2(tr.min.x + 15.0, tr.center().y), vec2(15.0, 15.0)),
+            "vertices",
+            t.icon,
+            t.accent,
+        );
+        paint_tab_name(ui, tr, &n, is, t);
+        // Closing asks about unsaved changes in the copy's panel, as the OSM tab's Close Copy does.
+        if tab_close(ui, t, tr, egui::Id::unique("osmtab_close"), is, true, tl!("Close the OSM working copy")) {
+            let _ = app.run("ui.osmAction", json!({"action": "close"}));
+        }
+        if resp.clicked() && !is {
+            let _ = app.run("ui.osmAction", json!({"action": "show"}));
         }
     }
     let layout = egui::DragAndDrop::payload::<DraggedTab>(ui.ctx()).is_some_and(|d| d.layout);

@@ -3,6 +3,7 @@
 //! Reject unsupported structure before saving could discard it.
 
 use super::model::{Action, Element, Member, Metadata, NodeId, Object, ObjectId, Position, Snapshot, Text, Timestamp};
+use super::spatial::Area;
 use crate::{DataError, Result};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
@@ -18,6 +19,9 @@ pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum size of a working copy read or written, in bytes: a city extract. The file is read as
 /// a stream, so memory follows the objects kept, which have at most this much text.
 pub const MAX_COPY_BYTES: usize = 1024 * 1024 * 1024;
+/// Most objects an area read out of a larger file keeps ([`read_area`]): about what a file of
+/// [`MAX_COPY_BYTES`] holds.
+pub const MAX_AREA_OBJECTS: usize = 6_000_000;
 /// Elements whose text a lenient read counts as left out. Text inside a skipped element goes with it.
 const KEPT: [&str; 8] = ["osm", "bounds", "node", "way", "relation", "tag", "nd", "member"];
 
@@ -174,6 +178,8 @@ struct Parser<'l> {
     objects: Vec<Object>,
     /// The users' names seen so far, so objects by one user share one copy of the name.
     names: HashSet<Text>,
+    /// Asked of each object read, when only some are wanted: whether to keep it.
+    keep: Option<&'l mut (dyn FnMut(&Object) -> Result<bool> + 'l)>,
     header: BTreeMap<String, String>,
     bounds: Vec<Bounds>,
 }
@@ -221,7 +227,13 @@ impl Parser<'_> {
         if let Some((Frame::Object, _)) = self.open.pop()
             && let Some(object) = self.object.take()
         {
-            self.objects.push(object);
+            let wanted = match &mut self.keep {
+                Some(keep) => keep(&object)?,
+                None => true,
+            };
+            if wanted {
+                self.objects.push(object);
+            }
         }
         Ok(())
     }
@@ -433,8 +445,99 @@ pub fn read_lenient(bytes: &[u8]) -> Result<(Document, Lenient)> {
 }
 
 fn read_with(input: impl BufRead, limit: usize, lax: &mut Option<Lenient>, cancel: Option<&AtomicBool>) -> Result<Document> {
+    let (objects, header, bounds) = scan(input, limit as u64, lax, cancel, None)?;
+    let snapshot = Snapshot::from_objects(objects).map_err(|id| bad(format!("duplicate {id:?}")))?;
+    Ok(Document { snapshot, header, bounds, lossy: false })
+}
+
+/// Whether a node at `position` is in `area`, edges included.
+fn inside(position: Option<Position>, area: &Area) -> bool {
+    position.is_some_and(|p| {
+        (i64::from(area.west)..=i64::from(area.east)).contains(&p.lon_e7)
+            && (i64::from(area.south)..=i64::from(area.north)).contains(&p.lat_e7)
+    })
+}
+
+/// Parse the part of a snapshot that lies in `area`, out of a file of any size: the nodes in it,
+/// the ways through any of them with all their nodes, and the relations with any of those as a
+/// member. `open` gives the file from its start, and is asked twice: a way's nodes outside the
+/// area are fetched on a second pass. The file must list nodes, then ways, then relations, as
+/// extracts do. Members left out stay unresolved references; the result claims no bounds.
+/// Refused when the area holds more than [`MAX_AREA_OBJECTS`].
+pub fn read_area<R: BufRead>(open: impl Fn() -> std::io::Result<R>, area: Area, cancel: &AtomicBool) -> Result<Document> {
+    let mut nodes = HashSet::<i64>::new();
+    let mut ways = HashSet::<i64>::new();
+    let mut relations = HashSet::<i64>::new();
+    // Nodes of the ways kept that lie outside the area.
+    let mut missing = HashSet::<i64>::new();
+    let mut kept = 0usize;
+    let count = |keep: bool, kept: &mut usize| -> Result<bool> {
+        *kept += usize::from(keep);
+        if *kept > MAX_AREA_OBJECTS {
+            return Err(bad(format!("the area holds more than {MAX_AREA_OBJECTS} objects; choose a smaller one")));
+        }
+        Ok(keep)
+    };
+    // 0 while nodes are read, 1 for ways, 2 for relations: a way is judged by nodes already seen.
+    let mut reached = 0u8;
+    let mut first = |o: &Object| -> Result<bool> {
+        let rank = match o.element {
+            Element::Node { .. } => 0,
+            Element::Way { .. } => 1,
+            Element::Relation { .. } => 2,
+        };
+        if rank < reached {
+            return Err(bad("an area can be read only from a file that lists nodes, then ways, then relations"));
+        }
+        reached = rank;
+        let keep = match &o.element {
+            Element::Node { id, position } => inside(*position, &area) && nodes.insert(id.0),
+            Element::Way { id, nodes: through } => {
+                let keep = through.iter().any(|n| nodes.contains(&n.0));
+                if keep {
+                    ways.insert(*id);
+                    missing.extend(through.iter().map(|n| n.0).filter(|n| !nodes.contains(n)));
+                }
+                keep
+            }
+            Element::Relation { id, members } => {
+                let keep = members.iter().any(|m| match m.target {
+                    ObjectId::Node(n) => nodes.contains(&n.0),
+                    ObjectId::Way(w) => ways.contains(&w),
+                    ObjectId::Relation(r) => relations.contains(&r),
+                });
+                if keep {
+                    relations.insert(*id);
+                }
+                keep
+            }
+        };
+        count(keep, &mut kept)
+    };
+    let (mut objects, header, _) = scan(open()?, u64::MAX - 1, &mut None, Some(cancel), Some(&mut first))?;
+    if !missing.is_empty() {
+        let mut second = |o: &Object| -> Result<bool> {
+            let keep = matches!(o.element, Element::Node { id, .. } if missing.contains(&id.0));
+            count(keep, &mut kept)
+        };
+        objects.extend(scan(open()?, u64::MAX - 1, &mut None, Some(cancel), Some(&mut second))?.0);
+    }
+    let snapshot = Snapshot::from_objects(objects).map_err(|id| bad(format!("duplicate {id:?}")))?;
+    Ok(Document { snapshot, header, bounds: vec![], lossy: false })
+}
+
+type Scanned = (Vec<Object>, BTreeMap<String, String>, Vec<Bounds>);
+
+/// Reads up to `limit` bytes of `input`, keeping the objects `keep` asks for (all without one).
+fn scan<'a>(
+    input: impl BufRead,
+    limit: u64,
+    lax: &'a mut Option<Lenient>,
+    cancel: Option<&AtomicBool>,
+    keep: Option<&'a mut (dyn FnMut(&Object) -> Result<bool> + 'a)>,
+) -> Result<Scanned> {
     // One byte past the limit says the input is longer, without reading the rest of it.
-    let mut reader = Reader::from_reader(input.take(limit as u64 + 1));
+    let mut reader = Reader::from_reader(input.take(limit + 1));
     reader.config_mut().check_comments = true;
     let mut parser = Parser {
         lax,
@@ -444,11 +547,13 @@ fn read_with(input: impl BufRead, limit: usize, lax: &mut Option<Lenient>, cance
         object: None,
         objects: vec![],
         names: HashSet::new(),
+        keep,
         header: BTreeMap::new(),
         bounds: vec![],
     };
     let mut buf = Vec::new();
-    let mut events = 0u32;
+    // Checked at once and then every few thousand events, so a small read asked to stop does too.
+    let mut events = 4095u32;
     let read = loop {
         buf.clear();
         events = events.wrapping_add(1);
@@ -486,14 +591,13 @@ fn read_with(input: impl BufRead, limit: usize, lax: &mut Option<Lenient>, cance
     };
     // A document cut off at the limit fails wherever the cut falls: the limit is the reason.
     if reader.into_inner().limit() == 0 {
-        return Err(bad(format!("input exceeds {} MiB", limit >> 20)));
+        return Err(bad(format!("input exceeds {} MiB; an area of it can still be opened", limit >> 20)));
     }
     read?;
     if !parser.open.is_empty() || !parser.rooted {
         return Err(bad("expected <osm version='0.6'>"));
     }
-    let snapshot = Snapshot::from_objects(parser.objects).map_err(|id| bad(format!("duplicate {id:?}")))?;
-    Ok(Document { snapshot, header: parser.header, bounds: parser.bounds, lossy: false })
+    Ok((parser.objects, parser.header, parser.bounds))
 }
 
 fn decimal(v: i64) -> String {
@@ -831,5 +935,55 @@ mod tests {
         let text = b"<osm version='0.6'><node id='1'>a &amp; <![CDATA[b]]> c</node><node id='2'> &#32; </node><node id='3'>a<!-- -->b</node></osm>";
         assert!(read(text).is_err());
         assert_eq!(read_lenient(text).map(|(_, l)| l).ok(), Some(Lenient { text: 3, ..Default::default() }));
+    }
+    /// An area out of a larger file: its nodes, the ways through them whole, the relations that
+    /// name either, and nothing else.
+    #[test]
+    fn an_area_is_read_out_of_a_larger_file() -> Result<()> {
+        let file = br#"<osm version='0.6' generator='test' upload='never'>
+            <bounds minlat='0' minlon='0' maxlat='60' maxlon='10'/>
+            <node id='1' version='2' lat='50.0' lon='4.0'><tag k='name' v='in'/></node>
+            <node id='2' version='1' lat='50.001' lon='4.001'/>
+            <node id='3' version='1' lat='51.0' lon='5.0'/>
+            <node id='4' version='1' lat='52.0' lon='6.0'/>
+            <node id='5' version='1' lat='10.0' lon='1.0'/>
+            <node id='6' version='1'/>
+            <way id='1' version='1'><nd ref='1'/><nd ref='2'/></way>
+            <way id='2' version='1'><nd ref='2'/><nd ref='3'/><nd ref='4'/><nd ref='99'/></way>
+            <way id='3' version='1'><nd ref='4'/><nd ref='5'/></way>
+            <relation id='1' version='1'><member type='way' ref='2' role='outer'/><member type='way' ref='3' role=''/></relation>
+            <relation id='2' version='1'><member type='way' ref='3'/></relation>
+            <relation id='3' version='1'><member type='relation' ref='1'/><member type='node' ref='5'/></relation>
+        </osm>"#;
+        let area = |west: f64, south: f64, east: f64, north: f64| Area {
+            west: (west * 1e7) as i32,
+            south: (south * 1e7) as i32,
+            east: (east * 1e7) as i32,
+            north: (north * 1e7) as i32,
+        };
+        let never = AtomicBool::new(false);
+        let ids = |doc: &Document| {
+            doc.snapshot.objects().map(|o| identity(o.id())).map(|(kind, id)| format!("{}{id}", &kind[..1])).collect::<Vec<_>>().join(" ")
+        };
+        let doc = read_area(|| Ok(&file[..]), area(3.9, 49.9, 4.1, 50.1), &never)?;
+        // Way 2 leaves the area: its nodes 3 and 4 come with it, way 3 through node 4 does not.
+        assert_eq!(ids(&doc), "n1 n2 n3 n4 w1 w2 r1 r3");
+        assert_eq!(
+            doc.snapshot.unresolved().collect::<Vec<_>>(),
+            [ObjectId::Node(NodeId(5)), ObjectId::Node(NodeId(99)), ObjectId::Way(3)]
+        );
+        assert_eq!((doc.header()["upload"].as_str(), doc.bounds().len()), ("never", 0));
+        // What is kept is whole, and written and read again like any snapshot.
+        assert_eq!(doc.snapshot.get(ObjectId::Node(NodeId(1))), read(file)?.snapshot.get(ObjectId::Node(NodeId(1))));
+        assert_eq!(read(&write(&doc)?)?, doc);
+        // The whole world is the whole file, less the node that is nowhere.
+        assert_eq!(ids(&read_area(|| Ok(&file[..]), Area::WORLD, &never)?), "n1 n2 n3 n4 n5 w1 w2 w3 r1 r2 r3");
+        assert_eq!(ids(&read_area(|| Ok(&file[..]), area(100.0, 0.0, 101.0, 1.0), &never)?), "");
+        // A file in another order can't be judged a way at a time, and says so.
+        let unsorted = b"<osm version='0.6'><way id='1'><nd ref='1'/></way><node id='1' lat='50' lon='4'/></osm>";
+        assert!(read_area(|| Ok(&unsorted[..]), Area::WORLD, &never).is_err_and(|e| e.to_string().contains("nodes, then ways")));
+        assert!(read_area(|| Ok(&file[..]), Area::WORLD, &AtomicBool::new(true)).is_err());
+        assert!(read_area(|| Err::<&[u8], _>(std::io::Error::other("gone")), Area::WORLD, &never).is_err());
+        Ok(())
     }
 }

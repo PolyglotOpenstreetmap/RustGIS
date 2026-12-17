@@ -11,8 +11,8 @@
 {"steps": 5}
 {"steps": 5}
 {"shot": "osm-route-grid.png"}
-{"pointer": [155, 390], "pressed": true}
-{"pointer": [155, 390], "pressed": false}
+{"pointer": [155, 360], "pressed": true}
+{"pointer": [155, 360], "pressed": false}
 {"key": "A", "ctrl": true}
 {"type": "2"}
 {"key": "Enter"}

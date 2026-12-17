@@ -39,3 +39,11 @@
 {"key": "Escape"}
 {"steps": 4}
 {"shot": "osm-profile-cancel.png"}
+{"pointer": [323, 192]}
+{"pointer": [323, 192], "pressed": true}
+{"pointer": [323, 192], "pressed": false}
+{"steps": 4}
+{"shot": "osm-view-map.png"}
+{"click": "OSM working copy", "exact": true}
+{"steps": 4}
+{"shot": "osm-view-copy.png"}

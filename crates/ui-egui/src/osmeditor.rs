@@ -97,6 +97,19 @@ enum Done {
     Loaded(Editor),
     Saved,
 }
+
+/// A file to read or write, asked for by a command, which has no frame to wake when the job ends:
+/// the job starts when the panel is next shown.
+enum Queued {
+    Open(String),
+    /// The part of a file inside a box: west, south, east and north in degrees.
+    Area(String, [f64; 4]),
+    Resume(String),
+    Save(String),
+    /// A session (`true`) or a change file.
+    Output(String, bool),
+}
+
 struct Job {
     handle: JoinHandle<Result<Done, String>>,
     cancel: Arc<AtomicBool>,
@@ -140,8 +153,8 @@ pub(super) struct Panel {
     origin: String,
     editor: Option<Arc<Editor>>,
     job: Option<Job>,
-    /// An `.osm` file to open as a working copy, read when the panel is next shown.
-    queued: Option<String>,
+    queued: Option<Queued>,
+    view: view::State,
     key: String,
     value: String,
     remove: bool,
@@ -175,14 +188,16 @@ impl Panel {
         self.imagery.pending
     }
 
-    pub(super) fn active(&self) -> bool {
-        self.visible && self.editor.is_some()
+    /// The panel with no working copy. The interaction settings last for the session, and the
+    /// view keeps the map's camera to put back.
+    fn fresh(&self) -> Self {
+        Self { profile: self.profile, snap: self.snap, view: self.view.closed(), ..Default::default() }
     }
 
     pub(super) fn select(&mut self, p: &Value) -> Result<(), String> {
         let id = identity(p["object"].as_str().unwrap_or_default())?;
         let source = p["source"].as_str().unwrap_or_default();
-        self.visible = true;
+        self.reveal();
         if self.job.is_some() {
             return Err("An OSM operation is running".into());
         }
@@ -214,13 +229,13 @@ impl Panel {
     pub(super) fn holds_close(&mut self) -> bool {
         // The save's own result says what follows: saved, or failed with the edits still unsaved.
         if self.job.as_ref().is_some_and(|job| job.saving) {
-            self.visible = true;
+            self.reveal();
             return true;
         }
         if !self.needs_save() {
             return false;
         }
-        self.visible = true;
+        self.reveal();
         self.confirm = true;
         self.message.clear();
         true
@@ -272,8 +287,21 @@ impl Panel {
         if !self.visible {
             return;
         }
-        if let Some(path) = self.queued.take() {
-            self.start(ctx, false, move |cancel| files::open(Path::new(&path), cancel));
+        match self.queued.take() {
+            Some(Queued::Open(path)) => self.start(ctx, false, move |cancel| files::open(Path::new(&path), cancel)),
+            Some(Queued::Area(path, bounds)) => self.start(ctx, false, move |cancel| files::open_area(Path::new(&path), bounds, cancel)),
+            Some(Queued::Resume(path)) => self.start(ctx, false, move |cancel| files::resume(Path::new(&path), cancel)),
+            Some(Queued::Save(path)) => {
+                if let Some(editor) = self.editor.clone() {
+                    self.start(ctx, true, move |cancel| save(&editor, Path::new(&path), cancel).map(|_| Done::Saved));
+                }
+            }
+            Some(Queued::Output(path, session)) => {
+                if let (Some(id), Some(editor)) = (self.id, self.editor.clone()) {
+                    self.start(ctx, true, move |cancel| files::output(&editor, id, Path::new(&path), session, cancel));
+                }
+            }
+            None => {}
         }
         if self.job.as_ref().is_some_and(|job| job.handle.is_finished())
             && let Some(job) = self.job.take()
@@ -301,12 +329,14 @@ impl Panel {
                 Ok(Ok(Done::Loaded(editor))) if !job.cancel.load(Ordering::Relaxed) => {
                     self.editor = Some(Arc::new(editor));
                     self.message.clear();
+                    self.reveal();
                 }
                 Ok(Ok(Done::Loaded(_))) => self.message = "Cancelled".into(),
                 Ok(Ok(Done::Opened(editor, id, extent))) if !job.cancel.load(Ordering::Relaxed) => {
                     self.editor = Some(Arc::new(editor));
                     self.focus(id);
                     self.extent = extent;
+                    self.reveal();
                     if self.launcher.take().is_some() {
                         self.message = tl!("Editing a separate copy. Save a new file to keep your changes.").into();
                     } else if self.download.take().is_some() {
@@ -332,6 +362,10 @@ impl Panel {
                 Ok(Err(e)) => self.message = crate::i18n::t(&e).to_owned(),
                 Err(_) => self.message = "OSM operation failed".into(),
             }
+        }
+        // The panel goes with the copy's view: over a map or a layout it would only be in the way.
+        if self.editor.is_some() && !self.view.shown {
+            return;
         }
         if self.changes_open && self.job.is_none() && self.incoming.is_none() && !self.publish.reviewing() {
             self.changes_window(ctx);
@@ -371,8 +405,9 @@ impl Panel {
             );
             return;
         };
-        egui::Window::new(tl!("OSM working copy"))
-            .default_pos(egui::pos2(24., 190.))
+        // Below the view tabs, which the copy's own tab is among.
+        egui::Window::new(tl!("OSM object"))
+            .default_pos(egui::pos2(24., 216.))
             .default_size(egui::vec2(390., 520.))
             .resizable(true)
             .vscroll(true)
@@ -400,7 +435,7 @@ impl Panel {
                     ui.label(tl!("The working copy has unsaved changes."));
                     ui.horizontal(|ui| {
                         if ui.button(tl!("Discard changes")).clicked() {
-                            *self = Self { profile: self.profile, snap: self.snap, ..Default::default() };
+                            *self = self.fresh();
                         }
                         if ui.button(tl!("Keep editing")).clicked() {
                             self.confirm = false;
@@ -411,7 +446,9 @@ impl Panel {
                     }
                 }
                 if self.editor.is_none() {
-                    ui.label(tl!("Choose the original .osm file to edit a separate copy. The live editor temporarily replaces the map."));
+                    ui.label(tl!(
+                        "Choose the original .osm file to edit a separate copy. It opens in a view tab of its own beside the map."
+                    ));
                     if ui.button(tl!("Choose OSM file…")).clicked()
                         && let Some(path) = crate::dialogs::pick_open(&["osm"], "OpenStreetMap XML")
                     {
@@ -429,39 +466,19 @@ impl Panel {
                     }
                     self.form(ui, id);
                     ui.separator();
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(
-                                self.review.is_none() && self.proposed.is_none() && self.vertices.is_empty(),
-                                egui::Button::new(tl!("Save new copy…")),
-                            )
-                            .clicked()
-                            && let Some(path) = crate::dialogs::pick_save("edited.osm", &["osm"], "OpenStreetMap XML")
-                            && let Some(editor) = self.editor.clone()
-                        {
-                            self.start(ctx, true, move |cancel| save(&editor, Path::new(&path), cancel).map(|_| Done::Saved));
-                        }
-                        if self.dirty() && ui.button(tl!("Unsaved changes")).clicked() {
-                            self.changes_open = true;
-                        }
-                    });
-                    self.session_buttons(ui, ctx);
                     self.update_buttons(ui, ctx, id);
                     self.publish_controls(ui, ctx);
-                    ui.weak(tl!("Separate from project saves. Export does not save the session."));
+                    ui.weak(tl!(
+                        "Save, session and export are on the OSM tab, separate from project saves. Export does not save the session."
+                    ));
                 }
                 if !self.message.is_empty() {
                     ui.label(&self.message);
                 }
-                if self.job.is_some() {
-                    return;
-                }
-                if !self.confirm && ui.button(tl!("Close")).clicked() {
-                    if self.needs_save() {
-                        self.confirm = true;
-                    } else {
-                        *self = Self { profile: self.profile, snap: self.snap, ..Default::default() };
-                    }
+                // A copy that is open closes from the OSM tab or its view tab; before a file was
+                // chosen there is neither.
+                if self.editor.is_none() && self.job.is_none() && ui.button(tl!("Close")).clicked() {
+                    *self = self.fresh();
                 }
             });
     }
@@ -519,15 +536,7 @@ impl Panel {
         }
         let mut next = None;
         let mut edit = None;
-        interaction::toolbar(
-            ui,
-            &mut self.profile,
-            &mut self.tool,
-            &mut self.vertices,
-            &mut self.operation,
-            &mut self.snap,
-            self.proposed.is_some(),
-        );
+        interaction::draft(ui, self.profile, &mut self.tool, &mut self.vertices, &mut self.operation);
         if self.tool == Tool::Draw && self.operation.is_none() {
             return;
         }
@@ -777,27 +786,6 @@ impl Panel {
                 Err(e) => self.message = e,
             }
         }
-        ui.horizontal(|ui| {
-            if !self.vertices.is_empty() {
-                ui.disable();
-            }
-            let undo = ui.button(tl!("Undo")).clicked();
-            let redo = ui.button(tl!("Redo")).clicked();
-            if (undo && editor.undo()) || (redo && editor.redo()) {
-                self.session_saved = false;
-                self.key.clear();
-                self.value.clear();
-                self.remove = false;
-                self.resolve = false;
-                self.proposed = None;
-                self.relation.loaded = None;
-                self.message.clear();
-                let data = &editor.document().snapshot;
-                if data.get(id).is_none_or(|o| o.metadata.action == Some(Action::Delete)) {
-                    next = data.objects().find(|o| o.metadata.action != Some(Action::Delete)).map(|o| o.id());
-                }
-            }
-        });
         if let Some(n) = next {
             if editor.document().snapshot.get(n).is_some() {
                 self.focus(n);
@@ -826,11 +814,72 @@ mod imagery;
 mod interaction;
 mod publish;
 mod relation;
+mod toolbar;
+mod view;
 pub(super) use canvas::handle;
+pub(super) use toolbar::tab;
+pub(super) use view::{follow_view, leave, tab_name};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The ribbon's Open area of file opens what the map view shows of the file picked, and a view
+    /// away from the data says so and leaves the sources open to another try.
+    #[test]
+    fn the_map_view_is_opened_out_of_a_file() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = crate::RustGisApp::with_sample();
+        app.start(&Default::default()).unwrap();
+        app.ui.tab = crate::ribbon::OSM_TAB.into();
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1280.0, 800.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut crate::RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        // Starts the read, waits for its thread to finish, then takes the result.
+        fn settle(h: &mut egui_kittest::Harness<'static, crate::RustGisApp>) {
+            h.step();
+            while h.state().osm_editor.job.as_ref().is_some_and(|job| !job.handle.is_finished()) {
+                std::thread::yield_now();
+            }
+            h.step();
+            h.step();
+        }
+        h.step();
+        assert!(h.query_by_label("Open area of file…").is_some());
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/src/osm/walk.osm").display().to_string();
+        let pick = |path: &str| crate::dialogs::PICKED.with(|p| p.replace(Some(path.to_owned())));
+
+        // Far from the file's data: nothing to open, and the reason.
+        h.state_mut().run("map.zoomToExtent", serde_json::json!({"extent": [100.0, 0.0, 101.0, 1.0]})).unwrap();
+        h.step();
+        pick(&source);
+        h.state_mut().run("ui.osmAction", serde_json::json!({"action": "area"})).unwrap();
+        settle(&mut h);
+        assert!(!h.state().osm_editor.active());
+        assert!(h.state().osm_editor.message.contains("no OSM objects in the map view"), "{}", h.state().osm_editor.message);
+
+        // Over the west of the walk (the map fits the box asked for to its window, so the view is
+        // wider): the nodes in view, and the way through them whole.
+        h.state_mut().run("map.zoomToExtent", serde_json::json!({"extent": [4.3498, 50.8474, 4.3508, 50.8494]})).unwrap();
+        h.step();
+        pick(&source);
+        h.state_mut().run("ui.osmAction", serde_json::json!({"action": "area"})).unwrap();
+        settle(&mut h);
+        assert!(h.state().osm_editor.active(), "{}", h.state().osm_editor.message);
+        let panel = &h.state().osm_editor;
+        let data = &panel.editor.as_ref().unwrap().document().snapshot;
+        // West gate is in view; the main path through it brings Junction and East gate with it.
+        assert!(data.get(ObjectId::Node(NodeId(-4))).is_some() && data.get(ObjectId::Way(-2)).is_some());
+        assert!(data.get(ObjectId::Node(NodeId(-3))).is_some() && data.get(ObjectId::Node(NodeId(-2))).is_some());
+        assert!(data.get(ObjectId::Relation(-1)).is_some());
+        assert!(panel.source.contains(" · ") && !panel.needs_save());
+        // One copy at a time: the sources are off until it is closed.
+        assert!(h.state().osm_editor.why_not("area").is_some());
+    }
 
     #[test]
     fn osm_ribbon_opens_file_and_preserves_edits() {
@@ -849,10 +898,15 @@ mod tests {
         for _ in 0..3 {
             h.step();
         }
+        // The Edit tab's button brings up the OSM tab, where the sources are.
         h.get_by_role_and_label(Role::Button, "OSM Editor").click();
         for _ in 0..4 {
             h.step();
         }
+        assert_eq!(h.state().ui.tab, crate::ribbon::OSM_TAB);
+        assert!(h.query_by_label("OSM working copy").is_none(), "no view tab without a copy");
+        let map = h.state().session.map().name.clone();
+        let camera = h.state().session.map().camera;
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/src/osm/walk.osm");
         crate::dialogs::PICKED.with(|p| p.replace(Some(source.display().to_string())));
         h.get_by_role_and_label(Role::Button, "Open OSM file…").click();
@@ -865,12 +919,66 @@ mod tests {
         assert!(h.state().osm_editor.active(), "{}", h.state().osm_editor.message);
         h.state_mut().osm_editor.edit_for_test();
         let id = h.state().osm_editor.id;
-        h.get_by_role_and_label(Role::Button, "OSM Editor").click();
-        for _ in 0..3 {
-            h.step();
+        let steps = |h: &mut egui_kittest::Harness<'static, crate::RustGisApp>| {
+            for _ in 0..4 {
+                h.step();
+            }
+        };
+        steps(&mut h);
+        // The editor's controls are on the OSM tab, and the copy has a view tab beside the map's.
+        for label in [
+            "JOSM",
+            "iD",
+            "Select",
+            "Point (1)",
+            "Line (2)",
+            "Snap",
+            "Undo",
+            "Redo",
+            "Changes",
+            "Save new copy…",
+            "Save session…",
+            "Export changes…",
+            "Changeset",
+            "Close Copy",
+        ] {
+            assert!(h.query_all_by_role_and_label(Role::Button, label).next().is_some(), "{label} on the OSM tab");
         }
-        assert!(h.state().osm_editor.needs_save());
+        assert!(h.query_by_label("OSM object").is_some(), "the object's panel goes with the copy's view");
+        // Only one working copy is open: the sources wait for it to be closed.
+        assert!(h.state().osm_editor.why_not("open").is_some() && h.state().osm_editor.why_not("download").is_some());
+        // The map's tab shows the map as it was, and the copy stays open behind its own tab.
+        h.get_by_role_and_label(Role::Button, map.as_str()).click();
+        steps(&mut h);
+        assert!(h.state().osm_editor.open() && !h.state().osm_editor.active());
+        assert_eq!(h.state().session.map().camera, camera, "the map keeps its own camera");
+        assert!(h.query_by_label("OSM object").is_none());
+        h.get_by_role_and_label(Role::Button, "OSM working copy").click();
+        steps(&mut h);
+        assert!(h.state().osm_editor.active() && h.state().osm_editor.needs_save());
         assert_eq!(h.state().osm_editor.id, id);
+        // The profile is switched from the ribbon, and changes the tools offered.
+        h.get_by_role_and_label(Role::Button, "JOSM").click();
+        steps(&mut h);
+        assert!(h.query_by_label("Draw (A)").is_some() && h.query_by_label("Point (1)").is_none());
+        // Undo takes the edit back, and Redo brings it again. (The title bar has an Undo of its
+        // own, the project's, so the tab's is run by its command.)
+        h.state_mut().run("ui.osmAction", serde_json::json!({"action": "undo"})).unwrap();
+        steps(&mut h);
+        assert!(!h.state().osm_editor.needs_save());
+        h.state_mut().run("ui.osmAction", serde_json::json!({"action": "redo"})).unwrap();
+        steps(&mut h);
+        assert!(h.state().osm_editor.needs_save());
+        assert!(h.state_mut().run("ui.osmAction", serde_json::json!({"action": "noSuchAction"})).is_err());
+
+        // Closing asks first, in the panel, and keeps the copy until answered.
+        h.get_by_role_and_label(Role::Button, "Close Copy").click();
+        steps(&mut h);
+        assert!(h.state().osm_editor.open() && h.query_by_label_contains("unsaved changes").is_some());
+        h.get_by_role_and_label(Role::Button, "Discard changes").click();
+        steps(&mut h);
+        assert!(!h.state().osm_editor.open() && h.query_by_label("OSM working copy").is_none());
+        assert_eq!(h.state().session.map().camera, camera, "closing the copy gives the map its camera back");
     }
 
     #[test]

@@ -20,6 +20,15 @@ use crate::{RightPane, RustGisApp, icons};
 
 pub const TABS: [&str; 11] = ["Home", "Data", "Style", "Labeling", "Edit", "Analyze", "View", "Publish", "Plugins", "Settings", "Help"];
 
+/// The OSM editor's tab, on the desktop only, where its files are: after Help, as an extension's
+/// tab is, so the tabs RustGIS has everywhere keep their places.
+pub const OSM_TAB: &str = "OSM";
+
+/// Whether `tab` is the OSM editor's, where there is one.
+fn osm_tab(tab: &str) -> bool {
+    cfg!(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))) && tab == OSM_TAB
+}
+
 /// Tabs that always show: Settings holds Customize › Ribbon, the way to show hidden tabs again.
 pub const FIXED_TABS: [&str; 2] = ["Settings", "Help"];
 
@@ -38,7 +47,7 @@ pub fn current_tab(name: &str) -> &str {
     if tab == "Imagery" {
         return "extension:imagery";
     }
-    if TABS.contains(&tab) || tab.starts_with("plugin:") || tab.starts_with("extension:") { tab } else { "Home" }
+    if TABS.contains(&tab) || osm_tab(tab) || tab.starts_with("plugin:") || tab.starts_with("extension:") { tab } else { "Home" }
 }
 
 /// Saved hidden tabs under the current names: renamed tabs carry over, and names of tabs whose
@@ -53,7 +62,7 @@ pub fn current_hidden_tabs(saved: Vec<String>) -> Vec<String> {
             "Share" => "Publish",
             n => n,
         };
-        if (TABS.contains(&tab) || tab.starts_with("plugin:") || tab.starts_with("extension:"))
+        if (TABS.contains(&tab) || osm_tab(tab) || tab.starts_with("plugin:") || tab.starts_with("extension:"))
             && !FIXED_TABS.contains(&tab)
             && !out.iter().any(|t| t == tab)
         {
@@ -92,6 +101,9 @@ fn extension_tabs(app: &RustGisApp) -> Vec<(String, String)> {
 /// (tab id, caption in the interface language).
 pub(crate) fn all_tabs(app: &RustGisApp) -> Vec<(String, String)> {
     let mut tabs: Vec<(String, String)> = TABS.iter().map(|t| (t.to_string(), tl!(*t).to_string())).collect();
+    if osm_tab(OSM_TAB) {
+        tabs.push((OSM_TAB.to_string(), tl!(OSM_TAB).to_string()));
+    }
     tabs.extend(extension_tabs(app));
     tabs.extend(plugin_tabs(app));
     tabs
@@ -104,7 +116,7 @@ pub fn tab_exists(app: &RustGisApp, tab: &str) -> bool {
     } else if tab.starts_with("extension:") {
         extension_tabs(app).iter().any(|(id, _)| id == tab)
     } else {
-        TABS.contains(&tab)
+        TABS.contains(&tab) || osm_tab(tab)
     }
 }
 
@@ -152,6 +164,8 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
                         "Plugins" => plugins_tab(app, ui),
                         "Settings" => settings_tab(app, ui),
                         "Help" => help_tab(app, ui),
+                        #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+                        OSM_TAB => crate::osmeditor::tab(app, ui),
                         _ => home_tab(app, ui),
                     }
                 });
@@ -3054,7 +3068,7 @@ fn edit_tab(app: &mut RustGisApp, ui: &mut Ui) {
                 app,
                 "vertices",
                 "OSM\nEditor",
-                "Open an OpenStreetMap file, resume a session or download data for editing.",
+                "Show the OSM tab and the working copy: open a file, resume a session or download data for editing.",
                 "ui.osmEditor",
                 Value::Null,
                 active,
