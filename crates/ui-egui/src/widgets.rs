@@ -478,6 +478,7 @@ pub fn big(
 
 /// [`big`] for a command unavailable for the reason `why`, which only the caller can judge (the
 /// state of the OSM working copy): drawn disabled, with the reason in its tooltip.
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 pub fn big_for(
     ui: &mut Ui,
     app: &mut RustGisApp,
@@ -677,6 +678,7 @@ pub fn small_for(
 
 /// [`small_for`] that can be drawn checked, for a setting the caller keeps (the OSM editor's
 /// interaction profile).
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 pub fn small_checked_for(
     ui: &mut Ui,
     app: &mut RustGisApp,
