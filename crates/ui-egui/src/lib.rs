@@ -6327,9 +6327,19 @@ impl RustGisApp {
             }
             "ui.installPlugin" => pluginsui::install_from_file(self, p.get("path").and_then(Value::as_str)),
             #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+            // The editor's controls are a ribbon tab: this brings it up, and the copy that is open
+            // into view.
             "ui.osmEditor" => {
+                self.ui.tab = ribbon::OSM_TAB.into();
+                let _ = self.osm_editor.act("show", [0.; 4]);
+            }
+            // One of the OSM tab's controls, or the working copy's view tab. Like the launcher's
+            // sources, an action carries no path: a file is asked for.
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+            "ui.osmAction" => {
+                let action = p.get("action").and_then(Value::as_str).ok_or("action is required")?;
                 let e = rustgis_engine::cmd::workspace::view_extent(&self.session);
-                self.osm_editor.launch([e.min_x, e.min_y, e.max_x, e.max_y]);
+                self.osm_editor.act(action, [e.min_x, e.min_y, e.max_x, e.max_y])?;
             }
             #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
             "ui.osmTags" => self.osm_editor.select(p)?,
@@ -9719,6 +9729,9 @@ impl RustGisApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
         dialogs::follow_point(self);
+        // Before the ribbon and the view tabs are drawn, so both show the view the frame draws.
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+        osmeditor::follow_view(self);
         if self.ui.backstage {
             holdwatch::step(self, || tl_raw!("File menu"), |app| backstage::show(app, ui));
         } else if let Some(chrome) = self.chrome {

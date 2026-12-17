@@ -12,6 +12,8 @@ pub(super) struct Publish {
     preview: Option<Preview>,
     lines: Vec<std::ops::Range<usize>>,
     confirmed: bool,
+    /// The changeset section is shown in the panel, as the OSM tab's Changeset button asked.
+    pub(super) open: bool,
     pub(super) uploading: bool,
     pub(super) uncertain: bool,
 }
@@ -35,8 +37,13 @@ impl Panel {
             ui.label(tl!("Upload status needs verification. Check your OSM changesets before reopening this data."));
             return;
         }
+        if !self.publish.open {
+            return;
+        }
         let mut exchange = None;
-        ui.collapsing(tl!("OpenStreetMap changeset"), |ui| {
+        ui.separator();
+        ui.strong(tl!("OpenStreetMap changeset"));
+        ui.scope(|ui| {
             let p = &mut self.publish;
             if p.account.is_some() {
                 if ui.button(tl!("Sign out of OpenStreetMap")).clicked() {

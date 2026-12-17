@@ -11,7 +11,7 @@
 {"pointer": [890, 350], "pressed": true}
 {"pointer": [890, 350], "pressed": false}
 {"steps": 5}
-{"click": "Unsaved changes", "exact": true}
+{"click": "Changes", "exact": true}
 {"steps": 5}
 {"shot": "osm-history-list.png"}
 {"click": "Restore last saved or opened copy", "exact": true}

@@ -17,16 +17,14 @@ impl Request {
 impl Panel {
     pub(crate) fn download_dialog(&mut self, bounds: [f64; 4]) {
         if self.editor.is_some() || self.job.is_some() {
-            self.visible = true;
+            self.reveal();
             self.message = "Close the current OSM working copy before downloading another object.".into();
             return;
         }
         *self = Self {
             visible: true,
-            profile: self.profile,
-            snap: self.snap,
             download: Some(Request { kind: "relation", number: String::new(), area: bounds.map(|n| format!("{n:.7}")).join(",") }),
-            ..Default::default()
+            ..self.fresh()
         };
     }
 
