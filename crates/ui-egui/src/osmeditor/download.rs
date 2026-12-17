@@ -16,7 +16,7 @@ impl Request {
 
 impl Panel {
     pub(crate) fn download_dialog(&mut self, bounds: [f64; 4]) {
-        if self.editor.is_some() || self.job.is_some() {
+        if self.editor.is_some() || self.busy() {
             self.reveal();
             self.message = "Close the current OSM working copy before downloading another object.".into();
             return;

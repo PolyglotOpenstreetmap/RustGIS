@@ -110,7 +110,27 @@ OSM Editor** and **OSM Editor** in Command Search bring you there too. In
 1 GiB. Try `crates/data/src/osm/walk.osm` for a small example. The editor
 fits the available nodes without requiring a GIS layer. The same group offers
 session recovery and API downloads. Only one working copy is open at a time:
-the three sources are disabled until you choose **Close Copy**.
+the four sources are disabled until you choose **Close Copy**.
+
+A file over 1 GiB cannot be opened whole. Zoom the map to the part you want and choose
+**Open area of file…**, then an OSM XML (`.osm`) or OSM PBF (`.osm.pbf`) file. The file is read as a stream, twice, and only that part is kept:
+the nodes in the map view, the ways through any of them with all their nodes, and the
+relations with any of those as a member. Other members stay unresolved references, and the
+copy claims no downloaded bounds. The file must list nodes, then ways, then relations, as
+extracts do, and the area may hold up to 6 million objects and 1 GiB of tags and roles.
+An object the file gives more than once, as a history file does, is kept as it is first
+kept. The file is held open for both passes, and a file changed meanwhile is refused.
+`xml::read_area` and `pbf::read_area` are the library calls.
+
+From a PBF file each object kept comes with its tags, node or member lists and metadata:
+version, changeset, timestamp, user and, in a history file, visibility. A zero or absent
+value is read as absent, a timestamp finer than a second keeps its fraction, and a node
+that is not visible, or that gives no coordinates, has no position. Not kept: the
+file's bounding box, its replication fields and the node locations some files repeat on
+ways. A PBF file is refused when it has a coordinate finer than 1e-7 degree, a required
+feature the reader does not know, or blocks compressed with LZMA, LZ4 or Zstandard; zlib
+and uncompressed blocks are read. A PBF file is not opened whole: **Open OSM file…** takes
+OSM XML only.
 
 The editor has three parts. The **OSM** ribbon tab holds its controls: the
 sources, the interaction profile, the tools, undo and redo, the saves and the

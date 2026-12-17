@@ -3,6 +3,7 @@
 //! Reject unsupported structure before saving could discard it.
 
 use super::model::{Action, Element, Member, Metadata, NodeId, Object, ObjectId, Position, Snapshot, Text, Timestamp};
+use super::spatial::Area;
 use crate::{DataError, Result};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
@@ -18,6 +19,9 @@ pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum size of a working copy read or written, in bytes: a city extract. The file is read as
 /// a stream, so memory follows the objects kept, which have at most this much text.
 pub const MAX_COPY_BYTES: usize = 1024 * 1024 * 1024;
+/// Most objects an area read out of a larger file keeps ([`read_area`]): about what a file of
+/// [`MAX_COPY_BYTES`] holds.
+pub const MAX_AREA_OBJECTS: usize = 6_000_000;
 /// Elements whose text a lenient read counts as left out. Text inside a skipped element goes with it.
 const KEPT: [&str; 8] = ["osm", "bounds", "node", "way", "relation", "tag", "nd", "member"];
 
@@ -34,7 +38,7 @@ pub struct Lenient {
     pub text: usize,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Eq)]
 pub struct Document {
     pub snapshot: Snapshot,
     // Preserve root policies such as upload='never' and download='never'.
@@ -42,6 +46,14 @@ pub struct Document {
     bounds: Vec<Bounds>,
     // A lenient read that changed or left something out. Writing would make the loss permanent.
     lossy: bool,
+    // Coordinates a working copy's read rounded to seven decimals. Not part of what it holds.
+    rounded: usize,
+}
+
+impl PartialEq for Document {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.snapshot, &self.header, &self.bounds, self.lossy) == (&other.snapshot, &other.header, &other.bounds, other.lossy)
+    }
 }
 
 /// Keep the original decimal strings, including precision beyond node precision.
@@ -64,6 +76,11 @@ impl Document {
     /// Whether [`read_lenient`] changed or left out content. [`write`] refuses such a document.
     pub fn lossy(&self) -> bool {
         self.lossy
+    }
+    /// Coordinates [`read_from`] or [`read_area`] found with more than seven decimal places and
+    /// rounded half away from zero to the seven OSM stores, as JOSM writes up to eleven.
+    pub fn rounded(&self) -> usize {
+        self.rounded
     }
 }
 
@@ -120,9 +137,10 @@ fn attributes<'a>(e: &'a BytesStart<'_>, mut each: impl FnMut(&'a str, Cow<'a, s
     Ok(())
 }
 
-// Avoid float rounding. A strict read rejects extra significant digits; a lenient read rounds
-// them half away from zero, as JOSM writes up to eleven decimals, and counts the coordinate.
-fn fixed(s: &str, lax: &mut Option<Lenient>) -> Result<i64> {
+// Avoid float rounding. A strict read rejects extra significant digits; a lenient read, and a
+// working copy's (which counts in `round`), rounds them half away from zero, as JOSM writes up
+// to eleven decimals, and counts the coordinate.
+fn fixed(s: &str, lax: &mut Option<Lenient>, round: &mut Option<usize>) -> Result<i64> {
     let precision = || bad("expected decimal coordinates at 1e-7 degree precision");
     let negative = s.starts_with('-');
     let unsigned = s.strip_prefix(['-', '+']).unwrap_or(s);
@@ -137,8 +155,11 @@ fn fixed(s: &str, lax: &mut Option<Lenient>) -> Result<i64> {
     if extra.is_empty() {
         return Ok(value);
     }
-    let Some(l) = lax else { return Err(precision()) };
-    l.rounded += 1;
+    match (lax, round) {
+        (Some(l), _) => l.rounded += 1,
+        (None, Some(n)) => *n += 1,
+        (None, None) => return Err(precision()),
+    }
     if extra.as_bytes().first().is_some_and(|b| *b >= b'5') {
         return value.checked_add(if negative { -1 } else { 1 }).ok_or_else(precision);
     }
@@ -162,6 +183,10 @@ const HEADER: [&str; 9] = ["version", "generator", "upload", "download", "locked
 /// The document as it is read, one element at a time.
 struct Parser<'l> {
     lax: &'l mut Option<Lenient>,
+    /// The coordinates rounded in the objects kept, when a strict read may round them.
+    round: Option<usize>,
+    /// `round` before the open object, which may not be kept.
+    mark: Option<usize>,
     /// The open elements, and whether each one's name is one of [`KEPT`].
     open: Vec<(Frame, bool)>,
     /// Whether the root element has been seen: a document has one.
@@ -174,6 +199,8 @@ struct Parser<'l> {
     objects: Vec<Object>,
     /// The users' names seen so far, so objects by one user share one copy of the name.
     names: HashSet<Text>,
+    /// Asked of each object read, when only some are wanted: whether to keep it.
+    keep: Option<&'l mut (dyn FnMut(&Object) -> Result<bool> + 'l)>,
     header: BTreeMap<String, String>,
     bounds: Vec<Bounds>,
 }
@@ -199,7 +226,8 @@ impl Parser<'_> {
                     Frame::Bounds
                 }
                 "node" | "way" | "relation" => {
-                    self.object = Some(object(name, e, self.lax, &mut self.names)?);
+                    self.mark = self.round;
+                    self.object = Some(object(name, e, self.lax, &mut self.round)?);
                     Frame::Object
                 }
                 _ => self.skip(e, || bad("expected node, way, relation or bounds"))?,
@@ -219,9 +247,28 @@ impl Parser<'_> {
     fn end(&mut self) -> Result<()> {
         self.counted = false;
         if let Some((Frame::Object, _)) = self.open.pop()
-            && let Some(object) = self.object.take()
+            && let Some(mut object) = self.object.take()
         {
-            self.objects.push(object);
+            let wanted = match &mut self.keep {
+                Some(keep) => keep(&object)?,
+                None => true,
+            };
+            if wanted {
+                // Only a user of an object kept is remembered: a file of any size names millions.
+                if let Some(user) = object.metadata.user.take() {
+                    let shared = match self.names.get(&*user) {
+                        Some(name) => name.clone(),
+                        None => {
+                            self.names.insert(user.clone());
+                            user
+                        }
+                    };
+                    object.metadata.user = Some(shared);
+                }
+                self.objects.push(object);
+            } else {
+                self.round = self.mark;
+            }
         }
         Ok(())
     }
@@ -286,13 +333,17 @@ impl Parser<'_> {
             Ok(())
         })?;
         let [minlat, minlon, maxlat, maxlon] = sides;
-        self.bounds.push(Bounds {
+        let bounds = Bounds {
             minlat: minlat.ok_or_else(|| missing("minlat", "bounds"))?,
             minlon: minlon.ok_or_else(|| missing("minlon", "bounds"))?,
             maxlat: maxlat.ok_or_else(|| missing("maxlat", "bounds"))?,
             maxlon: maxlon.ok_or_else(|| missing("maxlon", "bounds"))?,
             origin,
-        });
+        };
+        // An area claims no bounds: the file's are checked like the rest of it, and not held.
+        if self.keep.is_none() {
+            self.bounds.push(bounds);
+        }
         Ok(())
     }
 
@@ -356,7 +407,7 @@ impl Parser<'_> {
 }
 
 /// A node, way or relation as its opening tag gives it; its children follow.
-fn object(name: &str, e: &BytesStart<'_>, lax: &mut Option<Lenient>, names: &mut HashSet<Text>) -> Result<Object> {
+fn object(name: &str, e: &BytesStart<'_>, lax: &mut Option<Lenient>, round: &mut Option<usize>) -> Result<Object> {
     let node = name == "node";
     let (mut id, mut lon, mut lat) = (None, None, None);
     let mut metadata = Metadata::default();
@@ -376,14 +427,7 @@ fn object(name: &str, e: &BytesStart<'_>, lax: &mut Option<Lenient>, names: &mut
             "uid" => metadata.uid = Some(parse(&value, key)?),
             "visible" => metadata.visible = Some(parse(&value, key)?),
             "timestamp" => metadata.timestamp = Some(Timestamp::new(&value)),
-            "user" => {
-                let name = names.get(&*value).cloned().unwrap_or_else(|| {
-                    let name = Text::from(&*value);
-                    names.insert(name.clone());
-                    name
-                });
-                metadata.user = Some(name);
-            }
+            "user" => metadata.user = Some(Text::from(&*value)),
             "lon" if node => lon = Some(value),
             "lat" if node => lat = Some(value),
             _ => extra(|l| l.attributes += 1, lax, || bad(format!("unsupported {key} on <{name}>")))?,
@@ -397,7 +441,7 @@ fn object(name: &str, e: &BytesStart<'_>, lax: &mut Option<Lenient>, names: &mut
         _ => {
             let position = match (lon, lat) {
                 (None, None) => None,
-                (Some(x), Some(y)) => Some(Position { lon_e7: fixed(&x, lax)?, lat_e7: fixed(&y, lax)? }),
+                (Some(x), Some(y)) => Some(Position { lon_e7: fixed(&x, lax, round)?, lat_e7: fixed(&y, lax, round)? }),
                 _ => return Err(bad("node needs both coordinates or neither")),
             };
             Element::Node { id: NodeId(id), position }
@@ -409,13 +453,15 @@ fn object(name: &str, e: &BytesStart<'_>, lax: &mut Option<Lenient>, names: &mut
 /// Parse one UTF-8 snapshot held in memory, up to [`MAX_COPY_BYTES`]. A failure returns no
 /// partial document.
 pub fn read(bytes: &[u8]) -> Result<Document> {
-    read_with(bytes, MAX_COPY_BYTES, &mut None, None)
+    read_with(bytes, MAX_COPY_BYTES, &mut None, None, false)
 }
 
 /// Parse a snapshot as it is read from `input`, up to [`MAX_COPY_BYTES`], without holding its
 /// text: a file is a working copy's source. Setting `cancel` stops the read with an error.
+/// Coordinates past seven decimals are rounded and counted ([`Document::rounded`]): JOSM writes
+/// them, the server stores seven, and the document is whole and can be written.
 pub fn read_from(input: impl BufRead, cancel: &AtomicBool) -> Result<Document> {
-    read_with(input, MAX_COPY_BYTES, &mut None, Some(cancel))
+    read_with(input, MAX_COPY_BYTES, &mut None, Some(cancel), true)
 }
 
 /// Parse a snapshot for inspection, up to [`MAX_BYTES`], keeping what [`read`] keeps and counting
@@ -426,36 +472,256 @@ pub fn read_from(input: impl BufRead, cancel: &AtomicBool) -> Result<Document> {
 /// one coordinate. [`write`] refuses the document when any count is not zero.
 pub fn read_lenient(bytes: &[u8]) -> Result<(Document, Lenient)> {
     let mut lax = Some(Lenient::default());
-    let mut doc = read_with(bytes, MAX_BYTES, &mut lax, None)?;
+    let mut doc = read_with(bytes, MAX_BYTES, &mut lax, None, false)?;
     let lenient = lax.unwrap_or_default();
     doc.lossy = lenient != Lenient::default();
     Ok((doc, lenient))
 }
 
-fn read_with(input: impl BufRead, limit: usize, lax: &mut Option<Lenient>, cancel: Option<&AtomicBool>) -> Result<Document> {
+fn read_with(input: impl BufRead, limit: usize, lax: &mut Option<Lenient>, cancel: Option<&AtomicBool>, round: bool) -> Result<Document> {
+    let (objects, header, bounds, rounded) = scan(input, limit as u64, lax, cancel, None, round)?;
+    let go = || !cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    let snapshot =
+        Snapshot::from_objects_while(objects, &go).map_err(|id| bad(format!("duplicate {id:?}")))?.ok_or_else(|| bad("cancelled"))?;
+    Ok(Document { snapshot, header, bounds, lossy: false, rounded })
+}
+
+/// Whether a node at `position` is in `area`, edges included.
+fn inside(position: Option<Position>, area: &Area) -> bool {
+    position.is_some_and(|p| {
+        (i64::from(area.west)..=i64::from(area.east)).contains(&p.lon_e7)
+            && (i64::from(area.south)..=i64::from(area.north)).contains(&p.lat_e7)
+    })
+}
+
+/// What an area read keeps, asked of each object in file order: on a first pass the nodes in the
+/// area, the ways through any of them and the relations with any of those as a member; on a
+/// second pass the nodes of those ways that lie outside the area.
+pub(super) struct Selection {
+    area: Area,
+    nodes: HashSet<i64>,
+    ways: HashSet<i64>,
+    relations: HashSet<i64>,
+    /// Nodes of the ways kept that lie outside the area.
+    missing: HashSet<i64>,
+    kept: usize,
+    /// Bytes of tags and roles in the objects kept, with what each costs to hold.
+    text: usize,
+    /// 0 while nodes are read, 1 for ways, 2 for relations: a way is judged by nodes already seen.
+    reached: u8,
+    /// The reader's own error for a file or an area it refuses.
+    refuse: fn(String) -> DataError,
+}
+
+impl Selection {
+    pub(super) fn new(area: Area, refuse: fn(String) -> DataError) -> Self {
+        Self {
+            area,
+            nodes: HashSet::new(),
+            ways: HashSet::new(),
+            relations: HashSet::new(),
+            missing: HashSet::new(),
+            kept: 0,
+            text: 0,
+            reached: 0,
+            refuse,
+        }
+    }
+
+    fn count(&mut self, keep: bool) -> Result<bool> {
+        self.kept += usize::from(keep);
+        if self.kept > MAX_AREA_OBJECTS {
+            return Err((self.refuse)(format!("the area holds more than {MAX_AREA_OBJECTS} objects; choose a smaller one")));
+        }
+        Ok(keep)
+    }
+
+    /// Counts `bytes` of a tag or a role about to be kept, before it is copied: the objects kept
+    /// hold at most [`MAX_COPY_BYTES`] of them, as a working copy read whole does.
+    pub(super) fn hold(&mut self, bytes: usize) -> Result<()> {
+        /// What a tag or a role costs beside its text.
+        const ENTRY: usize = 48;
+        self.text = self.text.saturating_add(bytes).saturating_add(ENTRY);
+        if self.text > MAX_COPY_BYTES {
+            return Err((self.refuse)(format!(
+                "the area holds more than {} MiB of tags and roles; choose a smaller one",
+                MAX_COPY_BYTES >> 20
+            )));
+        }
+        Ok(())
+    }
+
+    /// [`Self::hold`] for an object already built, which is kept.
+    fn hold_all(&mut self, o: &Object) -> Result<()> {
+        for (k, v) in &o.tags {
+            self.hold(k.len() + v.len())?;
+        }
+        if let Element::Relation { members, .. } = &o.element {
+            for m in members {
+                self.hold(m.role.as_ref().map_or(0, String::len))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn reach(&mut self, rank: u8) -> Result<()> {
+        if rank < self.reached {
+            return Err((self.refuse)("an area can be read only from a file that lists nodes, then ways, then relations".into()));
+        }
+        self.reached = rank;
+        Ok(())
+    }
+
+    /// First pass: whether to keep the node `id`, the first time it is met inside the area.
+    pub(super) fn node(&mut self, id: i64, position: Option<Position>) -> Result<bool> {
+        self.reach(0)?;
+        let keep = inside(position, &self.area) && self.nodes.insert(id);
+        self.count(keep)
+    }
+
+    /// First pass: whether to keep the way `id` through `nodes`, any of which was kept. As with a
+    /// node, an object given again (a history file does) is kept as it was first kept.
+    pub(super) fn way(&mut self, id: i64, nodes: impl Iterator<Item = i64> + Clone) -> Result<bool> {
+        self.reach(1)?;
+        let keep = !self.ways.contains(&id) && nodes.clone().any(|n| self.nodes.contains(&n));
+        if keep {
+            self.ways.insert(id);
+            let kept = &self.nodes;
+            self.missing.extend(nodes.filter(|n| !kept.contains(n)));
+        }
+        self.count(keep)
+    }
+
+    /// First pass: whether to keep the relation `id`, any of whose `members` was kept.
+    pub(super) fn relation(&mut self, id: i64, mut members: impl Iterator<Item = ObjectId>) -> Result<bool> {
+        self.reach(2)?;
+        let keep = !self.relations.contains(&id)
+            && members.any(|m| match m {
+                ObjectId::Node(n) => self.nodes.contains(&n.0),
+                ObjectId::Way(w) => self.ways.contains(&w),
+                ObjectId::Relation(r) => self.relations.contains(&r),
+            });
+        if keep {
+            self.relations.insert(id);
+        }
+        self.count(keep)
+    }
+
+    /// First pass, for an object already built.
+    pub(super) fn first(&mut self, o: &Object) -> Result<bool> {
+        let keep = match &o.element {
+            Element::Node { id, position } => self.node(id.0, *position),
+            Element::Way { id, nodes } => self.way(*id, nodes.iter().map(|n| n.0)),
+            Element::Relation { id, members } => self.relation(*id, members.iter().map(|m| m.target)),
+        }?;
+        if keep {
+            self.hold_all(o)?;
+        }
+        Ok(keep)
+    }
+
+    /// Second pass, for an object already built.
+    fn second(&mut self, o: &Object) -> Result<bool> {
+        let Element::Node { id, .. } = o.element else { return Ok(false) };
+        let keep = self.fetched(id.0)?;
+        if keep {
+            self.hold_all(o)?;
+        }
+        Ok(keep)
+    }
+
+    /// Whether the ways kept have nodes outside the area, which a second pass fetches.
+    pub(super) fn incomplete(&self) -> bool {
+        !self.missing.is_empty()
+    }
+
+    /// Second pass: whether the node `id` is one a kept way goes through outside the area, the
+    /// first time it is met.
+    pub(super) fn fetched(&mut self, id: i64) -> Result<bool> {
+        let keep = self.missing.remove(&id);
+        self.count(keep)
+    }
+
+    /// The document of the `objects` kept: no bounds, since members were left out. Setting
+    /// `cancel` stops it between the passes that build it, with the error `stopped` gives.
+    pub(super) fn document(
+        &self,
+        objects: Vec<Object>,
+        header: BTreeMap<String, String>,
+        cancel: &AtomicBool,
+        stopped: impl FnOnce() -> DataError,
+    ) -> Result<Document> {
+        let snapshot = Snapshot::from_objects_while(objects, &|| !cancel.load(Ordering::Relaxed))
+            .map_err(|id| (self.refuse)(format!("duplicate {id:?}")))?
+            .ok_or_else(stopped)?;
+        Ok(Document { snapshot, header, bounds: vec![], lossy: false, rounded: 0 })
+    }
+}
+
+/// Parse the part of a snapshot that lies in `area`, out of a file of any size: the nodes in it,
+/// the ways through any of them with all their nodes, and the relations with any of those as a
+/// member. `open` gives the file from its start, and is asked twice: a way's nodes outside the
+/// area are fetched on a second pass. The file must list nodes, then ways, then relations, as
+/// extracts do. Members left out stay unresolved references; the result claims no bounds.
+/// Refused when the area holds more than [`MAX_AREA_OBJECTS`].
+pub fn read_area<R: BufRead>(open: impl Fn() -> std::io::Result<R>, area: Area, cancel: &AtomicBool) -> Result<Document> {
+    let mut selection = Selection::new(area, bad);
+    let mut first = |o: &Object| selection.first(o);
+    let (mut objects, header, _, mut rounded) = scan(open()?, u64::MAX - 1, &mut None, Some(cancel), Some(&mut first), true)?;
+    if selection.incomplete() {
+        let mut second = |o: &Object| selection.second(o);
+        let (more, _, _, also) = scan(open()?, u64::MAX - 1, &mut None, Some(cancel), Some(&mut second), true)?;
+        objects.extend(more);
+        rounded += also;
+    }
+    let mut doc = selection.document(objects, header, cancel, || bad("cancelled"))?;
+    doc.rounded = rounded;
+    Ok(doc)
+}
+
+type Scanned = (Vec<Object>, BTreeMap<String, String>, Vec<Bounds>, usize);
+
+/// Reads up to `limit` bytes of `input`, keeping the objects `keep` asks for (all without one).
+fn scan<'a>(
+    input: impl BufRead,
+    limit: u64,
+    lax: &'a mut Option<Lenient>,
+    cancel: Option<&AtomicBool>,
+    keep: Option<&'a mut (dyn FnMut(&Object) -> Result<bool> + 'a)>,
+    round: bool,
+) -> Result<Scanned> {
     // One byte past the limit says the input is longer, without reading the rest of it.
-    let mut reader = Reader::from_reader(input.take(limit as u64 + 1));
+    let mut reader = Reader::from_reader(input.take(limit + 1));
     reader.config_mut().check_comments = true;
     let mut parser = Parser {
         lax,
+        round: round.then_some(0),
+        mark: None,
         open: vec![],
         rooted: false,
         counted: false,
         object: None,
         objects: vec![],
         names: HashSet::new(),
+        keep,
         header: BTreeMap::new(),
         bounds: vec![],
     };
     let mut buf = Vec::new();
-    let mut events = 0u32;
+    // Checked at once and then every few thousand events, so a small read asked to stop does too.
+    let mut events = 4095u32;
+    let mut begun = false;
     let read = loop {
         buf.clear();
         events = events.wrapping_add(1);
         if events.is_multiple_of(4096) && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(bad("cancelled"));
         }
-        let step = match reader.read_event_into(&mut buf).map_err(bad) {
+        let event = reader.read_event_into(&mut buf).map_err(bad);
+        // An XML declaration opens a document or is not one: after other markup it is refused.
+        let late = begun;
+        begun |= !matches!(event, Ok(Event::Text(_)) | Err(_));
+        let step = match event {
             Ok(Event::Eof) => break Ok(()),
             Ok(Event::Start(e)) => parser.start(&e),
             Ok(Event::Empty(e)) => parser.start(&e).and_then(|()| parser.end()),
@@ -476,6 +742,7 @@ fn read_with(input: impl BufRead, limit: usize, lax: &mut Option<Lenient>, cance
                 parser.counted = false;
                 extra(|l| l.elements += 1, parser.lax, foreign)
             }
+            Ok(Event::Decl(_)) if late => Err(foreign()),
             Ok(Event::Decl(_)) => Ok(()),
             Ok(Event::DocType(_)) => Err(foreign()),
             Err(e) => Err(e),
@@ -486,17 +753,13 @@ fn read_with(input: impl BufRead, limit: usize, lax: &mut Option<Lenient>, cance
     };
     // A document cut off at the limit fails wherever the cut falls: the limit is the reason.
     if reader.into_inner().limit() == 0 {
-        return Err(bad(format!("input exceeds {} MiB", limit >> 20)));
+        return Err(bad(format!("input exceeds {} MiB; an area of it can still be opened", limit >> 20)));
     }
     read?;
     if !parser.open.is_empty() || !parser.rooted {
         return Err(bad("expected <osm version='0.6'>"));
     }
-    let go = || !cancel.is_some_and(|c| c.load(Ordering::Relaxed));
-    let snapshot = Snapshot::from_objects_while(parser.objects, &go)
-        .map_err(|id| bad(format!("duplicate {id:?}")))?
-        .ok_or_else(|| bad("cancelled"))?;
-    Ok(Document { snapshot, header: parser.header, bounds: parser.bounds, lossy: false })
+    Ok((parser.objects, parser.header, parser.bounds, parser.round.unwrap_or(0)))
 }
 
 fn decimal(v: i64) -> String {
@@ -762,9 +1025,12 @@ mod tests {
     fn limits_and_numeric_edges() -> Result<()> {
         // The limit is on the input, wherever the cut falls and however the read is asked for.
         let small = b"<osm version='0.6'><node id='1'/><node id='2'/></osm>";
-        assert_eq!(read_with(&small[..], small.len(), &mut None, None)?.snapshot.objects().len(), 2);
+        assert_eq!(read_with(&small[..], small.len(), &mut None, None, false)?.snapshot.objects().len(), 2);
         for limit in [0, 10, 25, small.len() - 1] {
-            assert!(read_with(&small[..], limit, &mut None, None).is_err_and(|e| e.to_string().contains("input exceeds")), "{limit}");
+            assert!(
+                read_with(&small[..], limit, &mut None, None, false).is_err_and(|e| e.to_string().contains("input exceeds")),
+                "{limit}"
+            );
         }
         assert!(read_lenient(&vec![b' '; MAX_BYTES + 1]).is_err_and(|e| e.to_string().contains("input exceeds 16 MiB")));
         // Markup that is neither an object nor an attribute costs its own bytes and no more.
@@ -775,7 +1041,7 @@ mod tests {
             assert_eq!(read(flood.as_bytes())?.snapshot.objects().len(), 0);
         }
         for v in [i64::MIN, -1, 0, 1, i64::MAX] {
-            assert_eq!(fixed(&decimal(v), &mut None)?, v);
+            assert_eq!(fixed(&decimal(v), &mut None, &mut None)?, v);
         }
         Ok(())
     }
@@ -834,5 +1100,96 @@ mod tests {
         let text = b"<osm version='0.6'><node id='1'>a &amp; <![CDATA[b]]> c</node><node id='2'> &#32; </node><node id='3'>a<!-- -->b</node></osm>";
         assert!(read(text).is_err());
         assert_eq!(read_lenient(text).map(|(_, l)| l).ok(), Some(Lenient { text: 3, ..Default::default() }));
+    }
+    /// A file as JOSM saves it opens as a working copy: its coordinates past seven decimals are
+    /// rounded and counted, only in what is kept, and the copy is whole and can be written.
+    #[test]
+    fn a_working_copy_rounds_the_coordinates_josm_writes() -> Result<()> {
+        let file = br#"<?xml version='1.0' encoding='UTF-8'?>
+<osm version='0.6' generator='JOSM' upload='never' download='never'>
+  <bounds minlat='50.8' minlon='4.3' maxlat='50.9' maxlon='4.4' origin='CGImap 0.9.3 (1234 spike-08.openstreetmap.org)' />
+  <node id='-101' action='modify' visible='true' lat='50.84812345678' lon='4.35012344321' />
+  <node id='-102' action='modify' visible='true' lat='-10.00000005' lon='179.99999994999' />
+  <node id='123' timestamp='2020-01-01T00:00:00Z' uid='1' user='mapper' visible='true' version='2' changeset='5' lat='50.85' lon='4.35'>
+    <tag k='name' v='Corner' />
+  </node>
+  <way id='-5' action='modify' visible='true'>
+    <nd ref='-101' />
+    <nd ref='123' />
+  </way>
+</osm>"#;
+        let never = AtomicBool::new(false);
+        assert!(read(file).is_err_and(|e| e.to_string().contains("1e-7 degree precision")));
+        let doc = read_from(&file[..], &never)?;
+        assert_eq!((doc.rounded(), doc.lossy()), (4, false));
+        let place = |doc: &Document, id: i64| match doc.snapshot.get(ObjectId::Node(NodeId(id))).map(|o| &o.element) {
+            Some(Element::Node { position: Some(p), .. }) => (p.lat_e7, p.lon_e7),
+            _ => (0, 0),
+        };
+        assert_eq!(place(&doc, -101), (508_481_235, 43_501_234));
+        assert_eq!(place(&doc, -102), (-100_000_001, 1_799_999_999));
+        // Written with seven decimals, which every reader takes, and nothing else changed.
+        let again = read(&write(&doc)?)?;
+        assert_eq!((again.rounded(), &again), (0, &doc));
+        // An area counts only the coordinates of what it keeps.
+        let west = Area { west: 40_000_000, south: 500_000_000, east: 50_000_000, north: 510_000_000 };
+        let part = read_area(|| Ok(&file[..]), west, &never)?;
+        assert_eq!((part.rounded(), place(&part, -101), part.snapshot.objects().len()), (2, (508_481_235, 43_501_234), 3));
+        Ok(())
+    }
+
+    /// An area out of a larger file: its nodes, the ways through them whole, the relations that
+    /// name either, and nothing else.
+    #[test]
+    fn an_area_is_read_out_of_a_larger_file() -> Result<()> {
+        let file = br#"<osm version='0.6' generator='test' upload='never'>
+            <bounds minlat='0' minlon='0' maxlat='60' maxlon='10'/>
+            <node id='1' version='2' lat='50.0' lon='4.0'><tag k='name' v='in'/></node>
+            <node id='2' version='1' lat='50.001' lon='4.001'/>
+            <node id='3' version='1' lat='51.0' lon='5.0'/>
+            <node id='4' version='1' lat='52.0' lon='6.0'/>
+            <node id='5' version='1' lat='10.0' lon='1.0'/>
+            <node id='6' version='1'/>
+            <way id='1' version='1'><nd ref='1'/><nd ref='2'/></way>
+            <way id='2' version='1'><nd ref='2'/><nd ref='3'/><nd ref='4'/><nd ref='99'/></way>
+            <way id='3' version='1'><nd ref='4'/><nd ref='5'/></way>
+            <relation id='1' version='1'><member type='way' ref='2' role='outer'/><member type='way' ref='3' role=''/></relation>
+            <relation id='2' version='1'><member type='way' ref='3'/></relation>
+            <relation id='3' version='1'><member type='relation' ref='1'/><member type='node' ref='5'/></relation>
+        </osm>"#;
+        let area = |west: f64, south: f64, east: f64, north: f64| Area {
+            west: (west * 1e7) as i32,
+            south: (south * 1e7) as i32,
+            east: (east * 1e7) as i32,
+            north: (north * 1e7) as i32,
+        };
+        let never = AtomicBool::new(false);
+        let ids = |doc: &Document| {
+            doc.snapshot.objects().map(|o| identity(o.id())).map(|(kind, id)| format!("{}{id}", &kind[..1])).collect::<Vec<_>>().join(" ")
+        };
+        let doc = read_area(|| Ok(&file[..]), area(3.9, 49.9, 4.1, 50.1), &never)?;
+        // Way 2 leaves the area: its nodes 3 and 4 come with it, way 3 through node 4 does not.
+        assert_eq!(ids(&doc), "n1 n2 n3 n4 w1 w2 r1 r3");
+        assert_eq!(
+            doc.snapshot.unresolved().collect::<Vec<_>>(),
+            [ObjectId::Node(NodeId(5)), ObjectId::Node(NodeId(99)), ObjectId::Way(3)]
+        );
+        assert_eq!((doc.header()["upload"].as_str(), doc.bounds().len()), ("never", 0));
+        // What is kept is whole, and written and read again like any snapshot.
+        assert_eq!(doc.snapshot.get(ObjectId::Node(NodeId(1))), read(file)?.snapshot.get(ObjectId::Node(NodeId(1))));
+        assert_eq!(read(&write(&doc)?)?, doc);
+        // The whole world is the whole file, less the node that is nowhere.
+        assert_eq!(ids(&read_area(|| Ok(&file[..]), Area::WORLD, &never)?), "n1 n2 n3 n4 n5 w1 w2 w3 r1 r2 r3");
+        assert_eq!(ids(&read_area(|| Ok(&file[..]), area(100.0, 0.0, 101.0, 1.0), &never)?), "");
+        // A file in another order can't be judged a way at a time, and says so.
+        let unsorted = b"<osm version='0.6'><way id='1'><nd ref='1'/></way><node id='1' lat='50' lon='4'/></osm>";
+        assert!(read_area(|| Ok(&unsorted[..]), Area::WORLD, &never).is_err_and(|e| e.to_string().contains("nodes, then ways")));
+        assert!(read_area(|| Ok(&file[..]), Area::WORLD, &AtomicBool::new(true)).is_err());
+        // An XML declaration opens a document: after other markup no read takes it.
+        let late = b"<osm version='0.6'/><?xml version='1.0'?>";
+        assert!(read(late).is_err() && read_lenient(late).is_err());
+        assert!(read(b"<?xml version='1.0'?><osm version='0.6'/>").is_ok());
+        assert!(read_area(|| Err::<&[u8], _>(std::io::Error::other("gone")), Area::WORLD, &never).is_err());
+        Ok(())
     }
 }

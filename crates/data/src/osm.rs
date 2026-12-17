@@ -14,6 +14,7 @@ pub mod edit;
 pub mod inspect;
 pub(crate) mod layers;
 pub mod model;
+pub mod pbf;
 pub mod pt;
 pub mod spatial;
 pub mod tags;
@@ -694,6 +695,14 @@ fn block(osm: &mut Osm, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Whether a required feature of a file is one its blocks are read with. The format asks readers
+/// to refuse required features they don't know (they can change how the blocks decode); these
+/// don't change it for what is read here (history files repeat objects, which are read as they
+/// come).
+fn known_feature(feature: &str) -> bool {
+    matches!(feature, "OsmSchema-V0.6" | "DenseNodes" | "Sort.Type_then_ID" | "LocationsOnWays" | "HistoricalInformation" | "Has_Metadata")
+}
+
 /// Reads the file's blocks within a `text_limit`-byte retained tag/role budget.
 fn blocks_with_text_limit(bytes: &[u8], text_limit: usize) -> Result<Osm> {
     let mut osm = Osm::with_text_limit(text_limit);
@@ -745,18 +754,7 @@ fn blocks_with_text_limit(bytes: &[u8], text_limit: usize) -> Result<Osm> {
                 while let Some((f, v)) = p.next()? {
                     if let (4, Wire::Bytes(feat)) = (f, v) {
                         let feat = String::from_utf8_lossy(feat);
-                        // The format asks readers to refuse required features they don't know (they can
-                        // change how the blocks decode); these don't change it for what is read here
-                        // (history files repeat objects, which are read as they come).
-                        if !matches!(
-                            feat.as_ref(),
-                            "OsmSchema-V0.6"
-                                | "DenseNodes"
-                                | "Sort.Type_then_ID"
-                                | "LocationsOnWays"
-                                | "HistoricalInformation"
-                                | "Has_Metadata"
-                        ) {
+                        if !known_feature(&feat) {
                             return Err(DataError::Unsupported(format!("OSM PBF feature '{feat}'")));
                         }
                     }
@@ -1148,7 +1146,7 @@ fn read_with_limits(file_name: &str, bytes: &[u8], text_limit: usize, min_ref_co
 pub(crate) mod tests {
     use super::*;
 
-    fn varint(mut v: u64, out: &mut Vec<u8>) {
+    pub(crate) fn varint(mut v: u64, out: &mut Vec<u8>) {
         loop {
             let b = (v & 0x7f) as u8;
             v >>= 7;
@@ -1159,26 +1157,26 @@ pub(crate) mod tests {
             out.push(b | 0x80);
         }
     }
-    fn zz(v: i64) -> u64 {
+    pub(crate) fn zz(v: i64) -> u64 {
         ((v << 1) ^ (v >> 63)) as u64
     }
-    fn field_bytes(f: u64, b: &[u8], out: &mut Vec<u8>) {
+    pub(crate) fn field_bytes(f: u64, b: &[u8], out: &mut Vec<u8>) {
         varint(f << 3 | 2, out);
         varint(b.len() as u64, out);
         out.extend_from_slice(b);
     }
-    fn field_varint(f: u64, v: u64, out: &mut Vec<u8>) {
+    pub(crate) fn field_varint(f: u64, v: u64, out: &mut Vec<u8>) {
         varint(f << 3, out);
         varint(v, out);
     }
-    fn packed_of(vals: &[u64]) -> Vec<u8> {
+    pub(crate) fn packed_of(vals: &[u64]) -> Vec<u8> {
         let mut out = Vec::new();
         for v in vals {
             varint(*v, &mut out);
         }
         out
     }
-    fn delta(vals: &[i64]) -> Vec<u8> {
+    pub(crate) fn delta(vals: &[i64]) -> Vec<u8> {
         let mut prev = 0;
         packed_of(
             &vals
@@ -1191,7 +1189,7 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>(),
         )
     }
-    fn blob(kind: &str, data: &[u8], zip: bool, out: &mut Vec<u8>) {
+    pub(crate) fn blob(kind: &str, data: &[u8], zip: bool, out: &mut Vec<u8>) {
         let mut b = Vec::new();
         if zip {
             field_varint(2, data.len() as u64, &mut b);

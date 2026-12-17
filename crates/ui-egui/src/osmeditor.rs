@@ -6,7 +6,7 @@ use rustgis_engine::data::{
     osm::{
         edit::{Edit, Editor, Operation, Vertex},
         model::{Action, Element, Member, NodeId, ObjectId, Position, Snapshot},
-        xml,
+        pbf, xml,
     },
 };
 use serde_json::Value;
@@ -102,6 +102,8 @@ enum Done {
 /// the job starts when the panel is next shown.
 enum Queued {
     Open(String),
+    /// The part of a file inside a box: west, south, east and north in degrees.
+    Area(String, [f64; 4]),
     Resume(String),
     Save(String),
     /// A session (`true`) or a change file.
@@ -161,6 +163,9 @@ pub(super) struct Panel {
     changes_open: bool,
     session_saved: bool,
     pub(super) extent: Option<[f64; 4]>,
+    /// The extent of the copy's placed nodes as its opening found it, off the UI thread: what the
+    /// view is fitted to again later, without the copy being gone through for it.
+    home: Option<[f64; 4]>,
     confirm: bool,
     visible: bool,
     proposed: Option<Position>,
@@ -188,6 +193,12 @@ impl Panel {
 
     /// The panel with no working copy. The interaction settings last for the session, and the
     /// view keeps the map's camera to put back.
+    /// Whether work is running or asked for and about to start: nothing else is started, and what
+    /// it reads or writes is not replaced or discarded, until its result is in.
+    pub(super) fn busy(&self) -> bool {
+        self.job.is_some() || self.queued.is_some()
+    }
+
     fn fresh(&self) -> Self {
         Self { profile: self.profile, snap: self.snap, view: self.view.closed(), ..Default::default() }
     }
@@ -196,7 +207,7 @@ impl Panel {
         let id = identity(p["object"].as_str().unwrap_or_default())?;
         let source = p["source"].as_str().unwrap_or_default();
         self.reveal();
-        if self.job.is_some() {
+        if self.busy() {
             return Err("An OSM operation is running".into());
         }
         if self.editor.is_some() && !same_file(&self.origin, source) {
@@ -226,7 +237,8 @@ impl Panel {
     /// panel then asks to save a new copy or discard the changes; a save being written keeps it too.
     pub(super) fn holds_close(&mut self) -> bool {
         // The save's own result says what follows: saved, or failed with the edits still unsaved.
-        if self.job.as_ref().is_some_and(|job| job.saving) {
+        // So does a save asked for and not yet started.
+        if self.job.as_ref().is_some_and(|job| job.saving) || matches!(self.queued, Some(Queued::Save(_) | Queued::Output(..))) {
             self.reveal();
             return true;
         }
@@ -287,6 +299,7 @@ impl Panel {
         }
         match self.queued.take() {
             Some(Queued::Open(path)) => self.start(ctx, false, move |cancel| files::open(Path::new(&path), cancel)),
+            Some(Queued::Area(path, bounds)) => self.start(ctx, false, move |cancel| files::open_area(Path::new(&path), bounds, cancel)),
             Some(Queued::Resume(path)) => self.start(ctx, false, move |cancel| files::resume(Path::new(&path), cancel)),
             Some(Queued::Save(path)) => {
                 if let Some(editor) = self.editor.clone() {
@@ -333,9 +346,16 @@ impl Panel {
                     self.editor = Some(Arc::new(editor));
                     self.focus(id);
                     self.extent = extent;
+                    self.home = extent;
                     self.reveal();
                     if self.launcher.take().is_some() {
                         self.message = tl!("Editing a separate copy. Save a new file to keep your changes.").into();
+                        let rounded = self.editor.as_ref().map_or(0, |e| e.document().rounded());
+                        if rounded > 0 {
+                            self.message += &format!(
+                                " {rounded} coordinates had more than seven decimal places and were rounded to the seven OSM stores."
+                            );
+                        }
                     } else if self.download.take().is_some() {
                         self.message = "Downloaded from OpenStreetMap. Parent relations and nested members may be missing.".into();
                     } else {
@@ -474,7 +494,7 @@ impl Panel {
                 }
                 // A copy that is open closes from the OSM tab or its view tab; before a file was
                 // chosen there is neither.
-                if self.editor.is_none() && self.job.is_none() && ui.button(tl!("Close")).clicked() {
+                if self.editor.is_none() && !self.busy() && ui.button(tl!("Close")).clicked() {
                     *self = self.fresh();
                 }
             });
@@ -815,11 +835,106 @@ mod toolbar;
 mod view;
 pub(super) use canvas::handle;
 pub(super) use toolbar::tab;
-pub(super) use view::{follow_view, leave, tab_name};
+pub(super) use view::{fit_pending, follow_view, leave, tab_name, take_fit, with_map_camera};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The ribbon's Open area of file opens what the map view shows of the file picked, and a view
+    /// away from the data says so and leaves the sources open to another try.
+    #[test]
+    fn the_map_view_is_opened_out_of_a_file() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = crate::RustGisApp::with_sample();
+        app.start(&Default::default()).unwrap();
+        app.ui.tab = crate::ribbon::OSM_TAB.into();
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1280.0, 800.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut crate::RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        // Starts the read, waits for its thread to finish, then takes the result.
+        fn settle(h: &mut egui_kittest::Harness<'static, crate::RustGisApp>) {
+            h.step();
+            while h.state().osm_editor.job.as_ref().is_some_and(|job| !job.handle.is_finished()) {
+                std::thread::yield_now();
+            }
+            h.step();
+            h.step();
+        }
+        h.step();
+        assert!(h.query_by_label("Open area of file…").is_some());
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/src/osm/walk.osm").display().to_string();
+        let pick = |path: &str| crate::dialogs::PICKED.with(|p| p.replace(Some(path.to_owned())));
+
+        // Far from the file's data: nothing to open, and the reason.
+        h.state_mut().run("map.zoomToExtent", serde_json::json!({"extent": [100.0, 0.0, 101.0, 1.0]})).unwrap();
+        h.step();
+        pick(&source);
+        h.state_mut().run("ui.osmAction", serde_json::json!({"action": "area"})).unwrap();
+        settle(&mut h);
+        assert!(!h.state().osm_editor.active());
+        assert!(h.state().osm_editor.message.contains("no OSM objects in the map view"), "{}", h.state().osm_editor.message);
+
+        // Over the west of the walk (the map fits the box asked for to its window, so the view is
+        // wider): the nodes in view, and the way through them whole.
+        h.state_mut().run("map.zoomToExtent", serde_json::json!({"extent": [4.3498, 50.8474, 4.3508, 50.8494]})).unwrap();
+        h.step();
+        pick(&source);
+        h.state_mut().run("ui.osmAction", serde_json::json!({"action": "area"})).unwrap();
+        settle(&mut h);
+        assert!(h.state().osm_editor.active(), "{}", h.state().osm_editor.message);
+        let panel = &h.state().osm_editor;
+        let data = &panel.editor.as_ref().unwrap().document().snapshot;
+        // West gate is in view; the main path through it brings Junction and East gate with it.
+        assert!(data.get(ObjectId::Node(NodeId(-4))).is_some() && data.get(ObjectId::Way(-2)).is_some());
+        assert!(data.get(ObjectId::Node(NodeId(-3))).is_some() && data.get(ObjectId::Node(NodeId(-2))).is_some());
+        assert!(data.get(ObjectId::Relation(-1)).is_some());
+        assert!(panel.source.contains(" · ") && !panel.needs_save());
+        // One copy at a time: the sources are off until it is closed.
+        assert!(h.state().osm_editor.why_not("area").is_some());
+    }
+
+    /// A file JOSM saved, with its longer coordinates, opens, and the copy says what was rounded.
+    #[test]
+    fn a_file_saved_by_josm_opens_with_its_coordinates_rounded() {
+        let mut app = crate::RustGisApp::with_sample();
+        app.start(&Default::default()).unwrap();
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1280.0, 800.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut crate::RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.step();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("josm.osm");
+        std::fs::write(
+            &path,
+            "<?xml version='1.0' encoding='UTF-8'?>\n<osm version='0.6' generator='JOSM'>\n  <node id='-1' action='modify' visible='true' lat='50.84812345678' lon='4.35012344321' />\n  <node id='7' version='1' visible='true' lat='50.85' lon='4.35' />\n</osm>\n",
+        )
+        .unwrap();
+        crate::dialogs::PICKED.with(|p| p.replace(Some(path.display().to_string())));
+        h.state_mut().run("ui.osmAction", serde_json::json!({"action": "open"})).unwrap();
+        h.step();
+        while h.state().osm_editor.job.as_ref().is_some_and(|job| !job.handle.is_finished()) {
+            std::thread::yield_now();
+        }
+        h.step();
+        h.step();
+        let panel = &h.state().osm_editor;
+        assert!(panel.active(), "{}", panel.message);
+        assert!(panel.message.contains("2 coordinates had more than seven decimal places"), "{}", panel.message);
+        let data = &panel.editor.as_ref().unwrap().document().snapshot;
+        let Some(Element::Node { position: Some(place), .. }) = data.get(ObjectId::Node(NodeId(-1))).map(|o| &o.element) else {
+            panic!("no node")
+        };
+        assert_eq!((place.lat_e7, place.lon_e7), (508_481_235, 43_501_234));
+    }
 
     #[test]
     fn osm_ribbon_opens_file_and_preserves_edits() {

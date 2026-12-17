@@ -102,6 +102,23 @@ fn utc(seconds: i64) -> String {
 }
 
 impl Timestamp {
+    /// The moment `seconds` after 1970-01-01T00:00:00Z, as OSM writes it.
+    pub(super) fn from_seconds(seconds: i64) -> Self {
+        Self::new(&utc(seconds))
+    }
+
+    /// The moment `millis` thousandths of a second after 1970-01-01T00:00:00Z: a whole second as
+    /// OSM writes it, any other with its fraction spelled out and no more zeros than it needs.
+    pub(super) fn from_millis(millis: i64) -> Self {
+        let (seconds, fraction) = (millis.div_euclid(1000), millis.rem_euclid(1000));
+        if fraction == 0 {
+            return Self::from_seconds(seconds);
+        }
+        let whole = utc(seconds);
+        let fraction = format!("{fraction:03}");
+        Self::new(&format!("{}.{}Z", whole.trim_end_matches('Z'), fraction.trim_end_matches('0')))
+    }
+
     pub fn new(text: &str) -> Self {
         let b = text.as_bytes();
         let number = |at: std::ops::Range<usize>| text.get(at).and_then(|s| s.parse::<i64>().ok());

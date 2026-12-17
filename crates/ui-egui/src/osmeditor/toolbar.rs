@@ -6,7 +6,7 @@ use crate::widgets::{big_for, col, group, small_checked_for};
 use serde_json::json;
 
 /// What opens a working copy: refused while one is open, as only one is.
-const SOURCES: [&str; 3] = ["open", "session", "download"];
+const SOURCES: [&str; 4] = ["open", "area", "session", "download"];
 
 impl Panel {
     /// Why `action` can't run now, as its control's tooltip says; `None` when it can.
@@ -15,7 +15,7 @@ impl Panel {
         if action == "show" && self.editor.is_some() {
             return None;
         }
-        if self.job.is_some() {
+        if self.busy() {
             return Some("An OSM operation is running.");
         }
         if SOURCES.contains(&action) {
@@ -59,6 +59,9 @@ impl Panel {
         match action {
             "open" => {
                 self.open_file(None, bounds);
+            }
+            "area" => {
+                self.open_area(bounds);
             }
             "session" => {
                 self.resume_dialog();
@@ -149,6 +152,20 @@ pub(crate) fn tab(app: &mut RustGisApp, ui: &mut egui::Ui) {
                 let why = why(app, action);
                 small_checked_for(ui, app, icon, label, desc, run, params(action), false, why);
             }
+        });
+        col(ui, |ui| {
+            let why = why(app, "area");
+            small_checked_for(
+                ui,
+                app,
+                "zoom_box",
+                "Open area of file…",
+                "Open what the map view shows out of an .osm or .osm.pbf file of any size. Zoom the map to the area first.",
+                run,
+                params("area"),
+                false,
+                why,
+            );
         });
         let why = why(app, "close");
         big_for(

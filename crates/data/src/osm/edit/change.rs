@@ -123,6 +123,10 @@ impl Editor {
             out.push_str(&format!("<{name}>"));
             for o in objects {
                 xml::write_object(&mut out, o, false).map_err(|e| e.to_string())?;
+                // Stopped where the limit is passed, not after the whole of it is built.
+                if out.len() > xml::MAX_BYTES {
+                    return Err("Change file exceeds 16 MiB".into());
+                }
             }
             out.push_str(&format!("</{name}>"));
         }

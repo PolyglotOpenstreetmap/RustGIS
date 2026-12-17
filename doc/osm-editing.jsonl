@@ -52,9 +52,9 @@
 {"click": "Undo", "exact": true}
 {"steps": 4}
 {"shot": "osm-back.png"}
-{"pointer": [603, 114]}
-{"pointer": [603, 114], "pressed": true}
-{"pointer": [603, 114], "pressed": false}
+{"pointer": [739, 114]}
+{"pointer": [739, 114], "pressed": true}
+{"pointer": [739, 114], "pressed": false}
 {"steps": 4}
 {"shot": "osm-redo.png"}
 {"pointer": [846, 504], "pressed": true}
