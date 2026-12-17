@@ -512,7 +512,7 @@ pub fn read_area<R: Read>(open: impl Fn() -> std::io::Result<R>, area: Area, can
     }
     let mut header = BTreeMap::from([("version".to_owned(), "0.6".to_owned())]);
     header.extend(generator.map(|program| ("generator".to_owned(), program)));
-    pass.selection.document(pass.objects, header)
+    pass.selection.document(pass.objects, header, cancel, || DataError::Cancelled)
 }
 
 /// The first node of a data block that is somewhere, as its place in nanodegrees divided down

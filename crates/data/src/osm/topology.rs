@@ -42,14 +42,51 @@ impl Visits {
         }
     }
 
-    /// Whether no visit is left.
-    fn remove(&mut self, visit: Occurrence) -> bool {
+    /// Where `parent`'s visits are in `visits`: they are together, as parents are in order.
+    fn of(visits: &[Occurrence], parent: ObjectId) -> std::ops::Range<usize> {
+        visits.partition_point(|v| v.parent < parent)..visits.partition_point(|v| v.parent <= parent)
+    }
+
+    /// Adds `parent`'s visits at `positions`, which rise, in one pass over the visits held: a
+    /// parent that visits often costs the others one move, not one each time.
+    fn add(&mut self, parent: ObjectId, positions: &[usize]) {
+        let held = self.as_slice();
+        let own = Self::of(held, parent);
+        let mut all = Vec::with_capacity(held.len() + positions.len());
+        all.extend_from_slice(&held[..own.start]);
+        let (mut old, mut new) = (held[own.clone()].iter().map(|v| v.position).peekable(), positions.iter().copied().peekable());
+        loop {
+            let from_old = match (old.peek(), new.peek()) {
+                (Some(a), Some(b)) => a <= b,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            let Some(position) = (if from_old { old.next() } else { new.next() }) else { break };
+            if all.last() != Some(&Occurrence { parent, position }) {
+                all.push(Occurrence { parent, position });
+            }
+        }
+        all.extend_from_slice(&held[own.end..]);
+        *self = match all[..] {
+            [only] => Self::One(only),
+            _ => Self::Many(all),
+        };
+    }
+
+    /// Takes out `parent`'s visits at `positions`, which rise, in one pass, leaving other
+    /// parents' visits. Whether no visit is left.
+    fn drop(&mut self, parent: ObjectId, positions: &[usize]) -> bool {
         match self {
-            Self::One(only) => *only == visit,
+            Self::One(only) => only.parent == parent && positions.binary_search(&only.position).is_ok(),
             Self::Many(visits) => {
-                if let Ok(at) = visits.binary_search(&visit) {
-                    visits.remove(at);
-                }
+                let own = Self::of(visits, parent);
+                let mut at = 0;
+                visits.retain(|v| {
+                    let gone = own.contains(&at) && positions.binary_search(&v.position).is_ok();
+                    at += 1;
+                    !gone
+                });
                 if let [only] = visits[..] {
                     *self = Self::One(only);
                 }
@@ -87,24 +124,38 @@ impl Parents {
 
     pub(super) fn index(&mut self, object: &Object) {
         let parent = object.id();
-        Self::references(object, |position, target| {
-            let visit = Occurrence { parent, position };
-            match self.0.entry(target) {
-                Entry::Occupied(mut visits) => visits.get_mut().insert(visit),
-                Entry::Vacant(place) => {
-                    place.insert(Visits::One(visit));
+        Self::grouped(object, |target, positions| match self.0.entry(target) {
+            Entry::Occupied(mut visits) => visits.get_mut().add(parent, positions),
+            Entry::Vacant(place) => {
+                let mut visits = Visits::One(Occurrence { parent, position: positions[0] });
+                if positions.len() > 1 {
+                    visits.add(parent, positions);
                 }
+                place.insert(visits);
             }
         });
     }
 
     pub(super) fn remove(&mut self, object: &Object) {
         let parent = object.id();
-        Self::references(object, |position, target| {
-            if self.0.get_mut(&target).is_some_and(|visits| visits.remove(Occurrence { parent, position })) {
+        Self::grouped(object, |target, positions| {
+            if self.0.get_mut(&target).is_some_and(|visits| visits.drop(parent, positions)) {
                 self.0.remove(&target);
             }
         });
+    }
+
+    /// Each target `object` references, once, with the positions it is at, which rise.
+    fn grouped(object: &Object, mut each: impl FnMut(ObjectId, &[usize])) {
+        let mut references = Vec::new();
+        Self::references(object, |position, target| references.push((target, position)));
+        references.sort_unstable();
+        let mut positions = Vec::new();
+        for run in references.chunk_by(|a, b| a.0 == b.0) {
+            positions.clear();
+            positions.extend(run.iter().map(|r| r.1));
+            each(run[0].0, &positions);
+        }
     }
 
     fn references(object: &Object, mut add: impl FnMut(usize, ObjectId)) {
@@ -186,6 +237,75 @@ mod tests {
         s.insert(object(Element::Node { id: NodeId(-1), position: None }))?;
         assert_eq!(s.unresolved().collect::<Vec<_>>(), [ObjectId::Node(NodeId(5))]);
         assert_eq!(s.parents(node).collect::<Vec<_>>(), visits);
+        Ok(())
+    }
+
+    /// A parent's visits to one target are added and taken out together, among other parents'
+    /// visits, and what is left is what adding the rest alone gives: one visit held in place.
+    #[test]
+    fn a_parents_visits_are_added_and_removed_as_one() -> Result<(), ObjectId> {
+        let node = ObjectId::Node(NodeId(1));
+        let way = |id: i64, nodes: &[i64]| object(Element::Way { id, nodes: nodes.iter().map(|n| NodeId(*n)).collect() });
+        let visits = |s: &Snapshot| s.parents(node).map(|v| (v.parent, v.position)).collect::<Vec<_>>();
+        let mut s = Snapshot::default();
+        s.insert(way(3, &[1, 9]))?;
+        s.insert(way(7, &[9, 1]))?;
+        // Between the two: several visits at once, sorted in with theirs untouched.
+        s.insert(way(5, &[1, 2, 1, 1]))?;
+        let w = ObjectId::Way;
+        assert_eq!(visits(&s), [(w(3), 0), (w(5), 0), (w(5), 2), (w(5), 3), (w(7), 1)]);
+        // Indexed again, nothing is held twice.
+        let again = way(5, &[1, 2, 1, 1]);
+        s.parents.index(&again);
+        assert_eq!(visits(&s).len(), 5);
+        assert_eq!(s.parents(ObjectId::Node(NodeId(2))).count(), 1);
+        // The way changed to visit once less, then not at all.
+        s.exchange(w(5), &mut Some(way(5, &[2, 1, 1])));
+        assert_eq!(visits(&s), [(w(3), 0), (w(5), 1), (w(5), 2), (w(7), 1)]);
+        s.exchange(w(5), &mut None);
+        assert_eq!(visits(&s), [(w(3), 0), (w(7), 1)]);
+        s.exchange(w(7), &mut None);
+        assert_eq!(s.parents.0.get(&node), Some(&Visits::One(Occurrence { parent: w(3), position: 0 })));
+        s.exchange(w(3), &mut None);
+        assert!(s.parents.0.is_empty());
+        // One parent alone, visiting twice, down to once and to nothing.
+        let mut one = Parents::default();
+        one.index(&way(4, &[1, 1]));
+        assert_eq!(one.0[&node].as_slice().len(), 2);
+        one.remove(&way(4, &[8, 1]));
+        assert_eq!(one.0.get(&node), Some(&Visits::One(Occurrence { parent: w(4), position: 0 })));
+        one.remove(&way(4, &[1]));
+        assert!(one.0.is_empty());
+        Ok(())
+    }
+
+    /// A snapshot being built stops where it is asked to, and is whole when it is not.
+    #[test]
+    fn a_snapshot_being_built_can_be_stopped() -> Result<(), ObjectId> {
+        let objects = || {
+            vec![
+                object(Element::Way { id: 1, nodes: vec![NodeId(1), NodeId(2)] }),
+                object(Element::Node { id: NodeId(2), position: None }),
+                object(Element::Node { id: NodeId(1), position: None }),
+            ]
+        };
+        let whole = Snapshot::from_objects(objects())?;
+        let mut asked = 0u32;
+        loop {
+            let left = std::cell::Cell::new(asked);
+            let built = Snapshot::from_objects_while(objects(), &|| left.replace(left.get().saturating_sub(1)) > 0)?;
+            match built {
+                None => asked += 1,
+                Some(built) => {
+                    assert_eq!((built, asked), (whole, 5));
+                    break;
+                }
+            }
+            assert!(asked <= 5, "never built");
+        }
+        // A file given twice the same object is refused before it is asked again.
+        let twice = vec![object(Element::Node { id: NodeId(1), position: None }), object(Element::Node { id: NodeId(1), position: None })];
+        assert_eq!(Snapshot::from_objects_while(twice, &|| true), Err(ObjectId::Node(NodeId(1))));
         Ok(())
     }
 
