@@ -35,7 +35,7 @@ impl Panel {
         if api::check_area(bounds).is_ok() {
             picker.set(Some(bounds));
         }
-        *self = Self { visible: true, download: Some(Request { kind: "relation", number: String::new(), picker }), ..self.fresh() };
+        *self = Self { visible: true, download: Some(Request { kind: "area", number: String::new(), picker }), ..self.fresh() };
     }
 
     pub(super) fn download_form(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -192,6 +192,7 @@ mod tests {
         let mut panel = Panel::default();
         panel.download_dialog([0.; 4]);
         let request = panel.download.as_mut().ok_or("Missing download dialog")?;
+        request.kind = "relation";
         request.number = "-1".into();
         assert!(request.object().is_err());
         request.number = "12".into();
@@ -230,6 +231,10 @@ mod tests {
         h.state_mut().run("map.zoomToExtent", serde_json::json!({"extent": [4.0, 50.0, 6.0, 51.0]})).unwrap();
         h.step();
         h.state_mut().run("ui.osmAction", serde_json::json!({"action": "download"})).unwrap();
+        h.run_steps(3);
+        // The dialog opens on the area and its map, which an object's ID has no use for.
+        assert!(h.query_by_label("Area map").is_some());
+        h.get_by_role_and_label(Role::RadioButton, "Relation").click();
         h.run_steps(3);
         assert!(h.query_by_label("Area map").is_none(), "the map is the area's");
         h.get_by_role_and_label(Role::RadioButton, "Area").click();
