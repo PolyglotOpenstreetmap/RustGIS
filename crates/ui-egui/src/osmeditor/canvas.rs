@@ -95,7 +95,23 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
         );
         return;
     }
-    for id in data.ways_in(view) {
+    // The selected node, being moved: it and the ways through it are drawn at the proposed place
+    // even when the index, which knows where they lie now, has them out of view.
+    let moving = match selected_id {
+        Some(ObjectId::Node(n)) if panel.proposed.is_some() && panel.id == selected_id => Some(n),
+        _ => None,
+    };
+    let mut ways = data.ways_in(view);
+    if let Some(n) = moving {
+        for parent in data.parents(ObjectId::Node(n)) {
+            if let ObjectId::Way(w) = parent.parent
+                && !ways.contains(&w)
+            {
+                ways.push(w);
+            }
+        }
+    }
+    for id in ways {
         let Some(o) = data.get(ObjectId::Way(id)) else { continue };
         let Element::Way { nodes, .. } = &o.element else { continue };
         if o.metadata.action == Some(Action::Delete) || o.metadata.visible == Some(false) {
@@ -124,7 +140,11 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
         Some(ObjectId::Node(n)) => Some(n),
         _ => None,
     };
-    let dots: Box<dyn Iterator<Item = NodeId>> = if crowd > DOTS { Box::new(chosen.into_iter()) } else { Box::new(data.nodes_in(view)) };
+    let dots: Box<dyn Iterator<Item = NodeId>> = if crowd > DOTS {
+        Box::new(chosen.into_iter())
+    } else {
+        Box::new(data.nodes_in(view).filter(move |n| Some(*n) != moving).chain(moving))
+    };
     for id in dots {
         let Some(o) = data.get(ObjectId::Node(id)) else { continue };
         let Some(p) = locate(id).filter(|p| rect.contains(*p)) else { continue };
@@ -157,6 +177,30 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
                 egui::FontId::proportional(13.),
                 ui.visuals().text_color(),
             );
+        }
+    }
+    // With the dots left out, Snap still finds the nodes near the pointer: asked of the index
+    // around it, so drawing joins what is there. Selection keeps to what is drawn.
+    if crowd > DOTS
+        && panel.snap
+        && panel.tool != Tool::Select
+        && let Some(mouse) = pointer
+        && let (Some(a), Some(b)) = (inverse(mouse - egui::vec2(nearest, nearest)), inverse(mouse + egui::vec2(nearest, nearest)))
+    {
+        let around = Area {
+            west: a.lon_e7.min(b.lon_e7) as i32,
+            south: a.lat_e7.min(b.lat_e7) as i32,
+            east: a.lon_e7.max(b.lon_e7) as i32,
+            north: a.lat_e7.max(b.lat_e7) as i32,
+        };
+        for id in data.nodes_in(around) {
+            if let Some(p) = locate(id).filter(|p| rect.contains(*p)) {
+                let d = p.distance(mouse);
+                if d < nearest {
+                    nearest = d;
+                    node = Some(id);
+                }
+            }
         }
     }
     let snap = node.filter(|_| panel.snap);

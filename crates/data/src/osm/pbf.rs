@@ -194,15 +194,22 @@ impl Block<'_> {
         std::str::from_utf8(bytes).ok().filter(|text| super::tags::valid_text(text)).ok_or_else(|| bad("text that is not valid UTF-8 text"))
     }
 
-    fn tags(&self, pairs: impl Iterator<Item = (u64, u64)>) -> Result<Vec<(String, String)>> {
-        pairs.map(|(k, v)| Ok((self.text(k)?.to_owned(), self.text(v)?.to_owned()))).collect()
+    /// The tags of an object kept, each counted against what the area may hold before it is copied.
+    fn tags(&self, pairs: impl Iterator<Item = (u64, u64)>, held: &mut Selection) -> Result<Vec<(String, String)>> {
+        pairs
+            .map(|(k, v)| {
+                let (k, v) = (self.text(k)?, self.text(v)?);
+                held.hold(k.len() + v.len())?;
+                Ok((k.to_owned(), v.to_owned()))
+            })
+            .collect()
     }
 
-    fn tags_of(&self, keys: &[u64], vals: &[u64]) -> Result<Vec<(String, String)>> {
+    fn tags_of(&self, keys: &[u64], vals: &[u64], held: &mut Selection) -> Result<Vec<(String, String)>> {
         if keys.len() != vals.len() {
             return Err(bad("tag keys and values of different counts"));
         }
-        self.tags(keys.iter().copied().zip(vals.iter().copied()))
+        self.tags(keys.iter().copied().zip(vals.iter().copied()), held)
     }
 
     /// Ten-millionths of a degree, exactly: the file's precision is not rounded away.
@@ -224,7 +231,7 @@ impl Block<'_> {
         let timestamp = match info.timestamp {
             t if t > 0 => {
                 let ms = t.checked_mul(self.date_granularity).ok_or_else(|| bad("a timestamp out of range"))?;
-                Some(Timestamp::from_seconds(ms.div_euclid(1000)))
+                Some(Timestamp::from_millis(ms))
             }
             _ => None,
         };
@@ -356,9 +363,13 @@ impl Pass {
         Ok(())
     }
 
-    /// Whether the pass keeps the node. A node that is not visible is nowhere.
-    fn wants(&mut self, block: &Block<'_>, id: i64, lat: i64, lon: i64, visible: bool) -> Result<Option<Option<Position>>> {
-        let place = || if visible { block.position(lat, lon).map(Some) } else { Ok(None) };
+    /// Whether the pass keeps the node at `place`, its latitude and longitude as the file gives
+    /// them. A node that is not visible, or that has no coordinates, is nowhere.
+    fn wants(&mut self, block: &Block<'_>, id: i64, place: Option<(i64, i64)>, visible: bool) -> Result<Option<Option<Position>>> {
+        let place = || match place {
+            Some((lat, lon)) if visible => block.position(lat, lon).map(Some),
+            _ => Ok(None),
+        };
         if self.second {
             return if self.selection.fetched(id)? { place().map(Some) } else { Ok(None) };
         }
@@ -369,12 +380,18 @@ impl Pass {
     fn node(&mut self, block: &mut Block<'_>, m: &[u8]) -> Result<()> {
         let [id, keys, vals, lat, lon] = lists(m, [1, 2, 3, 8, 9])?;
         let (id, info) = (zigzag(scalar(&id)), Info::of(sub(m, 4)?)?);
-        let Some(position) = self.wants(block, id, zigzag(scalar(&lat)), zigzag(scalar(&lon)), info.visible != Some(false))? else {
+        // A coordinate left out is not zero: a node has both, or is nowhere, as in OSM XML.
+        let place = match (lat.last(), lon.last()) {
+            (Some(lat), Some(lon)) => Some((zigzag(*lat), zigzag(*lon))),
+            (None, None) => None,
+            _ => return Err(bad("a node with one coordinate")),
+        };
+        let Some(position) = self.wants(block, id, place, info.visible != Some(false))? else {
             return Ok(());
         };
         let object = Object {
             element: Element::Node { id: NodeId(id), position },
-            tags: block.tags_of(&keys, &vals)?,
+            tags: block.tags_of(&keys, &vals, &mut self.selection)?,
             metadata: block.metadata(&info, &mut self.names)?,
         };
         self.objects.push(object);
@@ -395,7 +412,7 @@ impl Pass {
         }
         let mut wanted = Vec::new();
         for (i, ((id, lat), lon)) in summed(&ids).zip(summed(&lats)).zip(summed(&lons)).enumerate() {
-            if let Some(position) = self.wants(block, id, lat, lon, visible.get(i) != Some(&0))? {
+            if let Some(position) = self.wants(block, id, Some((lat, lon)), visible.get(i) != Some(&0))? {
                 wanted.push((i, id, position));
             }
         }
@@ -436,7 +453,7 @@ impl Pass {
             info.visible = visible.get(i).map(|v| *v != 0);
             let object = Object {
                 element: Element::Node { id: NodeId(id), position },
-                tags: block.tags(own.as_chunks::<2>().0.iter().map(|[k, v]| (*k, *v)))?,
+                tags: block.tags(own.as_chunks::<2>().0.iter().map(|[k, v]| (*k, *v)), &mut self.selection)?,
                 metadata: block.metadata(&info, &mut self.names)?,
             };
             self.objects.push(object);
@@ -452,7 +469,7 @@ impl Pass {
         }
         let object = Object {
             element: Element::Way { id, nodes: summed(&refs).map(NodeId).collect() },
-            tags: block.tags_of(&keys, &vals)?,
+            tags: block.tags_of(&keys, &vals, &mut self.selection)?,
             metadata: block.metadata(&Info::of(sub(m, 4)?)?, &mut self.names)?,
         };
         self.objects.push(object);
@@ -481,11 +498,15 @@ impl Pass {
         let members = targets
             .into_iter()
             .zip(&roles)
-            .map(|(target, role)| Ok(Member { target, role: Some(block.text(*role)?.to_owned()) }))
+            .map(|(target, role)| {
+                let role = block.text(*role)?;
+                self.selection.hold(role.len())?;
+                Ok(Member { target, role: Some(role.to_owned()) })
+            })
             .collect::<Result<_>>()?;
         let object = Object {
             element: Element::Relation { id, members },
-            tags: block.tags_of(&keys, &vals)?,
+            tags: block.tags_of(&keys, &vals, &mut self.selection)?,
             metadata: block.metadata(&Info::of(sub(m, 4)?)?, &mut self.names)?,
         };
         self.objects.push(object);
@@ -640,6 +661,17 @@ mod tests {
         read_area(|| Ok(file), area, &AtomicBool::new(false))
     }
 
+    /// [`read`], with how many times the file was opened.
+    fn read_counted(file: &[u8], area: Area) -> Result<(Document, usize)> {
+        let opens = std::cell::Cell::new(0);
+        let open = || {
+            opens.set(opens.get() + 1);
+            Ok(file)
+        };
+        let doc = read_area(open, area, &AtomicBool::new(false))?;
+        Ok((doc, opens.get()))
+    }
+
     fn ids(doc: &Document) -> String {
         let name = |o: &Object| match o.id() {
             ObjectId::Node(n) => format!("n{}", n.0),
@@ -700,9 +732,10 @@ mod tests {
         let never = AtomicBool::new(false);
         let from_xml = |area: Area| xml::read_area(|| Ok(TOWN_XML.as_bytes()), area, &never);
         let here = area(3.9, 49.9, 4.1, 50.1);
-        let doc = read(&file, here)?;
+        let (doc, opens) = read_counted(&file, here)?;
         // Way 2 leaves the area: its nodes 3 and 4 come with it, way 3 through node 4 does not.
-        assert_eq!(ids(&doc), "n1 n2 n3 n4 w1 w2 r1 r3");
+        // They are fetched by a second pass over the file.
+        assert_eq!((ids(&doc).as_str(), opens), ("n1 n2 n3 n4 w1 w2 r1 r3", 2));
         assert_eq!(
             doc.snapshot.unresolved().collect::<Vec<_>>(),
             [ObjectId::Node(NodeId(5)), ObjectId::Node(NodeId(99)), ObjectId::Way(3)]
@@ -715,7 +748,9 @@ mod tests {
         let world = read(&file, Area::WORLD)?;
         assert_eq!(ids(&world), "n1 n2 n3 n4 n5 w1 w2 w3 r1 r2 r3");
         assert_eq!(world, from_xml(Area::WORLD)?);
-        assert_eq!(ids(&read(&file, area(100.0, 0.0, 101.0, 1.0))?), "");
+        // With no way leaving the area there is nothing to fetch, and one pass.
+        let (empty, opens) = read_counted(&file, area(100.0, 0.0, 101.0, 1.0))?;
+        assert_eq!((ids(&empty).as_str(), opens), ("", 1));
         // A node given again, as a history file does, is kept as it first was.
         let twice = dense(&[1, 2], &[0, 0], &[0, 0], &[], Some(&dense_info(&[1, 1], &[0, 0], &[0, 0], &[9, 9], &[3, 3], &[])));
         let again = dense(&[1], &[5], &[5], &[], Some(&dense_info(&[2], &[0], &[0], &[9], &[3], &[])));
@@ -723,6 +758,43 @@ mod tests {
         assert_eq!(
             (ids(&doc).as_str(), doc.snapshot.objects().map(|o| o.metadata.version).collect::<Vec<_>>()),
             ("n1 n2", vec![Some(1); 2])
+        );
+        // So is a way, a relation, and a node fetched for a way: each once, as first kept.
+        let v = |n| info(n, 0, 0, 0, 0, None);
+        let groups = [
+            dense(
+                &[1, 2, 2],
+                &[0, 900_000_000, 900_000_000],
+                &[0, 0, 0],
+                &[],
+                Some(&dense_info(&[1, 1, 2], &[0; 3], &[0; 3], &[9; 3], &[3; 3], &[])),
+            ),
+            way(1, &[1, 2], &[], Some(&v(1))),
+            way(1, &[1], &[], Some(&v(2))),
+            relation(1, &[(1, 1, 0)], Some(&v(1))),
+            relation(1, &[(1, 1, 4)], Some(&v(2))),
+        ];
+        let doc = read(&self::file(&[(block(&STRINGS, &groups, &[]), false)]), area(-1.0, -1.0, 1.0, 1.0))?;
+        assert_eq!(
+            (ids(&doc).as_str(), doc.snapshot.objects().map(|o| o.metadata.version).collect::<Vec<_>>()),
+            ("n1 n2 w1 r1", vec![Some(1); 4])
+        );
+        // A node that gives no coordinates is nowhere, not at zero; one coordinate is no node.
+        let only = |fields: &[(u64, u64)]| {
+            let mut n = Vec::new();
+            for (f, v) in fields {
+                field_varint(*f, *v, &mut n);
+            }
+            message(&[(1, &n)])
+        };
+        let groups = [dense(&[1], &[0], &[0], &[], None), only(&[(1, zz(2))]), way(1, &[1, 2], &[], None)];
+        let doc = read(&self::file(&[(block(&STRINGS, &groups, &[]), false)]), area(-1.0, -1.0, 1.0, 1.0))?;
+        assert_eq!(ids(&doc), "n1 n2 w1");
+        assert_eq!(doc.snapshot.get(ObjectId::Node(NodeId(2))).map(|o| &o.element), Some(&Element::Node { id: NodeId(2), position: None }));
+        let half = [only(&[(1, zz(2)), (8, zz(0))])];
+        assert!(
+            read(&self::file(&[(block(&STRINGS, &half, &[]), false)]), Area::WORLD)
+                .is_err_and(|e| e.to_string().contains("one coordinate"))
         );
         Ok(())
     }
@@ -790,6 +862,15 @@ mod tests {
         assert_eq!(ids(&doc), "n1 n2 n3 w1");
         assert!(doc.snapshot.objects().all(|o| o.metadata == Metadata::default()));
         assert_eq!(doc.header().iter().collect::<Vec<_>>(), [(&"version".to_owned(), &"0.6".to_owned())]);
+        assert_eq!(xml::read(&xml::write(&doc)?)?, doc);
+        // A timestamp in thousandths keeps its fraction; a whole second is written as before.
+        let when = WHEN as u64 * 1000;
+        let fine = [node(1, 5, 6, &[], Some(&info(1, when + 500, 0, 0, 0, None))), node(2, 5, 6, &[], Some(&info(1, when, 0, 0, 0, None)))];
+        let doc = read(&file(&[(block(&STRINGS, &fine, &[(18, 1)]), false)]), Area::WORLD)?;
+        assert_eq!(
+            doc.snapshot.objects().map(|o| o.metadata.timestamp.as_ref().map(ToString::to_string)).collect::<Vec<_>>(),
+            [Some("2024-05-01T12:34:56.5Z".to_owned()), Some("2024-05-01T12:34:56Z".to_owned())]
+        );
         assert_eq!(xml::read(&xml::write(&doc)?)?, doc);
         // A version of -1 and a dense info of zeros say the same.
         let zeros = dense_info(&[0], &[0], &[0], &[0], &[0], &[]);

@@ -25,6 +25,34 @@ pub(super) fn open(path: &Path, cancel: &AtomicBool) -> Result<Done, String> {
     first(editor, "The OSM file contains no objects")
 }
 
+/// The file at `path` for both passes of an area read: the one file opened here, from its start
+/// each time, so a file put in its place meanwhile is not read as the rest of it; and a file
+/// changed where it lies is refused. The second value says whether it is still as it was.
+type Passes = (Box<dyn Fn() -> std::io::Result<std::fs::File>>, Box<dyn Fn() -> bool>);
+fn passes(path: &Path) -> std::io::Result<Passes> {
+    use std::io::Seek;
+    fn stamp(file: &std::fs::File) -> Option<(u64, std::time::SystemTime)> {
+        let meta = file.metadata().ok()?;
+        Some((meta.len(), meta.modified().ok()?))
+    }
+    let file = std::sync::Arc::new(std::fs::File::open(path)?);
+    let first = stamp(&file);
+    let same = {
+        let file = file.clone();
+        move || stamp(&file) == first
+    };
+    let unchanged = same.clone();
+    let open = move || {
+        if !same() {
+            return Err(std::io::Error::other("The OSM file changed while it was being read. Open the area again."));
+        }
+        let mut pass = file.try_clone()?;
+        pass.rewind()?;
+        Ok(pass)
+    };
+    Ok((Box::new(open), Box::new(unchanged)))
+}
+
 /// Whether an area is read out of `path` as OSM PBF, by its name; as OSM XML otherwise.
 fn is_pbf(path: &Path) -> bool {
     path.extension().is_some_and(|s| s.eq_ignore_ascii_case("pbf"))
@@ -49,13 +77,17 @@ pub(super) fn open_area(path: &Path, bounds: [f64; 4], cancel: &AtomicBool) -> R
         (if up { n.ceil() } else { n.floor() }) as i32
     };
     let area = Area { west: e7(west, 180., false), south: e7(south, 90., false), east: e7(east, 180., true), north: e7(north, 90., true) };
+    let (open, unchanged) = passes(path).map_err(|e| e.to_string())?;
     let doc = if is_pbf(path) {
-        pbf::read_area(|| std::fs::File::open(path), area, cancel)
+        pbf::read_area(&open, area, cancel)
     } else {
-        xml::read_area(|| std::fs::File::open(path).map(|f| std::io::BufReader::with_capacity(1 << 16, f)), area, cancel)
+        xml::read_area(|| open().map(|f| std::io::BufReader::with_capacity(1 << 16, f)), area, cancel)
     };
     if cancel.load(Ordering::Relaxed) {
         return Err("Cancelled".into());
+    }
+    if doc.is_ok() && !unchanged() {
+        return Err("The OSM file changed while it was being read. Open the area again.".into());
     }
     first(
         Editor::new(doc.map_err(|e| e.to_string())?)?,
@@ -129,7 +161,7 @@ impl Panel {
     /// Only a user gesture chooses a source. The command carries no path.
     fn launch(&mut self, bounds: [f64; 4]) {
         self.visible = true;
-        if self.editor.is_none() && self.job.is_none() {
+        if self.editor.is_none() && !self.busy() {
             *self = Self { visible: true, launcher: Some(bounds), ..self.fresh() };
         }
     }
@@ -138,7 +170,7 @@ impl Panel {
     /// the user chose to edit, and without one the file is asked for. A file that can't be read
     /// leaves the launcher open with the reason. `false` is a cancelled file dialog.
     pub(crate) fn open_file(&mut self, path: Option<String>, bounds: [f64; 4]) -> bool {
-        if self.editor.is_some() || self.job.is_some() {
+        if self.editor.is_some() || self.busy() {
             self.reveal();
             // The copy already open is the one asked for: show it, edits and all.
             if !path.as_deref().is_some_and(|p| self.editor.is_some() && same_file(&self.origin, p)) {
@@ -157,6 +189,11 @@ impl Panel {
     /// Opens what the map view shows out of an `.osm` or `.osm.pbf` file of any size, asked for here: `bounds` is
     /// the view, west, south, east and north in degrees. `false` is a cancelled file dialog.
     pub(crate) fn open_area(&mut self, bounds: [f64; 4]) -> bool {
+        if self.editor.is_some() || self.busy() {
+            self.reveal();
+            self.message = "Close the current OSM working copy before opening another file.".into();
+            return true;
+        }
         let Some(path) = crate::dialogs::pick_open(&["osm", "pbf"], "OpenStreetMap XML or PBF") else { return false };
         self.launch(bounds);
         self.source = format!("{path} · {}", bounds.map(|n| format!("{n:.5}")).join(", "));
@@ -168,6 +205,7 @@ impl Panel {
     pub(super) fn launcher_form(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, bounds: [f64; 4]) {
         ui.label(tl!("Choose a source for your working copy."));
         if ui.button(tl!("Open OSM file…")).on_hover_text(tl!("Open an .osm XML file up to 1 GiB.")).clicked()
+            && !self.busy()
             && let Some(path) = crate::dialogs::pick_open(&["osm"], "OpenStreetMap XML")
         {
             self.source = path.clone();
@@ -190,7 +228,7 @@ impl Panel {
     /// Asks for a session file and reads it when the panel is next shown. `false` is a cancelled
     /// file dialog.
     pub(crate) fn resume_dialog(&mut self) -> bool {
-        if self.editor.is_some() || self.job.is_some() {
+        if self.editor.is_some() || self.busy() {
             self.message = "Close the current OSM working copy before opening another session.".into();
             self.reveal();
             return true;

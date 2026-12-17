@@ -6393,6 +6393,9 @@ pub(crate) fn committed_project_snapshot(app: &RustGisApp) -> rustgis_engine::Pr
     {
         drag.restore(&mut project);
     }
+    // The OSM working copy is drawn with its map's camera: the copy saved holds the map's own.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    crate::osmeditor::with_map_camera(app, &mut project);
     project
 }
 
