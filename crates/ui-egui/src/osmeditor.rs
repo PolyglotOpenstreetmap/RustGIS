@@ -39,19 +39,22 @@ fn label(id: ObjectId) -> String {
     }
 }
 
-fn read_copy(path: &Path) -> Result<Editor, String> {
+/// Reads the file as a stream, so a large extract is never held as text; `cancel` stops the read.
+fn read_copy(path: &Path, cancel: &AtomicBool) -> Result<Editor, String> {
     open_guard::check(path).map_err(|e| e.to_string())?;
     if !path.is_file() {
         return Err("Choose a regular OSM XML file".into());
     }
-    let mut bytes = Vec::new();
-    std::fs::File::open(path).and_then(|f| f.take(xml::MAX_BYTES as u64 + 1).read_to_end(&mut bytes)).map_err(|e| e.to_string())?;
-    let doc = xml::read(&bytes).map_err(|e| e.to_string())?;
-    Editor::new(doc)
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let doc = xml::read_from(std::io::BufReader::with_capacity(1 << 16, file), cancel);
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".into());
+    }
+    Editor::new(doc.map_err(|e| e.to_string())?)
 }
 
-fn load(path: &Path, id: ObjectId) -> Result<Editor, String> {
-    let editor = read_copy(path)?;
+fn load(path: &Path, id: ObjectId, cancel: &AtomicBool) -> Result<Editor, String> {
+    let editor = read_copy(path, cancel)?;
     if editor.document().snapshot.get(id).is_none() {
         return Err(format!("This file does not contain {}", label(id)));
     }
@@ -413,7 +416,7 @@ impl Panel {
                         && let Some(path) = crate::dialogs::pick_open(&["osm"], "OpenStreetMap XML")
                     {
                         self.source = path.clone();
-                        self.start(ctx, false, move |_| load(Path::new(&path), id).map(Done::Loaded));
+                        self.start(ctx, false, move |cancel| load(Path::new(&path), id, cancel).map(Done::Loaded));
                     }
                 } else {
                     if self.publish.reviewing() {
@@ -876,7 +879,7 @@ mod tests {
         let path = dir.path().join("edited.osm");
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/src/osm/walk.osm");
         let way = ObjectId::Way(-2);
-        let mut editor = load(&source, way)?;
+        let mut editor = load(&source, way, &AtomicBool::new(false))?;
         editor.apply([Edit::Tag(way, "name".into(), Some("Updated & checked".into()))])?;
         assert!(save(&editor, &path, &AtomicBool::new(true)).is_err());
         assert!(!path.exists());
@@ -885,12 +888,12 @@ mod tests {
         save(&editor, &path, &cancel)?;
         editor.mark_saved();
         assert_eq!(editor.changes().len(), 0);
-        let saved = load(&path, way)?;
+        let saved = load(&path, way, &AtomicBool::new(false))?;
         assert_eq!(saved.document(), editor.document());
         assert!(editor.undo());
         assert!(save(&editor, &path, &cancel).is_err());
-        assert_eq!(load(&path, way)?.document(), saved.document());
-        assert_eq!(load(&source, way)?.document(), editor.document());
+        assert_eq!(load(&path, way, &AtomicBool::new(false))?.document(), saved.document());
+        assert_eq!(load(&source, way, &AtomicBool::new(false))?.document(), editor.document());
         assert_eq!(editor.restore_saved(), 1);
         assert_eq!(editor.document(), saved.document());
         Ok(())
