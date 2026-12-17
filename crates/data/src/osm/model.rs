@@ -200,15 +200,34 @@ impl Snapshot {
     /// A snapshot of `objects`, in any order, or the first ID given twice. A whole file's objects
     /// built at once pack closely, where objects inserted one by one leave their storage half
     /// empty.
-    pub fn from_objects(mut objects: Vec<Object>) -> Result<Self, ObjectId> {
+    pub fn from_objects(objects: Vec<Object>) -> Result<Self, ObjectId> {
+        Self::from_objects_while(objects, &|| true).map(Option::unwrap_or_default)
+    }
+
+    /// [`Self::from_objects`] that gives up, with `None`, once `go` says no: it is asked between
+    /// the sort, the reference index, the object map and the spatial index, each one pass over
+    /// the objects, and before the snapshot is returned.
+    pub fn from_objects_while(mut objects: Vec<Object>, go: &dyn Fn() -> bool) -> Result<Option<Self>, ObjectId> {
+        if !go() {
+            return Ok(None);
+        }
         objects.sort_by_key(Object::id);
         if let Some(pair) = objects.windows(2).find(|pair| pair[0].id() == pair[1].id()) {
             return Err(pair[0].id());
         }
+        if !go() {
+            return Ok(None);
+        }
         let parents = Parents::of(&objects);
+        if !go() {
+            return Ok(None);
+        }
         let mut snapshot = Self { parents, spatial: Spatial::default(), objects: objects.into_iter().map(|o| (o.id(), o)).collect() };
+        if !go() {
+            return Ok(None);
+        }
         snapshot.spatial = snapshot.respaced();
-        Ok(snapshot)
+        Ok(go().then_some(snapshot))
     }
 
     /// Returns the conflicting ID without overwriting the first object.

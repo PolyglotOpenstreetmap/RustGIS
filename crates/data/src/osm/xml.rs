@@ -478,7 +478,9 @@ pub fn read_lenient(bytes: &[u8]) -> Result<(Document, Lenient)> {
 
 fn read_with(input: impl BufRead, limit: usize, lax: &mut Option<Lenient>, cancel: Option<&AtomicBool>, round: bool) -> Result<Document> {
     let (objects, header, bounds, rounded) = scan(input, limit as u64, lax, cancel, None, round)?;
-    let snapshot = Snapshot::from_objects(objects).map_err(|id| bad(format!("duplicate {id:?}")))?;
+    let go = || !cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    let snapshot =
+        Snapshot::from_objects_while(objects, &go).map_err(|id| bad(format!("duplicate {id:?}")))?.ok_or_else(|| bad("cancelled"))?;
     Ok(Document { snapshot, header, bounds, lossy: false, rounded })
 }
 
@@ -590,9 +592,18 @@ impl Selection {
         self.count(keep)
     }
 
-    /// The document of the `objects` kept: no bounds, since members were left out.
-    pub(super) fn document(&self, objects: Vec<Object>, header: BTreeMap<String, String>) -> Result<Document> {
-        let snapshot = Snapshot::from_objects(objects).map_err(|id| (self.refuse)(format!("duplicate {id:?}")))?;
+    /// The document of the `objects` kept: no bounds, since members were left out. Setting
+    /// `cancel` stops it between the passes that build it, with the error `stopped` gives.
+    pub(super) fn document(
+        &self,
+        objects: Vec<Object>,
+        header: BTreeMap<String, String>,
+        cancel: &AtomicBool,
+        stopped: impl FnOnce() -> DataError,
+    ) -> Result<Document> {
+        let snapshot = Snapshot::from_objects_while(objects, &|| !cancel.load(Ordering::Relaxed))
+            .map_err(|id| (self.refuse)(format!("duplicate {id:?}")))?
+            .ok_or_else(stopped)?;
         Ok(Document { snapshot, header, bounds: vec![], lossy: false, rounded: 0 })
     }
 }
@@ -616,7 +627,7 @@ pub fn read_area<R: BufRead>(open: impl Fn() -> std::io::Result<R>, area: Area, 
         objects.extend(more);
         rounded += also;
     }
-    let mut doc = selection.document(objects, header)?;
+    let mut doc = selection.document(objects, header, cancel, || bad("cancelled"))?;
     doc.rounded = rounded;
     Ok(doc)
 }
