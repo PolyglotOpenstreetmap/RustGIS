@@ -38,8 +38,10 @@ Coordinates use exact decimal conversion to 1e-7 degrees. Output orders objects 
 type and ID and normalizes indentation, quoting and numeric spelling. Comments
 are omitted. Ordered tags, way nodes and relation members retain their own order.
 
-For local extracts the strict limits are 16 MiB and 500,000 XML nodes, including whitespace
-nodes on input. Unsupported elements, attributes, unknown actions, duplicate object
+The strict reader takes a working copy as a stream of up to 1 GiB, so the file's text is
+never held whole. `xml::read_from` reads from a file and can be cancelled. Inspection copies
+for Add Data (`read_lenient`), API responses and change files stay limited to 16 MiB.
+Unsupported elements, attributes, unknown actions, duplicate object
 identities, partial coordinate pairs and excess significant coordinate precision
 return a format error. OSMChange, history files and compressed input are out of scope.
 
@@ -101,7 +103,7 @@ removals. Unrelated duplicate keys stay in their original positions.
 On desktop, open the **OSM** ribbon tab, after Help. **Edit → Manage Edits →
 OSM Editor** and **OSM Editor** in Command Search bring you there too. In
 **Working Copy** choose **Open OSM file…** and select an OSM XML file up to
-16 MiB. Try `crates/data/src/osm/walk.osm` for a small example. The editor
+1 GiB. Try `crates/data/src/osm/walk.osm` for a small example. The editor
 fits the available nodes without requiring a GIS layer. The same group offers
 session recovery and API downloads. Only one working copy is open at a time:
 the three sources are disabled until you choose **Close Copy**.
@@ -148,8 +150,11 @@ unsaved changes in the panel and then removes the tab. The canvas is drawn in
 the active map's projection with a camera of its own, which is put aside when
 you leave the tab. A project saved while the working copy is in view records
 that camera as the map's. The editor can show one
-reference image beneath the working geometry (see 6f). Rendering currently scans the extract
-each frame, so use small local extracts.
+reference image beneath the working geometry (see 6f). The canvas asks the snapshot's
+[spatial index](../crates/data/src/osm/spatial.rs) for what the view shows, so a frame costs
+what is on screen. With more than 8,000 nodes in view it draws and picks ways only, and the
+selected node keeps its handle. With more than 80,000 it shows where the data lies and asks
+you to zoom in. The index is updated with each edit, undo and redo.
 
 ### 6c. Creation
 
@@ -329,7 +334,7 @@ restores the working data, selected object, XML checkpoint and undo/redo stacks.
 The session excludes imagery, project settings and interaction preferences.
 
 Keep session files private. They contain original object metadata and prior
-edits. A checksum detects accidental damage. The reader limits files to 32 MiB,
+edits. A checksum detects accidental damage. The reader limits files to 1.5 GiB,
 10,000 history steps and 250,000 batch entries. Recovery is manual and covers
 only the last session you saved. Automatic recovery, project integration and
 in-memory history limits remain open.

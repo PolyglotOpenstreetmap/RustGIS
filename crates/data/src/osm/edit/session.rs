@@ -5,7 +5,8 @@ use crate::osm::xml;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-pub const MAX_SESSION_BYTES: usize = 32 * 1024 * 1024;
+/// A working copy at its largest, and half as much again of history (within a 32-bit size).
+pub const MAX_SESSION_BYTES: usize = xml::MAX_COPY_BYTES / 2 * 3;
 const MAGIC: &str = "RustGIS-OSM/1";
 const MAX_STEPS: usize = 10000;
 const MAX_ENTRIES: usize = 250000;
@@ -44,7 +45,7 @@ fn encode<'a>(out: &mut String, kind: char, entries: impl Iterator<Item = (Objec
     out.push_str(&objects);
     out.push_str("</osm>\n");
     if out.len() > MAX_SESSION_BYTES {
-        return Err("Session exceeds 32 MiB".into());
+        return Err("Session exceeds its size limit".into());
     }
     Ok(())
 }
@@ -94,7 +95,7 @@ impl Editor {
         let mut bytes = out.into_bytes();
         bytes.extend_from_slice(&Sha256::digest(&bytes));
         if bytes.len() > MAX_SESSION_BYTES {
-            return Err("Session exceeds 32 MiB".into());
+            return Err("Session exceeds its size limit".into());
         }
         Ok(bytes)
     }
