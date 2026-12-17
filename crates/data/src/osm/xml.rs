@@ -227,7 +227,7 @@ impl Parser<'_> {
                 }
                 "node" | "way" | "relation" => {
                     self.mark = self.round;
-                    self.object = Some(object(name, e, self.lax, &mut self.round, &mut self.names)?);
+                    self.object = Some(object(name, e, self.lax, &mut self.round)?);
                     Frame::Object
                 }
                 _ => self.skip(e, || bad("expected node, way, relation or bounds"))?,
@@ -247,13 +247,24 @@ impl Parser<'_> {
     fn end(&mut self) -> Result<()> {
         self.counted = false;
         if let Some((Frame::Object, _)) = self.open.pop()
-            && let Some(object) = self.object.take()
+            && let Some(mut object) = self.object.take()
         {
             let wanted = match &mut self.keep {
                 Some(keep) => keep(&object)?,
                 None => true,
             };
             if wanted {
+                // Only a user of an object kept is remembered: a file of any size names millions.
+                if let Some(user) = object.metadata.user.take() {
+                    let shared = match self.names.get(&*user) {
+                        Some(name) => name.clone(),
+                        None => {
+                            self.names.insert(user.clone());
+                            user
+                        }
+                    };
+                    object.metadata.user = Some(shared);
+                }
                 self.objects.push(object);
             } else {
                 self.round = self.mark;
@@ -322,13 +333,17 @@ impl Parser<'_> {
             Ok(())
         })?;
         let [minlat, minlon, maxlat, maxlon] = sides;
-        self.bounds.push(Bounds {
+        let bounds = Bounds {
             minlat: minlat.ok_or_else(|| missing("minlat", "bounds"))?,
             minlon: minlon.ok_or_else(|| missing("minlon", "bounds"))?,
             maxlat: maxlat.ok_or_else(|| missing("maxlat", "bounds"))?,
             maxlon: maxlon.ok_or_else(|| missing("maxlon", "bounds"))?,
             origin,
-        });
+        };
+        // An area claims no bounds: the file's are checked like the rest of it, and not held.
+        if self.keep.is_none() {
+            self.bounds.push(bounds);
+        }
         Ok(())
     }
 
@@ -392,13 +407,7 @@ impl Parser<'_> {
 }
 
 /// A node, way or relation as its opening tag gives it; its children follow.
-fn object(
-    name: &str,
-    e: &BytesStart<'_>,
-    lax: &mut Option<Lenient>,
-    round: &mut Option<usize>,
-    names: &mut HashSet<Text>,
-) -> Result<Object> {
+fn object(name: &str, e: &BytesStart<'_>, lax: &mut Option<Lenient>, round: &mut Option<usize>) -> Result<Object> {
     let node = name == "node";
     let (mut id, mut lon, mut lat) = (None, None, None);
     let mut metadata = Metadata::default();
@@ -418,14 +427,7 @@ fn object(
             "uid" => metadata.uid = Some(parse(&value, key)?),
             "visible" => metadata.visible = Some(parse(&value, key)?),
             "timestamp" => metadata.timestamp = Some(Timestamp::new(&value)),
-            "user" => {
-                let name = names.get(&*value).cloned().unwrap_or_else(|| {
-                    let name = Text::from(&*value);
-                    names.insert(name.clone());
-                    name
-                });
-                metadata.user = Some(name);
-            }
+            "user" => metadata.user = Some(Text::from(&*value)),
             "lon" if node => lon = Some(value),
             "lat" if node => lat = Some(value),
             _ => extra(|l| l.attributes += 1, lax, || bad(format!("unsupported {key} on <{name}>")))?,
@@ -503,6 +505,8 @@ pub(super) struct Selection {
     /// Nodes of the ways kept that lie outside the area.
     missing: HashSet<i64>,
     kept: usize,
+    /// Bytes of tags and roles in the objects kept, with what each costs to hold.
+    text: usize,
     /// 0 while nodes are read, 1 for ways, 2 for relations: a way is judged by nodes already seen.
     reached: u8,
     /// The reader's own error for a file or an area it refuses.
@@ -518,6 +522,7 @@ impl Selection {
             relations: HashSet::new(),
             missing: HashSet::new(),
             kept: 0,
+            text: 0,
             reached: 0,
             refuse,
         }
@@ -529,6 +534,34 @@ impl Selection {
             return Err((self.refuse)(format!("the area holds more than {MAX_AREA_OBJECTS} objects; choose a smaller one")));
         }
         Ok(keep)
+    }
+
+    /// Counts `bytes` of a tag or a role about to be kept, before it is copied: the objects kept
+    /// hold at most [`MAX_COPY_BYTES`] of them, as a working copy read whole does.
+    pub(super) fn hold(&mut self, bytes: usize) -> Result<()> {
+        /// What a tag or a role costs beside its text.
+        const ENTRY: usize = 48;
+        self.text = self.text.saturating_add(bytes).saturating_add(ENTRY);
+        if self.text > MAX_COPY_BYTES {
+            return Err((self.refuse)(format!(
+                "the area holds more than {} MiB of tags and roles; choose a smaller one",
+                MAX_COPY_BYTES >> 20
+            )));
+        }
+        Ok(())
+    }
+
+    /// [`Self::hold`] for an object already built, which is kept.
+    fn hold_all(&mut self, o: &Object) -> Result<()> {
+        for (k, v) in &o.tags {
+            self.hold(k.len() + v.len())?;
+        }
+        if let Element::Relation { members, .. } = &o.element {
+            for m in members {
+                self.hold(m.role.as_ref().map_or(0, String::len))?;
+            }
+        }
+        Ok(())
     }
 
     fn reach(&mut self, rank: u8) -> Result<()> {
@@ -546,10 +579,11 @@ impl Selection {
         self.count(keep)
     }
 
-    /// First pass: whether to keep the way `id` through `nodes`, any of which was kept.
+    /// First pass: whether to keep the way `id` through `nodes`, any of which was kept. As with a
+    /// node, an object given again (a history file does) is kept as it was first kept.
     pub(super) fn way(&mut self, id: i64, nodes: impl Iterator<Item = i64> + Clone) -> Result<bool> {
         self.reach(1)?;
-        let keep = nodes.clone().any(|n| self.nodes.contains(&n));
+        let keep = !self.ways.contains(&id) && nodes.clone().any(|n| self.nodes.contains(&n));
         if keep {
             self.ways.insert(id);
             let kept = &self.nodes;
@@ -561,11 +595,12 @@ impl Selection {
     /// First pass: whether to keep the relation `id`, any of whose `members` was kept.
     pub(super) fn relation(&mut self, id: i64, mut members: impl Iterator<Item = ObjectId>) -> Result<bool> {
         self.reach(2)?;
-        let keep = members.any(|m| match m {
-            ObjectId::Node(n) => self.nodes.contains(&n.0),
-            ObjectId::Way(w) => self.ways.contains(&w),
-            ObjectId::Relation(r) => self.relations.contains(&r),
-        });
+        let keep = !self.relations.contains(&id)
+            && members.any(|m| match m {
+                ObjectId::Node(n) => self.nodes.contains(&n.0),
+                ObjectId::Way(w) => self.ways.contains(&w),
+                ObjectId::Relation(r) => self.relations.contains(&r),
+            });
         if keep {
             self.relations.insert(id);
         }
@@ -574,11 +609,25 @@ impl Selection {
 
     /// First pass, for an object already built.
     pub(super) fn first(&mut self, o: &Object) -> Result<bool> {
-        match &o.element {
+        let keep = match &o.element {
             Element::Node { id, position } => self.node(id.0, *position),
             Element::Way { id, nodes } => self.way(*id, nodes.iter().map(|n| n.0)),
             Element::Relation { id, members } => self.relation(*id, members.iter().map(|m| m.target)),
+        }?;
+        if keep {
+            self.hold_all(o)?;
         }
+        Ok(keep)
+    }
+
+    /// Second pass, for an object already built.
+    fn second(&mut self, o: &Object) -> Result<bool> {
+        let Element::Node { id, .. } = o.element else { return Ok(false) };
+        let keep = self.fetched(id.0)?;
+        if keep {
+            self.hold_all(o)?;
+        }
+        Ok(keep)
     }
 
     /// Whether the ways kept have nodes outside the area, which a second pass fetches.
@@ -586,9 +635,10 @@ impl Selection {
         !self.missing.is_empty()
     }
 
-    /// Second pass: whether the node `id` is one a kept way goes through outside the area.
+    /// Second pass: whether the node `id` is one a kept way goes through outside the area, the
+    /// first time it is met.
     pub(super) fn fetched(&mut self, id: i64) -> Result<bool> {
-        let keep = self.missing.contains(&id);
+        let keep = self.missing.remove(&id);
         self.count(keep)
     }
 
@@ -619,10 +669,7 @@ pub fn read_area<R: BufRead>(open: impl Fn() -> std::io::Result<R>, area: Area, 
     let mut first = |o: &Object| selection.first(o);
     let (mut objects, header, _, mut rounded) = scan(open()?, u64::MAX - 1, &mut None, Some(cancel), Some(&mut first), true)?;
     if selection.incomplete() {
-        let mut second = |o: &Object| match o.element {
-            Element::Node { id, .. } => selection.fetched(id.0),
-            _ => Ok(false),
-        };
+        let mut second = |o: &Object| selection.second(o);
         let (more, _, _, also) = scan(open()?, u64::MAX - 1, &mut None, Some(cancel), Some(&mut second), true)?;
         objects.extend(more);
         rounded += also;
@@ -726,13 +773,18 @@ fn scan<'a>(
     let mut buf = Vec::new();
     // Checked at once and then every few thousand events, so a small read asked to stop does too.
     let mut events = 4095u32;
+    let mut begun = false;
     let read = loop {
         buf.clear();
         events = events.wrapping_add(1);
         if events.is_multiple_of(4096) && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(bad("cancelled"));
         }
-        let step = match reader.read_event_into(&mut buf).map_err(bad) {
+        let event = reader.read_event_into(&mut buf).map_err(bad);
+        // An XML declaration opens a document or is not one: after other markup it is refused.
+        let late = begun;
+        begun |= !matches!(event, Ok(Event::Text(_)) | Err(_));
+        let step = match event {
             Ok(Event::Eof) => break Ok(()),
             Ok(Event::Start(e)) => parser.start(&e),
             Ok(Event::Empty(e)) => parser.start(&e).and_then(|()| parser.end()),
@@ -753,6 +805,7 @@ fn scan<'a>(
                 parser.counted = false;
                 extra(|l| l.elements += 1, parser.lax, foreign)
             }
+            Ok(Event::Decl(_)) if late => Err(foreign()),
             Ok(Event::Decl(_)) => Ok(()),
             Ok(Event::DocType(_)) => Err(foreign()),
             Err(e) => Err(e),
@@ -1233,6 +1286,10 @@ mod tests {
         let unsorted = b"<osm version='0.6'><way id='1'><nd ref='1'/></way><node id='1' lat='50' lon='4'/></osm>";
         assert!(read_area(|| Ok(&unsorted[..]), Area::WORLD, &never).is_err_and(|e| e.to_string().contains("nodes, then ways")));
         assert!(read_area(|| Ok(&file[..]), Area::WORLD, &AtomicBool::new(true)).is_err());
+        // An XML declaration opens a document: after other markup no read takes it.
+        let late = b"<osm version='0.6'/><?xml version='1.0'?>";
+        assert!(read(late).is_err() && read_lenient(late).is_err());
+        assert!(read(b"<?xml version='1.0'?><osm version='0.6'/>").is_ok());
         assert!(read_area(|| Err::<&[u8], _>(std::io::Error::other("gone")), Area::WORLD, &never).is_err());
         Ok(())
     }

@@ -1312,6 +1312,11 @@ fn main_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     if let Some(e) = app.ui.start_view.take() {
         let _ = app.run("map.zoomToExtent", json!({"extent": e}));
     }
+    // The OSM working copy's own fit, for its view only: leaving the view drops it.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    if let Some(e) = crate::osmeditor::take_fit(app) {
+        let _ = app.run("map.zoomToExtent", json!({"extent": e}));
+    }
     let ppp = ui.ctx().pixels_per_point();
     let time = now(ui);
     app.map.record_frame(time);

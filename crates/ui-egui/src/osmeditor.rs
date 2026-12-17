@@ -167,6 +167,9 @@ pub(super) struct Panel {
     changes_open: bool,
     session_saved: bool,
     pub(super) extent: Option<[f64; 4]>,
+    /// The extent of the copy's placed nodes as its opening found it, off the UI thread: what the
+    /// view is fitted to again later, without the copy being gone through for it.
+    home: Option<[f64; 4]>,
     confirm: bool,
     visible: bool,
     proposed: Option<Position>,
@@ -194,6 +197,12 @@ impl Panel {
 
     /// The panel with no working copy. The interaction settings last for the session, and the
     /// view keeps the map's camera to put back.
+    /// Whether work is running or asked for and about to start: nothing else is started, and what
+    /// it reads or writes is not replaced or discarded, until its result is in.
+    pub(super) fn busy(&self) -> bool {
+        self.job.is_some() || self.queued.is_some()
+    }
+
     fn fresh(&self) -> Self {
         Self { profile: self.profile, snap: self.snap, view: self.view.closed(), ..Default::default() }
     }
@@ -202,7 +211,7 @@ impl Panel {
         let id = identity(p["object"].as_str().unwrap_or_default())?;
         let source = p["source"].as_str().unwrap_or_default();
         self.reveal();
-        if self.job.is_some() {
+        if self.busy() {
             return Err("An OSM operation is running".into());
         }
         if self.editor.is_some() && !same_file(&self.origin, source) {
@@ -233,7 +242,8 @@ impl Panel {
     /// panel then asks to save a new copy or discard the changes; a save being written keeps it too.
     pub(super) fn holds_close(&mut self) -> bool {
         // The save's own result says what follows: saved, or failed with the edits still unsaved.
-        if self.job.as_ref().is_some_and(|job| job.saving) {
+        // So does a save asked for and not yet started.
+        if self.job.as_ref().is_some_and(|job| job.saving) || matches!(self.queued, Some(Queued::Save(_) | Queued::Output(..))) {
             self.reveal();
             return true;
         }
@@ -341,6 +351,7 @@ impl Panel {
                     self.editor = Some(Arc::new(editor));
                     self.focus(id);
                     self.extent = extent;
+                    self.home = extent;
                     self.reveal();
                     if self.launcher.take().is_some() | self.area.take().is_some() {
                         self.message = tl!("Editing a separate copy. Save a new file to keep your changes.").into();
@@ -502,7 +513,7 @@ impl Panel {
                 }
                 // A copy that is open closes from the OSM tab or its view tab; before a file was
                 // chosen there is neither.
-                if self.editor.is_none() && self.job.is_none() && ui.button(tl!("Close")).clicked() {
+                if self.editor.is_none() && !self.busy() && ui.button(tl!("Close")).clicked() {
                     *self = self.fresh();
                 }
             });
@@ -844,7 +855,7 @@ mod toolbar;
 mod view;
 pub(super) use canvas::handle;
 pub(super) use toolbar::tab;
-pub(super) use view::{follow_view, leave, tab_name};
+pub(super) use view::{fit_pending, follow_view, leave, tab_name, take_fit, with_map_camera};
 
 #[cfg(test)]
 mod tests {

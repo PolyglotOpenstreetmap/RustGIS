@@ -127,13 +127,16 @@ the nodes in the box, the ways through any of them with all their nodes, and the
 relations with any of those as a member. A box with no objects in it says so and leaves the
 map open for another. Other members stay unresolved references, and the
 copy claims no downloaded bounds. The file must list nodes, then ways, then relations, as
-extracts do, and the area may hold up to 6 million objects. `xml::read_area` and
-`pbf::read_area` are the library calls, and `xml::whereabouts` and `pbf::whereabouts`
-those that find where a file's data is.
+extracts do, and the area may hold up to 6 million objects and 1 GiB of tags and roles.
+An object the file gives more than once, as a history file does, is kept as it is first
+kept. The file is held open for both passes, and a file changed meanwhile is refused.
+`xml::read_area` and `pbf::read_area` are the library calls, and `xml::whereabouts` and
+`pbf::whereabouts` those that find where a file's data is.
 
 From a PBF file each object kept comes with its tags, node or member lists and metadata:
 version, changeset, timestamp, user and, in a history file, visibility. A zero or absent
-value is read as absent, and a node that is not visible has no position. Not kept: the
+value is read as absent, a timestamp finer than a second keeps its fraction, and a node
+that is not visible, or that gives no coordinates, has no position. Not kept: the
 file's bounding box, its replication fields and the node locations some files repeat on
 ways. A PBF file is refused when it has a coordinate finer than 1e-7 degree, a required
 feature the reader does not know, or blocks compressed with LZMA, LZ4 or Zstandard; zlib

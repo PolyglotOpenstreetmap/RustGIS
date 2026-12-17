@@ -30,20 +30,21 @@ fn parse_id(text: &str) -> Result<ObjectId, String> {
     }
 }
 
-fn encode<'a>(out: &mut String, kind: char, entries: impl Iterator<Item = (ObjectId, Option<&'a super::Object>)>) -> Result<(), String> {
-    out.push(kind);
+fn encode<'a>(out: &mut Vec<u8>, kind: char, entries: impl Iterator<Item = (ObjectId, Option<&'a super::Object>)>) -> Result<(), String> {
+    let mut prefix = String::from(kind);
     let mut objects = String::from("<osm version=\"0.6\">");
     for (id, value) in entries {
         if let Some(o) = value {
             xml::write_object(&mut objects, o, true).map_err(|e| e.to_string())?;
         } else {
-            out.push(' ');
-            out.push_str(&token(id));
+            prefix.push(' ');
+            prefix.push_str(&token(id));
         }
     }
-    out.push('\t');
-    out.push_str(&objects);
-    out.push_str("</osm>\n");
+    out.extend_from_slice(prefix.as_bytes());
+    out.push(b'\t');
+    out.extend_from_slice(objects.as_bytes());
+    out.extend_from_slice(b"</osm>\n");
     if out.len() > MAX_SESSION_BYTES {
         return Err("Session exceeds its size limit".into());
     }
@@ -81,18 +82,17 @@ impl Editor {
         {
             return Err("Session history too large. Save an OSM copy instead.".into());
         }
-        let mut out = format!("{MAGIC} {}\n", token(selected));
-        out.push_str(
-            std::str::from_utf8(&xml::write(&self.document).map_err(|e| e.to_string())?).map_err(|_| "Invalid snapshot encoding")?,
-        );
-        out.push('\n');
+        // The snapshot is written straight into the session's bytes: its text is held once.
+        let mut out = format!("{MAGIC} {}\n", token(selected)).into_bytes();
+        xml::write_to(&self.document, &mut out).map_err(|e| e.to_string())?;
+        out.push(b'\n');
         encode(&mut out, 'B', self.baseline.iter().map(|(id, o)| (*id, o.as_ref())))?;
         for (kind, batches) in [('U', &self.undo), ('R', &self.redo)] {
             for batch in batches {
                 encode(&mut out, kind, batch.iter().map(|(id, o)| (*id, o.as_ref())))?;
             }
         }
-        let mut bytes = out.into_bytes();
+        let mut bytes = out;
         bytes.extend_from_slice(&Sha256::digest(&bytes));
         if bytes.len() > MAX_SESSION_BYTES {
             return Err("Session exceeds its size limit".into());

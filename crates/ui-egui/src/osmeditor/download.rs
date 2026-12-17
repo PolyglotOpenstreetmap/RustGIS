@@ -26,7 +26,7 @@ impl Panel {
     /// Opens the download form. An area's box starts as the map's view (`bounds`) when the API
     /// takes one of that size; over a wider view the box is left to draw.
     pub(crate) fn download_dialog(&mut self, bounds: [f64; 4]) {
-        if self.editor.is_some() || self.job.is_some() {
+        if self.editor.is_some() || self.busy() {
             self.reveal();
             self.message = "Close the current OSM working copy before downloading another object.".into();
             return;

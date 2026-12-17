@@ -9772,8 +9772,9 @@ impl RustGisApp {
         #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
         {
             self.osm_editor.show(&ctx);
-            if let Some(extent) = self.osm_editor.extent.take() {
-                self.ui.start_view = Some(extent);
+            // The copy's view fits itself when it is drawn (`mapview`): a fit that waited on the
+            // project's start extent could land on a map's own camera after the copy left it.
+            if osmeditor::fit_pending(self) {
                 ctx.request_repaint();
             }
         }

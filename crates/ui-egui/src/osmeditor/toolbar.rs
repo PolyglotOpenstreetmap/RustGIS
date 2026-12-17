@@ -15,7 +15,7 @@ impl Panel {
         if action == "show" && self.editor.is_some() {
             return None;
         }
-        if self.job.is_some() {
+        if self.busy() {
             return Some("An OSM operation is running.");
         }
         if SOURCES.contains(&action) {

@@ -1,6 +1,6 @@
 //! Where nodes and ways are, so a view asks for what it shows and not for everything loaded.
 //! A grid over ten-millionths of a degree, kept in step with the snapshot's objects.
-use super::model::{Element, NodeId, ObjectId, Position, Snapshot};
+use super::model::{Action, Element, NodeId, ObjectId, Position, Snapshot};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Cells are 2^13 ten-millionths of a degree on a side: about 90 m north to south.
@@ -180,8 +180,14 @@ fn touched<T>(map: &BTreeMap<Cell, Vec<T>>, area: Area) -> impl Iterator<Item = 
 }
 
 impl Snapshot {
+    /// Where a node is drawn and picked. A node deleted or not visible stays in the snapshot,
+    /// for inspection and undo, and is nowhere here: not counted, dotted, or part of a way's box.
     fn node_place(&self, id: NodeId) -> Option<(i32, i32)> {
-        match self.get(ObjectId::Node(id))?.element {
+        let node = self.get(ObjectId::Node(id))?;
+        if node.metadata.action == Some(Action::Delete) || node.metadata.visible == Some(false) {
+            return None;
+        }
+        match node.element {
             Element::Node { position, .. } => position.and_then(place),
             _ => None,
         }
