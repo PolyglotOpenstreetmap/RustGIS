@@ -31,15 +31,114 @@ pub enum Action {
     Delete,
 }
 
+/// Text many objects share, such as a user's name: one copy, held by each object that has it.
+/// Equal by what it says, whether shared or not.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Text(std::sync::Arc<str>);
+
+impl std::ops::Deref for Text {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::borrow::Borrow<str> for Text {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for Text {
+    fn from(text: &str) -> Self {
+        Self(text.into())
+    }
+}
+
+impl std::fmt::Display for Text {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A timestamp exactly as written. The form OSM writes, `2024-05-01T10:11:12Z`, is held as a
+/// number and written back the same; any other text is kept as it is.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Timestamp(Stamp);
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Stamp {
+    /// Seconds since 1970-01-01T00:00:00Z.
+    Utc(i64),
+    /// Boxed whole, so the rare odd timestamp doesn't widen every object's.
+    #[expect(clippy::box_collection, reason = "a thin pointer keeps Timestamp at 16 bytes")]
+    Other(Box<String>),
+}
+
+/// Days since 1970-01-01 of a date in the proleptic Gregorian calendar, and back.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+fn utc(seconds: i64) -> String {
+    let (days, rest) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rest / 3600, rest / 60 % 60, rest % 60)
+}
+
+impl Timestamp {
+    pub fn new(text: &str) -> Self {
+        let b = text.as_bytes();
+        let number = |at: std::ops::Range<usize>| text.get(at).and_then(|s| s.parse::<i64>().ok());
+        let seconds = (|| {
+            if b.len() != 20 || [b[4], b[7], b[10], b[13], b[16], b[19]] != *b"--T::Z" {
+                return None;
+            }
+            let (y, m, d) = (number(0..4)?, number(5..7)?, number(8..10)?);
+            let (h, min, s) = (number(11..13)?, number(14..16)?, number(17..19)?);
+            Some(days_from_civil(y, m, d) * 86_400 + h * 3600 + min * 60 + s)
+        })();
+        // Only text the number writes back exactly: a 31st of February or a sign stays text.
+        match seconds.filter(|s| utc(*s) == text) {
+            Some(s) => Self(Stamp::Utc(s)),
+            None => Self(Stamp::Other(Box::new(text.to_owned()))),
+        }
+    }
+}
+
+impl std::fmt::Display for Timestamp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Stamp::Utc(s) => f.write_str(&utc(*s)),
+            Stamp::Other(text) => f.write_str(text),
+        }
+    }
+}
+
 /// Preserve absent metadata separately from explicit zero and false values.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Metadata {
     pub action: Option<Action>,
     pub version: Option<u64>,
     pub changeset: Option<i64>,
-    pub timestamp: Option<String>,
+    pub timestamp: Option<Timestamp>,
     pub uid: Option<i64>,
-    pub user: Option<String>,
+    pub user: Option<Text>,
     pub visible: Option<bool>,
 }
 
@@ -93,6 +192,20 @@ impl PartialEq for Snapshot {
 impl Eq for Snapshot {}
 
 impl Snapshot {
+    /// A snapshot of `objects`, in any order, or the first ID given twice. A whole file's objects
+    /// built at once pack closely, where objects inserted one by one leave their storage half
+    /// empty.
+    pub fn from_objects(mut objects: Vec<Object>) -> Result<Self, ObjectId> {
+        objects.sort_by_key(Object::id);
+        if let Some(pair) = objects.windows(2).find(|pair| pair[0].id() == pair[1].id()) {
+            return Err(pair[0].id());
+        }
+        let parents = Parents::of(&objects);
+        let mut snapshot = Self { parents, spatial: Spatial::default(), objects: objects.into_iter().map(|o| (o.id(), o)).collect() };
+        snapshot.spatial = snapshot.respaced();
+        Ok(snapshot)
+    }
+
     /// Returns the conflicting ID without overwriting the first object.
     pub fn insert(&mut self, object: Object) -> Result<(), ObjectId> {
         match self.objects.entry(object.id()) {
@@ -193,5 +306,67 @@ mod tests {
         assert_eq!(data.get(ObjectId::Relation(4)), Some(&route));
         assert!(data.get(ObjectId::Way(8)).is_none());
         Ok(())
+    }
+    /// Built at once or an object at a time, a snapshot is the same, indexes included; and the
+    /// first ID given twice is named.
+    #[test]
+    fn built_at_once_is_built_one_by_one() {
+        let member = |target| Member { target, role: None };
+        let objects = vec![
+            object(Element::Relation {
+                id: 2,
+                members: vec![member(ObjectId::Way(5)), member(ObjectId::Node(NodeId(9))), member(ObjectId::Way(5))],
+            }),
+            object(Element::Way { id: 5, nodes: vec![NodeId(3), NodeId(1), NodeId(3), NodeId(77)] }),
+            object(Element::Way { id: 4, nodes: vec![NodeId(1)] }),
+            object(Element::Node { id: NodeId(3), position: Some(Position { lon_e7: 40_000_000, lat_e7: 500_000_000 }) }),
+            object(Element::Node { id: NodeId(1), position: Some(Position { lon_e7: 41_000_000, lat_e7: 501_000_000 }) }),
+            object(Element::Node { id: NodeId(9), position: None }),
+        ];
+        let mut stepwise = Snapshot::default();
+        for o in objects.iter().cloned() {
+            stepwise.insert(o).unwrap();
+        }
+        let at_once = Snapshot::from_objects(objects.clone()).unwrap();
+        assert_eq!(at_once, stepwise);
+        assert!(at_once.parents == stepwise.parents && at_once.spatial == stepwise.spatial);
+        assert_eq!(at_once.objects().map(Object::id).collect::<Vec<_>>(), stepwise.objects().map(Object::id).collect::<Vec<_>>());
+        let mut twice = objects;
+        twice.push(object(Element::Way { id: 4, nodes: vec![] }));
+        assert_eq!(Snapshot::from_objects(twice).err(), Some(ObjectId::Way(4)));
+        assert_eq!(Snapshot::from_objects(vec![]).unwrap().objects().len(), 0);
+    }
+
+    /// A timestamp is written back as it was read, whichever way it is held.
+    #[test]
+    fn timestamps_and_shared_text_say_what_they_were_given() {
+        for text in [
+            "2024-05-01T10:11:12Z",
+            "1970-01-01T00:00:00Z",
+            "1969-12-31T23:59:59Z",
+            "2000-02-29T00:00:00Z",
+            "0001-01-01T00:00:00Z",
+            "9999-12-31T23:59:59Z",
+            // Not the usual form, or not a real moment: kept as text.
+            "2023-02-29T00:00:00Z",
+            "2024-05-01T24:00:00Z",
+            "2024-05-01T10:11:60Z",
+            "2024-05-01T10:11:12+02:00",
+            "2024-05-01T10:11:12.5Z",
+            "+024-05-01T10:11:12Z",
+            "2024-5-01T10:11:12Z ",
+            "2024-05-01 10:11:12Z",
+            "yesterday",
+            "",
+            "2024‑05‑01T10:11:12Z",
+        ] {
+            assert_eq!(Timestamp::new(text).to_string(), text);
+        }
+        assert!(matches!(Timestamp::new("2024-05-01T10:11:12Z").0, Stamp::Utc(1_714_558_272)));
+        assert!(matches!(Timestamp::new("2023-02-29T00:00:00Z").0, Stamp::Other(_)));
+        let name = Text::from("Liège mapper");
+        assert_eq!((&*name, name.to_string().as_str(), name.clone() == Text::from("Liège mapper")), ("Liège mapper", "Liège mapper", true));
+        // The parts an object is made of stay small: each is paid for millions of times.
+        assert!(std::mem::size_of::<Option<Timestamp>>() <= 16 && std::mem::size_of::<Option<Text>>() <= 16);
     }
 }

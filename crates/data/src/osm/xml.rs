@@ -2,12 +2,12 @@
 //! See <https://wiki.openstreetmap.org/wiki/OSM_XML>. No GIS feature conversion.
 //! Reject unsupported structure before saving could discard it.
 
-use super::model::{Action, Element, Member, Metadata, NodeId, Object, ObjectId, Position, Snapshot};
+use super::model::{Action, Element, Member, Metadata, NodeId, Object, ObjectId, Position, Snapshot, Text, Timestamp};
 use crate::{DataError, Result};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, Write};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -170,7 +170,10 @@ struct Parser<'l> {
     /// comment or processing instruction, however many pieces it arrives in.
     counted: bool,
     object: Option<Object>,
-    snapshot: Snapshot,
+    /// Every object read, in file order: the snapshot is built of them all at once.
+    objects: Vec<Object>,
+    /// The users' names seen so far, so objects by one user share one copy of the name.
+    names: HashSet<Text>,
     header: BTreeMap<String, String>,
     bounds: Vec<Bounds>,
 }
@@ -196,7 +199,7 @@ impl Parser<'_> {
                     Frame::Bounds
                 }
                 "node" | "way" | "relation" => {
-                    self.object = Some(object(name, e, self.lax)?);
+                    self.object = Some(object(name, e, self.lax, &mut self.names)?);
                     Frame::Object
                 }
                 _ => self.skip(e, || bad("expected node, way, relation or bounds"))?,
@@ -218,7 +221,7 @@ impl Parser<'_> {
         if let Some((Frame::Object, _)) = self.open.pop()
             && let Some(object) = self.object.take()
         {
-            self.snapshot.insert(object).map_err(|id| bad(format!("duplicate {id:?}")))?;
+            self.objects.push(object);
         }
         Ok(())
     }
@@ -353,7 +356,7 @@ impl Parser<'_> {
 }
 
 /// A node, way or relation as its opening tag gives it; its children follow.
-fn object(name: &str, e: &BytesStart<'_>, lax: &mut Option<Lenient>) -> Result<Object> {
+fn object(name: &str, e: &BytesStart<'_>, lax: &mut Option<Lenient>, names: &mut HashSet<Text>) -> Result<Object> {
     let node = name == "node";
     let (mut id, mut lon, mut lat) = (None, None, None);
     let mut metadata = Metadata::default();
@@ -372,8 +375,15 @@ fn object(name: &str, e: &BytesStart<'_>, lax: &mut Option<Lenient>) -> Result<O
             "changeset" => metadata.changeset = Some(parse(&value, key)?),
             "uid" => metadata.uid = Some(parse(&value, key)?),
             "visible" => metadata.visible = Some(parse(&value, key)?),
-            "timestamp" => metadata.timestamp = Some(value.into_owned()),
-            "user" => metadata.user = Some(value.into_owned()),
+            "timestamp" => metadata.timestamp = Some(Timestamp::new(&value)),
+            "user" => {
+                let name = names.get(&*value).cloned().unwrap_or_else(|| {
+                    let name = Text::from(&*value);
+                    names.insert(name.clone());
+                    name
+                });
+                metadata.user = Some(name);
+            }
             "lon" if node => lon = Some(value),
             "lat" if node => lat = Some(value),
             _ => extra(|l| l.attributes += 1, lax, || bad(format!("unsupported {key} on <{name}>")))?,
@@ -432,7 +442,8 @@ fn read_with(input: impl BufRead, limit: usize, lax: &mut Option<Lenient>, cance
         rooted: false,
         counted: false,
         object: None,
-        snapshot: Snapshot::default(),
+        objects: vec![],
+        names: HashSet::new(),
         header: BTreeMap::new(),
         bounds: vec![],
     };
@@ -481,7 +492,8 @@ fn read_with(input: impl BufRead, limit: usize, lax: &mut Option<Lenient>, cance
     if !parser.open.is_empty() || !parser.rooted {
         return Err(bad("expected <osm version='0.6'>"));
     }
-    Ok(Document { snapshot: parser.snapshot, header: parser.header, bounds: parser.bounds, lossy: false })
+    let snapshot = Snapshot::from_objects(parser.objects).map_err(|id| bad(format!("duplicate {id:?}")))?;
+    Ok(Document { snapshot, header: parser.header, bounds: parser.bounds, lossy: false })
 }
 
 fn decimal(v: i64) -> String {
@@ -604,7 +616,7 @@ pub(super) fn write_object(out: &mut String, obj: &Object, snapshot: bool) -> Re
             attr(out, "user", v)?;
         }
         if let Some(v) = &m.timestamp {
-            attr(out, "timestamp", v)?;
+            attr(out, "timestamp", &v.to_string())?;
         }
     }
     if let Element::Node { position: Some(p), .. } = &obj.element {

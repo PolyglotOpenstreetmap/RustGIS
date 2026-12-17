@@ -1,7 +1,7 @@
 //! Reverse OSM references. Index by identity even when the target is missing.
 //! Parent order follows typed ID, positions follow the source list.
 use super::model::{Element, Object, ObjectId, Snapshot};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry};
 
 /// A zero-based slot in a way's nodes or a relation's members.
 /// Look up the parent to read the original role, including absent and empty roles.
@@ -11,25 +11,98 @@ pub struct Occurrence {
     pub position: usize,
 }
 
+/// Where one object is referenced, in parent then position order. Most nodes are in one way, once,
+/// so that one visit is held in place: a set of its own would cost each of them an allocation.
+#[derive(Debug, Eq, PartialEq)]
+enum Visits {
+    One(Occurrence),
+    Many(Vec<Occurrence>),
+}
+
+impl Visits {
+    fn as_slice(&self) -> &[Occurrence] {
+        match self {
+            Self::One(visit) => std::slice::from_ref(visit),
+            Self::Many(visits) => visits,
+        }
+    }
+
+    fn insert(&mut self, visit: Occurrence) {
+        match self {
+            Self::One(only) if *only == visit => {}
+            Self::One(only) => *self = Self::Many(if *only < visit { vec![*only, visit] } else { vec![visit, *only] }),
+            Self::Many(visits) => {
+                // A parent's references arrive in position order, so most go at the end.
+                if visits.last().is_none_or(|last| *last < visit) {
+                    visits.push(visit);
+                } else if let Err(at) = visits.binary_search(&visit) {
+                    visits.insert(at, visit);
+                }
+            }
+        }
+    }
+
+    /// Whether no visit is left.
+    fn remove(&mut self, visit: Occurrence) -> bool {
+        match self {
+            Self::One(only) => *only == visit,
+            Self::Many(visits) => {
+                if let Ok(at) = visits.binary_search(&visit) {
+                    visits.remove(at);
+                }
+                if let [only] = visits[..] {
+                    *self = Self::One(only);
+                }
+                self.as_slice().is_empty()
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default, Eq, PartialEq)]
-pub(super) struct Parents(BTreeMap<ObjectId, BTreeSet<Occurrence>>);
+pub(super) struct Parents(BTreeMap<ObjectId, Visits>);
 
 impl Parents {
+    /// The references of `objects`, which are in ID order, built at once and packed closely.
+    pub(super) fn of(objects: &[Object]) -> Self {
+        let mut visits = Vec::new();
+        for object in objects {
+            let parent = object.id();
+            Self::references(object, |position, target| visits.push((target, Occurrence { parent, position })));
+        }
+        visits.sort_unstable();
+        let mut visits = visits.into_iter().peekable();
+        Self(
+            std::iter::from_fn(|| {
+                let (target, first) = visits.next()?;
+                let mut all = Visits::One(first);
+                while let Some((_, visit)) = visits.next_if(|(next, _)| *next == target) {
+                    all.insert(visit);
+                }
+                Some((target, all))
+            })
+            .collect(),
+        )
+    }
+
     pub(super) fn index(&mut self, object: &Object) {
         let parent = object.id();
         Self::references(object, |position, target| {
-            self.0.entry(target).or_default().insert(Occurrence { parent, position });
+            let visit = Occurrence { parent, position };
+            match self.0.entry(target) {
+                Entry::Occupied(mut visits) => visits.get_mut().insert(visit),
+                Entry::Vacant(place) => {
+                    place.insert(Visits::One(visit));
+                }
+            }
         });
     }
 
     pub(super) fn remove(&mut self, object: &Object) {
         let parent = object.id();
         Self::references(object, |position, target| {
-            if let Some(entries) = self.0.get_mut(&target) {
-                entries.remove(&Occurrence { parent, position });
-                if entries.is_empty() {
-                    self.0.remove(&target);
-                }
+            if self.0.get_mut(&target).is_some_and(|visits| visits.remove(Occurrence { parent, position })) {
+                self.0.remove(&target);
             }
         });
     }
@@ -62,7 +135,7 @@ pub struct Ancestors {
 impl Snapshot {
     /// Direct references in typed parent ID and position order, including duplicates.
     pub fn parents(&self, id: ObjectId) -> impl Iterator<Item = Occurrence> + '_ {
-        self.parents.0.get(&id).into_iter().flatten().copied()
+        self.parents.0.get(&id).map(Visits::as_slice).unwrap_or_default().iter().copied()
     }
 
     /// Missing targets in typed ID order. A present node without coordinates is resolved.
