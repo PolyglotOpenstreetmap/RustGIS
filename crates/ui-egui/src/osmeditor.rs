@@ -339,6 +339,12 @@ impl Panel {
                     self.reveal();
                     if self.launcher.take().is_some() {
                         self.message = tl!("Editing a separate copy. Save a new file to keep your changes.").into();
+                        let rounded = self.editor.as_ref().map_or(0, |e| e.document().rounded());
+                        if rounded > 0 {
+                            self.message += &format!(
+                                " {rounded} coordinates had more than seven decimal places and were rounded to the seven OSM stores."
+                            );
+                        }
                     } else if self.download.take().is_some() {
                         self.message = "Downloaded from OpenStreetMap. Parent relations and nested members may be missing.".into();
                     } else {
@@ -879,6 +885,44 @@ mod tests {
         assert!(panel.source.contains(" · ") && !panel.needs_save());
         // One copy at a time: the sources are off until it is closed.
         assert!(h.state().osm_editor.why_not("area").is_some());
+    }
+
+    /// A file JOSM saved, with its longer coordinates, opens, and the copy says what was rounded.
+    #[test]
+    fn a_file_saved_by_josm_opens_with_its_coordinates_rounded() {
+        let mut app = crate::RustGisApp::with_sample();
+        app.start(&Default::default()).unwrap();
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1280.0, 800.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut crate::RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.step();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("josm.osm");
+        std::fs::write(
+            &path,
+            "<?xml version='1.0' encoding='UTF-8'?>\n<osm version='0.6' generator='JOSM'>\n  <node id='-1' action='modify' visible='true' lat='50.84812345678' lon='4.35012344321' />\n  <node id='7' version='1' visible='true' lat='50.85' lon='4.35' />\n</osm>\n",
+        )
+        .unwrap();
+        crate::dialogs::PICKED.with(|p| p.replace(Some(path.display().to_string())));
+        h.state_mut().run("ui.osmAction", serde_json::json!({"action": "open"})).unwrap();
+        h.step();
+        while h.state().osm_editor.job.as_ref().is_some_and(|job| !job.handle.is_finished()) {
+            std::thread::yield_now();
+        }
+        h.step();
+        h.step();
+        let panel = &h.state().osm_editor;
+        assert!(panel.active(), "{}", panel.message);
+        assert!(panel.message.contains("2 coordinates had more than seven decimal places"), "{}", panel.message);
+        let data = &panel.editor.as_ref().unwrap().document().snapshot;
+        let Some(Element::Node { position: Some(place), .. }) = data.get(ObjectId::Node(NodeId(-1))).map(|o| &o.element) else {
+            panic!("no node")
+        };
+        assert_eq!((place.lat_e7, place.lon_e7), (508_481_235, 43_501_234));
     }
 
     #[test]
