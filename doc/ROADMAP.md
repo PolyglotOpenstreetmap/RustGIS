@@ -112,15 +112,26 @@ fits the available nodes without requiring a GIS layer. The same group offers
 session recovery and API downloads. Only one working copy is open at a time:
 the four sources are disabled until you choose **Close Copy**.
 
-A file over 1 GiB cannot be opened whole. Zoom the map to the part you want and choose
-**Open area of file…**, then an OSM XML (`.osm`) or OSM PBF (`.osm.pbf`) file. The file is read as a stream, twice, and only that part is kept:
-the nodes in the map view, the ways through any of them with all their nodes, and the
-relations with any of those as a member. Other members stay unresolved references, and the
+A file over 1 GiB cannot be opened whole. Choose **Open area of file…**, then an OSM XML
+(`.osm`) or OSM PBF (`.osm.pbf`) file. The **Open area of file** window shows a map of
+OpenStreetMap's tiles where the file's data is, wherever the main map is: fitted to the
+file's extent (its `<bounds>`, or a PBF header's box), drawn as a dashed outline, or centred
+on its first node when the file gives no extent. Only the start of the file is read for
+this. A file that says neither opens the map on the main map view, with a note. Drag a box
+with the primary button; drag with the secondary or middle button to move the map, and use
+the wheel, a pinch, a double-click or **+** and **−** to zoom. The box is also a text field
+(west, south, east, north in degrees), and **Whole extent** and **Use main map view** choose
+those boxes outright. An extent under 0.25 square degrees is chosen to begin with. **Open
+area** reads the file as a stream, twice, and only that part is kept:
+the nodes in the box, the ways through any of them with all their nodes, and the
+relations with any of those as a member. A box with no objects in it says so and leaves the
+map open for another. Other members stay unresolved references, and the
 copy claims no downloaded bounds. The file must list nodes, then ways, then relations, as
 extracts do, and the area may hold up to 6 million objects and 1 GiB of tags and roles.
 An object the file gives more than once, as a history file does, is kept as it is first
 kept. The file is held open for both passes, and a file changed meanwhile is refused.
-`xml::read_area` and `pbf::read_area` are the library calls.
+`xml::read_area` and `pbf::read_area` are the library calls, and `xml::whereabouts` and
+`pbf::whereabouts` those that find where a file's data is.
 
 From a PBF file each object kept comes with its tags, node or member lists and metadata:
 version, changeset, timestamp, user and, in a history file, visibility. A zero or absent
@@ -396,9 +407,14 @@ No account, credentials or uploads are involved.
 ### 9b. Area downloads and version reconciliation — desktop prototype
 
 On the OSM tab or the Project start screen choose **Download OSM data…** and **Area**. The
-initial west, south, east and north values come from the map view in WGS84.
-Edit them or zoom in before opening the dialog. The API map endpoint accepts
-a box up to 0.25 square degrees. Split boxes crossing the date line manually.
+window shows a map of OpenStreetMap's tiles, opened on the main map view. Drag a box on it
+with the primary button; the secondary or middle button moves the map, and the wheel, a
+pinch, a double-click or **+** and **−** zoom it. The box is the main map view to begin with
+when that is at most 0.25 square degrees, the most the API map endpoint accepts. The west,
+south, east and north values below the map follow the box and can be edited, and
+**Use main map view** chooses that view again. **Download area** is disabled, with the
+reason in its tooltip, until there is a box the API accepts. Split boxes crossing the date
+line manually.
 For dense areas, use a smaller box if the server or local XML limits reject it.
 
 In the working copy's panel, expand **Update from OpenStreetMap**. Refresh the selected

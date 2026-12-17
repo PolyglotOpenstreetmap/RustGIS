@@ -3,7 +3,7 @@
 //! Reject unsupported structure before saving could discard it.
 
 use super::model::{Action, Element, Member, Metadata, NodeId, Object, ObjectId, Position, Snapshot, Text, Timestamp};
-use super::spatial::Area;
+use super::spatial::{Area, Whereabouts};
 use crate::{DataError, Result};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
@@ -679,6 +679,69 @@ pub fn read_area<R: BufRead>(open: impl Fn() -> std::io::Result<R>, area: Area, 
     Ok(doc)
 }
 
+/// How much of a file [`whereabouts`] reads before it gives up.
+const MAX_LOCATE_BYTES: u64 = 64 * 1024;
+
+/// Where the data of an OSM XML file is, from its first 64 KiB at most: the union of the
+/// `<bounds>` before its first object, and with none the first node that has a position (past
+/// seven decimals rounded, as [`read_from`] rounds). `None` when that much of the file gives
+/// neither. Only a read that fails is an error: what is not OSM XML is the reader's to refuse.
+pub fn whereabouts(input: impl BufRead) -> Result<Option<Whereabouts>> {
+    let mut reader = Reader::from_reader(input.take(MAX_LOCATE_BYTES));
+    let mut buf = Vec::new();
+    let mut extent: Option<[f64; 4]> = None;
+    loop {
+        buf.clear();
+        let e = match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e) | Event::Empty(e)) => e,
+            Ok(Event::Eof) => break,
+            Ok(_) => continue,
+            Err(quick_xml::Error::Io(e)) => return Err(DataError::Io(std::io::Error::new(e.kind(), e.to_string()))),
+            // Cut off at the limit, or not XML at all.
+            Err(_) => break,
+        };
+        match e.name().0 {
+            "bounds" => {
+                let mut sides = [None; 4];
+                let read = attributes(&e, |key, value| {
+                    if let Some(side) = ["minlon", "minlat", "maxlon", "maxlat"].iter().position(|k| *k == key) {
+                        sides[side] = value.trim().parse::<f64>().ok().filter(|n| n.is_finite());
+                    }
+                    Ok(())
+                });
+                if let (Ok(()), [Some(west), Some(south), Some(east), Some(north)]) = (read, sides)
+                    && west <= east
+                    && south <= north
+                {
+                    let all = extent.get_or_insert([west, south, east, north]);
+                    *all = [all[0].min(west), all[1].min(south), all[2].max(east), all[3].max(north)];
+                }
+            }
+            "node" if extent.is_none() => {
+                let (mut lat, mut lon) = (None, None);
+                let mut rounded = Some(0);
+                let read = attributes(&e, |key, value| {
+                    match key {
+                        "lat" => lat = Some(fixed(&value, &mut None, &mut rounded)?),
+                        "lon" => lon = Some(fixed(&value, &mut None, &mut rounded)?),
+                        _ => {}
+                    }
+                    Ok(())
+                });
+                match (read, lat, lon) {
+                    (Ok(()), Some(lat_e7), Some(lon_e7)) => return Ok(Some(Whereabouts::Near(Position { lon_e7, lat_e7 }))),
+                    // A node that is nowhere (a deleted one): the next may have a place.
+                    (Ok(()), ..) => {}
+                    (Err(_), ..) => break,
+                }
+            }
+            "node" | "way" | "relation" => break,
+            _ => {}
+        }
+    }
+    Ok(extent.and_then(Area::from_degrees).map(Whereabouts::Extent))
+}
+
 type Scanned = (Vec<Object>, BTreeMap<String, String>, Vec<Bounds>, usize);
 
 /// Reads up to `limit` bytes of `input`, keeping the objects `keep` asks for (all without one).
@@ -1135,6 +1198,44 @@ mod tests {
         let west = Area { west: 40_000_000, south: 500_000_000, east: 50_000_000, north: 510_000_000 };
         let part = read_area(|| Ok(&file[..]), west, &never)?;
         assert_eq!((part.rounded(), place(&part, -101), part.snapshot.objects().len()), (2, (508_481_235, 43_501_234), 3));
+        Ok(())
+    }
+
+    /// Where a file's data is, read off its start: its bounds, or else its first placed node.
+    #[test]
+    fn the_start_of_a_file_says_where_its_data_is() -> Result<()> {
+        let extent = |west, south, east, north| Some(Whereabouts::Extent(Area { west, south, east, north }));
+        // Two bounds are one extent; the nodes after them are not read.
+        let bounded = br#"<?xml version='1.0'?><osm version='0.6'>
+            <bounds minlat='50.8' minlon='4.3' maxlat='50.9' maxlon='4.4'/>
+            <bounds minlat='50.85' minlon='4.35' maxlat='51' maxlon='4.5' origin='x'/>
+            <node id='1' lat='10' lon='20'/><node id='2' lat='not a number' lon='20'/></osm>"#;
+        assert_eq!(whereabouts(&bounded[..])?, extent(43_000_000, 508_000_000, 45_000_000, 510_000_000));
+        // No bounds: the first node that is somewhere, past one that is not.
+        let bare = br#"<osm version='0.6'><node id='1' visible='false'/><node id='2' lat='-10.5' lon='179.25'/>
+            <node id='3' lat='1' lon='2'/></osm>"#;
+        assert_eq!(whereabouts(&bare[..])?, Some(Whereabouts::Near(Position { lon_e7: 1_792_500_000, lat_e7: -105_000_000 })));
+        // JOSM's longer decimals are rounded, in a node and in bounds (outwards there).
+        let josm =
+            br#"<osm version='0.6' generator='JOSM'><node id='-101' action='modify' lat='50.84812345678' lon='4.35012344321'/></osm>"#;
+        assert_eq!(whereabouts(&josm[..])?, Some(Whereabouts::Near(Position { lon_e7: 43_501_234, lat_e7: 508_481_235 })));
+        let long = br#"<osm version='0.6'><bounds minlat='50.80000001234' minlon='4.3' maxlat='50.9' maxlon='4.40000001234'/></osm>"#;
+        assert_eq!(whereabouts(&long[..])?, extent(43_000_000, 508_000_000, 44_000_001, 509_000_000));
+        // Nothing said: no nodes, ways first, bounds that are no box, or what is not XML.
+        for nowhere in [
+            &b"<osm version='0.6'/>"[..],
+            b"<osm version='0.6'><way id='1'><nd ref='1'/></way><node id='1' lat='1' lon='2'/></osm>",
+            b"<osm version='0.6'><bounds minlat='5' minlon='4' maxlat='1' maxlon='9'/><way id='1'/></osm>",
+            b"\x0a\x09OSMHeader",
+        ] {
+            assert_eq!(whereabouts(nowhere)?, None);
+        }
+        // Only the start is read: a node past the first 64 KiB is not looked for.
+        let mut far = b"<osm version='0.6'>".to_vec();
+        far.extend(std::iter::repeat_n(&b"<node id='1' visible='false'/>"[..], 3000).flatten());
+        far.extend(b"<node id='2' lat='1' lon='2'/></osm>");
+        assert!(far.len() as u64 > MAX_LOCATE_BYTES);
+        assert_eq!(whereabouts(&far[..])?, None);
         Ok(())
     }
 

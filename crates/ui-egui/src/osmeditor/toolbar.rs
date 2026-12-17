@@ -160,7 +160,7 @@ pub(crate) fn tab(app: &mut RustGisApp, ui: &mut egui::Ui) {
                 app,
                 "zoom_box",
                 "Open area of file…",
-                "Open what the map view shows out of an .osm or .osm.pbf file of any size. Zoom the map to the area first.",
+                "Open a part of an .osm or .osm.pbf file of any size: pick the file, then drag a box on a map of where its data is.",
                 run,
                 params("area"),
                 false,
