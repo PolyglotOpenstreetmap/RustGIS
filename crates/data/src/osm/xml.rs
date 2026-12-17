@@ -492,7 +492,10 @@ fn read_with(input: impl BufRead, limit: usize, lax: &mut Option<Lenient>, cance
     if !parser.open.is_empty() || !parser.rooted {
         return Err(bad("expected <osm version='0.6'>"));
     }
-    let snapshot = Snapshot::from_objects(parser.objects).map_err(|id| bad(format!("duplicate {id:?}")))?;
+    let go = || !cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    let snapshot = Snapshot::from_objects_while(parser.objects, &go)
+        .map_err(|id| bad(format!("duplicate {id:?}")))?
+        .ok_or_else(|| bad("cancelled"))?;
     Ok(Document { snapshot, header: parser.header, bounds: parser.bounds, lossy: false })
 }
 
