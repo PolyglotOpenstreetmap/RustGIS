@@ -458,6 +458,113 @@ fn inside(position: Option<Position>, area: &Area) -> bool {
     })
 }
 
+/// What an area read keeps, asked of each object in file order: on a first pass the nodes in the
+/// area, the ways through any of them and the relations with any of those as a member; on a
+/// second pass the nodes of those ways that lie outside the area.
+pub(super) struct Selection {
+    area: Area,
+    nodes: HashSet<i64>,
+    ways: HashSet<i64>,
+    relations: HashSet<i64>,
+    /// Nodes of the ways kept that lie outside the area.
+    missing: HashSet<i64>,
+    kept: usize,
+    /// 0 while nodes are read, 1 for ways, 2 for relations: a way is judged by nodes already seen.
+    reached: u8,
+    /// The reader's own error for a file or an area it refuses.
+    refuse: fn(String) -> DataError,
+}
+
+impl Selection {
+    pub(super) fn new(area: Area, refuse: fn(String) -> DataError) -> Self {
+        Self {
+            area,
+            nodes: HashSet::new(),
+            ways: HashSet::new(),
+            relations: HashSet::new(),
+            missing: HashSet::new(),
+            kept: 0,
+            reached: 0,
+            refuse,
+        }
+    }
+
+    fn count(&mut self, keep: bool) -> Result<bool> {
+        self.kept += usize::from(keep);
+        if self.kept > MAX_AREA_OBJECTS {
+            return Err((self.refuse)(format!("the area holds more than {MAX_AREA_OBJECTS} objects; choose a smaller one")));
+        }
+        Ok(keep)
+    }
+
+    fn reach(&mut self, rank: u8) -> Result<()> {
+        if rank < self.reached {
+            return Err((self.refuse)("an area can be read only from a file that lists nodes, then ways, then relations".into()));
+        }
+        self.reached = rank;
+        Ok(())
+    }
+
+    /// First pass: whether to keep the node `id`, the first time it is met inside the area.
+    pub(super) fn node(&mut self, id: i64, position: Option<Position>) -> Result<bool> {
+        self.reach(0)?;
+        let keep = inside(position, &self.area) && self.nodes.insert(id);
+        self.count(keep)
+    }
+
+    /// First pass: whether to keep the way `id` through `nodes`, any of which was kept.
+    pub(super) fn way(&mut self, id: i64, nodes: impl Iterator<Item = i64> + Clone) -> Result<bool> {
+        self.reach(1)?;
+        let keep = nodes.clone().any(|n| self.nodes.contains(&n));
+        if keep {
+            self.ways.insert(id);
+            let kept = &self.nodes;
+            self.missing.extend(nodes.filter(|n| !kept.contains(n)));
+        }
+        self.count(keep)
+    }
+
+    /// First pass: whether to keep the relation `id`, any of whose `members` was kept.
+    pub(super) fn relation(&mut self, id: i64, mut members: impl Iterator<Item = ObjectId>) -> Result<bool> {
+        self.reach(2)?;
+        let keep = members.any(|m| match m {
+            ObjectId::Node(n) => self.nodes.contains(&n.0),
+            ObjectId::Way(w) => self.ways.contains(&w),
+            ObjectId::Relation(r) => self.relations.contains(&r),
+        });
+        if keep {
+            self.relations.insert(id);
+        }
+        self.count(keep)
+    }
+
+    /// First pass, for an object already built.
+    pub(super) fn first(&mut self, o: &Object) -> Result<bool> {
+        match &o.element {
+            Element::Node { id, position } => self.node(id.0, *position),
+            Element::Way { id, nodes } => self.way(*id, nodes.iter().map(|n| n.0)),
+            Element::Relation { id, members } => self.relation(*id, members.iter().map(|m| m.target)),
+        }
+    }
+
+    /// Whether the ways kept have nodes outside the area, which a second pass fetches.
+    pub(super) fn incomplete(&self) -> bool {
+        !self.missing.is_empty()
+    }
+
+    /// Second pass: whether the node `id` is one a kept way goes through outside the area.
+    pub(super) fn fetched(&mut self, id: i64) -> Result<bool> {
+        let keep = self.missing.contains(&id);
+        self.count(keep)
+    }
+
+    /// The document of the `objects` kept: no bounds, since members were left out.
+    pub(super) fn document(&self, objects: Vec<Object>, header: BTreeMap<String, String>) -> Result<Document> {
+        let snapshot = Snapshot::from_objects(objects).map_err(|id| (self.refuse)(format!("duplicate {id:?}")))?;
+        Ok(Document { snapshot, header, bounds: vec![], lossy: false })
+    }
+}
+
 /// Parse the part of a snapshot that lies in `area`, out of a file of any size: the nodes in it,
 /// the ways through any of them with all their nodes, and the relations with any of those as a
 /// member. `open` gives the file from its start, and is asked twice: a way's nodes outside the
@@ -465,65 +572,17 @@ fn inside(position: Option<Position>, area: &Area) -> bool {
 /// extracts do. Members left out stay unresolved references; the result claims no bounds.
 /// Refused when the area holds more than [`MAX_AREA_OBJECTS`].
 pub fn read_area<R: BufRead>(open: impl Fn() -> std::io::Result<R>, area: Area, cancel: &AtomicBool) -> Result<Document> {
-    let mut nodes = HashSet::<i64>::new();
-    let mut ways = HashSet::<i64>::new();
-    let mut relations = HashSet::<i64>::new();
-    // Nodes of the ways kept that lie outside the area.
-    let mut missing = HashSet::<i64>::new();
-    let mut kept = 0usize;
-    let count = |keep: bool, kept: &mut usize| -> Result<bool> {
-        *kept += usize::from(keep);
-        if *kept > MAX_AREA_OBJECTS {
-            return Err(bad(format!("the area holds more than {MAX_AREA_OBJECTS} objects; choose a smaller one")));
-        }
-        Ok(keep)
-    };
-    // 0 while nodes are read, 1 for ways, 2 for relations: a way is judged by nodes already seen.
-    let mut reached = 0u8;
-    let mut first = |o: &Object| -> Result<bool> {
-        let rank = match o.element {
-            Element::Node { .. } => 0,
-            Element::Way { .. } => 1,
-            Element::Relation { .. } => 2,
-        };
-        if rank < reached {
-            return Err(bad("an area can be read only from a file that lists nodes, then ways, then relations"));
-        }
-        reached = rank;
-        let keep = match &o.element {
-            Element::Node { id, position } => inside(*position, &area) && nodes.insert(id.0),
-            Element::Way { id, nodes: through } => {
-                let keep = through.iter().any(|n| nodes.contains(&n.0));
-                if keep {
-                    ways.insert(*id);
-                    missing.extend(through.iter().map(|n| n.0).filter(|n| !nodes.contains(n)));
-                }
-                keep
-            }
-            Element::Relation { id, members } => {
-                let keep = members.iter().any(|m| match m.target {
-                    ObjectId::Node(n) => nodes.contains(&n.0),
-                    ObjectId::Way(w) => ways.contains(&w),
-                    ObjectId::Relation(r) => relations.contains(&r),
-                });
-                if keep {
-                    relations.insert(*id);
-                }
-                keep
-            }
-        };
-        count(keep, &mut kept)
-    };
+    let mut selection = Selection::new(area, bad);
+    let mut first = |o: &Object| selection.first(o);
     let (mut objects, header, _) = scan(open()?, u64::MAX - 1, &mut None, Some(cancel), Some(&mut first))?;
-    if !missing.is_empty() {
-        let mut second = |o: &Object| -> Result<bool> {
-            let keep = matches!(o.element, Element::Node { id, .. } if missing.contains(&id.0));
-            count(keep, &mut kept)
+    if selection.incomplete() {
+        let mut second = |o: &Object| match o.element {
+            Element::Node { id, .. } => selection.fetched(id.0),
+            _ => Ok(false),
         };
         objects.extend(scan(open()?, u64::MAX - 1, &mut None, Some(cancel), Some(&mut second))?.0);
     }
-    let snapshot = Snapshot::from_objects(objects).map_err(|id| bad(format!("duplicate {id:?}")))?;
-    Ok(Document { snapshot, header, bounds: vec![], lossy: false })
+    selection.document(objects, header)
 }
 
 type Scanned = (Vec<Object>, BTreeMap<String, String>, Vec<Bounds>);

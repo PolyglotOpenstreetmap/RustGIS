@@ -25,13 +25,19 @@ pub(super) fn open(path: &Path, cancel: &AtomicBool) -> Result<Done, String> {
     first(editor, "The OSM file contains no objects")
 }
 
-/// The part of an `.osm` file of any size inside `bounds` (west, south, east and north in degrees)
-/// as a working copy: the file is read as a stream, twice, and only that part is kept.
+/// Whether an area is read out of `path` as OSM PBF, by its name; as OSM XML otherwise.
+fn is_pbf(path: &Path) -> bool {
+    path.extension().is_some_and(|s| s.eq_ignore_ascii_case("pbf"))
+}
+
+/// The part of an `.osm` or `.osm.pbf` file of any size inside `bounds` (west, south, east and
+/// north in degrees) as a working copy: the file is read as a stream, twice, and only that part
+/// is kept.
 pub(super) fn open_area(path: &Path, bounds: [f64; 4], cancel: &AtomicBool) -> Result<Done, String> {
     use rustgis_engine::data::osm::spatial::Area;
     open_guard::check(path).map_err(|e| e.to_string())?;
     if !path.is_file() {
-        return Err("Choose a regular OSM XML file".into());
+        return Err("Choose a regular OSM XML or PBF file".into());
     }
     let [west, south, east, north] = bounds;
     if !(west < east && south < north) || bounds.iter().any(|n| !n.is_finite()) {
@@ -43,7 +49,11 @@ pub(super) fn open_area(path: &Path, bounds: [f64; 4], cancel: &AtomicBool) -> R
         (if up { n.ceil() } else { n.floor() }) as i32
     };
     let area = Area { west: e7(west, 180., false), south: e7(south, 90., false), east: e7(east, 180., true), north: e7(north, 90., true) };
-    let doc = xml::read_area(|| std::fs::File::open(path).map(|f| std::io::BufReader::with_capacity(1 << 16, f)), area, cancel);
+    let doc = if is_pbf(path) {
+        pbf::read_area(|| std::fs::File::open(path), area, cancel)
+    } else {
+        xml::read_area(|| std::fs::File::open(path).map(|f| std::io::BufReader::with_capacity(1 << 16, f)), area, cancel)
+    };
     if cancel.load(Ordering::Relaxed) {
         return Err("Cancelled".into());
     }
@@ -144,10 +154,10 @@ impl Panel {
         true
     }
 
-    /// Opens what the map view shows out of an `.osm` file of any size, asked for here: `bounds` is
+    /// Opens what the map view shows out of an `.osm` or `.osm.pbf` file of any size, asked for here: `bounds` is
     /// the view, west, south, east and north in degrees. `false` is a cancelled file dialog.
     pub(crate) fn open_area(&mut self, bounds: [f64; 4]) -> bool {
-        let Some(path) = crate::dialogs::pick_open(&["osm"], "OpenStreetMap XML") else { return false };
+        let Some(path) = crate::dialogs::pick_open(&["osm", "pbf"], "OpenStreetMap XML or PBF") else { return false };
         self.launch(bounds);
         self.source = format!("{path} · {}", bounds.map(|n| format!("{n:.5}")).join(", "));
         self.origin = path.clone();
@@ -216,6 +226,61 @@ mod tests {
         assert!(std::fs::read_to_string(osc).map_err(|e| e.to_string())?.contains("<modify>"));
         assert!(editor.undo());
         assert_eq!(editor.changes().len(), 0);
+        Ok(())
+    }
+
+    /// A file named `.pbf`, in any case, is read as OSM PBF; under another name the same bytes
+    /// are no OSM XML.
+    #[test]
+    fn an_area_of_a_pbf_file_is_read_as_pbf() -> Result<(), String> {
+        fn varint(mut v: u64, out: &mut Vec<u8>) {
+            while v >= 0x80 {
+                out.push(v as u8 | 0x80);
+                v >>= 7;
+            }
+            out.push(v as u8);
+        }
+        fn field(number: u64, bytes: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            varint(number << 3 | 2, &mut out);
+            varint(bytes.len() as u64, &mut out);
+            out.extend_from_slice(bytes);
+            out
+        }
+        fn blob(kind: &[u8], data: &[u8], out: &mut Vec<u8>) {
+            let body = field(1, data);
+            let mut header = field(1, kind);
+            varint(3 << 3, &mut header);
+            varint(body.len() as u64, &mut header);
+            out.extend_from_slice(&(header.len() as u32).to_be_bytes());
+            out.extend_from_slice(&header);
+            out.extend_from_slice(&body);
+        }
+        // One dense node, 7, at 50° north, 4° east: its id and coordinates as zigzag varints.
+        let mut dense = Vec::new();
+        for (number, value) in [(1, 7u64), (8, 500_000_000), (9, 40_000_000)] {
+            let mut packed = Vec::new();
+            varint(value << 1, &mut packed);
+            dense.extend(field(number, &packed));
+        }
+        let block = [field(1, &field(1, b"")), field(2, &field(2, &dense))].concat();
+        let mut bytes = Vec::new();
+        blob(b"OSMHeader", &field(4, b"DenseNodes"), &mut bytes);
+        blob(b"OSMData", &block, &mut bytes);
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let cancel = AtomicBool::new(false);
+        let view = [3.9, 49.9, 4.1, 50.1];
+        for name in ["town.osm.pbf", "TOWN.OSM.PBF"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+            assert!(is_pbf(&path));
+            let Done::Opened(editor, selected, Some(_)) = open_area(&path, view, &cancel)? else { return Err("Not opened".into()) };
+            assert_eq!((selected, editor.document().snapshot.objects().len()), (ObjectId::Node(NodeId(7)), 1));
+        }
+        assert!(open_area(&dir.path().join("town.osm.pbf"), [10., 10., 11., 11.], &cancel).is_err_and(|e| e.contains("no OSM objects")));
+        let other = dir.path().join("town.osm");
+        std::fs::write(&other, &bytes).map_err(|e| e.to_string())?;
+        assert!(!is_pbf(&other) && open_area(&other, view, &cancel).is_err_and(|e| e.contains("OSM XML")));
         Ok(())
     }
 }

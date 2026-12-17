@@ -113,12 +113,21 @@ session recovery and API downloads. Only one working copy is open at a time:
 the four sources are disabled until you choose **Close Copy**.
 
 A file over 1 GiB cannot be opened whole. Zoom the map to the part you want and choose
-**Open area of file…**. The file is read as a stream, twice, and only that part is kept:
+**Open area of file…**, then an OSM XML (`.osm`) or OSM PBF (`.osm.pbf`) file. The file is read as a stream, twice, and only that part is kept:
 the nodes in the map view, the ways through any of them with all their nodes, and the
 relations with any of those as a member. Other members stay unresolved references, and the
 copy claims no downloaded bounds. The file must list nodes, then ways, then relations, as
-extracts do, and the area may hold up to 6 million objects. `xml::read_area` is the library
-call. PBF files are not read this way yet.
+extracts do, and the area may hold up to 6 million objects. `xml::read_area` and
+`pbf::read_area` are the library calls.
+
+From a PBF file each object kept comes with its tags, node or member lists and metadata:
+version, changeset, timestamp, user and, in a history file, visibility. A zero or absent
+value is read as absent, and a node that is not visible has no position. Not kept: the
+file's bounding box, its replication fields and the node locations some files repeat on
+ways. A PBF file is refused when it has a coordinate finer than 1e-7 degree, a required
+feature the reader does not know, or blocks compressed with LZMA, LZ4 or Zstandard; zlib
+and uncompressed blocks are read. A PBF file is not opened whole: **Open OSM file…** takes
+OSM XML only.
 
 The editor has three parts. The **OSM** ribbon tab holds its controls: the
 sources, the interaction profile, the tools, undo and redo, the saves and the

@@ -6,7 +6,7 @@ use rustgis_engine::data::{
     osm::{
         edit::{Edit, Editor, Operation, Vertex},
         model::{Action, Element, Member, NodeId, ObjectId, Position, Snapshot},
-        xml,
+        pbf, xml,
     },
 };
 use serde_json::Value;

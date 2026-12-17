@@ -102,6 +102,11 @@ fn utc(seconds: i64) -> String {
 }
 
 impl Timestamp {
+    /// The moment `seconds` after 1970-01-01T00:00:00Z, as OSM writes it.
+    pub(super) fn from_seconds(seconds: i64) -> Self {
+        Self::new(&utc(seconds))
+    }
+
     pub fn new(text: &str) -> Self {
         let b = text.as_bytes();
         let number = |at: std::ops::Range<usize>| text.get(at).and_then(|s| s.parse::<i64>().ok());
