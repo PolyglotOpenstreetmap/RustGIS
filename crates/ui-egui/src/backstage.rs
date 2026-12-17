@@ -152,7 +152,7 @@ fn start(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         app.session.notify(e, true);
     }
     #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
-    if ui.button(tl!("Open OSM session…")).clicked() && app.osm_editor.resume_dialog(ui.ctx()) {
+    if ui.button(tl!("Open OSM session…")).clicked() && app.osm_editor.resume_dialog() {
         app.ui.backstage = false;
     }
     #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]

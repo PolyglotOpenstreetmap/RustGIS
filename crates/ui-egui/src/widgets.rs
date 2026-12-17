@@ -471,16 +471,52 @@ pub fn big(
     checked: bool,
     menu: bool,
 ) -> Response {
+    let on = enabled(app, id) || menu;
+    let why = why_disabled(app, id);
+    big_button(ui, app, icon, label, desc, id, params, checked, menu, on, why)
+}
+
+/// [`big`] for a command unavailable for the reason `why`, which only the caller can judge (the
+/// state of the OSM working copy): drawn disabled, with the reason in its tooltip.
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+pub fn big_for(
+    ui: &mut Ui,
+    app: &mut RustGisApp,
+    icon: &str,
+    label: &str,
+    desc: &str,
+    id: &str,
+    params: Value,
+    checked: bool,
+    why: Option<&'static str>,
+) -> Response {
+    big_button(ui, app, icon, label, desc, id, params, checked, false, why.is_none(), why)
+}
+
+/// The large button [`big`] and [`big_for`] draw: `on` says whether it runs `id` when clicked,
+/// `why` why it doesn't, in its tooltip.
+fn big_button(
+    ui: &mut Ui,
+    app: &mut RustGisApp,
+    icon: &str,
+    label: &str,
+    desc: &str,
+    id: &str,
+    params: Value,
+    checked: bool,
+    menu: bool,
+    on: bool,
+    why: Option<&str>,
+) -> Response {
     let (label, desc) = (tl!(label), tl!(desc));
     let t = Tokens::get(ui.ctx());
     let lw = label.split('\n').map(|l| text_w(ui, l, regular(11.5)) + if menu { 9.0 } else { 0.0 }).fold(0.0, f32::max);
     let w = (lw + 14.0).max(50.0);
     let (r, resp) = ui.allocate_exact_size(vec2(w, CONTENT_H - 2.0), Sense::click());
-    let on = enabled(app, id) || menu;
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, on, label.replace('\n', " ")));
     bg(ui, r, &resp, checked, &t);
     paint_big(ui, r, icon, label, on, menu, &t);
-    let resp = tooltip(app, resp, &label.replace('\n', " "), desc, id, &params);
+    let resp = tooltip_for(app, resp, &label.replace('\n', " "), desc, id, &params, why);
     crate::showme::ring(ui, app, r, id, &params);
     if resp.clicked() && on && !menu {
         let _ = app.run_by_user(id, params);
@@ -638,6 +674,23 @@ pub fn small_for(
     why: Option<&'static str>,
 ) -> Response {
     small_button(ui, app, icon, label, desc, id, params, false, why.is_none(), why)
+}
+
+/// [`small_for`] that can be drawn checked, for a setting the caller keeps (the OSM editor's
+/// interaction profile).
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+pub fn small_checked_for(
+    ui: &mut Ui,
+    app: &mut RustGisApp,
+    icon: &str,
+    label: &str,
+    desc: &str,
+    id: &str,
+    params: Value,
+    checked: bool,
+    why: Option<&'static str>,
+) -> Response {
+    small_button(ui, app, icon, label, desc, id, params, checked, why.is_none(), why)
 }
 
 /// [`small_for`], drawn the same, that runs nothing: whether it was clicked while available, for

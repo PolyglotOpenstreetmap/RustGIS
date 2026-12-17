@@ -60,48 +60,22 @@ impl Panel {
     }
 }
 
-pub(super) fn toolbar(
-    ui: &mut egui::Ui,
-    profile: &mut Profile,
-    tool: &mut Tool,
-    vertices: &mut Vec<Vertex>,
-    operation: &mut Option<Operation>,
-    snap: &mut bool,
-    moving: bool,
-) {
-    ui.add_enabled_ui(!moving && vertices.is_empty(), |ui| {
-        ui.horizontal(|ui| {
-            ui.label(tl!("Interaction"));
-            let josm = ui.selectable_value(profile, Profile::Josm, "JOSM").changed();
-            let id = ui.selectable_value(profile, Profile::Id, "iD").changed();
-            if josm || id {
-                *tool = Tool::Select;
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(tool, Tool::Select, tl!("Select"));
-            if *profile == Profile::Id {
-                ui.selectable_value(tool, Tool::Point, tl!("Point (1)"));
-                ui.selectable_value(tool, Tool::Draw, tl!("Line (2)"));
-            } else {
-                ui.selectable_value(tool, Tool::Draw, tl!("Draw (A)"));
-            }
-            ui.checkbox(snap, tl!("Snap"));
-        });
-    });
+/// The sketch in progress, in the panel: the profile and the tools themselves are on the OSM
+/// ribbon tab ([`super::toolbar`]), the draft's own steps stay beside its vertex count.
+pub(super) fn draft(ui: &mut egui::Ui, profile: Profile, tool: &mut Tool, vertices: &mut Vec<Vertex>, operation: &mut Option<Operation>) {
     if *tool == Tool::Draw {
         ui.label(crate::i18n::fmt("{n} / 2000 vertices · click to add", &[("n", &vertices.len().to_string())]));
-        if *profile == Profile::Josm {
+        if profile == Profile::Josm {
             ui.weak(tl!("Enter finishes a single new node or a way. S selects. Esc cancels."));
         }
         ui.horizontal(|ui| {
             if ui.button(tl!("Back")).clicked() {
                 vertices.pop();
             }
-            let single = *profile == Profile::Josm && matches!(vertices.as_slice(), [Vertex::New(_)]);
+            let single = profile == Profile::Josm && matches!(vertices.as_slice(), [Vertex::New(_)]);
             let label = if single { tl!("Finish node") } else { tl!("Finish way") };
             if ui.add_enabled(single || vertices.len() >= 2, egui::Button::new(label)).clicked() {
-                *operation = finish(*profile, vertices);
+                *operation = finish(profile, vertices);
             }
             if ui.button(tl!("Cancel")).clicked() {
                 vertices.clear();

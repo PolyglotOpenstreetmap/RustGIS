@@ -100,14 +100,24 @@ Run the [headless example](osm-inspection.jsonl) from the repository root with
 removing and explicitly resolving duplicate keys. Empty values are distinct from
 removals. Unrelated duplicate keys stay in their original positions.
 
-On desktop, choose **Edit → Manage Edits → OSM Editor** or search for
-**OSM Editor** in Command Search. Choose **Open OSM file…** and select
-an OSM XML file up to 1 GiB. Try `crates/data/src/osm/walk.osm` for a
-small example. The editor fits the available nodes without requiring a GIS
-layer. The launcher also offers session recovery and API downloads. Clicking
-the ribbon button again keeps your current working copy and selection.
+On desktop, open the **OSM** ribbon tab, after Help. **Edit → Manage Edits →
+OSM Editor** and **OSM Editor** in Command Search bring you there too. In
+**Working Copy** choose **Open OSM file…** and select an OSM XML file up to
+1 GiB. Try `crates/data/src/osm/walk.osm` for a small example. The editor
+fits the available nodes without requiring a GIS layer. The same group offers
+session recovery and API downloads. Only one working copy is open at a time:
+the three sources are disabled until you choose **Close Copy**.
 
-Two shorter routes skip the launcher. On the Project start screen choose
+The editor has three parts. The **OSM** ribbon tab holds its controls: the
+sources, the interaction profile, the tools, undo and redo, the saves and the
+entry to the changeset form. The **OSM working copy** view tab, beside the map
+tabs, shows the canvas. The **OSM object** panel over the canvas holds the
+forms of the selected object: tags, position, way geometry, relation members,
+references, server updates and the changeset. A control that cannot run now
+is disabled and its tooltip says why. Using one brings the working copy into
+view.
+
+Two more routes open a file. On the Project start screen choose
 **Open OSM file for editing…**. Or right-click a layer that Add Data read from
 an `.osm` file and choose **Edit as OSM**, which reads the layer's own file
 without a second prompt. PBF and Overpass imports, and files GDAL read, have
@@ -116,7 +126,7 @@ no such entry.
 To start from an object in a map layer, identify it, choose **Edit OSM copy…**
 and select the original XML file. Select a tag, edit its value,
 preview the change and apply it. Use **References** to inspect related objects.
-Use **Save new copy…** before quitting. The editor checks the exported XML by
+Use **OSM → Save → Save new copy…** before quitting. The editor checks the exported XML by
 reading it back and refuses to overwrite an existing file. Project saves
 exclude this working copy. Reopen the exported file to refresh the GIS layers.
 
@@ -124,14 +134,22 @@ exclude this working copy. Reopen the exported file to refresh the GIS layers.
 
 ### 6b. Live geometry
 
-Open the working copy as in phase 5. A dedicated editing canvas temporarily
-replaces the main map. It draws and selects from the working snapshot after
+Open the working copy as in phase 5. Its editing canvas is a view of its own:
+the **OSM working copy** tab appears beside the map tabs and comes into view.
+Click a map's tab to see the GIS map again, at the extent you left it, and the
+working copy's tab to return. The copy stays open, edits and all, while a map,
+a layout or Model Designer is in view; its panel is hidden with it. The canvas
+draws and selects from the working snapshot after
 each edit, undo and redo. Pan by dragging the background and zoom with the
 wheel. Click a node or way to select it. Drag the selected node’s blue handle
 and apply or cancel the preview. In the example, moving Junction changes all
 three incident segments. Missing nodes interrupt the line.
 
-Closing the editor returns to the original GIS layers. The editor can show one
+Closing the copy, with **Close Copy** or the ✕ on its view tab, asks about
+unsaved changes in the panel and then removes the tab. The canvas is drawn in
+the active map's projection with a camera of its own, which is put aside when
+you leave the tab. A project saved while the working copy is in view records
+that camera as the map's. The editor can show one
 reference image beneath the working geometry (see 6f). The canvas asks the snapshot's
 [spatial index](../crates/data/src/osm/spatial.rs) for what the view shows, so a frame costs
 what is on screen. With more than 8,000 nodes in view it draws and picks ways only, and the
@@ -140,7 +158,7 @@ you to zoom in. The index is updated with each edit, undo and redo.
 
 ### 6c. Creation
 
-Choose an interaction profile in the working copy. Both use the same snapshot,
+Choose an interaction profile in **OSM → Interaction**. Both use the same snapshot,
 selection and undo stack. The profile lasts for this application session.
 Finish or cancel the current sketch or move before switching.
 
@@ -151,19 +169,20 @@ Finish or cancel the current sketch or move before switching.
 
 Backspace removes the last draft vertex. Escape cancels the draft or pending
 move. These are initial shortcuts inspired by each editor. The profiles do
-not yet cover all gestures, shortcuts or area tools. Run the [profile walkthrough](osm-profiles.jsonl)
+not yet cover all gestures, shortcuts or area tools. Run the [profile walkthrough](osm-profiles.jsonl),
+which ends by switching to the map tab and back,
 with the desktop `ui_shot` example.
 
-In iD mode choose **Point (1)** and click once. For a way, choose **Line (2)**, click
-vertices, then **Finish way**. **Back** removes a draft vertex. **Cancel**
-discards the draft. Finishing creates the way and all new nodes in one undo
+In iD mode choose **Point (1)** in **OSM → Tools** and click once. For a way, choose
+**Line (2)**, click vertices, then **Finish way** in the panel. There **Back** removes
+a draft vertex and **Cancel** discards the draft. Finishing creates the way and all new nodes in one undo
 step. Temporary negative IDs skip both loaded IDs and unresolved references.
 Ways accept 2 to 2000 vertices. To insert a node by ID on a selected way,
 use **Insert existing node**.
 
 ### 6d. Snapping and shared nodes
 
-Enable **Snap** to reuse a nearby existing node when placing a point or
+Enable **Snap** in **OSM → Tools** to reuse a nearby existing node when placing a point or
 drawing a way. The orange ring marks a target within ten screen points.
 Snapping does not insert a node into a segment. With snapping off, overlapping
 points retain distinct IDs.
@@ -286,14 +305,14 @@ affected objects and restore their source metadata. A no-op keeps redo available
 
 ### 8a. Review and restore — desktop prototype
 
-After making an edit, click **Unsaved changes** beside **Save new copy**.
+After making an edit, choose **OSM → History → Changes**.
 Each row represents one typed object ID. Click a live object to inspect it.
 Hover over a change description to compare the previous and current summaries.
 A split can affect several objects even though it takes one undo step.
 An added node that is then undone disappears from the list.
 
 **Restore last saved or opened copy** reverts every listed change together.
-**Undo** recovers the edits. If you have not saved, restore returns to the
+**Undo** on the OSM tab recovers the edits. If you have not saved, restore returns to the
 initially loaded data. After saving a new copy, the checkpoint is the version
 written to that file. Cancelling a save or hitting an overwrite error leaves
 the checkpoint alone. Restore operates on memory and never rewrites a file.
@@ -307,11 +326,11 @@ to create a point, restore the original working copy and undo that restoration.
 
 ### 8b. Session recovery and change export — desktop prototype
 
-Finish or cancel any pending gesture, then choose **Save session…** to write
+Finish or cancel any pending gesture, then choose **OSM → Save → Save session…** to write
 a new `.rgosm` file. After restarting, choose **Open OSM session…** on the
-Project start screen. Close any existing OSM working copy first. The session
+OSM tab or the Project start screen. Close any existing OSM working copy first. The session
 restores the working data, selected object, XML checkpoint and undo/redo stacks.
-**Unsaved changes** still compares against the last opened or saved XML copy.
+**Changes** still compares against the last opened or saved XML copy.
 The session excludes imagery, project settings and interaction preferences.
 
 Keep session files private. They contain original object metadata and prior
@@ -320,7 +339,7 @@ edits. A checksum detects accidental damage. The reader limits files to 1.5 GiB,
 only the last session you saved. Automatic recovery, project integration and
 in-memory history limits remain open.
 
-**Export changes…** writes a new `.osc` file for review. It includes pending
+**Export changes…**, in the same group, writes a new `.osc` file for review. It includes pending
 OSM actions and temporary objects, including those from the original input.
 Saving XML or a session does not clear these actions. Export preserves source
 versions and ordered member lists, creates dependencies first and deletes
@@ -332,7 +351,7 @@ a partial extract. Export neither marks the session saved nor uploads data.
 
 ### 9a. Public object downloads — desktop prototype
 
-On the Project start screen choose **Download OSM data…**. Select Node,
+On the OSM tab or the Project start screen choose **Download OSM data…**. Select Node,
 Way or Relation, enter a positive numeric OSM ID and click **Download**.
 Close any existing working copy first. A successful download selects the
 requested object in a new local working copy and fits the available nodes.
@@ -352,13 +371,13 @@ No account, credentials or uploads are involved.
 
 ### 9b. Area downloads and version reconciliation — desktop prototype
 
-On the Project start screen choose **Download OSM data…** and **Area**. The
+On the OSM tab or the Project start screen choose **Download OSM data…** and **Area**. The
 initial west, south, east and north values come from the map view in WGS84.
 Edit them or zoom in before opening the dialog. The API map endpoint accepts
 a box up to 0.25 square degrees. Split boxes crossing the date line manually.
 For dense areas, use a smaller box if the server or local XML limits reject it.
 
-In a working copy, expand **Update from OpenStreetMap**. Refresh the selected
+In the working copy's panel, expand **Update from OpenStreetMap**. Refresh the selected
 object or click one unresolved positive ID. Review the counts before applying.
 Older versions are ignored. New objects and newer unedited versions can be
 applied together. An object absent from a response stays in the working copy.
@@ -377,8 +396,10 @@ merging and automatic acquisition of parent relations remain open.
 **The upload button writes to the public OpenStreetMap database.** Use the
 local mock tests for development. Preview works offline without an account.
 
-1. Save a private session if you want to retain the pre-upload history. Open
-   **OpenStreetMap changeset** and enter a meaningful public comment.
+1. Save a private session if you want to retain the pre-upload history. Choose
+   **OSM → OpenStreetMap → Changeset** to show the **OpenStreetMap changeset**
+   section in the panel and enter a meaningful public comment. The ribbon
+   button only shows the section: sign-in, preview and upload stay in the panel.
 2. Select **Preview changeset**. Check the complete OSMChange document,
    including any pending edits present before the file was opened. Use
    **Back to editing** to revise it. Documents with upload restrictions are

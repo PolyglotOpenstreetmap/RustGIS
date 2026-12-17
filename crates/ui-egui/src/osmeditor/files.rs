@@ -2,7 +2,7 @@
 use super::*;
 use rustgis_engine::data::osm::edit::MAX_SESSION_BYTES;
 
-fn resume(path: &Path, cancel: &AtomicBool) -> Result<Done, String> {
+pub(super) fn resume(path: &Path, cancel: &AtomicBool) -> Result<Done, String> {
     open_guard::check(path).map_err(|e| e.to_string())?;
     if !path.is_file() {
         return Err("Choose a regular OSM session file".into());
@@ -33,6 +33,12 @@ pub(super) fn open(path: &Path, cancel: &AtomicBool) -> Result<Done, String> {
 }
 
 pub(super) fn opened(editor: Editor, id: ObjectId) -> Done {
+    let bounds = bounds(&editor);
+    Done::Opened(editor, id, bounds)
+}
+
+/// The extent of the copy's placed nodes with a small margin, which the view is fitted to.
+pub(super) fn bounds(editor: &Editor) -> Option<[f64; 4]> {
     let data = &editor.document().snapshot;
     let mut bounds: Option<[f64; 4]> = None;
     for o in data.objects() {
@@ -53,10 +59,10 @@ pub(super) fn opened(editor: Editor, id: ObjectId) -> Done {
         b[2] = (b[2] + 0.0003).min(180.);
         b[3] = (b[3] + 0.0003).min(90.);
     }
-    Done::Opened(editor, id, bounds)
+    bounds
 }
 
-fn output(editor: &Editor, id: ObjectId, path: &Path, session: bool, cancel: &AtomicBool) -> Result<Done, String> {
+pub(super) fn output(editor: &Editor, id: ObjectId, path: &Path, session: bool, cancel: &AtomicBool) -> Result<Done, String> {
     let ext = if session { "rgosm" } else { "osc" };
     if !path.extension().is_some_and(|s| s.eq_ignore_ascii_case(ext)) {
         return Err(format!("Choose a new .{ext} file"));
@@ -76,11 +82,12 @@ fn output(editor: &Editor, id: ObjectId, path: &Path, session: bool, cancel: &At
 }
 
 impl Panel {
-    /// Only a user gesture in the launcher chooses a source. The command carries no path.
-    pub(crate) fn launch(&mut self, bounds: [f64; 4]) {
+    /// The launcher is where a file that can't be read says why, and offers the other sources.
+    /// Only a user gesture chooses a source. The command carries no path.
+    fn launch(&mut self, bounds: [f64; 4]) {
         self.visible = true;
         if self.editor.is_none() && self.job.is_none() {
-            *self = Self { visible: true, profile: self.profile, snap: self.snap, launcher: Some(bounds), ..Default::default() };
+            *self = Self { visible: true, launcher: Some(bounds), ..self.fresh() };
         }
     }
 
@@ -89,7 +96,7 @@ impl Panel {
     /// leaves the launcher open with the reason. `false` is a cancelled file dialog.
     pub(crate) fn open_file(&mut self, path: Option<String>, bounds: [f64; 4]) -> bool {
         if self.editor.is_some() || self.job.is_some() {
-            self.visible = true;
+            self.reveal();
             // The copy already open is the one asked for: show it, edits and all.
             if !path.as_deref().is_some_and(|p| self.editor.is_some() && same_file(&self.origin, p)) {
                 self.message = "Close the current OSM working copy before opening another file.".into();
@@ -100,7 +107,7 @@ impl Panel {
         self.launch(bounds);
         self.source = path.clone();
         self.origin = path.clone();
-        self.queued = Some(path);
+        self.queued = Some(Queued::Open(path));
         true
     }
 
@@ -115,7 +122,7 @@ impl Panel {
             self.start(ctx, false, move |cancel| open(Path::new(&path), cancel));
         }
         if ui.button(tl!("Open OSM session…")).clicked() {
-            self.resume_dialog(ctx);
+            self.resume_dialog();
         }
         if ui.button(tl!("Download OSM data…")).clicked() {
             self.download_dialog(bounds);
@@ -126,51 +133,17 @@ impl Panel {
         (self.dirty() && !self.session_saved) || !self.vertices.is_empty() || self.proposed.is_some()
     }
 
-    pub(crate) fn resume_dialog(&mut self, ctx: &egui::Context) -> bool {
+    /// Asks for a session file and reads it when the panel is next shown. `false` is a cancelled
+    /// file dialog.
+    pub(crate) fn resume_dialog(&mut self) -> bool {
         if self.editor.is_some() || self.job.is_some() {
             self.message = "Close the current OSM working copy before opening another session.".into();
-            self.visible = true;
+            self.reveal();
             return true;
         }
         let Some(path) = crate::dialogs::pick_open(&["rgosm"], "RustGIS OSM session") else { return false };
-        *self = Self {
-            visible: true,
-            source: path.clone(),
-            origin: path.clone(),
-            profile: self.profile,
-            snap: self.snap,
-            ..Default::default()
-        };
-        self.start(ctx, false, move |cancel| resume(Path::new(&path), cancel));
+        *self = Self { visible: true, source: path.clone(), origin: path.clone(), queued: Some(Queued::Resume(path)), ..self.fresh() };
         true
-    }
-
-    pub(super) fn session_buttons(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let Some(id) = self.id else { return };
-        let ready = self.review.is_none() && self.proposed.is_none() && self.vertices.is_empty() && self.job.is_none();
-        ui.add_enabled_ui(ready, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let session = ui
-                    .button(tl!("Save session…"))
-                    .on_hover_text(tl!("Includes the working copy, original metadata and edit history."))
-                    .clicked();
-                let export = ui
-                    .button(tl!("Export changes…"))
-                    .on_hover_text(tl!("Includes pending OSM actions and temporary objects, even after saving XML."))
-                    .clicked();
-                if !session && !export {
-                    return;
-                }
-                let path = if session {
-                    crate::dialogs::pick_save("editing.rgosm", &["rgosm"], "RustGIS OSM session")
-                } else {
-                    crate::dialogs::pick_save("changes.osc", &["osc"], "OSMChange XML")
-                };
-                if let (Some(path), Some(editor)) = (path, self.editor.clone()) {
-                    self.start(ctx, true, move |cancel| output(&editor, id, Path::new(&path), session, cancel));
-                }
-            });
-        });
     }
 }
 

@@ -52,9 +52,9 @@
 {"click": "Undo", "exact": true}
 {"steps": 4}
 {"shot": "osm-back.png"}
-{"pointer": [108, 597]}
-{"pointer": [108, 597], "pressed": true}
-{"pointer": [108, 597], "pressed": false}
+{"pointer": [603, 114]}
+{"pointer": [603, 114], "pressed": true}
+{"pointer": [603, 114], "pressed": false}
 {"steps": 4}
 {"shot": "osm-redo.png"}
 {"pointer": [846, 504], "pressed": true}
@@ -69,8 +69,8 @@
 {"pointer": [846, 504], "pressed": false}
 {"steps": 5}
 {"shot": "osm-selected.png"}
-{"pointer": [155, 386], "pressed": true}
-{"pointer": [155, 386], "pressed": false}
+{"pointer": [155, 356], "pressed": true}
+{"pointer": [155, 356], "pressed": false}
 {"key": "A", "ctrl": true}
 {"type": "2"}
 {"key": "Enter"}
@@ -81,8 +81,8 @@
 {"click": "Apply geometry"}
 {"steps": 4}
 {"shot": "osm-split.png"}
-{"pointer": [151, 462], "pressed": true}
-{"pointer": [151, 462], "pressed": false}
+{"pointer": [151, 432], "pressed": true}
+{"pointer": [151, 432], "pressed": false}
 {"type": "-3"}
 {"click": "Join ways"}
 {"steps": 5}
@@ -95,8 +95,8 @@
 {"click": "Merge into another node"}
 {"steps": 6}
 {"shot": "osm-mergeform.png"}
-{"pointer": [151, 469], "pressed": true}
-{"pointer": [151, 469], "pressed": false}
+{"pointer": [151, 439], "pressed": true}
+{"pointer": [151, 439], "pressed": false}
 {"type": "-6"}
 {"click": "Merge into node ID"}
 {"steps": 5}
