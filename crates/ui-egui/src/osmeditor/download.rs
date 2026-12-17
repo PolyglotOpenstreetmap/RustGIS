@@ -1,10 +1,12 @@
 //! Public API reads are initiated here, never from a project or a layer attribute.
 use super::*;
+use rustgis_engine::data::osm::api;
 
 pub(super) struct Request {
     kind: &'static str,
     number: String,
-    area: String,
+    /// Where an area's box is chosen.
+    picker: areapicker::Picker,
 }
 
 impl Request {
@@ -12,20 +14,28 @@ impl Request {
         let raw = self.number.trim().parse::<i64>().ok().filter(|n| *n > 0).ok_or("Enter a positive OSM ID")?;
         identity(&format!("{} {raw}", self.kind))
     }
+
+    /// The box to download, or why there is none the API's map call takes.
+    fn area(&self) -> Result<[f64; 4], String> {
+        let area = self.picker.area().ok_or("Drag a box on the map first.")?;
+        api::check_area(area).map(|()| area)
+    }
 }
 
 impl Panel {
+    /// Opens the download form. An area's box starts as the map's view (`bounds`) when the API
+    /// takes one of that size; over a wider view the box is left to draw.
     pub(crate) fn download_dialog(&mut self, bounds: [f64; 4]) {
         if self.editor.is_some() || self.job.is_some() {
             self.reveal();
             self.message = "Close the current OSM working copy before downloading another object.".into();
             return;
         }
-        *self = Self {
-            visible: true,
-            download: Some(Request { kind: "relation", number: String::new(), area: bounds.map(|n| format!("{n:.7}")).join(",") }),
-            ..self.fresh()
-        };
+        let mut picker = areapicker::Picker::new(bounds);
+        if api::check_area(bounds).is_ok() {
+            picker.set(Some(bounds));
+        }
+        *self = Self { visible: true, download: Some(Request { kind: "relation", number: String::new(), picker }), ..self.fresh() };
     }
 
     pub(super) fn download_form(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -38,21 +48,29 @@ impl Panel {
             ui.radio_value(&mut request.kind, "relation", tl!("Relation"));
         });
         if request.kind == "area" {
-            ui.label(tl!("West, south, east, north in degrees (maximum 0.25 square degrees)"));
-            ui.text_edit_singleline(&mut request.area);
-            if ui.button(tl!("Download area")).clicked() {
-                let Some(bounds) = crate::parse_extent(&request.area) else {
-                    self.message = "Enter a valid bounding box".into();
+            ui.label(crate::i18n::fmt(
+                "Drag a box on the map: up to {limit} square degrees. Drag with the right button to move the map.",
+                &[("limit", &api::MAX_AREA.to_string())],
+            ));
+            request.picker.show(ui, Some(api::MAX_AREA));
+            let area = request.area();
+            let button = ui.add_enabled(area.is_ok(), egui::Button::new(tl!("Download area")));
+            let bounds = match area {
+                Ok(bounds) if button.clicked() => bounds,
+                Ok(_) => return,
+                Err(why) => {
+                    button.on_disabled_hover_text(crate::i18n::t(&why));
                     return;
-                };
-                self.source = format!("© OpenStreetMap contributors · {}", request.area);
-                self.origin = self.source.clone();
-                self.start(ctx, false, move |cancel| {
-                    let doc = rustgis_engine::data::osm::api::area(bounds, cancel)?;
-                    let id = doc.snapshot.objects().next().ok_or("Empty area")?.id();
-                    Ok(files::opened(Editor::new(doc)?, id))
-                });
-            }
+                }
+            };
+            self.source = format!("© OpenStreetMap contributors · {}", bounds.map(|n| format!("{n:.7}")).join(","));
+            self.origin = self.source.clone();
+            self.message.clear();
+            self.start(ctx, false, move |cancel| {
+                let doc = api::area(bounds, cancel)?;
+                let id = doc.snapshot.objects().next().ok_or("Empty area")?.id();
+                Ok(files::opened(Editor::new(doc)?, id))
+            });
             return;
         }
         ui.horizontal(|ui| {
@@ -183,5 +201,65 @@ mod tests {
         panel.download_dialog([0.; 4]);
         assert!(panel.download.is_none() && panel.needs_save());
         Ok(())
+    }
+
+    /// An area is chosen on a map in the download window: the main map's view when the API takes
+    /// that much, and Download waits for a box it takes.
+    #[test]
+    fn an_area_to_download_is_chosen_on_a_map() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let _offline = areapicker::tests::offline();
+        let mut app = crate::RustGisApp::with_sample();
+        app.start(&Default::default()).unwrap();
+        app.ui.tab = crate::ribbon::OSM_TAB.into();
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1280.0, 800.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut crate::RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.step();
+        let request = |h: &egui_kittest::Harness<'_, crate::RustGisApp>| h.state().osm_editor.download.as_ref().map(Request::area);
+        let button = |h: &egui_kittest::Harness<'_, crate::RustGisApp>| {
+            h.get_by_role_and_label(Role::Button, "Download area").accesskit_node().is_disabled()
+        };
+
+        // Over a wide view there is no box yet, and nothing to download.
+        h.state_mut().run("map.zoomToExtent", serde_json::json!({"extent": [4.0, 50.0, 6.0, 51.0]})).unwrap();
+        h.step();
+        h.state_mut().run("ui.osmAction", serde_json::json!({"action": "download"})).unwrap();
+        h.run_steps(3);
+        assert!(h.query_by_label("Area map").is_none(), "the map is the area's");
+        h.get_by_role_and_label(Role::RadioButton, "Area").click();
+        h.run_steps(3);
+        assert!(button(&h) && h.query_by_label_contains("Drag a box on the map, or enter").is_some());
+        assert_eq!(request(&h), Some(Err("Drag a box on the map first.".into())));
+
+        // A box dragged across most of that map is more than the API takes.
+        let rect = h.get_by_label("Area map").rect();
+        areapicker::tests::drag(&mut h, egui::PointerButton::Primary, rect.min + egui::vec2(60., 60.), rect.max - egui::vec2(60., 60.));
+        assert!(button(&h) && h.query_by_label_contains("more than the 0.25 allowed").is_some());
+        assert!(request(&h).is_some_and(|area| area.is_err_and(|why| why.contains("up to 0.25 square degrees"))));
+
+        // A small one is taken.
+        let rect = h.get_by_label("Area map").rect();
+        areapicker::tests::drag(&mut h, egui::PointerButton::Primary, rect.center(), rect.center() + egui::vec2(8., 8.));
+        assert!(!button(&h) && h.query_by_label_contains("more than").is_none());
+        assert!(request(&h).is_some_and(|area| area.is_ok_and(|b| areapicker::size(b) < 0.25)));
+
+        // Opened over a view the API takes, the box is that view.
+        h.state_mut().run("map.zoomToExtent", serde_json::json!({"extent": [4.3498, 50.8474, 4.3531, 50.8494]})).unwrap();
+        h.step();
+        h.state_mut().run("ui.osmAction", serde_json::json!({"action": "download"})).unwrap();
+        h.get_by_role_and_label(Role::RadioButton, "Area").click();
+        h.run_steps(3);
+        let view = rustgis_engine::cmd::workspace::view_extent(&h.state().session);
+        let area = request(&h).and_then(Result::ok).expect("a box");
+        for (got, want) in area.iter().zip([view.min_x, view.min_y, view.max_x, view.max_y]) {
+            assert!((got - want).abs() < 1e-6, "{area:?} is not the view {view:?}");
+        }
+        assert!(!button(&h));
     }
 }

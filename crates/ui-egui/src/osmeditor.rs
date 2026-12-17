@@ -91,6 +91,8 @@ enum Done {
     Uploaded(rustgis_engine::data::osm::api::Receipt),
     Incoming(xml::Document),
     Opened(Editor, ObjectId, Option<[f64; 4]>),
+    /// Where the data of a file is, for a part of it to be chosen.
+    Located(Option<rustgis_engine::data::osm::spatial::Whereabouts>),
     Session,
     Export,
     Catalog(Vec<catalog::Entry>),
@@ -102,8 +104,8 @@ enum Done {
 /// the job starts when the panel is next shown.
 enum Queued {
     Open(String),
-    /// The part of a file inside a box: west, south, east and north in degrees.
-    Area(String, [f64; 4]),
+    /// A file to ask where its data is, before a part of it is chosen.
+    Locate(String),
     Resume(String),
     Save(String),
     /// A session (`true`) or a change file.
@@ -137,6 +139,8 @@ pub(super) struct Panel {
     publish: publish::Publish,
     launcher: Option<[f64; 4]>,
     download: Option<download::Request>,
+    /// The file a part of is being chosen from, in place of the launcher.
+    area: Option<files::AreaPick>,
     incoming: Option<download::Incoming>,
     imagery: imagery::Background,
     tool: Tool,
@@ -207,6 +211,7 @@ impl Panel {
         }
         self.launcher = None;
         self.download = None;
+        self.area = None;
         // A small inline snapshot can be used by the headless UI harness without file access.
         if let Some(text) = p["text"].as_str() {
             if self.editor.is_some() || text.len() > 65536 {
@@ -289,7 +294,7 @@ impl Panel {
         }
         match self.queued.take() {
             Some(Queued::Open(path)) => self.start(ctx, false, move |cancel| files::open(Path::new(&path), cancel)),
-            Some(Queued::Area(path, bounds)) => self.start(ctx, false, move |cancel| files::open_area(Path::new(&path), bounds, cancel)),
+            Some(Queued::Locate(path)) => self.start(ctx, false, move |_| files::locate(Path::new(&path))),
             Some(Queued::Resume(path)) => self.start(ctx, false, move |cancel| files::resume(Path::new(&path), cancel)),
             Some(Queued::Save(path)) => {
                 if let Some(editor) = self.editor.clone() {
@@ -337,7 +342,7 @@ impl Panel {
                     self.focus(id);
                     self.extent = extent;
                     self.reveal();
-                    if self.launcher.take().is_some() {
+                    if self.launcher.take().is_some() | self.area.take().is_some() {
                         self.message = tl!("Editing a separate copy. Save a new file to keep your changes.").into();
                         let rounded = self.editor.as_ref().map_or(0, |e| e.document().rounded());
                         if rounded > 0 {
@@ -352,7 +357,11 @@ impl Panel {
                         self.message = "Session reopened. XML checkpoint and edit history restored.".into();
                     }
                 }
+                // Cancelled: the map the area was chosen on is still there to choose another.
+                Ok(Ok(Done::Opened(..))) if self.area.is_some() => self.message = tl!("Cancelled").into(),
                 Ok(Ok(Done::Opened(..))) => self.visible = false,
+                Ok(Ok(Done::Located(found))) if !job.cancel.load(Ordering::Relaxed) => self.located(found),
+                Ok(Ok(Done::Located(_))) => *self = self.fresh(),
                 Ok(Ok(Done::Session)) => {
                     self.session_saved = true;
                     self.message = "Session saved. The XML checkpoint is unchanged.".into();
@@ -365,7 +374,10 @@ impl Panel {
                     self.message = "Copy saved. Open it with Add Data to see the new values.".into();
                 }
                 // A job's own error is worded off the UI thread, where no language is set.
-                Ok(Err(e)) => self.message = crate::i18n::t(&e).to_owned(),
+                Ok(Err(e)) => {
+                    self.message = crate::i18n::t(&e).to_owned();
+                    self.unlocated();
+                }
                 Err(_) => self.message = "OSM operation failed".into(),
             }
         }
@@ -381,10 +393,14 @@ impl Panel {
                 tl!("OSM Editor")
             } else if self.download.is_some() {
                 tl!("Download OSM data")
+            } else if self.area.is_some() {
+                tl!("Open area of file")
             } else {
                 tl!("Open OSM session")
             };
-            egui::Window::new(title).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).default_width(340.).show(
+            // Wide enough for the map an area is chosen on.
+            let width = if self.download.is_some() || self.area.is_some() { 436. } else { 340. };
+            egui::Window::new(title).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).default_width(width).show(
                 ctx,
                 |ui| {
                     if let Some(job) = &self.job {
@@ -393,6 +409,9 @@ impl Panel {
                             job.cancel.store(true, Ordering::Relaxed);
                         }
                         ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                    } else if self.area.is_some() {
+                        // The form has its own Cancel, and says what went wrong beside it.
+                        self.area_form(ui, ctx);
                     } else {
                         if let Some(bounds) = self.launcher {
                             self.launcher_form(ui, ctx, bounds);
@@ -811,6 +830,7 @@ fn node_position(data: &Snapshot, id: NodeId) -> Option<Position> {
     (p.lon_e7.unsigned_abs() <= 1_800_000_000 && p.lat_e7.unsigned_abs() <= 900_000_000).then_some(p)
 }
 
+mod areapicker;
 mod canvas;
 mod catalog;
 mod changes;
@@ -830,11 +850,14 @@ pub(super) use view::{follow_view, leave, tab_name};
 mod tests {
     use super::*;
 
-    /// The ribbon's Open area of file opens what the map view shows of the file picked, and a view
-    /// away from the data says so and leaves the sources open to another try.
+    /// The ribbon's Open area of file asks for the file, then shows where its data is on a map of
+    /// its own, wherever the main map is. The box dragged there is what opens; one off the data
+    /// says so and leaves the map to choose another on.
     #[test]
-    fn the_map_view_is_opened_out_of_a_file() {
-        use egui_kittest::kittest::Queryable;
+    fn a_part_of_a_file_is_chosen_on_a_map_and_opened() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let _offline = areapicker::tests::offline();
         let mut app = crate::RustGisApp::with_sample();
         app.start(&Default::default()).unwrap();
         app.ui.tab = crate::ribbon::OSM_TAB.into();
@@ -859,32 +882,75 @@ mod tests {
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/src/osm/walk.osm").display().to_string();
         let pick = |path: &str| crate::dialogs::PICKED.with(|p| p.replace(Some(path.to_owned())));
 
-        // Far from the file's data: nothing to open, and the reason.
+        // The main map is far from the file's data, and stays there.
         h.state_mut().run("map.zoomToExtent", serde_json::json!({"extent": [100.0, 0.0, 101.0, 1.0]})).unwrap();
         h.step();
+        let camera = h.state().session.map().camera;
+        h.state_mut().run("ui.osmAction", serde_json::json!({"action": "area"})).unwrap();
+        assert!(h.state().osm_editor.area.is_none(), "a cancelled file dialog asks nothing");
         pick(&source);
         h.state_mut().run("ui.osmAction", serde_json::json!({"action": "area"})).unwrap();
         settle(&mut h);
-        assert!(!h.state().osm_editor.active());
-        assert!(h.state().osm_editor.message.contains("no OSM objects in the map view"), "{}", h.state().osm_editor.message);
+        // The file gives no bounds: the area's map is centred on its first node, West gate.
+        assert!(h.query_by_label("Open area of file").is_some() && h.query_by_label_contains("centred on its first node").is_some());
+        // The map's place in the window, and West gate's on it: the window is laid out again
+        // around what it says.
+        let map = |h: &egui_kittest::Harness<'static, crate::RustGisApp>| {
+            let rect = h.get_by_label("Area map").rect();
+            let chosen = h.state().osm_editor.area.as_ref().expect("an area map");
+            (rect, rect.min + chosen.picker.screen(4.3503, 50.8478))
+        };
+        let (rect, gate) = map(&h);
+        let chosen = h.state().osm_editor.area.as_ref().expect("an area map");
+        assert!(chosen.picker.area().is_none() && chosen.picker.outline.is_none());
+        assert!((gate - rect.center()).length() < 0.5, "{gate:?}");
+        assert!(h.get_by_role_and_label(Role::Button, "Open area").accesskit_node().is_disabled());
+        // No copy yet: the other sources are still offered, and the copy's own controls are not.
+        let panel = &h.state().osm_editor;
+        assert!(panel.why_not("open").is_none() && panel.why_not("download").is_none() && panel.why_not("save").is_some());
 
-        // Over the west of the walk (the map fits the box asked for to its window, so the view is
-        // wider): the nodes in view, and the way through them whole.
-        h.state_mut().run("map.zoomToExtent", serde_json::json!({"extent": [4.3498, 50.8474, 4.3508, 50.8494]})).unwrap();
-        h.step();
-        pick(&source);
-        h.state_mut().run("ui.osmAction", serde_json::json!({"action": "area"})).unwrap();
+        // A box off the data: nothing to open, the reason, and the map still there.
+        areapicker::tests::drag(&mut h, egui::PointerButton::Primary, rect.min + egui::vec2(30., 40.), rect.min + egui::vec2(120., 110.));
+        assert!(h.state().osm_editor.area.as_ref().is_some_and(|chosen| chosen.picker.area().is_some()));
+        h.get_by_role_and_label(Role::Button, "Open area").click();
+        settle(&mut h);
+        assert!(!h.state().osm_editor.open());
+        assert!(h.state().osm_editor.message.contains("no OSM objects in the area chosen"), "{}", h.state().osm_editor.message);
+        assert!(h.query_by_label("Area map").is_some() && h.query_by_label_contains("no OSM objects in the area chosen").is_some());
+
+        // A box around West gate alone: that node, and the way through it whole, which brings
+        // Junction and East gate with it. The spur from Junction to North gate is left out.
+        let (_, gate) = map(&h);
+        areapicker::tests::drag(&mut h, egui::PointerButton::Primary, gate - egui::vec2(5., 5.), gate + egui::vec2(5., 5.));
+        let [west, south, east, north] = h.state().osm_editor.area.as_ref().and_then(|chosen| chosen.picker.area()).expect("a box");
+        assert!(west < 4.3503 && 4.3503 < east && east < 4.3514 && south < 50.8478 && 50.8478 < north, "not around West gate alone");
+        h.get_by_role_and_label(Role::Button, "Open area").click();
         settle(&mut h);
         assert!(h.state().osm_editor.active(), "{}", h.state().osm_editor.message);
         let panel = &h.state().osm_editor;
         let data = &panel.editor.as_ref().unwrap().document().snapshot;
-        // West gate is in view; the main path through it brings Junction and East gate with it.
         assert!(data.get(ObjectId::Node(NodeId(-4))).is_some() && data.get(ObjectId::Way(-2)).is_some());
         assert!(data.get(ObjectId::Node(NodeId(-3))).is_some() && data.get(ObjectId::Node(NodeId(-2))).is_some());
         assert!(data.get(ObjectId::Relation(-1)).is_some());
-        assert!(panel.source.contains(" · ") && !panel.needs_save());
+        assert!(data.get(ObjectId::Node(NodeId(-1))).is_none() && data.get(ObjectId::Way(-1)).is_none());
+        assert!(panel.source.contains(" · ") && !panel.needs_save() && panel.area.is_none());
+        assert!(panel.message.contains("Editing a separate copy"), "{}", panel.message);
+        assert!(h.query_by_label("Area map").is_none());
         // One copy at a time: the sources are off until it is closed.
         assert!(h.state().osm_editor.why_not("area").is_some());
+
+        // Closed, and asked again: Cancel puts the map away and leaves nothing open.
+        h.state_mut().run("ui.osmAction", serde_json::json!({"action": "close"})).unwrap();
+        h.run_steps(3);
+        assert_eq!(h.state().session.map().camera, camera, "the main map was never moved");
+        pick(&source);
+        h.state_mut().run("ui.osmAction", serde_json::json!({"action": "area"})).unwrap();
+        settle(&mut h);
+        assert!(h.query_by_label("Area map").is_some());
+        h.get_by_role_and_label(Role::Button, "Cancel").click();
+        h.run_steps(3);
+        let panel = &h.state().osm_editor;
+        assert!(panel.area.is_none() && !panel.visible && !panel.open() && h.query_by_label("Area map").is_none());
     }
 
     /// A file JOSM saved, with its longer coordinates, opens, and the copy says what was rounded.

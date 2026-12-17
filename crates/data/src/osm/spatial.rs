@@ -19,8 +19,44 @@ pub struct Area {
     pub north: i32,
 }
 
+/// Where the data of a file is, as its start says: found without reading the rest of it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Whereabouts {
+    /// The extent the file gives for its data.
+    Extent(Area),
+    /// The first node with a position, in a file that gives no extent.
+    Near(Position),
+}
+
 impl Area {
     pub const WORLD: Self = Self { west: -1_800_000_000, south: -900_000_000, east: 1_800_000_000, north: 900_000_000 };
+
+    /// The box around west, south, east and north in degrees: outwards to the next ten-millionth
+    /// of a degree, and no further than the world. `None` when a side is not a number, or the
+    /// sides are out of order.
+    pub fn from_degrees([west, south, east, north]: [f64; 4]) -> Option<Self> {
+        if !(west <= east && south <= north) || [west, south, east, north].iter().any(|n| !n.is_finite()) {
+            return None;
+        }
+        // A side that is a ten-millionth already stays where it is, whatever its last bits say.
+        let e7 = |degrees: f64, limit: f64, up: bool| {
+            let n = degrees.clamp(-limit, limit) * 1e7;
+            let near = n.round();
+            (if (n - near).abs() < 1e-4 {
+                near
+            } else if up {
+                n.ceil()
+            } else {
+                n.floor()
+            }) as i32
+        };
+        Some(Self { west: e7(west, 180., false), south: e7(south, 90., false), east: e7(east, 180., true), north: e7(north, 90., true) })
+    }
+
+    /// West, south, east and north in degrees.
+    pub fn degrees(&self) -> [f64; 4] {
+        [self.west, self.south, self.east, self.north].map(|n| f64::from(n) / 1e7)
+    }
 
     fn point(p: (i32, i32)) -> Self {
         Self { west: p.0, south: p.1, east: p.0, north: p.1 }

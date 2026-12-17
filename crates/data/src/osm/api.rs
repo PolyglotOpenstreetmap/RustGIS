@@ -67,17 +67,28 @@ pub fn download(id: ObjectId, cancel: &AtomicBool) -> Result<xml::Document, Stri
     fetch(client(), &url(id)?, Some(id), cancel)
 }
 
-fn map_url([w, s, e, n]: [f64; 4]) -> Result<String, String> {
+/// The largest box the API's map call answers, in square degrees.
+pub const MAX_AREA: f64 = 0.25;
+
+/// Why the API's map call would refuse the box (west, south, east and north in degrees), which a
+/// form says before asking: it is out of the world, empty, across the date line or over [`MAX_AREA`].
+pub fn check_area([w, s, e, n]: [f64; 4]) -> Result<(), String> {
     if !((-180.0..=180.0).contains(&w)
         && (-90.0..=90.0).contains(&s)
         && w < e
         && e <= 180.0
         && s < n
         && n <= 90.0
-        && (e - w) * (n - s) <= 0.25)
+        && (e - w) * (n - s) <= MAX_AREA)
     {
         return Err("Choose a WGS84 area up to 0.25 square degrees without crossing the date line".into());
     }
+    Ok(())
+}
+
+fn map_url(bounds: [f64; 4]) -> Result<String, String> {
+    check_area(bounds)?;
+    let [w, s, e, n] = bounds;
     Ok(format!("https://api.openstreetmap.org/api/0.6/map?bbox={w},{s},{e},{n}"))
 }
 

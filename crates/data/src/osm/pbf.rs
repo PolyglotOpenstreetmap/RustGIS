@@ -2,7 +2,7 @@
 //! See <https://wiki.openstreetmap.org/wiki/PBF_Format>. No GIS feature conversion.
 
 use super::model::{Element, Member, Metadata, NodeId, Object, ObjectId, Position, Text, Timestamp};
-use super::spatial::Area;
+use super::spatial::{Area, Whereabouts};
 use super::xml::{Document, Selection};
 use super::{MAX_BLOB, MAX_PACKED, Pb, Wire, known_feature, zigzag};
 use crate::{DataError, Result};
@@ -515,6 +515,80 @@ pub fn read_area<R: Read>(open: impl Fn() -> std::io::Result<R>, area: Area, can
     pass.selection.document(pass.objects, header)
 }
 
+/// The first node of a data block that is somewhere, as its place in nanodegrees divided down
+/// to ten-millionths of a degree.
+fn first_node(data: &[u8]) -> Result<Option<Position>> {
+    let (mut granularity, mut lat_offset, mut lon_offset) = (100i64, 0i64, 0i64);
+    let mut groups = Vec::new();
+    let mut p = Pb::new(data);
+    while let Some((f, v)) = p.next()? {
+        match (f, v) {
+            (2, Wire::Bytes(group)) => groups.push(group),
+            (17, Wire::Varint(v)) => granularity = v as i64,
+            (19, Wire::Varint(v)) => lat_offset = v as i64,
+            (20, Wire::Varint(v)) => lon_offset = v as i64,
+            _ => {}
+        }
+    }
+    let e7 = |offset: i64, value: i64| granularity.saturating_mul(value).saturating_add(offset).div_euclid(100);
+    let place = |lat: i64, lon: i64| Position { lon_e7: e7(lon_offset, lon), lat_e7: e7(lat_offset, lat) };
+    for group in groups {
+        let mut p = Pb::new(group);
+        while let Some((f, v)) = p.next()? {
+            let Wire::Bytes(m) = v else { continue };
+            match f {
+                1 => {
+                    let [lat, lon] = lists(m, [8, 9])?;
+                    if Info::of(sub(m, 4)?)?.visible != Some(false) {
+                        return Ok(Some(place(zigzag(scalar(&lat)), zigzag(scalar(&lon)))));
+                    }
+                }
+                2 => {
+                    let [lats, lons] = lists(m, [8, 9])?;
+                    let [visible] = lists(sub(m, 5)?.unwrap_or_default(), [6])?;
+                    let placed = summed(&lats).zip(summed(&lons)).enumerate().find(|(i, _)| visible.get(*i) != Some(&0));
+                    if let Some((_, (lat, lon))) = placed {
+                        return Ok(Some(place(lat, lon)));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Where the data of an OSM PBF file is, from its start: the box its header gives, and with none
+/// the first node of its first data block that is somewhere. `None` when neither says. At most
+/// that one block is read.
+pub fn whereabouts(mut input: impl Read) -> Result<Option<Whereabouts>> {
+    let mut buf = Vec::new();
+    while let Some((kind, data)) = blob(&mut input, &mut buf)? {
+        match kind {
+            Kind::Header => {
+                // Left, right, top and bottom, in nanodegrees.
+                let mut sides = [None; 4];
+                if let Some(bbox) = sub(&data, 1)? {
+                    let mut p = Pb::new(bbox);
+                    while let Some((f, v)) = p.next()? {
+                        if let (1..=4, Wire::Varint(v)) = (f, v) {
+                            sides[f as usize - 1] = Some(zigzag(v) as f64 / 1e9);
+                        }
+                    }
+                }
+                if let [Some(left), Some(right), Some(top), Some(bottom)] = sides
+                    && let Some(area) = Area::from_degrees([left, bottom, right, top])
+                {
+                    return Ok(Some(Whereabouts::Extent(area)));
+                }
+            }
+            Kind::Data => return Ok(first_node(&data)?.map(Whereabouts::Near)),
+            Kind::Other => {}
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::{blob, delta, field_bytes, field_varint, packed_of, zz};
@@ -692,6 +766,42 @@ mod tests {
         <relation id='2' version='1'><member type='way' ref='3' role=''/></relation>
         <relation id='3' version='1'><member type='relation' ref='1' role=''/><member type='node' ref='5' role=''/></relation>
     </osm>";
+
+    /// Where a file's data is, read off its start: the header's box, or else the first node.
+    #[test]
+    fn the_start_of_a_file_says_where_its_data_is() -> Result<()> {
+        // No box in the header: the first node of the first block, dense or not, that is somewhere.
+        let first = Some(Whereabouts::Near(Position { lon_e7: 40_000_000, lat_e7: 500_000_000 }));
+        assert_eq!(whereabouts(&town()[..])?, first);
+        let hidden = node(6, 0, 0, &[], Some(&info(1, 0, 0, 0, 0, Some(false))));
+        let plain = node(7, -105_000_000, 1_792_500_000, &[], None);
+        let west = Some(Whereabouts::Near(Position { lon_e7: 1_792_500_000, lat_e7: -105_000_000 }));
+        assert_eq!(whereabouts(&file(&[(block(&STRINGS, &[hidden, plain], &[]), true)])[..])?, west);
+        // Units as the block gives them: thousandths of a degree here, moved by an offset.
+        let scaled = block(&STRINGS, &[dense(&[1], &[50], &[4], &[], None)], &[(17, 1_000_000), (19, 500_000_000), (20, 200)]);
+        let moved = Some(Whereabouts::Near(Position { lon_e7: 40_002, lat_e7: 5_500_000 }));
+        assert_eq!(whereabouts(&file(&[(scaled, false)])[..])?, moved);
+        // The header's box, in nanodegrees, wins, and no data block is read: the one here is damaged.
+        let mut bbox = Vec::new();
+        for (f, nano) in [(1, 4_300_000_000i64), (2, 4_400_000_049), (3, 50_900_000_000), (4, -1_500_000_000)] {
+            field_varint(f, zz(nano), &mut bbox);
+        }
+        let mut head = message(&[(1, &bbox), (4, b"OsmSchema-V0.6")]);
+        field_bytes(16, b"test", &mut head);
+        let mut boxed = Vec::new();
+        blob("OSMHeader", &head, true, &mut boxed);
+        blob("OSMData", &[0xff; 8], false, &mut boxed);
+        let extent = Area { west: 43_000_000, south: -15_000_000, east: 44_000_001, north: 509_000_000 };
+        assert_eq!(whereabouts(&boxed[..])?, Some(Whereabouts::Extent(extent)));
+        // Nothing said: no nodes in the first block, or no block at all.
+        let ways = block(&STRINGS, &[way(1, &[1, 2], &[], None)], &[]);
+        assert_eq!(whereabouts(&file(&[(ways, false), (block(&STRINGS, &[node(1, 1, 2, &[], None)], &[]), false)])[..])?, None);
+        assert_eq!(whereabouts(&header(&["OsmSchema-V0.6"])[..])?, None);
+        assert_eq!(whereabouts(&b""[..])?, None);
+        // What is not a PBF file is refused, as the read refuses it.
+        assert!(whereabouts(&b"<osm version='0.6'/>"[..]).is_err());
+        Ok(())
+    }
 
     /// An area out of a PBF file is the area out of the same data as OSM XML, object for object.
     #[test]
