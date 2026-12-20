@@ -64,7 +64,7 @@ impl Panel {
                 self.open_area(bounds);
             }
             "session" => {
-                self.resume_dialog();
+                self.resume_dialog(bounds);
             }
             "download" => self.download_dialog(bounds),
             "show" => {}
@@ -122,6 +122,7 @@ impl Panel {
             .is_none_or(|o| o.metadata.action == Some(Action::Delete))
             .then(|| data.objects().find(|o| o.metadata.action != Some(Action::Delete)).map(|o| o.id()))
             .flatten();
+        self.stops = None;
         self.session_saved = false;
         self.key.clear();
         self.value.clear();

@@ -13,7 +13,7 @@ pub(super) fn resume(path: &Path, cancel: &AtomicBool) -> Result<Done, String> {
         return Err("Cancelled".into());
     }
     let (editor, id) = Editor::resume(&bytes)?;
-    Ok(opened(editor, id))
+    Ok(opened(editor, id, OpenSource::Session))
 }
 
 /// A whole `.osm` file as a working copy, with its first object that is not deleted selected.
@@ -123,12 +123,12 @@ fn first(editor: Editor, empty: &str) -> Result<Done, String> {
         .or_else(|| data.objects().next())
         .ok_or(empty)?
         .id();
-    Ok(opened(editor, id))
+    Ok(opened(editor, id, OpenSource::File))
 }
 
-pub(super) fn opened(editor: Editor, id: ObjectId) -> Done {
+pub(super) fn opened(editor: Editor, id: ObjectId, source: OpenSource) -> Done {
     let bounds = bounds(&editor);
-    Done::Opened(editor, id, bounds)
+    Done::Opened(editor, id, bounds, source)
 }
 
 /// The extent of the copy's placed nodes with a small margin, which the view is fitted to.
@@ -306,7 +306,7 @@ impl Panel {
             self.start(ctx, false, move |cancel| open(Path::new(&path), cancel));
         }
         if ui.button(tl!("Open OSM session…")).clicked() {
-            self.resume_dialog();
+            self.resume_dialog(bounds);
         }
         if ui.button(tl!("Download OSM data…")).clicked() {
             self.download_dialog(bounds);
@@ -319,14 +319,18 @@ impl Panel {
 
     /// Asks for a session file and reads it when the panel is next shown. `false` is a cancelled
     /// file dialog.
-    pub(crate) fn resume_dialog(&mut self) -> bool {
+    pub(crate) fn resume_dialog(&mut self, bounds: [f64; 4]) -> bool {
         if self.editor.is_some() || self.busy() {
             self.message = "Close the current OSM working copy before opening another session.".into();
             self.reveal();
             return true;
         }
         let Some(path) = crate::dialogs::pick_open(&["rgosm"], "RustGIS OSM session") else { return false };
-        *self = Self { visible: true, source: path.clone(), origin: path.clone(), queued: Some(Queued::Resume(path)), ..self.fresh() };
+        // Keep the source chooser and map extent available if the session cannot be read.
+        self.launch(bounds);
+        self.source = path.clone();
+        self.origin = path.clone();
+        self.queued = Some(Queued::Resume(path));
         true
     }
 }
@@ -348,7 +352,9 @@ mod tests {
         assert!(!path.exists());
         output(&editor, id, &path, true, &cancel)?;
         drop(editor);
-        let Done::Opened(mut editor, selected, Some(_)) = resume(&path, &cancel)? else { return Err("Session lost".into()) };
+        let Done::Opened(mut editor, selected, Some(_), OpenSource::Session) = resume(&path, &cancel)? else {
+            return Err("Session lost".into());
+        };
         assert_eq!(selected, id);
         assert!(output(&editor, id, &path, true, &cancel).is_err());
         output(&editor, id, &osc, false, &cancel)?;
@@ -454,7 +460,9 @@ mod tests {
             assert!(is_pbf(&path));
             // The file has no box of its own: its data is around its first node.
             assert_eq!(whereabouts(&path)?, Some(Whereabouts::Near(Position { lon_e7: 40_000_000, lat_e7: 500_000_000 })));
-            let Done::Opened(editor, selected, Some(_)) = open_area(&path, view, &cancel)? else { return Err("Not opened".into()) };
+            let Done::Opened(editor, selected, Some(_), OpenSource::File) = open_area(&path, view, &cancel)? else {
+                return Err("Not opened".into());
+            };
             assert_eq!((selected, editor.document().snapshot.objects().len()), (ObjectId::Node(NodeId(7)), 1));
         }
         assert!(open_area(&dir.path().join("town.osm.pbf"), [10., 10., 11., 11.], &cancel).is_err_and(|e| e.contains("no OSM objects")));

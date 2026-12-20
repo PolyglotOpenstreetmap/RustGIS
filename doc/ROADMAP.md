@@ -482,7 +482,7 @@ against a complete rebuild. PT corrections produce ordinary OSM transactions.
 Do not copy or translate PT Assistant code. Scheduling and real-time data stay outside
 the model.
 
-### 10a. PtStop — read-only library prototype
+### 10a. PtStop — route visits and inspector
 
 [PtStop specification and examples](PTSTOP.md) describes the provisional
 pairing rule. Call `rustgis_data::osm::pt::route_stops(&snapshot, relation_id)`
@@ -490,16 +490,22 @@ for a selected route. Each visit borrows its original member or pair. The
 result also records other members and issues by their source slots. Rebuild
 after an edit or undo. No persistent PT identity or cache is introduced.
 
-Review the pairing rules with mappers before relying on them for further
-layers. Open questions include platforms grouped in stop areas, multiple
-boarding positions per platform and legacy tagging. Test with anonymized
-or appropriately licensed route examples before adding editor actions.
+Open a route relation in the OSM editor and choose **Inspect stops**.
+Select a stop or platform to highlight its member, then **Back to members**
+to return to that occurrence. Multiple boarding positions per platform and
+legacy tagging still need mapper review.
 
-### 10b–10e. Remaining layers — planned
+### 10b. BundleSegment — read-only library
+
+[BundleSegment](BUNDLESEGMENT.md) specifies how to derive shared directed
+runs and preserve disconnected and unresolved evidence. Use
+`rustgis_data::osm::pt::bundles(&snapshot, route_ids)` with the full selection
+of routes to compare. See the [real route checks](BUNDLESEGMENT.md#route-checks).
+
+### 10c–10e. Remaining layers — planned
 
 | Phase | Layer | First design question |
 | --- | --- | --- |
-| 10b | BundleSegment | How should shared and repeated traversals retain their direction and source way occurrences? |
 | 10c | Leg | Which evidence connects consecutive visits when a route has gaps or branches? |
 | 10d | Trip | How should an ordered route traversal represent loops and partial routes without schedules? |
 | 10e | Line | Which OSM evidence groups variants when route masters are missing or inconsistent? |

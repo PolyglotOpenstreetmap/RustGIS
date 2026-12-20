@@ -1,6 +1,6 @@
 # Phase 10a · PtStop functional specification
 
-Draft for discussion. This is a read-only interpretation of the native OSM
+Revised from the published behavior in [PT Assistant #125](https://github.com/JOSM/pt_assistant/pull/125), [#155](https://github.com/JOSM/pt_assistant/pull/155) and [#156](https://github.com/JOSM/pt_assistant/pull/156). This is a read-only interpretation of the native OSM
 snapshot. The inputs are the [OSM public transport tagging conventions](https://wiki.openstreetmap.org/wiki/Public_transport)
 and a mapper-selected relation. No external implementation, timetable,
 GTFS identifier, service frequency or real-time observation is an input.
@@ -37,8 +37,8 @@ establish a shared station identity across routes or directions.
 
 | Slot | Target | Role | Observation |
 | --- | --- | --- | --- |
-| 0 | node 7 | stop_entry_only | vehicle position |
-| 1 | way 7 | platform_entry_only | passenger platform, distinct namespace |
+| 0 | node 7 | stop_entry_only | vehicle position named Station |
+| 1 | way 7 | platform_entry_only | platform named Station, distinct namespace |
 | 2 | node 8 | stop | absent from this extract |
 | 3 | way 40 | empty | route geometry |
 | 4 | node 7 | stop_exit_only | return visit to the same position |
@@ -49,25 +49,34 @@ stop occurrence between them. Way 40 cannot be silently removed from the
 source sequence. Changing one role affects only that slot. Undo restores
 the original interpretation.
 
-## Provisional interpretation for review
+## Grouping and provenance
 
-Use an explicit supported role first. Without a role or with an empty role,
-accept a unique public_transport=stop_position or public_transport=platform
-tag on a live object as weaker evidence. A tag-only candidate stands alone.
-A nonempty unknown role never changes meaning based on a tag. Preserve other
-members separately for later geometry analysis. In particular, highway=bus_stop
-alone cannot tell us whether a node is a vehicle position or a waiting place.
+Read direct members left to right. A unique public_transport=platform or
+public_transport=stop_position tag identifies a candidate. Otherwise use
+the stop or platform role, including the entry and exit variants, even with
+an unloaded target. Retain conflicts between the two classifications as
+diagnostics. Unknown role suffixes are flagged. An empty role and an absent
+role are distinct in the source. Never group a deleted object.
 
-Pair only consecutive explicit stop then platform members with matching
-access, distinct typed IDs and no conflicting evidence. Do not cross a
-geometry member or group several platforms. Preserve a role referring to a
-missing object, but keep the incomplete visit separate. Report duplicate or
-contradictory public_transport tags, non-node stop positions, incompatible
-access and reuse of the same target on both sides. A mapper can inspect
-the roles and tags without the library picking a winner. The proposal does
-not require a shared stop_area and does not infer a permanent physical pair.
+Consume adjacent complementary candidates in either order, once per
+occurrence. For loaded targets require one of the following, in priority order.
 
-The example yields visits [0,1], [2], [4,5] and other member [3].
-Changing slot 5 to platform_entry_only yields [0,1], [2], [4], [5] and
-an access mismatch. A route with only a platform at slot 0 yields [0].
-A route with geometry only yields no visits and retains all other slots.
+1. Direct membership in a common live public_transport=stop_area relation.
+2. The same nonempty, unambiguous name after trimming outer whitespace.
+3. At most 30 metres from the stop node to the platform node or a known
+   segment of a platform way. Use a local tangent plane and do not bridge
+   missing vertices. A relation platform needs area or name evidence.
+
+If one or both targets are unavailable, preserve the visit by role and
+label the pairing provisional. Never cross an intervening route member.
+Both target IDs, roles and original slots survive even in platform-first order.
+Different access roles on a supported pair yield a mixed-access diagnostic.
+The inspector exposes the reason and lets the mapper select either member.
+
+The worked example yields visits [0,1], [2], [4,5] and other member [3].
+Changing slot 5 to platform_entry_only keeps the last pair with a warning.
+A single platform yields one visit. A geometry-only route has none.
+The model keeps unplaced stops. Arrival and departure use exact node identity
+on directed route ways. Multiple possible placements remain visible rather
+than choosing the closest street. Geometric projection of platform-only stops
+and heuristics for legacy tags are separate follow-up work.

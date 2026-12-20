@@ -69,7 +69,7 @@ impl Panel {
             self.start(ctx, false, move |cancel| {
                 let doc = api::area(bounds, cancel)?;
                 let id = doc.snapshot.objects().next().ok_or("Empty area")?.id();
-                Ok(files::opened(Editor::new(doc)?, id))
+                Ok(files::opened(Editor::new(doc)?, id, OpenSource::Download))
             });
             return;
         }
@@ -91,7 +91,7 @@ impl Panel {
             self.message.clear();
             self.start(ctx, false, move |cancel| {
                 let doc = rustgis_engine::data::osm::api::download(id, cancel)?;
-                Ok(files::opened(Editor::new(doc)?, id))
+                Ok(files::opened(Editor::new(doc)?, id, OpenSource::Download))
             });
         }
     }
@@ -171,6 +171,7 @@ impl Panel {
             match e.reconcile(&p.doc, &p.take) {
                 Ok(n) => {
                     if n > 0 {
+                        self.stops = None;
                         self.session_saved = false;
                     }
                     self.message = format!("Applied {n} server objects.");

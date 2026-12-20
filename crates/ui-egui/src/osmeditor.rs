@@ -86,11 +86,18 @@ fn write_new(path: &Path, bytes: &[u8], cancel: &AtomicBool) -> Result<(), Strin
     file.commit().map_err(|e| e.to_string())
 }
 
+enum OpenSource {
+    File,
+    Session,
+    Download,
+}
+
 enum Done {
+    Stops(stops::Report),
     Authorized(rustgis_engine::data::osm::api::Account),
     Uploaded(rustgis_engine::data::osm::api::Receipt),
     Incoming(xml::Document),
-    Opened(Editor, ObjectId, Option<[f64; 4]>),
+    Opened(Editor, ObjectId, Option<[f64; 4]>, OpenSource),
     /// Where the data of a file is, for a part of it to be chosen.
     Located(Option<rustgis_engine::data::osm::spatial::Whereabouts>),
     Session,
@@ -136,6 +143,7 @@ fn same_file(a: &str, b: &str) -> bool {
 
 #[derive(Default)]
 pub(super) struct Panel {
+    stops: Option<stops::Report>,
     publish: publish::Publish,
     launcher: Option<[f64; 4]>,
     download: Option<download::Request>,
@@ -264,6 +272,7 @@ impl Panel {
     }
 
     fn focus(&mut self, id: ObjectId) {
+        self.stops = None;
         self.tool = Tool::Select;
         self.review = None;
         self.vertices.clear();
@@ -323,6 +332,11 @@ impl Panel {
         {
             self.publish.uploading = false;
             match job.handle.join() {
+                Ok(Ok(Done::Stops(report))) => {
+                    if !job.cancel.load(Ordering::Relaxed) {
+                        self.stops = Some(report);
+                    }
+                }
                 Ok(Ok(Done::Authorized(account))) => {
                     if !job.cancel.load(Ordering::Relaxed) {
                         self.publish.signed_in(account);
@@ -347,25 +361,32 @@ impl Panel {
                     self.reveal();
                 }
                 Ok(Ok(Done::Loaded(_))) => self.message = "Cancelled".into(),
-                Ok(Ok(Done::Opened(editor, id, extent))) if !job.cancel.load(Ordering::Relaxed) => {
+                Ok(Ok(Done::Opened(editor, id, extent, source))) if !job.cancel.load(Ordering::Relaxed) => {
                     self.editor = Some(Arc::new(editor));
                     self.focus(id);
                     self.extent = extent;
                     self.home = extent;
                     self.reveal();
-                    if self.launcher.take().is_some() | self.area.take().is_some() {
-                        self.message = tl!("Editing a separate copy. Save a new file to keep your changes.").into();
-                        let rounded = self.editor.as_ref().map_or(0, |e| e.document().rounded());
-                        if rounded > 0 {
-                            self.message += &format!(
-                                " {rounded} coordinates had more than seven decimal places and were rounded to the seven OSM stores."
-                            );
+                    self.launcher = None;
+                    self.area = None;
+                    self.download = None;
+                    match source {
+                        OpenSource::File => {
+                            self.message = tl!("Editing a separate copy. Save a new file to keep your changes.").into();
+                            let rounded = self.editor.as_ref().map_or(0, |e| e.document().rounded());
+                            if rounded > 0 {
+                                self.message += &format!(
+                                    " {rounded} coordinates had more than seven decimal places and were rounded to the seven OSM stores."
+                                );
+                            }
                         }
-                    } else if self.download.take().is_some() {
-                        self.message = "Downloaded from OpenStreetMap. Parent relations and nested members may be missing.".into();
-                    } else {
-                        self.session_saved = true;
-                        self.message = "Session reopened. XML checkpoint and edit history restored.".into();
+                        OpenSource::Download => {
+                            self.message = "Downloaded from OpenStreetMap. Parent relations and nested members may be missing.".into();
+                        }
+                        OpenSource::Session => {
+                            self.session_saved = true;
+                            self.message = "Session reopened. XML checkpoint and edit history restored.".into();
+                        }
                     }
                 }
                 // Cancelled: the map the area was chosen on is still there to choose another.
@@ -498,6 +519,9 @@ impl Panel {
                     }
                     if self.incoming.is_some() {
                         self.merge_form(ui);
+                        return;
+                    }
+                    if self.stop_inspector(ui, ctx, id) {
                         return;
                     }
                     self.form(ui, id);
@@ -851,6 +875,7 @@ mod imagery;
 mod interaction;
 mod publish;
 mod relation;
+mod stops;
 mod toolbar;
 mod view;
 pub(super) use canvas::handle;
@@ -860,6 +885,87 @@ pub(super) use view::{fit_pending, follow_view, leave, tab_name, take_fit, with_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Dispatch the click, then pump frames until the UI has consumed the worker result.
+    fn settle(h: &mut egui_kittest::Harness<'static, crate::RustGisApp>) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        h.step();
+        while h.state().osm_editor.busy() {
+            assert!(std::time::Instant::now() < deadline, "OSM file operation did not finish within 60 seconds");
+            std::thread::yield_now();
+            h.step();
+        }
+        h.step();
+    }
+
+    #[test]
+    fn stop_inspector_selects_the_repeated_occurrence() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = crate::RustGisApp::with_sample();
+        app.start(&Default::default()).unwrap();
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1280.0, 800.0)).build_ui_state(
+            |ui, app: &mut crate::RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        let xml = r#"<osm version="0.6"><node id="1" lat="50" lon="4"/><relation id="42">
+            <member type="node" ref="1" role="stop"/><member type="node" ref="1" role="stop_exit_only"/>
+            <tag k="type" v="route"/><tag k="route" v="bus"/></relation></osm>"#;
+        h.state_mut().run("ui.osmTags", serde_json::json!({"object":"relation 42","text":xml})).unwrap();
+        settle(&mut h);
+        h.get_by_label("Inspect stops").click();
+        settle(&mut h);
+        h.get_by_label("Stop #2").click();
+        settle(&mut h);
+        h.get_by_label("Back to members").click();
+        settle(&mut h);
+        let panel = &h.state().osm_editor;
+        assert_eq!(panel.slot, 2);
+        assert_eq!(panel.role, "stop_exit_only");
+        assert!(panel.stops.is_none());
+    }
+
+    #[test]
+    fn failed_session_restores_chooser_and_allows_retry() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = crate::RustGisApp::with_sample();
+        app.start(&Default::default()).unwrap();
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1280.0, 800.0)).build_ui_state(
+            |ui, app: &mut crate::RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("retry.rgosm");
+        let bounds = [4.0, 50.0, 5.0, 51.0];
+        let pick = || crate::dialogs::PICKED.with(|p| p.replace(Some(path.display().to_string())));
+        std::fs::write(&path, b"broken").unwrap();
+        pick();
+        assert!(h.state_mut().osm_editor.resume_dialog(bounds));
+        settle(&mut h);
+        let panel = &h.state().osm_editor;
+        assert_eq!(panel.launcher, Some(bounds));
+        assert!(panel.editor.is_none() && !panel.message.is_empty());
+        assert!(h.query_by_label("Open OSM file…").is_some());
+        assert!(h.query_by_label("Download OSM data…").is_some());
+
+        let doc = xml::read(b"<osm version='0.6'><node id='1' lat='50' lon='4'/></osm>").unwrap();
+        let id = ObjectId::Node(NodeId(1));
+        let mut editor = Editor::new(doc).unwrap();
+        editor.apply([Edit::Tag(id, "name".into(), Some("Local edit".into()))]).unwrap();
+        std::fs::write(&path, editor.session_bytes(id).unwrap()).unwrap();
+        pick();
+        h.get_by_label("Open OSM session…").click();
+        settle(&mut h);
+        let panel = &h.state().osm_editor;
+        assert_eq!(panel.id, Some(id));
+        assert!(panel.launcher.is_none() && panel.session_saved);
+        assert!(panel.dirty() && !panel.needs_save());
+    }
 
     /// The ribbon's Open area of file asks for the file, then shows where its data is on a map of
     /// its own, wherever the main map is. The box dragged there is what opens; one off the data
@@ -879,15 +985,6 @@ mod tests {
             },
             app,
         );
-        // Starts the read, waits for its thread to finish, then takes the result.
-        fn settle(h: &mut egui_kittest::Harness<'static, crate::RustGisApp>) {
-            h.step();
-            while h.state().osm_editor.job.as_ref().is_some_and(|job| !job.handle.is_finished()) {
-                std::thread::yield_now();
-            }
-            h.step();
-            h.step();
-        }
         h.step();
         assert!(h.query_by_label("Open area of file…").is_some());
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/src/osm/walk.osm").display().to_string();
@@ -986,12 +1083,7 @@ mod tests {
         .unwrap();
         crate::dialogs::PICKED.with(|p| p.replace(Some(path.display().to_string())));
         h.state_mut().run("ui.osmAction", serde_json::json!({"action": "open"})).unwrap();
-        h.step();
-        while h.state().osm_editor.job.as_ref().is_some_and(|job| !job.handle.is_finished()) {
-            std::thread::yield_now();
-        }
-        h.step();
-        h.step();
+        settle(&mut h);
         let panel = &h.state().osm_editor;
         assert!(panel.active(), "{}", panel.message);
         assert!(panel.message.contains("2 coordinates had more than seven decimal places"), "{}", panel.message);
@@ -1031,12 +1123,7 @@ mod tests {
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/src/osm/walk.osm");
         crate::dialogs::PICKED.with(|p| p.replace(Some(source.display().to_string())));
         h.get_by_role_and_label(Role::Button, "Open OSM file…").click();
-        for _ in 0..64 {
-            h.step();
-            if h.state().osm_editor.active() {
-                break;
-            }
-        }
+        settle(&mut h);
         assert!(h.state().osm_editor.active(), "{}", h.state().osm_editor.message);
         h.state_mut().osm_editor.edit_for_test();
         let id = h.state().osm_editor.id;
@@ -1169,19 +1256,6 @@ mod tests {
             },
             app,
         );
-        // Runs frames until the file's read, on its thread, has been taken (or a minute passes).
-        fn settle(h: &mut egui_kittest::Harness<'static, crate::RustGisApp>) {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-            let reading = |h: &egui_kittest::Harness<'static, crate::RustGisApp>| {
-                h.state().osm_editor.job.is_some() || h.state().osm_editor.queued.is_some()
-            };
-            h.step();
-            while reading(h) && std::time::Instant::now() < deadline {
-                h.step();
-                std::thread::yield_now();
-            }
-            h.step();
-        }
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/src/osm/walk.osm").display().to_string();
         // The sample's own layers were not read from an .osm file.
         let other = h.state().session.map().layers[0].id;
