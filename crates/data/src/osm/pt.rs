@@ -9,7 +9,9 @@ use std::collections::BTreeMap;
 mod pairing;
 pub use pairing::Pairing;
 mod bundle;
+mod leg;
 pub use bundle::{Break, BundleSegment, Direction, Network, Placement, Step, bundles};
+pub use leg::{Edge, Legs, Unresolved, legs};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Access {

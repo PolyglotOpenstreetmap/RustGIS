@@ -502,11 +502,14 @@ runs and preserve disconnected and unresolved evidence. Use
 `rustgis_data::osm::pt::bundles(&snapshot, route_ids)` with the full selection
 of routes to compare. See the [real route checks](BUNDLESEGMENT.md#route-checks).
 
-### 10c–10e. Remaining layers — planned
+### 10c. Leg — selected route prototype
+
+Open **Inspect stops** and enable **Legs between the stops**. See the [Leg specification](LEG.md) for placement and overlap rules.
+
+### 10d–10e. Remaining layers — planned
 
 | Phase | Layer | First design question |
 | --- | --- | --- |
-| 10c | Leg | Which evidence connects consecutive visits when a route has gaps or branches? |
 | 10d | Trip | How should an ordered route traversal represent loops and partial routes without schedules? |
 | 10e | Line | Which OSM evidence groups variants when route masters are missing or inconsistent? |
 

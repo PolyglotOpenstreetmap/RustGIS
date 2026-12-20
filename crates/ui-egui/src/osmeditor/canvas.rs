@@ -111,6 +111,7 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
             }
         }
     }
+    let legs = panel.stops.as_ref().filter(|r| r.show_legs);
     for id in ways {
         let Some(o) = data.get(ObjectId::Way(id)) else { continue };
         let Element::Way { nodes, .. } = &o.element else { continue };
@@ -119,11 +120,23 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
         }
         let selected = selected_id == Some(o.id());
         let stroke = if selected { Stroke::new(4., accent) } else { Stroke::new(2.5, ink) };
-        for pair in nodes.windows(2) {
+        for (index, pair) in nodes.windows(2).enumerate() {
             let (Some(a), Some(b)) = (locate(pair[0]), locate(pair[1])) else { continue };
             if !rect.intersects(egui::Rect::from_two_pos(a, b)) {
                 continue;
             }
+            let stroke = if let Some(report) = legs
+                && !selected
+            {
+                if let Some(color) = report.colors.get(&(id, index)) {
+                    painter.line_segment([a, b], Stroke::new(8., Color32::WHITE));
+                    Stroke::new(5., *color)
+                } else {
+                    Stroke::new(1.5, Color32::from_gray(175))
+                }
+            } else {
+                stroke
+            };
             painter.line_segment([a, b], stroke);
             if let Some(p) = pointer {
                 let d = distance(p, a, b);
@@ -155,6 +168,9 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
                 nearest = d;
                 node = Some(id);
             }
+        }
+        if legs.is_some() && !selected {
+            continue;
         }
         painter.circle_filled(p, 4., if selected { accent } else { ink });
         if selected && relation.is_none() && panel.tool == Tool::Select && panel.job.is_none() {
