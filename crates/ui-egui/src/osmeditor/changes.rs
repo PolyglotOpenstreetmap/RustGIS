@@ -80,6 +80,7 @@ impl Panel {
             });
         if restore {
             editor.restore_saved();
+            self.stops = None;
             self.session_saved = false;
             self.confirm = false;
             self.changes_open = false;

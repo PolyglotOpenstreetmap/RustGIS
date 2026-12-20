@@ -195,7 +195,7 @@ mod tests {
             assert_eq!(panel.why_not(action), Some("An OSM operation is running."), "{action}");
         }
         // Asked for directly, a source leaves what is queued alone.
-        assert!(panel.open_area([0.0; 4]) && panel.open_file(Some("other.osm".into()), [0.0; 4]) && panel.resume_dialog());
+        assert!(panel.open_area([0.0; 4]) && panel.open_file(Some("other.osm".into()), [0.0; 4]) && panel.resume_dialog([0.0; 4]));
         assert!(matches!(&panel.queued, Some(Queued::Save(path)) if path == "out.osm"));
     }
 }

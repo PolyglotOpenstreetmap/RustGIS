@@ -6,12 +6,17 @@ use super::{
     topology::Occurrence,
 };
 use std::collections::BTreeMap;
+mod pairing;
+pub use pairing::Pairing;
+mod bundle;
+pub use bundle::{Break, BundleSegment, Direction, Network, Placement, Step, bundles};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Access {
     Both,
     EntryOnly,
     ExitOnly,
+    Mixed,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -48,6 +53,7 @@ pub enum Evidence<'a> {
 pub struct PtStop<'a> {
     pub evidence: Evidence<'a>,
     pub access: Access,
+    pub pairing: Option<Pairing>,
     pub inferred_from_tag: bool,
 }
 
@@ -109,7 +115,7 @@ pub fn route_stops(data: &Snapshot, relation: i64) -> Result<RouteStops<'_>, Rou
     let Element::Relation { members, .. } = &object.element else { return Err(RouteError::NotRoute) };
     let mut result = RouteStops::default();
     let mut tags = BTreeMap::new();
-    let mut previous: Option<(Source<'_>, Access)> = None;
+    let mut previous: Option<(Source<'_>, Kind)> = None;
     for child in view.children {
         let occurrence = Occurrence { parent, position: child.position };
         let source = Source { occurrence, member: &members[child.position], state: child.state };
@@ -136,7 +142,7 @@ pub fn route_stops(data: &Snapshot, relation: i64) -> Result<RouteStops<'_>, Rou
             if pt.is_some() && tagged != Some(kind) {
                 result.issues.push((occurrence, Issue::ConflictingTag));
             }
-            (kind, access)
+            (tagged.unwrap_or(kind), access)
         } else if let Some(kind) = tagged.filter(|_| text.is_empty()) {
             (kind, Access::Both)
         } else {
@@ -149,22 +155,29 @@ pub fn route_stops(data: &Snapshot, relation: i64) -> Result<RouteStops<'_>, Rou
         if kind == Kind::Stop && !matches!(child.target, ObjectId::Node(_)) {
             result.issues.push((occurrence, Issue::NonNodeStop));
         }
-        let eligible = explicit.is_some() && child.state == State::Present && before == result.issues.len();
+        let eligible = child.state != State::Deleted && before == result.issues.len();
         if eligible
-            && kind == Kind::Platform
-            && let Some((stop, prior)) = last
+            && let Some((prior, prior_kind)) = last
+            && prior_kind != kind
         {
-            if stop.member.target == child.target {
+            let (stop, platform) = if kind == Kind::Stop { (source, prior) } else { (prior, source) };
+            if stop.member.target == platform.member.target {
                 result.issues.push((occurrence, Issue::SameTarget));
-            } else if prior != access {
-                result.issues.push((occurrence, Issue::AccessMismatch));
-            } else if let Some(visit) = result.visits.last_mut() {
-                visit.evidence = Evidence::Pair { stop, platform: source };
+            } else if let Some(reason) = pairing::reason(data, stop, platform)
+                && let Some(visit) = result.visits.last_mut()
+            {
+                if visit.access != access {
+                    result.issues.push((occurrence, Issue::AccessMismatch));
+                    visit.access = Access::Mixed;
+                }
+                visit.pairing = Some(reason);
+                visit.inferred_from_tag |= explicit.is_none();
+                visit.evidence = Evidence::Pair { stop, platform };
                 continue;
             }
         }
-        if eligible && kind == Kind::Stop {
-            previous = Some((source, access));
+        if eligible {
+            previous = Some((source, kind));
         }
         result.visits.push(PtStop {
             evidence: match kind {
@@ -172,6 +185,7 @@ pub fn route_stops(data: &Snapshot, relation: i64) -> Result<RouteStops<'_>, Rou
                 Kind::Platform => Evidence::Platform(source),
             },
             access,
+            pairing: None,
             inferred_from_tag: explicit.is_none(),
         });
     }
@@ -195,8 +209,8 @@ mod tests {
     fn loop_preserves_source_slots_across_edit_and_undo() -> Result<(), String> {
         let mut editor = Editor::new(document(
             r#"
-        <node id="7" lat="50" lon="4"><tag k="public_transport" v="stop_position"/></node>
-        <way id="7"><nd ref="99"/><tag k="public_transport" v="platform"/></way>
+        <node id="7" lat="50" lon="4"><tag k="public_transport" v="stop_position"/><tag k="name" v="Station"/></node>
+        <way id="7"><nd ref="99"/><tag k="public_transport" v="platform"/><tag k="name" v="Station"/></way>
         <relation id="-3">
           <member type="node" ref="7" role="stop_entry_only"/>
           <member type="way" ref="7" role="platform_entry_only"/>
@@ -229,7 +243,8 @@ mod tests {
         check(&editor.document().snapshot)?;
         editor.apply([Edit::Role { relation: -3, at: 5, role: Some("platform_entry_only".into()) }])?;
         let changed = route_stops(&editor.document().snapshot, -3).map_err(|e| format!("{e:?}"))?;
-        assert_eq!(changed.visits.len(), 4);
+        assert_eq!(changed.visits.len(), 3);
+        assert_eq!(changed.visits[2].access, Access::Mixed);
         assert_eq!(changed.issues, [(Occurrence { parent: ObjectId::Relation(-3), position: 5 }, Issue::AccessMismatch)]);
         assert!(editor.undo());
         check(&editor.document().snapshot)?;

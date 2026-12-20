@@ -139,6 +139,7 @@ impl Panel {
             .filter(|id| snapshot.get(*id).is_some())
             .or_else(|| snapshot.objects().next().map(|o| o.id()));
         self.publish = Publish::default();
+        self.stops = None;
         self.session_saved = false;
         self.changes_open = false;
         if let Some(id) = selected {
