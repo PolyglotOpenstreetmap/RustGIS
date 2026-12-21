@@ -394,6 +394,42 @@ impl Panel {
         false
     }
 }
+/// Show original slots, including repeated uses of either way, in member order.
+pub(super) fn way_review(ui: &mut egui::Ui, data: &Snapshot, way: i64, other: Option<i64>) {
+    ui.weak(if other.is_some() {
+        tl!("Each consecutive pair becomes one visit. All loaded visits must pair up.")
+    } else {
+        tl!("Member positions stay fixed. Forward and backward roles swap. Empty roles stay empty.")
+    });
+    let mut rows = Vec::new();
+    for id in std::iter::once(way).chain(other) {
+        for p in data.parents(ObjectId::Way(id)) {
+            let Some(obj) = data.get(p.parent) else { continue };
+            if obj.metadata.action == Some(Action::Delete) || obj.metadata.visible == Some(false) {
+                continue;
+            }
+            if let Element::Relation { members, .. } = &obj.element
+                && let Some(m) = members.get(p.position)
+            {
+                rows.push((p.parent, p.position, id, m.role.as_deref()));
+            }
+        }
+    }
+    rows.sort_unstable();
+    ui.label(crate::i18n::fmt("{n} loaded occurrences", &[("n", &rows.len().to_string())]));
+    egui::ScrollArea::vertical().id_salt("way-visits").max_height(190.).show_rows(
+        ui,
+        ui.spacing().interact_size.y,
+        rows.len(),
+        |ui, range| {
+            for &(parent, index, id, role) in &rows[range] {
+                let role = role.map_or_else(|| "—".to_owned(), |r| format!("{r:?}"));
+                ui.add(egui::Label::new(format!("{} #{} · {} · {role}", label(parent), index + 1, label(ObjectId::Way(id)))).truncate());
+            }
+        },
+    );
+}
+
 pub(super) fn menu(ui: &mut egui::Ui, b: &mut State) {
     ui.horizontal_wrapped(|ui| {
         for name in [

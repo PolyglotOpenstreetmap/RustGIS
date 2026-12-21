@@ -251,7 +251,7 @@ The example’s original ways belong to a route and require a split review.
 3. **Reverse** changes node order. Inspect **References** and undo to compare.
 
 Join and reverse require complete open ways. Split also accepts multiple selected cuts on a complete open way, or two or more cuts on an eligible closed line without loaded parents. Join and reverse
-require no loaded parent relations. Reverse accepts a limited set of tags to avoid changing direction
+accept compatible route memberships as described in 7c. Reverse accepts a limited set of tags to avoid changing direction
 semantics. Route split propagation is described in 7c. Only loaded references
 are known. Check the original extract before using the exported copy.
 
@@ -317,21 +317,28 @@ for an insertion is separate from the selected occurrence’s existing role.
 Run the [relation walkthrough](osm-relations.jsonl) from the repository root
 with `cargo run -p rustgis-ui-egui --example ui_shot -- doc/osm-relations.jsonl`.
 
-### 7c. Relation-aware splitting — desktop prototype
+### 7c. Route-aware way editing — desktop prototype
 
 Select Main path (way -2) in **walk.osm**, expand **Way geometry**, choose
 position 2 and **Split here**. Review each loaded relation ID and one-based
 position. The first half keeps the way ID. The second gets a new temporary ID.
 The original visit at #1 becomes first then second. The return at #3 becomes
 second then first. Both copies keep the original role. Empty, absent or
-unrecognized roles require an explicit traversal order for every occurrence.
+unrecognized path roles require an explicit traversal order for every occurrence.
+Stop and platform roles block the edit.
 The choice controls order only. It never rewrites the original role.
 
 **Cancel** leaves the document unchanged. **Apply geometry** updates the ways,
 all reviewed route members and their reverse references together. One undo
-restores the original snapshot. Parents other than live relations with a
-single `type=route` tag block the operation. In particular, turn restrictions
+restores the original snapshot. Active parents must have a single
+`type=route` tag. In particular, turn restrictions
 require a different policy. Only loaded references can be checked.
+
+Combine the split halves and inspect the two visits again. Each matching
+pair collapses in place, keeping the selected ID. The middle way stays
+between the outbound and return visits. Reverse Main path and check that
+the roles at #1 and #3 swap while the member IDs stay in the same order.
+See the [way editing rules](OSM-BASIC-EDITING.md#editing-route-ways).
 
 Run `cargo run -p rustgis-ui-egui --example ui_shot -- doc/osm-route-split.jsonl`
 for a combined walkthrough over a small synthetic grid. Run the same command with

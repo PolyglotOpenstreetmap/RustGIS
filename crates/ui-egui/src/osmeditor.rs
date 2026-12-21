@@ -578,8 +578,16 @@ impl Panel {
                     ui.label(tl!("Missing merge node"));
                 }
             }
+            match op {
+                Operation::Reverse(way) => basic::way_review(ui, data, *way, None),
+                Operation::Join { way, other } => basic::way_review(ui, data, *way, Some(*other)),
+                _ => {}
+            }
             if let Operation::RouteSplit { visits, .. } | Operation::Cuts { visits, .. } = op {
-                ui.label(crate::i18n::fmt("{n} loaded visits · first = retained ID, second = new ID", &[("n", &visits.len().to_string())]));
+                ui.label(crate::i18n::fmt(
+                    "{n} loaded visits · the first part in way order keeps the ID",
+                    &[("n", &visits.len().to_string())],
+                ));
                 egui::ScrollArea::vertical().id_salt("split-visits").max_height(190.).show_rows(
                     ui,
                     ui.spacing().interact_size.y,
@@ -750,7 +758,7 @@ impl Panel {
                             self.operation = Some(Operation::Disconnect { way: *way, at });
                         }
                         if ui.button(tl!("Reverse")).clicked() {
-                            self.operation = Some(Operation::Reverse(*way));
+                            self.review = Some((Operation::Reverse(*way), crate::i18n::fmt("Reverse way {way}?", &[("way", &way.to_string())])));
                         }
                     });
                     ui.label(tl!("Other way ID (retain selected way)"));
