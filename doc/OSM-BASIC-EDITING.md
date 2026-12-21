@@ -46,7 +46,28 @@ receives the new node. A shared point belongs to both the sketch and the
 target, even if several points on the same edge were drawn in reverse
 order. Escape abandons the sketch. One Undo reverses a finished sketch
 and its insertions together. Use **Join node** for an existing detached
-node. Dragging an existing node onto an edge is a separate workflow.
+node when the way should bend to reach the node.
+
+### Connecting an existing node
+
+To move a stop position onto a road, enable **Snap** in Select mode.
+Drag the node onto the road and look for the orange square and way ID.
+Release, check the target in the side panel, then choose **Apply geometry**.
+The editor inserts the same node ID into the road. Other ways that share
+the node follow its new position. One Undo restores the position and road.
+An ambiguous edge blocks placement. Zoom in and retry. A way that already
+contains the dragged node is excluded from edge snapping.
+
+In iD style, hold Alt at release to move freely. Drop onto another node
+with Snap enabled to propose a merge. In JOSM style, Ctrl bypasses edge
+snapping and requests a merge when released over another node. To merge
+two selected nodes, use M in JOSM or C in iD. Check which ID will survive.
+For each conflicting tag, select the value to retain before applying.
+Duplicate keys within a single object require separate cleanup. Only
+loaded parent objects can be checked. Escape cancels the review.
+
+To disconnect a shared vertex, select the way and Shift-click the vertex,
+then use G in JOSM or **Disconnect** in the iD context menu.
 
 ### Scope of this iteration
 
