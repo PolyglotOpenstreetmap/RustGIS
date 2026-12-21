@@ -36,7 +36,7 @@ struct Key {
 
 #[derive(Default)]
 pub(super) struct Background {
-    pub(super) rows: Vec<super::catalog::Entry>,
+    pub(super) picker: super::picker::Picker,
     pub(super) pending: bool,
     selected: Option<u64>,
     hidden: bool,
@@ -66,6 +66,7 @@ fn adjust(bytes: &mut [u8], [brightness, contrast]: [f32; 2]) {
 impl Background {
     pub(super) fn paint(&mut self, app: &mut RustGisApp, ui: &mut egui::Ui, rect: egui::Rect) {
         self.pending = false;
+        self.picker.preferences();
         let map = app.session.map();
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0., ui.visuals().extreme_bg_color);
@@ -87,40 +88,39 @@ impl Background {
         let current = |id: Option<u64>| sources.iter().find(|(_, key, _)| Some(*key) == id).or_else(|| sources.first()).copied();
         let mut load = false;
         let mut add = None;
+        let window = egui::Id::unique("osm-imagery-picker");
+        if std::mem::take(&mut self.picker.expand) {
+            let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), window.with("collapsing"), false);
+            state.set_open(true);
+            state.store(ui.ctx());
+        }
         egui::Window::new(tl!("OSM imagery"))
+            .id(window)
+            .vscroll(true)
+            .max_height((rect.height() - 56.).max(120.))
             .default_open(false)
             .default_pos(egui::pos2((rect.right() - 315.).max(rect.left()), rect.top() + 8.))
             .default_width(290.)
             .resizable(false)
             .show(ui.ctx(), |ui| {
                 ui.weak(tl!("Verify tracing permission and attribution for each source."));
-                load = ui
-                    .add_enabled(
-                        app.osm_editor.job.is_none() && center.is_some(),
-                        egui::Button::new(tl!("Search local Editor Layer Index…")),
-                    )
-                    .clicked();
-                if !self.rows.is_empty() {
-                    ui.collapsing(crate::i18n::fmt("{n} sources at search centre", &[("n", &self.rows.len().to_string())]), |ui| {
-                        egui::ScrollArea::vertical().max_height(180.).show(ui, |ui| {
-                            for row in &self.rows {
-                                ui.strong(row.params["name"].as_str().unwrap_or_default());
-                                ui.label(row.params["attribution"].as_str().unwrap_or_default());
-                                ui.label(crate::i18n::fmt(
-                                    "OSM permission: {permission} · {terms}",
-                                    &[
-                                        ("permission", row.permission.as_deref().unwrap_or(tl!("unspecified"))),
-                                        ("terms", row.license.as_deref().unwrap_or(tl!("Check provider terms"))),
-                                    ],
-                                ));
-                                ui.label(row.params["url"].as_str().unwrap_or_default());
-                                if ui.button(tl!("Add online layer to project")).clicked() {
-                                    add = Some(row.params.clone());
-                                }
-                                ui.separator();
-                            }
-                        });
+                ui.add_enabled_ui(app.osm_editor.job.is_none(), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .button(tl!("Find imagery"))
+                            .on_hover_text(tl!("Load JOSM and Editor Layer Index. Recheck after seven days."))
+                            .clicked()
+                        {
+                            self.picker.request = Some(false);
+                        }
+                        if ui.button(tl!("Refresh")).on_hover_text(tl!("Check both catalogues for updates now.")).clicked() {
+                            self.picker.request = Some(true);
+                        }
+                        load = ui.button(tl!("Local GeoJSON…")).clicked();
                     });
+                });
+                if let Some(p) = center {
+                    add = self.picker.show(ui, (p.x, p.y));
                 }
                 if sources.is_empty() {
                     ui.label(tl!("Add a raster or tile layer from Home → Basemap or Add Data."));
@@ -133,6 +133,12 @@ impl Background {
                             ui.selectable_value(&mut self.selected, Some(*id), *title);
                         }
                     });
+                    if let Some((Source::Tile(i), _, _)) = current(self.selected)
+                        && map.tiles[i].anonymous
+                        && map.tiles[i].kind == TileKind::Raster
+                    {
+                        self.picker.cache_control(ui, &map.tiles[i].url);
+                    }
                     let mut opacity = 1. - self.fade;
                     ui.add(egui::Slider::new(&mut opacity, 0.0..=1.0).text(tl!("Opacity")));
                     self.fade = 1. - opacity;
@@ -162,11 +168,13 @@ impl Background {
                     }
                 }
             });
-        if load
-            && let Some(p) = center
-            && let Some(path) = crate::dialogs::pick_open(&["geojson", "json"], "Editor Layer Index")
+        if app.osm_editor.job.is_none()
+            && let Some(refresh) = self.picker.request.take()
         {
-            self.rows.clear();
+            app.osm_editor.start(ui.ctx(), false, move |cancel| super::picker::download(refresh, cancel));
+            return;
+        }
+        if load && let Some(path) = crate::dialogs::pick_open(&["geojson", "json"], "Editor Layer Index") {
             app.osm_editor.start(ui.ctx(), false, move |cancel| {
                 use std::io::Read;
                 let path = std::path::Path::new(&path);
@@ -180,18 +188,24 @@ impl Background {
                 if bytes.len() as u64 > MAX {
                     return Err("Index exceeds 16 MiB".into());
                 }
-                super::catalog::search(&bytes, p.x, p.y, cancel).map(super::Done::Catalog)
+                super::catalog::local(&bytes, cancel).map(|rows| super::Done::Catalog(rows, "Local GeoJSON".into()))
             });
             return;
         }
-        if let Some(params) = add {
+        if let Some((params, key)) = add {
+            if let Some(t) = map.tiles.iter().find(|t| t.anonymous && t.visible && t.kind == TileKind::Raster && params["url"] == t.url) {
+                self.selected = Some(identity(("tile", &t.url, &t.name)));
+                self.hidden = false;
+                self.picker.used(key);
+                return;
+            }
             match app.run("map.addTiles", params) {
                 Ok(added) => {
                     // The layer as stored: its name may have been tidied, and its place is the command's to say.
                     let stored = added["index"].as_u64().and_then(|i| app.session.map().tiles.get(i as usize));
                     self.selected = stored.map(|t| identity(("tile", &t.url, &t.name)));
                     self.hidden = false;
-                    self.rows.clear();
+                    self.picker.used(key);
                 }
                 Err(e) => app.osm_editor.message = e.to_string(),
             }
@@ -237,7 +251,10 @@ impl Background {
                 Source::Raster(i) => bg.layers.push(map.layers[i].clone()),
             }
             let view = View { camera, width: rect.width() as f64, height: rect.height() as f64, pixels_per_point: ppp as f64, sky: false };
-            let Some(mut frame) = render::rustgis_tiles::template::with_display_scale(ppp, || render::render(&mut bg, &view)) else {
+            let disk = bg.tiles.first().is_some_and(|t| t.anonymous && t.kind == TileKind::Raster && self.picker.permitted(&t.url));
+            let Some(mut frame) = render::rustgis_tiles::cache::with_imagery_cache(disk, || {
+                render::rustgis_tiles::template::with_display_scale(ppp, || render::render(&mut bg, &view))
+            }) else {
                 return;
             };
             let size = [frame.pixmap.width() as usize, frame.pixmap.height() as usize];

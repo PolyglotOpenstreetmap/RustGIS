@@ -102,7 +102,7 @@ enum Done {
     Located(Option<rustgis_engine::data::osm::spatial::Whereabouts>),
     Session,
     Export,
-    Catalog(Vec<catalog::Entry>),
+    Catalog(Vec<catalog::Entry>, String),
     Loaded(Editor),
     Saved,
 }
@@ -353,12 +353,11 @@ impl Panel {
                         self.review_download(doc);
                     }
                 }
-                Ok(Ok(Done::Catalog(rows))) if !job.cancel.load(Ordering::Relaxed) => {
-                    self.message =
-                        crate::i18n::fmt("{n} compatible imagery sources at the search centre.", &[("n", &rows.len().to_string())]);
-                    self.imagery.rows = rows;
+                Ok(Ok(Done::Catalog(rows, status))) if !job.cancel.load(Ordering::Relaxed) => {
+                    self.message = crate::i18n::fmt("{n} compatible imagery entries loaded.", &[("n", &rows.len().to_string())]);
+                    self.imagery.picker.install(rows, status);
                 }
-                Ok(Ok(Done::Catalog(_))) => self.message = tl!("Cancelled").into(),
+                Ok(Ok(Done::Catalog(..))) => self.message = tl!("Cancelled").into(),
                 Ok(Ok(Done::Loaded(editor))) if !job.cancel.load(Ordering::Relaxed) => {
                     self.editor = Some(Arc::new(editor));
                     self.message.clear();
@@ -942,6 +941,7 @@ mod download;
 mod files;
 mod imagery;
 mod interaction;
+mod picker;
 mod publish;
 mod relation;
 mod stops;

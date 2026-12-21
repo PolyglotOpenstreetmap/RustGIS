@@ -260,30 +260,61 @@ Run the [editing walkthrough](osm-editing.jsonl) from the repository root with
 
 ### 6f. Tracing imagery — desktop prototype
 
-Add a georeferenced raster with **Add Data**, or add imagery through
-**Home → Add → Basemap → Add Tile Layer**. In the working copy expand
-**OSM imagery** at the top right. Choose a visible project raster or a
-compatible raster tile source. Project vector layers stay hidden so the
-original OSM geometry cannot be mistaken for the current edit. This view
-uses the flat map camera. Globe imagery is unsupported.
+Open an OSM working copy and choose **OSM Editor → Imagery → Find imagery**.
+Both JOSM and iD interaction styles share the same picker. The first search
+requests the [JOSM directory](https://josm.openstreetmap.de/maps) and the
+[Editor Layer Index](https://osmlab.github.io/editor-layer-index/imagery.geojson).
+It sends no viewport or OSM objects to either directory. **Local GeoJSON…**
+instead reads a local Editor Layer Index file up to 16 MiB.
 
-**Hide imagery**, opacity, brightness and contrast affect the working canvas.
-On Web Mercator maps the east and north controls shift the image in approximate
-ground metres without moving nodes. Offsets are remembered separately for each
-source and 0.1° map-centre cell while the copy is open. Crossing a cell boundary
-can change the applied offset. Reset the correction before checking another
-alignment. These visual settings are not written to the project or XML.
+**Nearby** filters the loaded catalogues at the map centre. Pan to change
+the results without fetching the catalogues again. Filter by name, star
+favourites, or choose from the last twelve catalogue layers used. Favourites
+and recent results outside the current coverage are disabled. The picker
+shows attribution, zoom limits, dates and resolution where supplied. Check
+the provider’s terms and permission to trace. Inclusion in a directory
+does not grant permission.
 
-To find regional sources, download the [Editor Layer Index GeoJSON](https://osmlab.github.io/editor-layer-index/imagery.geojson).
-Pan to the area and choose **Search local Editor Layer Index…**. This searches
-a local file up to 16 MiB at the current centre. Repeat the search after moving.
-Only supported HTTPS photo and historical photo TMS templates with attribution
-text are listed. The picker skips unsupported placeholders, WMS and entries
-requiring special configuration. Verify the provider, URL, licence and tracing
-permissions before using a source. The directory cannot grant permission.
-**Add online layer to project** adds an anonymous raster tile layer using
-RustGIS’s normal map command. This changes the GIS project and can contact
-the provider. It does not modify the OSM snapshot.
+**Add online layer to project** selects the source for tracing and adds
+an anonymous raster layer to the GIS project unless already visible.
+This contacts the provider for the visible tiles. It leaves the OSM
+snapshot untouched. Only supported HTTPS photographic templates with
+attribution are listed. These include XYZ/TMS, template-based WMTS and
+JOSM WMS entries advertising Web Mercator with supported placeholders.
+For other sources use **Imagery → Custom XYZ / TMS…** or **WMS / WMTS
+service…**. Use **Add Data** for a georeferenced raster.
+
+Open **Imagery → Background and offsets** or expand **OSM imagery**
+in the upper right to choose a visible project raster or compatible tile
+layer. Project vector layers stay hidden while tracing. Use the flat map.
+**Hide imagery**, opacity, brightness and contrast affect only the working
+canvas. On Web Mercator maps the east and north controls shift the image
+in approximate ground metres without moving nodes. Offsets are remembered
+per source and 0.1° map-centre cell while the copy is open. Check alignment
+after crossing a cell boundary. These visual settings stay out of the
+project and XML.
+
+#### Cache behaviour
+
+- **Find imagery** reads the local copies for seven days after each
+  successful check. The next search then checks for updates. **Refresh**
+  requests a check immediately. Each source uses its own ETag and
+  Last-Modified validators when available. A failed download or invalid
+  document leaves the previous usable copy available. Each response is
+  limited to 24 MiB. No catalogue checks run on a timer.
+- **Cache public tiles on disk** is opt-in per anonymous raster source.
+  Enable it only if the provider permits storage. It applies to future
+  requests. Eligible direct HTTPS images need explicit public caching
+  and a positive remaining max-age. Responses with cookies, Vary or
+  restrictive directives are excluded. Entries expire within 24 hours.
+  The cache uses 1,024 slots of at most 512 KiB per image. Different
+  requests can evict each other. No areas are prefetched.
+- The RustGIS cache folder holds the catalogues under `osm-imagery` and
+  tile slots under `osm-imagery/tiles`. With RustGIS closed, clearing
+  this folder forces fresh downloads. The configuration file
+  `osm-imagery.json` stores template hashes for favourites, recent
+  selections and cache permissions. Offline directory search does not
+  guarantee offline imagery. Use a local raster or tile archive for that.
 
 ## 7. Ordered relation editing
 
