@@ -1,22 +1,27 @@
 //! Geometry transactions. Validate the entire plan before exchanging any objects.
 #[path = "route.rs"]
 mod route;
+#[path = "snap.rs"]
+mod snap;
 #[path = "transform.rs"]
 mod transform;
 use super::{Action, Batch, Editor, Element, NodeId, Object, ObjectId, Position};
 use crate::osm::model::{Metadata, Snapshot};
 pub use route::Visit;
+pub use snap::EdgeSnap;
 use std::collections::{BTreeMap, BTreeSet};
 pub use transform::{Transform, transform};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Vertex {
     Existing(NodeId),
+    OnEdge(EdgeSnap),
     New(Position),
 }
 
 pub enum Operation {
     Point(Position),
+    SnapPoint(EdgeSnap),
     Draw(Vec<Vertex>),
     Area(Vec<Vertex>),
     Extend { way: i64, start: bool, points: Vec<Vertex> },
@@ -126,6 +131,11 @@ impl Editor {
             Ok(id)
         };
         let focus = match op {
+            Operation::SnapPoint(s) => {
+                let n = add(s.point())?;
+                snap::stage(data, &mut batch, vec![(s, n)])?;
+                ObjectId::Node(n)
+            }
             Operation::Point(p) => ObjectId::Node(add(p)?),
             Operation::Delete(id) => {
                 if matches!(id, ObjectId::Relation(_)) || data.parents(id).any(|p| active(data, p.parent)) {
@@ -150,6 +160,7 @@ impl Editor {
                         return Err("Choose an edge".into());
                     }
                     let p = match point {
+                        Vertex::OnEdge(_) => return Err("Use a single target edge".into()),
                         Vertex::New(p) => valid(p)?,
                         Vertex::Existing(n) => position(data, n)?,
                     };
@@ -159,6 +170,7 @@ impl Editor {
                     nodes.insert(
                         at,
                         match point {
+                            Vertex::OnEdge(_) => return Err("Use a single target edge".into()),
                             Vertex::New(p) => add(p)?,
                             Vertex::Existing(n) => n,
                         },
@@ -179,8 +191,17 @@ impl Editor {
                     return Err("Draw 2–2000 vertices".into());
                 }
                 let mut nodes = vec![];
+                let mut snaps = Vec::new();
                 for &v in points {
                     let n = match v {
+                        Vertex::OnEdge(s) => {
+                            if matches!(op,Operation::Extend{way,..} if way==s.way()) {
+                                return Err("Cannot extend back onto the same way edge".into());
+                            }
+                            let n = add(s.point())?;
+                            snaps.push((s, n));
+                            n
+                        }
                         Vertex::Existing(n) => {
                             position(data, n)?;
                             n
@@ -189,6 +210,7 @@ impl Editor {
                     };
                     nodes.push(n);
                 }
+                snap::stage(data, &mut batch, snaps)?;
                 if let Operation::Extend { way, start, .. } = op {
                     let (mut original, mut old) = complete(data, way)?;
                     if start {
@@ -211,6 +233,7 @@ impl Editor {
                     let mut shape = Vec::new();
                     for v in points {
                         let p = match v {
+                            Vertex::OnEdge(s) => s.point(),
                             Vertex::New(p) => *p,
                             Vertex::Existing(n) => position(data, *n)?,
                         };

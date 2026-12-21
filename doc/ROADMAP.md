@@ -223,8 +223,12 @@ use **Insert existing node**.
 
 Enable **Snap** in **OSM → Tools** to reuse a nearby existing node when placing a point or
 drawing a way. The orange ring marks a target within ten screen points.
-Snapping does not insert a node into a segment. With snapping off, overlapping
-points retain distinct IDs.
+If no node is nearby, a square marks an edge within six screen points.
+The label identifies the way and the one-based starting vertex of the
+segment. Finish the sketch to insert a shared node in the original way.
+A point placed on a segment inserts the node immediately. Undo reverses
+the entire edit in one step. With snapping off, overlapping points retain
+distinct IDs. For a demonstration run [the snapping walkthrough](osm-edge-snap.jsonl).
 
 **Merge into another node** retains the entered target’s position and redirects
 loaded references, including repeated relation members in their original slots.

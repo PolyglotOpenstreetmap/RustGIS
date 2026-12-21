@@ -2,6 +2,7 @@
 use super::*;
 use crate::mapview::{lonlat_to_screen, screen_to_lonlat};
 use egui::{Color32, Pos2, Stroke};
+use rustgis_engine::data::osm::edit::EdgeSnap;
 use rustgis_engine::data::osm::spatial::Area;
 use rustgis_engine::geom::Coord;
 
@@ -53,6 +54,9 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
     let mut vertex_hit = None;
     let mut insert = None;
     let mut edge_hit = None;
+    let snapping = panel.snap && !(if josm { modifiers.command } else { modifiers.alt });
+    let drawing = snapping && panel.tool != Tool::Select;
+    let mut candidates = Vec::new();
     let mut hits = Vec::new();
     let mut enclosed = Vec::new();
     let outline = &panel.basic.outline;
@@ -190,6 +194,13 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
                 if d < 6. && !hits.contains(&o.id()) {
                     hits.push(o.id());
                 }
+                if drawing && d < 6. && !(matches!(panel.tool, Tool::Extend(_)) && panel.id == Some(o.id())) {
+                    let v = b - a;
+                    let fraction = (p - a).dot(v) / v.length_sq();
+                    if fraction > 0. && fraction < 1. {
+                        candidates.push((id, index, f64::from(fraction)));
+                    }
+                }
                 if d < line_distance {
                     edge_hit = Some((id, index + 1));
                     line_distance = d;
@@ -280,21 +291,56 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
             }
         }
     }
-    let snap = node.filter(|_| panel.snap && !(if josm { modifiers.command } else { modifiers.alt }));
+    let snap = node.filter(|_| snapping);
     let first = panel.vertices.first().and_then(|v| match v {
+        Vertex::OnEdge(s) => project(s.point()),
         Vertex::New(p) => project(*p),
         Vertex::Existing(n) => locate(*n),
     });
     let close = panel.vertices.len() >= 3 && first.zip(pointer).is_some_and(|(a, b)| a.distance(b) < 10.);
-    if close && let Some(p) = first {
+    let closing = close && !matches!(panel.tool, Tool::Extend(_));
+    let mut blocked = false;
+    let mut edge = None;
+    if drawing && !closing && snap.is_none() && !candidates.is_empty() {
+        if candidates.len() > 1 {
+            let preferred: Vec<_> = candidates.iter().copied().filter(|(w, _, _)| panel.id == Some(ObjectId::Way(*w))).collect();
+            if preferred.len() == 1 {
+                candidates = preferred;
+            }
+        }
+        let hint = if let [(way, index, t)] = candidates.as_slice() {
+            match EdgeSnap::interpolated(data, *way, *index, *t, |a, b| inverse(project(a)?.lerp(project(b)?, *t as f32))) {
+                Ok(s) => {
+                    edge = Some(s);
+                    format!("{} {way} · #{}", tl!("Insert on way"), index + 1)
+                }
+                Err(e) => {
+                    blocked = true;
+                    e
+                }
+            }
+        } else {
+            blocked = true;
+            tl!("Multiple edges. Zoom in or select a way before drawing.").to_owned()
+        };
+        if let Some(p) = pointer {
+            let at = p + egui::vec2(12., -28.);
+            let galley = painter.layout_no_wrap(hint, egui::FontId::proportional(13.), Color32::WHITE);
+            let at = egui::pos2(at.x.min(rect.right() - galley.size().x - 6.), at.y.max(rect.top() + 5.));
+            painter.rect_filled(egui::Rect::from_min_size(at, galley.size()).expand(4.), 3., Color32::from_rgb(35, 51, 70));
+            painter.galley(at, galley, Color32::WHITE);
+        }
+    }
+    if closing && let Some(p) = first {
         painter.circle_stroke(p, 10., Stroke::new(2., accent));
     }
     if panel.tool != Tool::Select {
-        let end = snap.and_then(locate).or(pointer);
+        let end = if closing { first } else { snap.and_then(locate).or_else(|| edge.and_then(|s| project(s.point()))).or(pointer) };
         let mut last = None;
         for v in &panel.vertices {
             let screen = match v {
                 Vertex::Existing(n) => locate(*n),
+                Vertex::OnEdge(s) => project(s.point()),
                 Vertex::New(p) => project(*p),
             };
             if let Some(p) = screen {
@@ -312,7 +358,14 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
             {
                 painter.line_segment([a, p], Stroke::new(1.5, accent));
             }
-            if snap.is_some() {
+            if edge.is_some() {
+                painter.rect_stroke(
+                    egui::Rect::from_center_size(p, egui::vec2(14., 14.)),
+                    2.,
+                    Stroke::new(2., accent),
+                    egui::StrokeKind::Outside,
+                );
+            } else if snap.is_some() {
                 painter.circle_stroke(p, 9., Stroke::new(2., accent));
             }
             if let Some(a) = last {
@@ -523,7 +576,7 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
         }
     }
 
-    if !resp.clicked() {
+    if !resp.clicked() || blocked {
         return;
     }
     match panel.tool {
@@ -555,6 +608,8 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
         Tool::Point => {
             if let Some(n) = snap {
                 panel.focus(ObjectId::Node(n));
+            } else if let Some(s) = edge {
+                panel.operation = Some(Operation::SnapPoint(s));
             } else if let Some(p) = coord {
                 panel.operation = Some(Operation::Point(p));
             }
@@ -580,7 +635,7 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
                 && panel.vertices.is_empty()
                 && let Some(p) = coord
             {
-                panel.operation = Some(Operation::Point(p));
+                panel.operation = Some(edge.map_or(Operation::Point(p), Operation::SnapPoint));
                 return;
             }
             if close && !matches!(panel.tool, Tool::Extend(_)) {
@@ -593,7 +648,7 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
                 panel.operation = interaction::finish(id, &panel.tool, panel.profile, &panel.vertices);
                 return;
             }
-            if let Some(v) = snap.map(Vertex::Existing).or_else(|| coord.map(Vertex::New))
+            if let Some(v) = snap.map(Vertex::Existing).or_else(|| edge.map(Vertex::OnEdge)).or_else(|| coord.map(Vertex::New))
                 && panel.vertices.len() < 2000
                 && panel.vertices.last() != Some(&v)
             {

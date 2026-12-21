@@ -87,7 +87,7 @@ pub use reconcile::Review;
 // A saved session is the desktop editor's, and is checked with a hash the web build does not carry.
 #[cfg(not(target_arch = "wasm32"))]
 mod session;
-pub use geometry::{Operation, Transform, Vertex, Visit, transform};
+pub use geometry::{EdgeSnap, Operation, Transform, Vertex, Visit, transform};
 #[cfg(not(target_arch = "wasm32"))]
 pub use session::MAX_SESSION_BYTES;
 type Batch = Vec<(ObjectId, Option<Object>)>;

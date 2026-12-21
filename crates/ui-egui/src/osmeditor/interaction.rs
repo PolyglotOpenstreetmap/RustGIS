@@ -16,6 +16,7 @@ pub(super) fn finish(id: ObjectId, tool: &Tool, profile: Profile, vertices: &[Ve
         return (vertices.len() > 1).then(|| Operation::Extend { way, start: *start, points: vertices.to_vec() });
     }
     match vertices {
+        [Vertex::OnEdge(s)] if profile == Profile::Josm => Some(Operation::SnapPoint(*s)),
         [Vertex::New(p)] if profile == Profile::Josm => Some(Operation::Point(*p)),
         [_, _, ..] => Some(Operation::Draw(vertices.to_vec())),
         _ => None,
@@ -114,7 +115,8 @@ pub(super) fn draft(
             if ui.add_enabled(!matches!(tool, Tool::Extend(_)) || vertices.len() > 1, egui::Button::new(tl!("Back"))).clicked() {
                 vertices.pop();
             }
-            let single = *tool == Tool::Draw && profile == Profile::Josm && matches!(vertices.as_slice(), [Vertex::New(_)]);
+            let single =
+                *tool == Tool::Draw && profile == Profile::Josm && matches!(vertices.as_slice(), [Vertex::New(_) | Vertex::OnEdge(_)]);
             let label = if *tool == Tool::Area {
                 tl!("Finish area")
             } else if single {
@@ -132,6 +134,6 @@ pub(super) fn draft(
             }
         });
     } else if *tool == Tool::Point {
-        ui.label(tl!("Click to place a node. Snap reuses nearby nodes."));
+        ui.label(tl!("Click to place a node. Snap reuses nodes or inserts a vertex on an edge."));
     }
 }

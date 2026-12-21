@@ -31,6 +31,23 @@ implementation. The two styles edit exactly the same OSM graph.
 6. Run `cargo run -p rustgis-ui-egui --example ui_shot -- doc/osm-basic.jsonl`
    to inspect a synthetic shape before and after squaring and undoing.
 
+### Drawing onto existing ways
+
+Turn on **Snap** in the OSM ribbon. An orange ring reuses an existing
+node. A square and a way label mark a proposed insertion. Existing nodes
+take priority. Point, Line, Area and Continue can insert a vertex on a
+target edge. Continue excludes the way currently being extended. Merely
+crossing another line does not create a junction. Hold Ctrl in JOSM style
+or Alt in iD style to bypass snapping for one click.
+
+At overlapping edges, select the intended way before drawing or zoom in.
+If there is no unique target, the click is blocked. Only the indicated way
+receives the new node. A shared point belongs to both the sketch and the
+target, even if several points on the same edge were drawn in reverse
+order. Escape abandons the sketch. One Undo reverses a finished sketch
+and its insertions together. Use **Join node** for an existing detached
+node. Dragging an existing node onto an edge is a separate workflow.
+
 ### Scope of this iteration
 
 The table below is the interaction target. The current implementation keeps
@@ -42,7 +59,7 @@ is limited to explicitly linear tagging without loaded parents. Delete works
 on one unreferenced object at a time and leaves orphan vertices for review.
 
 Use **Join node** after setting an edge's starting position in **Way geometry**.
-Automatic edge snapping during drawing, expanding a point out of a feature,
+Expanding a point out of a feature,
 guide-based squaring, protected anchors, curve-preserving distribution,
 three-point circle creation, arbitrary reflection axes and
 polygon partition are follow-up work. Ring closure by itself adds no area tag.

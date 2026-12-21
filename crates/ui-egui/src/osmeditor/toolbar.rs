@@ -230,7 +230,7 @@ pub(crate) fn tab(app: &mut RustGisApp, ui: &mut egui::Ui) {
                 app,
                 "vertices",
                 "Snap",
-                "Reuse a nearby existing node when placing or drawing.",
+                "Reuse a nearby node or insert a shared vertex on a way. Hold Ctrl in JOSM or Alt in iD to bypass.",
                 run,
                 params("snap"),
                 checked,
