@@ -69,6 +69,30 @@ loaded parent objects can be checked. Escape cancels the review.
 To disconnect a shared vertex, select the way and Shift-click the vertex,
 then use G in JOSM or **Disconnect** in the iD context menu.
 
+### Editing route ways
+
+Review the loaded relations before applying an edit. Member numbers start at
+one. The editor checks all affected routes together. A failure leaves every
+way, relation and undo entry unchanged. Unloaded references remain unknown.
+
+- **Split** (JOSM P, iD X) keeps the first part’s ID. Each visit expands
+  independently, in reverse part order for a backward traversal. Choose
+  the direction of each undecided visit. The role itself stays unchanged.
+  Review again if the node sequence or selected cuts change.
+- **Combine** (C) keeps the primary way ID. The ways must have identical
+  ordered tags and meet end to start. Every occurrence must pair with its
+  immediate neighbor in the same route. Forward pairs follow way order,
+  backward pairs follow the opposite order. Two absent roles or two
+  explicitly empty roles allow either order. A stop between the two ways,
+  a partial traversal, mixed roles or an unsupported role blocks the edit.
+- **Reverse** (JOSM R, iD V) reverses node order and swaps each explicit
+  `forward` and `backward` role in place. Absent and empty roles remain
+  distinct. Other roles and potentially directional tags block reversal.
+
+Stop and platform memberships, turn restrictions and other non-route
+relations require separate review and block these operations. Closed ways
+with loaded parents remain outside this workflow.
+
 ### Scope of this iteration
 
 The table below is the interaction target. The current implementation keeps

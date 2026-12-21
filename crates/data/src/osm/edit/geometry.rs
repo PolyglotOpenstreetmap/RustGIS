@@ -100,14 +100,6 @@ fn check(nodes: &[NodeId]) -> Result<(), String> {
     Ok(())
 }
 
-fn open(data: &Snapshot, way: i64) -> Result<(Object, Vec<NodeId>), String> {
-    let id = ObjectId::Way(way);
-    if data.parents(id).next().is_some() {
-        return Err("Resolve relation membership before changing way structure".into());
-    }
-    complete(data, way)
-}
-
 fn complete(data: &Snapshot, way: i64) -> Result<(Object, Vec<NodeId>), String> {
     let obj = live(data, ObjectId::Way(way))?;
     let Element::Way { nodes, .. } = &obj.element else { return Err("Expected way".into()) };
@@ -378,12 +370,13 @@ impl Editor {
                 ObjectId::Node(keep)
             }
             Operation::Reverse(way) => {
-                let (mut o, mut nodes) = open(data, way)?;
+                let (mut o, mut nodes) = complete(data, way)?;
                 if o.tags.iter().any(|(k, _)| !matches!(k.as_str(), "name" | "ref" | "surface" | "source" | "note" | "width" | "highway"))
                     || o.tags.iter().any(|(k, v)| k == "highway" && v.starts_with("motorway"))
                 {
                     return Err("Review directional or unsupported tags before reversing".into());
                 }
+                route::reverse(data, way, &mut batch)?;
                 nodes.reverse();
                 o.element = Element::Way { id: way, nodes };
                 put(&mut batch, o);
@@ -409,7 +402,7 @@ impl Editor {
                         put(&mut batch, part);
                     }
                 }
-                route::stage(data, way, &ids, &visits, &mut batch)?;
+                route::stage(data, way, &cuts, &ids, &visits, &mut batch)?;
                 put(&mut batch, original);
                 ObjectId::Way(*ids.last().ok_or("Missing split part")?)
             }
@@ -417,12 +410,13 @@ impl Editor {
                 if way == other {
                     return Err("Choose two ways".into());
                 }
-                let (mut o, mut nodes) = open(data, way)?;
-                let (second, mut tail) = open(data, other)?;
+                let (mut o, mut nodes) = complete(data, way)?;
+                let (second, mut tail) = complete(data, other)?;
                 if o.tags != second.tags {
                     return Err("Resolve different way tags before joining".into());
                 }
-                if nodes.last() != tail.first() {
+                let prepend = nodes.last() != tail.first();
+                if prepend {
                     if tail.last() != nodes.first() {
                         return Err("Ways must meet end to start".into());
                     }
@@ -435,6 +429,7 @@ impl Editor {
                 }
                 o.element = Element::Way { id: way, nodes };
                 put(&mut batch, o);
+                route::combine(data, way, other, prepend, &mut batch)?;
                 retire(&mut batch, second);
                 ObjectId::Way(way)
             }
@@ -628,7 +623,7 @@ mod tests {
     fn reject_unsafe_way_changes_without_recording_history() -> Result<(), String> {
         let mut e = Editor::new(read(include_bytes!("../walk.osm")).map_err(|e| e.to_string())?)?;
         assert!(e.geometry(Operation::Split { way: -2, at: 1 }).is_err());
-        assert!(e.geometry(Operation::Reverse(-1)).is_err());
+        assert!(e.geometry(Operation::Join { way: -2, other: -1 }).is_err());
         assert!(e.geometry(Operation::Merge { source: NodeId(-4), keep: NodeId(-1) }).is_err());
         assert!(!e.undo());
         Ok(())
