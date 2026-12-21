@@ -1345,12 +1345,12 @@ fn main_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 app.map.camera_moved = true;
             }
         }
-        if resp.dragged() {
+        crate::osmeditor::handle(app, ui, rect, &resp);
+        if resp.dragged() && app.osm_editor.pan(ui, &resp) {
             // As on the map: the grabbed ground stays under the pointer, tilted or not.
             drag_grabbed(app, rect, &resp, resp.drag_delta(), w, h);
             app.map.camera_moved = true;
         }
-        crate::osmeditor::handle(app, ui, rect, &resp);
         app.map.filling = app.osm_editor.imagery_pending();
         return;
     }

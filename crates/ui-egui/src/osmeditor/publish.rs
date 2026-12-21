@@ -29,7 +29,13 @@ impl Publish {
 
 impl Panel {
     pub(super) fn publish_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        if self.job.is_some() || self.review.is_some() || self.operation.is_some() || !self.vertices.is_empty() || self.proposed.is_some() {
+        if self.job.is_some()
+            || self.basic.pending()
+            || self.review.is_some()
+            || self.operation.is_some()
+            || !self.vertices.is_empty()
+            || self.proposed.is_some()
+        {
             return;
         }
         let Some(editor) = &self.editor else { return };

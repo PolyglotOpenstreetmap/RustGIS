@@ -46,7 +46,22 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
         ((-180.0..=180.).contains(&c.x) && (-90.0..=90.).contains(&c.y))
             .then(|| Position { lon_e7: (c.x * 1e7).round() as i64, lat_e7: (c.y * 1e7).round() as i64 })
     };
+    let modifiers = ui.input(|i| i.modifiers);
+    let josm = panel.profile == interaction::Profile::Josm;
+    let origin = ui.input(|i| i.pointer.press_origin());
+    let mut over_selection = false;
+    let mut vertex_hit = None;
+    let mut insert = None;
+    let mut edge_hit = None;
+    let mut hits = Vec::new();
+    let mut enclosed = Vec::new();
+    let outline = &panel.basic.outline;
+    let selecting = !outline.is_empty();
+    let mut midpoint = None;
     let locate = |n: NodeId| {
+        if let Some(&pos) = panel.basic.moves.get(&n) {
+            return project(pos);
+        }
         let pos = node_position(data, n)?;
         project(if panel.id == Some(ObjectId::Node(n)) { panel.proposed.unwrap_or(pos) } else { pos })
     };
@@ -102,6 +117,18 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
         _ => None,
     };
     let mut ways = data.ways_in(view);
+    if !panel.basic.moves.is_empty() {
+        let mut visible: std::collections::BTreeSet<_> = ways.iter().copied().collect();
+        for n in panel.basic.moves.keys() {
+            for parent in data.parents(ObjectId::Node(*n)) {
+                if let ObjectId::Way(id) = parent.parent
+                    && visible.insert(id)
+                {
+                    ways.push(id);
+                }
+            }
+        }
+    }
     if let Some(n) = moving {
         for parent in data.parents(ObjectId::Node(n)) {
             if let ObjectId::Way(w) = parent.parent
@@ -118,7 +145,10 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
         if o.metadata.action == Some(Action::Delete) || o.metadata.visible == Some(false) {
             continue;
         }
-        let selected = selected_id == Some(o.id());
+        let selected = selected_id == Some(o.id()) || panel.basic.extra.contains(&o.id());
+        if selecting && !nodes.is_empty() && nodes.iter().all(|n| locate(*n).is_some_and(|p| inside(outline, p, josm))) {
+            enclosed.push(o.id());
+        }
         let stroke = if selected { Stroke::new(4., accent) } else { Stroke::new(2.5, ink) };
         for (index, pair) in nodes.windows(2).enumerate() {
             let (Some(a), Some(b)) = (locate(pair[0]), locate(pair[1])) else { continue };
@@ -138,16 +168,37 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
                 stroke
             };
             painter.line_segment([a, b], stroke);
+            if selected && origin.is_some_and(|p| distance(p, a, b) < 7.) {
+                over_selection = true;
+            }
+            if selected
+                && relation.is_none()
+                && panel.tool == Tool::Select
+                && !panel.basic.pending()
+                && panel.review.is_none()
+                && a.distance(b) > 34.
+            {
+                let mid = a.lerp(b, 0.5);
+                painter.circle_filled(mid, 6., Color32::WHITE);
+                painter.text(mid, egui::Align2::CENTER_CENTER, if josm { "+" } else { "▲" }, egui::FontId::proportional(14.), accent);
+                if origin.is_some_and(|p| p.distance(mid) < 8.) {
+                    midpoint = Some((id, index + 1));
+                }
+            }
             if let Some(p) = pointer {
                 let d = distance(p, a, b);
+                if d < 6. && !hits.contains(&o.id()) {
+                    hits.push(o.id());
+                }
                 if d < line_distance {
+                    edge_hit = Some((id, index + 1));
                     line_distance = d;
                     way = Some(o.id());
                 }
             }
         }
     }
-    let mut drag = None;
+
     // Crowded: only the selected node, which keeps its handle and label.
     let chosen = match selected_id {
         Some(ObjectId::Node(n)) => Some(n),
@@ -161,10 +212,22 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
     for id in dots {
         let Some(o) = data.get(ObjectId::Node(id)) else { continue };
         let Some(p) = locate(id).filter(|p| rect.contains(*p)) else { continue };
-        let selected = selected_id == Some(o.id());
+        let selected = selected_id == Some(o.id()) || panel.basic.extra.contains(&o.id());
+        if origin.is_some_and(|pt| pt.distance(p) < 8.) && panel.basic.extra.is_empty() {
+            vertex_hit = Some(id);
+        }
+        if selecting && inside(outline, p, josm) {
+            enclosed.push(o.id());
+        }
+        if selected && origin.is_some_and(|pt| pt.distance(p) < 10.) {
+            over_selection = true;
+        }
         if let Some(mouse) = pointer {
             let d = p.distance(mouse);
-            if d < nearest {
+            if d < 10. {
+                hits.push(o.id());
+            }
+            if d < nearest && panel.basic.drag_node != Some(id) {
                 nearest = d;
                 node = Some(id);
             }
@@ -173,16 +236,14 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
             continue;
         }
         painter.circle_filled(p, 4., if selected { accent } else { ink });
-        if selected && relation.is_none() && panel.tool == Tool::Select && panel.job.is_none() {
+        if selected
+            && panel.basic.extra.is_empty()
+            && !panel.basic.pending()
+            && relation.is_none()
+            && panel.tool == Tool::Select
+            && panel.job.is_none()
+        {
             painter.circle_stroke(p, 8., Stroke::new(3., ink));
-            let handle = ui.interact(
-                egui::Rect::from_center_size(p, egui::vec2(22., 22.)),
-                ui.scope_id().with(("osm-node", id)),
-                egui::Sense::drag(),
-            );
-            if handle.dragged() {
-                drag = handle.interact_pointer_pos().filter(|p| rect.contains(*p)).and_then(inverse);
-            }
         }
         if selected || node == Some(id) {
             let title = o.tags.iter().find(|(k, _)| k == "name").map(|(_, v)| v.chars().take(50).collect::<String>()).unwrap_or_default();
@@ -212,14 +273,22 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
         for id in data.nodes_in(around) {
             if let Some(p) = locate(id).filter(|p| rect.contains(*p)) {
                 let d = p.distance(mouse);
-                if d < nearest {
+                if d < nearest && panel.basic.drag_node != Some(id) {
                     nearest = d;
                     node = Some(id);
                 }
             }
         }
     }
-    let snap = node.filter(|_| panel.snap);
+    let snap = node.filter(|_| panel.snap && !(if josm { modifiers.command } else { modifiers.alt }));
+    let first = panel.vertices.first().and_then(|v| match v {
+        Vertex::New(p) => project(*p),
+        Vertex::Existing(n) => locate(*n),
+    });
+    let close = panel.vertices.len() >= 3 && first.zip(pointer).is_some_and(|(a, b)| a.distance(b) < 10.);
+    if close && let Some(p) = first {
+        painter.circle_stroke(p, 10., Stroke::new(2., accent));
+    }
     if panel.tool != Tool::Select {
         let end = snap.and_then(locate).or(pointer);
         let mut last = None;
@@ -237,6 +306,12 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
             last = screen;
         }
         if let Some(p) = end {
+            if panel.tool == Tool::Area
+                && panel.vertices.len() >= 2
+                && let Some(a) = first
+            {
+                painter.line_segment([a, p], Stroke::new(1.5, accent));
+            }
             if snap.is_some() {
                 painter.circle_stroke(p, 9., Stroke::new(2., accent));
             }
@@ -245,20 +320,224 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
             }
         }
     }
+    if selecting
+        && let Some(&first) = outline.first()
+        && let Some(&last) = outline.last()
+    {
+        if josm {
+            painter.rect_stroke(egui::Rect::from_two_pos(first, last), 0., Stroke::new(2., accent), egui::StrokeKind::Inside);
+        } else {
+            if outline.len() > 1 {
+                painter.add(egui::Shape::closed_line(outline.clone(), Stroke::new(2., accent)));
+            }
+        }
+    }
+    if let Some(p) = panel.basic.drop_point.and_then(project) {
+        painter.circle_filled(p, 6., accent);
+    }
     let coord = pointer.and_then(inverse);
+    let start = origin.and_then(inverse);
+    let hit = node.map(ObjectId::Node).or(way);
+    let ready = relation.is_none() && panel.tool == Tool::Select && panel.proposed.is_none() && panel.operation.is_none();
+    if ready
+        && resp.double_clicked()
+        && !josm
+        && node.is_none()
+        && let Some((id, at)) = edge_hit
+        && let Some(p) = coord
+    {
+        insert = Some(Operation::Insert { way: id, at, point: Vertex::New(p) });
+    }
     let panel = &mut app.osm_editor;
-    if panel.stops.is_some() || panel.job.is_some() || panel.incoming.is_some() || panel.publish.reviewing() || panel.review.is_some() {
+    if panel.confirm
+        || panel.changes_open
+        || panel.stops.is_some()
+        || panel.job.is_some()
+        || panel.incoming.is_some()
+        || panel.publish.reviewing()
+        || panel.review.is_some()
+    {
         return;
     }
-    if let Some(p) = drag {
-        panel.proposed = Some(p);
+    if ready {
+        if panel.basic.moving {
+            if let Some((a, p)) = panel.basic.anchor.zip(coord)
+                && !resp.clicked()
+                && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO)
+            {
+                let (x, y) = basic::offset(a, p);
+                if let Err(e) = panel.plan(rustgis_engine::data::osm::edit::Transform::Translate(x, y)) {
+                    panel.message = e;
+                }
+                ui.ctx().request_repaint();
+            }
+            if resp.clicked()
+                && let Some(p) = coord
+            {
+                if let Some(a) = panel.basic.anchor.take() {
+                    let (x, y) = basic::offset(a, p);
+                    panel.basic.moving = false;
+                    if let Err(e) = panel.plan(rustgis_engine::data::osm::edit::Transform::Translate(x, y)) {
+                        panel.message = e;
+                    }
+                } else {
+                    panel.basic.anchor = Some(p);
+                }
+            }
+            return;
+        }
+        if resp.drag_started_by(egui::PointerButton::Primary) && !panel.basic.pending() {
+            if josm && modifiers.command && (modifiers.shift || modifiers.alt) {
+                panel.basic.drag_way = true;
+                panel.basic.anchor = start;
+                panel.basic.pixels = 0.;
+                panel.basic.spin = modifiers.shift;
+                panel.basic.resize = !modifiers.shift;
+            } else if let Some(n) = vertex_hit
+                && !modifiers.shift
+            {
+                panel.basic.drag_node = Some(n);
+            } else if let Some(edge) = midpoint {
+                panel.basic.edge = Some(edge);
+            } else if josm && over_selection && !modifiers.shift {
+                panel.basic.drag_way = true;
+                panel.basic.anchor = start;
+            } else if (josm || modifiers.shift)
+                && let Some(a) = origin
+            {
+                panel.basic.outline.push(a);
+            }
+        }
+        let stopped = resp.drag_stopped_by(egui::PointerButton::Primary);
+        if let Some(n) = panel.basic.drag_node {
+            if let Some(p) = coord {
+                panel.basic.moves.insert(n, p);
+            }
+            if stopped {
+                panel.basic.cancel();
+                if let Some(p) = coord {
+                    panel.focus(ObjectId::Node(n));
+                    if let Some(keep) = node.filter(|&target| target != n)
+                        && (if josm { modifiers.command } else { panel.snap && !modifiers.alt })
+                    {
+                        panel.review = Some((Operation::Merge { source: n, keep }, format!("Merge node {} into {}?", n.0, keep.0)));
+                    } else {
+                        panel.proposed = Some(p);
+                    }
+                }
+            }
+            return;
+        }
+        if let Some((id, at)) = panel.basic.edge {
+            panel.basic.drop_point = coord;
+            if stopped {
+                panel.basic.cancel();
+                if let Some(p) = coord {
+                    panel.review = Some((
+                        Operation::Insert { way: id, at, point: Vertex::New(p) },
+                        format!("Insert a new vertex in way {id} at position {}?", at + 1),
+                    ));
+                }
+            }
+            return;
+        }
+        if panel.basic.drag_way {
+            use rustgis_engine::data::osm::edit::Transform;
+            panel.basic.pixels += resp.drag_delta().y;
+            if let Some((a, p)) = panel.basic.anchor.zip(coord) {
+                let (x, y) = basic::offset(a, p);
+                let op = if panel.basic.spin {
+                    Transform::Rotate(panel.basic.pixels as f64 * -0.5)
+                } else if panel.basic.resize {
+                    Transform::Scale((-panel.basic.pixels as f64 / 160.).exp())
+                } else {
+                    Transform::Translate(x, y)
+                };
+                if let Err(e) = panel.plan(op) {
+                    panel.message = e;
+                }
+            }
+            if stopped {
+                panel.basic.drag_way = false;
+                panel.basic.anchor = None;
+                panel.basic.spin = false;
+                panel.basic.resize = false;
+                if coord.is_none() {
+                    panel.basic.cancel();
+                }
+            }
+            return;
+        }
+        if !panel.basic.outline.is_empty() {
+            if stopped {
+                panel.basic.outline.clear();
+                if enclosed.len() > 2000 {
+                    panel.message = tl!("Select at most 2000 objects.").into();
+                    return;
+                }
+                if !enclosed.is_empty() {
+                    let mut add = modifiers.shift;
+                    for id in enclosed {
+                        panel.pick(id, add, false);
+                        add = true;
+                    }
+                }
+            } else if let Some(p) = pointer
+                && panel.basic.outline.last().is_none_or(|a| p.distance(*a) > 2.)
+            {
+                if panel.basic.outline.len() >= 256 {
+                    panel.basic.outline = panel.basic.outline.iter().step_by(2).copied().collect();
+                }
+                panel.basic.outline.push(p);
+            }
+            return;
+        }
+        if !panel.basic.moves.is_empty() {
+            return;
+        }
+        if let Some(op) = insert {
+            panel.review = Some((op, tl!("Insert a vertex on this edge?").into()));
+            return;
+        }
+        if !josm {
+            if resp.secondary_clicked()
+                && let Some(id) = hit
+                && panel.id != Some(id)
+                && !panel.basic.extra.contains(&id)
+            {
+                panel.focus(id);
+            }
+            if resp.secondary_clicked() {
+                panel.basic.context = coord;
+            }
+            resp.context_menu(|ui| {
+                ui.set_max_width(230.);
+                basic::menu(ui, &mut panel.basic);
+                if panel.basic.request == Some("Move") {
+                    panel.basic.anchor = panel.basic.context.take();
+                }
+                if panel.basic.request.is_some() {
+                    ui.close();
+                }
+            });
+        }
     }
+
     if !resp.clicked() {
         return;
     }
     match panel.tool {
         Tool::Select => {
-            if let Some(id) = node.map(ObjectId::Node).or(way) {
+            if panel.proposed.is_some() {
+                return;
+            }
+            let target = if josm && modifiers.alt && !hits.is_empty() {
+                let next = hits.iter().position(|v| Some(*v) == panel.id).map_or(0, |i| (i + 1) % hits.len());
+                Some(hits[next])
+            } else {
+                hit
+            };
+            if let Some(id) = target {
                 if let Some(members) = relation {
                     if let Some(slot) = relation::next_slot(members, id, panel.slot) {
                         panel.slot = slot;
@@ -269,7 +548,7 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
                         panel.message = format!("{} is not a member. Ready to insert.", panel.target);
                     }
                 } else {
-                    panel.focus(id);
+                    panel.pick(id, modifiers.shift, if josm { modifiers.command } else { modifiers.shift });
                 }
             }
         }
@@ -280,7 +559,40 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
                 panel.operation = Some(Operation::Point(p));
             }
         }
-        Tool::Draw => {
+        Tool::Draw | Tool::Area | Tool::Extend(_) => {
+            if josm
+                && panel.tool == Tool::Draw
+                && panel.vertices.is_empty()
+                && !modifiers.alt
+                && !modifiers.shift
+                && !modifiers.command
+                && let Some(n) = node
+                && let Some(ObjectId::Node(current)) = panel.id
+                && n == current
+            {
+                panel.basic.request = None;
+                if panel.action(ObjectId::Node(n), "Continue").is_ok() {
+                    return;
+                }
+            }
+            if josm
+                && modifiers.shift
+                && panel.vertices.is_empty()
+                && let Some(p) = coord
+            {
+                panel.operation = Some(Operation::Point(p));
+                return;
+            }
+            if close && !matches!(panel.tool, Tool::Extend(_)) {
+                panel.operation = Some(Operation::Area(panel.vertices.clone()));
+                return;
+            }
+            if resp.double_clicked()
+                && let Some(id) = panel.id
+            {
+                panel.operation = interaction::finish(id, &panel.tool, panel.profile, &panel.vertices);
+                return;
+            }
             if let Some(v) = snap.map(Vertex::Existing).or_else(|| coord.map(Vertex::New))
                 && panel.vertices.len() < 2000
                 && panel.vertices.last() != Some(&v)
@@ -290,4 +602,20 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
         }
     }
     ui.ctx().request_repaint();
+}
+
+fn inside(path: &[Pos2], p: Pos2, rectangle: bool) -> bool {
+    let (Some(&first), Some(&last)) = (path.first(), path.last()) else { return false };
+    if rectangle {
+        return egui::Rect::from_two_pos(first, last).contains(p);
+    }
+    let mut inside = false;
+    let mut a = last;
+    for &b in path {
+        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x {
+            inside = !inside;
+        }
+        a = b;
+    }
+    inside
 }

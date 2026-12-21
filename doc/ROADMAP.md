@@ -4,6 +4,9 @@ This is the PolyglotOpenstreetmap fork's plan. Upstream has made no commitment t
 Keep ordinary PBF and Overpass GIS imports working as they do today. Editing needs a
 native graph because a rendered feature cannot recover member order or node identity.
 
+See the [basic editing plan](OSM-BASIC-EDITING.md) for the bottom-right
+style selector, desktop gestures and geometry tools. Section 6 describes the current UI.
+
 ## 1. Native snapshot — implemented
 
 [The model](../crates/data/src/osm/model.rs) follows the OSM
@@ -143,8 +146,8 @@ feature the reader does not know, or blocks compressed with LZMA, LZ4 or Zstanda
 and uncompressed blocks are read. A PBF file is not opened whole: **Open OSM file…** takes
 OSM XML only.
 
-The editor has three parts. The **OSM** ribbon tab holds its controls: the
-sources, the interaction profile, the tools, undo and redo, the saves and the
+The interaction style is at the far right of the status bar. The **OSM** ribbon tab holds the
+sources, the tools, undo and redo, the saves and the
 entry to the changeset form. The **OSM working copy** view tab, beside the map
 tabs, shows the canvas. The **OSM object** panel over the canvas holds the
 forms of the selected object: tags, position, way geometry, relation members,
@@ -175,7 +178,7 @@ Click a map's tab to see the GIS map again, at the extent you left it, and the
 working copy's tab to return. The copy stays open, edits and all, while a map,
 a layout or Model Designer is in view; its panel is hidden with it. The canvas
 draws and selects from the working snapshot after
-each edit, undo and redo. Pan by dragging the background and zoom with the
+each edit, undo and redo. Pan with right drag in JOSM style or background drag in iD style. Zoom with the
 wheel. Click a node or way to select it. Drag the selected node’s blue handle
 and apply or cancel the preview. In the example, moving Junction changes all
 three incident segments. Missing nodes interrupt the line.
@@ -193,8 +196,9 @@ you to zoom in. The index is updated with each edit, undo and redo.
 
 ### 6c. Creation
 
-Choose an interaction profile in **OSM → Interaction**. Both use the same snapshot,
-selection and undo stack. The profile lasts for this application session.
+Choose **OSM · iD** or **OSM · JOSM** at the bottom right of the working copy.
+Both use the same snapshot, selection and undo stack. The desktop saves the
+style in user preferences.
 Finish or cancel the current sketch or move before switching.
 
 | Profile | Selection | One new node | Way |
@@ -204,7 +208,7 @@ Finish or cancel the current sketch or move before switching.
 
 Backspace removes the last draft vertex. Escape cancels the draft or pending
 move. These are initial shortcuts inspired by each editor. The profiles do
-not yet cover all gestures, shortcuts or area tools. Run the [profile walkthrough](osm-profiles.jsonl),
+not yet cover every gesture or shortcut. Use **3** in iD style to draw a closed way. Run the [profile walkthrough](osm-profiles.jsonl),
 which ends by switching to the map tab and back,
 with the desktop `ui_shot` example.
 
@@ -242,7 +246,7 @@ The example’s original ways belong to a route and require a split review.
    tags and meet end to start. A join that creates a ring is refused.
 3. **Reverse** changes node order. Inspect **References** and undo to compare.
 
-Split, join and reverse require complete open ways. Join and reverse
+Join and reverse require complete open ways. Split also accepts multiple selected cuts on a complete open way, or two or more cuts on an eligible closed line without loaded parents. Join and reverse
 require no loaded parent relations. Reverse accepts a limited set of tags to avoid changing direction
 semantics. Route split propagation is described in 7c. Only loaded references
 are known. Check the original extract before using the exported copy.
@@ -506,7 +510,7 @@ of routes to compare. See the [real route checks](BUNDLESEGMENT.md#route-checks)
 
 Open **Inspect stops** and enable **Legs between the stops**. See the [Leg specification](LEG.md) for placement and overlap rules.
 
-### 10d–10e. Remaining layers — planned
+### 10d–10e. Remaining layers — deferred until basic OSM editing is reviewed
 
 | Phase | Layer | First design question |
 | --- | --- | --- |

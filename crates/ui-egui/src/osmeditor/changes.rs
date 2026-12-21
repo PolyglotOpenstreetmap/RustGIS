@@ -28,7 +28,11 @@ impl Panel {
     pub(super) fn changes_window(&mut self, ctx: &egui::Context) {
         let Some(editor) = self.editor.as_mut().and_then(Arc::get_mut) else { return };
         let count = editor.changes().len();
-        let ready = self.review.is_none() && self.proposed.is_none() && self.vertices.is_empty() && self.operation.is_none();
+        let ready = !self.basic.pending()
+            && self.review.is_none()
+            && self.proposed.is_none()
+            && self.vertices.is_empty()
+            && self.operation.is_none();
         let mut select = None;
         let mut restore = false;
         egui::Window::new(tl!("Working copy changes"))
