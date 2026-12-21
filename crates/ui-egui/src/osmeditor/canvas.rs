@@ -309,7 +309,7 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
             }
         }
         let hint = if let [(way, index, t)] = candidates.as_slice() {
-            match EdgeSnap::new(data, *way, *index, *t) {
+            match EdgeSnap::interpolated(data, *way, *index, *t, |a, b| inverse(project(a)?.lerp(project(b)?, *t as f32))) {
                 Ok(s) => {
                     edge = Some(s);
                     format!("{} {way} · #{}", tl!("Insert on way"), index + 1)

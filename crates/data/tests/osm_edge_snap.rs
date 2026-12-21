@@ -77,3 +77,45 @@ fn areas_and_extensions_connect_to_the_target_only_once() -> Result<(), String> 
     assert_eq!(e.changes().len(), 0);
     Ok(())
 }
+
+#[test]
+fn same_slot_different_endpoints_rejects_the_whole_drawing() -> Result<(), String> {
+    let snapshot = |start: i64| {
+        let text = format!(
+            r#"<osm version="0.6"><node id="1" lat="0" lon="0"/><node id="2" lat="0" lon="1"/>
+        <node id="4" lat="1" lon="0"/><way id="7"><nd ref="{start}"/><nd ref="2"/></way></osm>"#
+        );
+        xml::read(text.as_bytes()).map_err(|e| e.to_string())
+    };
+    let stale = EdgeSnap::new(&snapshot(1)?.snapshot, 7, 0, 0.25)?;
+    let mut e = Editor::new(snapshot(4)?)?;
+    let current = EdgeSnap::new(&e.document().snapshot, 7, 0, 0.75)?;
+    let before = xml::write(e.document()).map_err(|e| e.to_string())?;
+    assert!(e.geometry(Operation::Draw(vec![Vertex::OnEdge(stale), Vertex::OnEdge(current)])).is_err());
+    assert_eq!(xml::write(e.document()).map_err(|e| e.to_string())?, before);
+    assert!(!e.undo());
+    Ok(())
+}
+
+#[test]
+fn mercator_midpoint_survives_preview_and_commit() -> Result<(), String> {
+    let mut e = Editor::new(
+        xml::read(
+            br#"<osm version="0.6"><node id="1" lat="60" lon="0"/><node id="2" lat="70" lon="10"/>
+        <way id="7"><nd ref="1"/><nd ref="2"/></way></osm>"#,
+        )
+        .map_err(|e| e.to_string())?,
+    )?;
+    let y = |p: Position| (p.lat_e7 as f64 / 1e7).to_radians().tan().asinh();
+    let snap = EdgeSnap::interpolated(&e.document().snapshot, 7, 0, 0.5, |a, b| {
+        let lat = ((y(a) + y(b)) / 2.).sinh().atan().to_degrees();
+        Some(Position { lon_e7: (a.lon_e7 + b.lon_e7) / 2, lat_e7: (lat * 1e7).round() as i64 })
+    })?;
+    assert!(snap.point().lat_e7 > 654_000_000);
+    let id = e.geometry(Operation::SnapPoint(snap))?;
+    let Element::Node { position, .. } = e.document().snapshot.get(id).ok_or("Missing insertion")?.element else {
+        return Err("Expected node".into());
+    };
+    assert_eq!(position, Some(snap.point()));
+    Ok(())
+}
