@@ -1,10 +1,13 @@
 //! Geometry transactions. Validate the entire plan before exchanging any objects.
 #[path = "route.rs"]
 mod route;
+#[path = "transform.rs"]
+mod transform;
 use super::{Action, Batch, Editor, Element, NodeId, Object, ObjectId, Position};
 use crate::osm::model::{Metadata, Snapshot};
 pub use route::Visit;
 use std::collections::{BTreeMap, BTreeSet};
+pub use transform::{Transform, transform};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Vertex {
@@ -15,9 +18,15 @@ pub enum Vertex {
 pub enum Operation {
     Point(Position),
     Draw(Vec<Vertex>),
+    Area(Vec<Vertex>),
+    Extend { way: i64, start: bool, points: Vec<Vertex> },
+    Insert { way: i64, at: usize, point: Vertex },
+    Remove { way: i64, at: usize },
+    Delete(ObjectId),
     Disconnect { way: i64, at: usize },
     Merge { source: NodeId, keep: NodeId },
     Split { way: i64, at: usize },
+    Cuts { way: i64, at: Vec<usize>, visits: Vec<Visit> },
     RouteSplit { way: i64, at: usize, visits: Vec<Visit> },
     Join { way: i64, other: i64 },
     Reverse(i64),
@@ -118,12 +127,59 @@ impl Editor {
         };
         let focus = match op {
             Operation::Point(p) => ObjectId::Node(add(p)?),
-            Operation::Draw(points) => {
+            Operation::Delete(id) => {
+                if matches!(id, ObjectId::Relation(_)) || data.parents(id).any(|p| active(data, p.parent)) {
+                    return Err("Remove loaded references before deleting a node or way".into());
+                }
+                retire(&mut batch, live(data, id)?.clone());
+                id
+            }
+            Operation::Insert { way, at, .. } | Operation::Remove { way, at } => {
+                let mut o = live(data, ObjectId::Way(way))?.clone();
+                let Element::Way { nodes, .. } = &mut o.element else { return Err("Expected way".into()) };
+                check(nodes)?;
+                for &n in nodes.iter() {
+                    position(data, n)?;
+                }
+                let closed = nodes.first() == nodes.last();
+                if at >= nodes.len() {
+                    return Err("Choose a vertex".into());
+                }
+                if let Operation::Insert { point, .. } = op {
+                    if at == 0 {
+                        return Err("Choose an edge".into());
+                    }
+                    let p = match point {
+                        Vertex::New(p) => valid(p)?,
+                        Vertex::Existing(n) => position(data, n)?,
+                    };
+                    if p == position(data, nodes[at - 1])? || p == position(data, nodes[at])? {
+                        return Err("Edge would collapse".into());
+                    }
+                    nodes.insert(
+                        at,
+                        match point {
+                            Vertex::New(p) => add(p)?,
+                            Vertex::Existing(n) => n,
+                        },
+                    );
+                } else if closed && (at == 0 || at + 1 == nodes.len()) {
+                    nodes.remove(0);
+                    nodes.pop();
+                    nodes.push(nodes[0]);
+                } else {
+                    nodes.remove(at);
+                }
+                check(nodes)?;
+                put(&mut batch, o);
+                ObjectId::Way(way)
+            }
+            Operation::Draw(ref points) | Operation::Area(ref points) | Operation::Extend { ref points, .. } => {
                 if !(2..=2000).contains(&points.len()) {
                     return Err("Draw 2–2000 vertices".into());
                 }
                 let mut nodes = vec![];
-                for v in points {
+                for &v in points {
                     let n = match v {
                         Vertex::Existing(n) => {
                             position(data, n)?;
@@ -132,6 +188,47 @@ impl Editor {
                         Vertex::New(p) => add(p)?,
                     };
                     nodes.push(n);
+                }
+                if let Operation::Extend { way, start, .. } = op {
+                    let (mut original, mut old) = complete(data, way)?;
+                    if start {
+                        old.reverse();
+                    }
+                    if old.last() != nodes.first() {
+                        return Err("Start at the selected endpoint".into());
+                    }
+                    old.extend_from_slice(&nodes[1..]);
+                    if start {
+                        old.reverse();
+                    }
+                    check(&old)?;
+                    original.element = Element::Way { id: way, nodes: old };
+                    put(&mut batch, original);
+                    self.commit(batch);
+                    return Ok(ObjectId::Way(way));
+                }
+                if matches!(op, Operation::Area(_)) {
+                    let mut shape = Vec::new();
+                    for v in points {
+                        let p = match v {
+                            Vertex::New(p) => *p,
+                            Vertex::Existing(n) => position(data, *n)?,
+                        };
+                        shape.push((p.lon_e7 as f64, p.lat_e7 as f64));
+                    }
+                    if shape.first() != shape.last() {
+                        shape.push(shape[0]);
+                    }
+                    transform::validate(&shape)?;
+                    if nodes.len() < 3 {
+                        return Err("An area needs three vertices".into());
+                    }
+                    if nodes.last() != nodes.first() {
+                        nodes.push(nodes[0]);
+                    }
+                    if nodes[..nodes.len() - 1].iter().collect::<BTreeSet<_>>().len() != nodes.len() - 1 {
+                        return Err("Area repeats a vertex".into());
+                    }
                 }
                 check(&nodes)?;
                 let id = fresh(data, &mut 0, false)?;
@@ -223,27 +320,29 @@ impl Editor {
                 put(&mut batch, o);
                 ObjectId::Way(way)
             }
-            Operation::Split { way, at } | Operation::RouteSplit { way, at, .. } => {
-                let (mut o, mut nodes) = complete(data, way)?;
-                if at == 0 || at >= nodes.len() - 1 {
-                    return Err("Split at an interior node".into());
-                }
-                let tail = nodes[at..].to_vec();
-                nodes.truncate(at + 1);
-                check(&nodes)?;
-                check(&tail)?;
-                let id = fresh(data, &mut 0, false)?;
-                let visits = match op {
-                    Operation::RouteSplit { visits, .. } => visits,
-                    _ => Vec::new(),
+            Operation::Split { way, .. } | Operation::RouteSplit { way, .. } | Operation::Cuts { way, .. } => {
+                let (cuts, visits) = match op {
+                    Operation::Split { at, .. } => (vec![at], vec![]),
+                    Operation::RouteSplit { at, visits, .. } => (vec![at], visits),
+                    Operation::Cuts { at, visits, .. } => (at, visits),
+                    _ => return Err("Expected split operation".into()),
                 };
-                route::stage(data, way, id, &visits, &mut batch)?;
-                let mut right = created(Element::Way { id, nodes: tail });
-                right.tags = o.tags.clone();
-                o.element = Element::Way { id: way, nodes };
-                put(&mut batch, o);
-                put(&mut batch, right);
-                ObjectId::Way(id)
+                let (mut original, parts) = route::parts(data, way, &cuts)?;
+                let mut ids = vec![way];
+                for (i, nodes) in parts.into_iter().enumerate() {
+                    if i == 0 {
+                        original.element = Element::Way { id: way, nodes };
+                    } else {
+                        let id = fresh(data, &mut cursor, false)?;
+                        ids.push(id);
+                        let mut part = created(Element::Way { id, nodes });
+                        part.tags = original.tags.clone();
+                        put(&mut batch, part);
+                    }
+                }
+                route::stage(data, way, &ids, &visits, &mut batch)?;
+                put(&mut batch, original);
+                ObjectId::Way(*ids.last().ok_or("Missing split part")?)
             }
             Operation::Join { way, other } => {
                 if way == other {
@@ -405,6 +504,51 @@ mod tests {
         assert!(e.geometry(Operation::Reverse(-1)).is_err());
         assert!(e.geometry(Operation::Merge { source: NodeId(-4), keep: NodeId(-1) }).is_err());
         assert!(!e.undo());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod basic_tests {
+    use super::*;
+    #[test]
+    fn multiple_cuts_follow_each_visit() -> Result<(), String> {
+        let doc=crate::osm::xml::read(br#"<osm version="0.6"><node id="1" lat="0" lon="0"/><node id="2" lat="1" lon="0"/><node id="3" lat="1" lon="1"/><node id="4" lat="1" lon="2"/>
+        <way id="1"><nd ref="1"/><nd ref="2"/><nd ref="3"/><nd ref="4"/></way>
+        <relation id="2"><member type="way" ref="1" role="forward"/><member type="way" ref="1" role="backward"/><tag k="type" v="route"/></relation></osm>"#).map_err(|e|e.to_string())?;
+        let mut e = Editor::new(doc)?;
+        let at = vec![2, 1];
+        let visits = e.cuts_preview(1, &at)?;
+        e.geometry(Operation::Cuts { way: 1, at, visits })?;
+        let Element::Relation { members, .. } = &live(&e.document().snapshot, ObjectId::Relation(2))?.element else {
+            return Err("Expected relation".into());
+        };
+        assert_eq!(members.iter().map(|m| m.target).collect::<Vec<_>>(), [1, -1, -2, -2, -1, 1].map(ObjectId::Way));
+        assert!(e.undo());
+        assert!(e.document().snapshot.get(ObjectId::Way(-1)).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn reshape_and_close_without_losing_identity() -> Result<(), String> {
+        let mut e = Editor::new(crate::osm::xml::read(include_bytes!("../walk.osm")).map_err(|e| e.to_string())?)?;
+        let point = |x, y| Vertex::New(Position { lon_e7: x, lat_e7: y });
+        assert!(e.geometry(Operation::Area(vec![point(0, 0), point(1, 1), point(2, 2)])).is_err());
+        let ObjectId::Way(way) = e.geometry(Operation::Area(vec![point(0, 0), point(20, 0), point(20, 20), point(0, 20)]))? else {
+            return Err("Expected way".into());
+        };
+        assert!(e.cuts_preview(way, &[0, 2]).is_err());
+        e.apply([super::super::Edit::Tag(ObjectId::Way(way), "highway".into(), Some("service".into()))])?;
+        e.geometry(Operation::Cuts { way, at: vec![0, 2], visits: vec![] })?;
+        assert!(e.undo());
+        e.geometry(Operation::Remove { way, at: 0 })?;
+        e.geometry(Operation::Insert { way, at: 1, point: point(23, 10) })?;
+        let Element::Way { nodes, .. } = &live(&e.document().snapshot, ObjectId::Way(way))?.element else {
+            return Err("Expected way".into());
+        };
+        assert_eq!(nodes.first(), nodes.last());
+        assert_eq!(nodes.len(), 5);
+        assert!(e.geometry(Operation::Delete(ObjectId::Node(nodes[0]))).is_err());
         Ok(())
     }
 }

@@ -2552,6 +2552,10 @@ impl RustGisApp {
         rustgis_engine::render::rustgis_tiles::earthdata::set_secret_store(services.secrets.clone());
         rustgis_engine::render::rustgis_tiles::copernicus::set_secret_store(services.secrets.clone());
         self.services = services;
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+        if let Some(style) = self.services.load_pref.as_ref().and_then(|load| load("osm_style")) {
+            self.osm_editor.load_style(&style);
+        }
         sourcespane::load_connections(&mut self);
         autosave::load(&mut self);
         if let Some(lang) = self.services.load_pref.as_ref().and_then(|load| load("language")) {
@@ -6340,6 +6344,9 @@ impl RustGisApp {
                 let action = p.get("action").and_then(Value::as_str).ok_or("action is required")?;
                 let e = rustgis_engine::cmd::workspace::view_extent(&self.session);
                 self.osm_editor.act(action, [e.min_x, e.min_y, e.max_x, e.max_y])?;
+                if matches!(action, "josm" | "id") {
+                    self.save_pref("osm_style", action);
+                }
             }
             #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
             "ui.osmTags" => self.osm_editor.select(p)?,

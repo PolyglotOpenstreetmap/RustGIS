@@ -1,5 +1,5 @@
 //! Split propagation works on ordered route occurrences, including repeated visits.
-use super::{Batch, Editor, Element, ObjectId, Snapshot, complete, live, put};
+use super::{Batch, Editor, Element, NodeId, Object, ObjectId, Snapshot, check, live, position, put};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Visit {
@@ -35,20 +35,60 @@ fn visits(data: &Snapshot, way: i64) -> Result<Vec<Visit>, String> {
     Ok(out)
 }
 
-impl Editor {
-    pub fn split_preview(&self, way: i64, at: usize) -> Result<Vec<Visit>, String> {
-        let data = &self.document().snapshot;
-        let (_, nodes) = complete(data, way)?;
-        if at == 0 || at >= nodes.len() - 1 {
+pub(super) fn parts(data: &Snapshot, way: i64, cuts: &[usize]) -> Result<(Object, Vec<Vec<NodeId>>), String> {
+    let obj = live(data, ObjectId::Way(way))?;
+    let Element::Way { nodes, .. } = &obj.element else { return Err("Expected way".into()) };
+    check(nodes)?;
+    for &n in nodes {
+        position(data, n)?;
+    }
+    let last = nodes.len() - 1;
+    let mut at = cuts.to_vec();
+    at.sort_unstable();
+    if at.is_empty() || at.iter().any(|&i| i >= last) || at.windows(2).any(|p| p[0] == p[1]) {
+        return Err("Select distinct split positions".into());
+    }
+    let mut parts = Vec::new();
+    if nodes.first() == nodes.last() {
+        if at.len() < 2
+            || data.parents(obj.id()).next().is_some()
+            || !obj.tags.iter().any(|(k, _)| matches!(k.as_str(), "highway" | "railway" | "barrier" | "waterway"))
+            || obj
+                .tags
+                .iter()
+                .any(|(k, v)| matches!(k.as_str(), "building" | "landuse" | "natural" | "amenity" | "leisure") || k == "area" && v != "no")
+        {
+            return Err("Select two nodes of a closed linear way without parent relations".into());
+        }
+        let mut wrap = nodes[*at.last().ok_or("Select split positions")?..last].to_vec();
+        wrap.extend_from_slice(&nodes[..=at[0]]);
+        parts.push(wrap);
+    } else {
+        if at[0] == 0 {
             return Err("Split at an interior node".into());
         }
-        super::check(&nodes[..=at])?;
-        super::check(&nodes[at..])?;
+        at.insert(0, 0);
+        at.push(last);
+    }
+    parts.extend(at.windows(2).map(|p| nodes[p[0]..=p[1]].to_vec()));
+    for part in &parts {
+        check(part)?;
+    }
+    Ok((obj.clone(), parts))
+}
+
+impl Editor {
+    pub fn split_preview(&self, way: i64, at: usize) -> Result<Vec<Visit>, String> {
+        self.cuts_preview(way, &[at])
+    }
+    pub fn cuts_preview(&self, way: i64, at: &[usize]) -> Result<Vec<Visit>, String> {
+        let data = &self.document().snapshot;
+        parts(data, way, at)?;
         visits(data, way)
     }
 }
 
-pub(super) fn stage(data: &Snapshot, way: i64, new: i64, choices: &[Visit], batch: &mut Batch) -> Result<(), String> {
+pub(super) fn stage(data: &Snapshot, way: i64, ids: &[i64], choices: &[Visit], batch: &mut Batch) -> Result<(), String> {
     let expected = visits(data, way)?;
     if choices.len() != expected.len() {
         return Err("Review all route occurrences before splitting".into());
@@ -68,12 +108,18 @@ pub(super) fn stage(data: &Snapshot, way: i64, new: i64, choices: &[Visit], batc
         let mut obj = live(data, ObjectId::Relation(first.relation))?.clone();
         let Element::Relation { members, .. } = &mut obj.element else { return Err("Expected relation".into()) };
         let mut pending = group.iter().peekable();
-        let mut expanded = Vec::with_capacity(members.len() + group.len());
+        let extra = group.len().saturating_mul(ids.len().saturating_sub(1));
+        if members.len().saturating_add(extra) > 32000 {
+            return Err("Split exceeds relation member limit".into());
+        }
+        let mut expanded = Vec::with_capacity(members.len() + extra);
         for (i, m) in members.drain(..).enumerate() {
             if let Some(v) = pending.next_if(|v| v.index == i) {
-                let mut other = m.clone();
-                other.target = ObjectId::Way(new);
-                if v.backward == Some(true) { expanded.extend([other, m]) } else { expanded.extend([m, other]) }
+                for j in 0..ids.len() {
+                    let mut other = m.clone();
+                    other.target = ObjectId::Way(ids[if v.backward == Some(true) { ids.len() - 1 - j } else { j }]);
+                    expanded.push(other);
+                }
             } else {
                 expanded.push(m);
             }
