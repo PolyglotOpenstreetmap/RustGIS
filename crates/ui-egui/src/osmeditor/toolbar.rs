@@ -238,6 +238,31 @@ pub(crate) fn tab(app: &mut RustGisApp, ui: &mut egui::Ui) {
             );
         });
     });
+    group(ui, "Imagery", |ui| {
+        ui.menu_button(tl!("Imagery"), |ui| {
+            ui.add_enabled_ui(app.osm_editor.editor.is_some() && app.osm_editor.job.is_none(), |ui| {
+                for (title, request) in
+                    [(tl!("Background and offsets"), None), (tl!("Find imagery"), Some(false)), (tl!("Refresh catalogues"), Some(true))]
+                {
+                    if ui.button(title).clicked() {
+                        app.osm_editor.reveal();
+                        app.osm_editor.imagery.picker.expand = true;
+                        app.osm_editor.imagery.picker.request = request;
+                        ui.close();
+                    }
+                }
+            });
+            ui.separator();
+            for (title, name) in [(tl!("Custom XYZ / TMS…"), "addTiles"), (tl!("WMS / WMTS service…"), "addService")] {
+                if ui.button(title).clicked() {
+                    ui.close();
+                    if let Err(e) = app.run("ui.dialog", json!({"name":name})) {
+                        app.osm_editor.message = e.to_string();
+                    }
+                }
+            }
+        });
+    });
     group(ui, "History", |ui| {
         col(ui, |ui| {
             for (icon, label, desc, action) in [

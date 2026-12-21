@@ -10,6 +10,10 @@
 //! map stopped asking for is dropped unfetched ([`crate::schedule`]). Natively they are fetched on
 //! worker threads; the browser app installs its own fetcher with [`set_fetcher`].
 
+#[cfg(not(target_arch = "wasm32"))]
+mod imagery;
+#[cfg(not(target_arch = "wasm32"))]
+pub use imagery::with_imagery_cache;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -1145,6 +1149,10 @@ fn request(
     }
     drop(c);
     drop(epochs);
+    #[cfg(not(target_arch = "wasm32"))]
+    if want == Want::Image {
+        imagery::queue(url);
+    }
     start(url.to_string(), want, omit, epoch, asked_at, ceiling);
     (State::Pending, None, None)
 }
@@ -4448,6 +4456,23 @@ mod native {
             let prepared = super::prepare_get(url)?;
             let bare = prepared.bare();
             Origin { url: prepared.url.clone(), reach: initial }.check(&prepared.url)?;
+            let slot = if prepared.anonymous
+                && !prepared.signed
+                && prepared.headers.is_empty()
+                && range.is_none()
+                && tail.is_none()
+                && limit.is_none()
+                && address_secrets(&prepared.url).is_empty()
+                && prepared.url.starts_with("https://")
+            {
+                super::imagery::take(url)
+            } else {
+                None
+            };
+            if let Some(bytes) = slot.as_ref().and_then(|slot| slot.read()) {
+                let origin = Origin { url: url.to_owned(), reach: Reach::Public };
+                return Ok(Fetched { validators: Default::default(), bytes, origin });
+            }
             let mut at = prepared.url.clone();
             let mut ceiling = initial;
             let first_origin = crate::logins::origin(&at);
@@ -4680,6 +4705,14 @@ mod native {
                     return Err(rustgis_data::diagnostics::message_with_address(url, super::NO_RANGES).into());
                 }
                 buf.truncate(usize::try_from(len).unwrap_or(usize::MAX));
+            }
+            if let Some(slot) = slot
+                && redirects == 0
+                && origin.reach == Reach::Public
+                && resp.status().as_u16() == 200
+                && resp.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|s| s.starts_with("image/"))
+            {
+                let _ = slot.save(resp.headers(), &buf);
             }
             Ok(Fetched { validators, bytes: buf, origin })
         };
