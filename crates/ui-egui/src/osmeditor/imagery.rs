@@ -36,6 +36,7 @@ struct Key {
 
 #[derive(Default)]
 pub(super) struct Background {
+    pub(super) street: super::street::Viewer,
     pub(super) picker: super::picker::Picker,
     pub(super) pending: bool,
     selected: Option<u64>,
@@ -70,9 +71,15 @@ impl Background {
         let map = app.session.map();
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0., ui.visuals().extreme_bg_color);
+        use rustgis_engine::data::osm::api::street::google;
+        let mut excluded = false;
         let mut sources = vec![];
         for (i, t) in map.tiles.iter().enumerate() {
             if t.visible && matches!(t.kind, TileKind::Raster | TileKind::Cog | TileKind::MbTiles | TileKind::PmTiles) {
+                if google(&t.url, &t.name, &t.attribution) {
+                    excluded = true;
+                    continue;
+                }
                 sources.push((Source::Tile(i), identity(("tile", &t.url, &t.name)), t.name.as_str()));
             }
         }
@@ -80,6 +87,10 @@ impl Background {
             if l.visible
                 && let Some(r) = &l.raster
             {
+                if google(r.path.as_deref().unwrap_or_default(), &l.name, "") {
+                    excluded = true;
+                    continue;
+                }
                 sources.push((Source::Raster(i), identity(("raster", &r.path, &l.name)), l.name.as_str()));
             }
         }
@@ -121,6 +132,9 @@ impl Background {
                 });
                 if let Some(p) = center {
                     add = self.picker.show(ui, (p.x, p.y));
+                }
+                if excluded {
+                    ui.label(tl!("Google imagery is disabled for OSM editing."));
                 }
                 if sources.is_empty() {
                     ui.label(tl!("Add a raster or tile layer from Home → Basemap or Add Data."));

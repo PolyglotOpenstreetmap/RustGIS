@@ -241,6 +241,11 @@ pub(crate) fn tab(app: &mut RustGisApp, ui: &mut egui::Ui) {
     group(ui, "Imagery", |ui| {
         ui.menu_button(tl!("Imagery"), |ui| {
             ui.add_enabled_ui(app.osm_editor.editor.is_some() && app.osm_editor.job.is_none(), |ui| {
+                if ui.button(tl!("Street imagery…")).clicked() {
+                    app.osm_editor.reveal();
+                    app.osm_editor.imagery.street.open = true;
+                    ui.close();
+                }
                 for (title, request) in
                     [(tl!("Background and offsets"), None), (tl!("Find imagery"), Some(false)), (tl!("Refresh catalogues"), Some(true))]
                 {

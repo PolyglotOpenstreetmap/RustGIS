@@ -23,6 +23,7 @@ fn distance(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: &egui::Response) {
     let mut background = std::mem::take(&mut app.osm_editor.imagery);
     background.paint(app, ui, rect);
+    background.street.show(app, ui, rect);
     app.osm_editor.imagery = background;
     let panel = &app.osm_editor;
     let Some(editor) = panel.editor.clone() else { return };

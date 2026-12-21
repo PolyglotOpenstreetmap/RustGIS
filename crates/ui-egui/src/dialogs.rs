@@ -2042,6 +2042,8 @@ fn add_service(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
         app.dialogs.info = None;
         if url.is_empty() {
             app.dialogs.error = Some(tl!("Give the service's web address").to_string());
+        } else if osm_google_source(app, &url, "", "") {
+            app.dialogs.error = Some(tl!("Google imagery is disabled for OSM editing.").into());
         } else if let Err(e) = app.run("ui.addService", json!({"url": url, "type": app.dialogs.mode})) {
             app.dialogs.error = Some(e);
         }
@@ -2932,6 +2934,16 @@ fn gpkg_discard(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
     })
 }
 
+fn osm_google_source(app: &RustGisApp, url: &str, name: &str, credit: &str) -> bool {
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    return app.osm_editor.active() && rustgis_engine::data::osm::api::street::google(url, name, credit);
+    #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+    {
+        let _ = (app, url, name, credit);
+        false
+    }
+}
+
 /// Add Tile Layer: an XYZ/TMS/WMS template, vector tiles or a MapLibre style by address.
 fn add_tiles(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
     use rustgis_engine::map::TileKind;
@@ -3004,6 +3016,9 @@ fn add_tiles(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
         tl!("Overlay (on top of the map's layers, such as labels, roads or a WMS layer; otherwise a basemap under them)"),
     );
     buttons(app, ui, "Add", |app| {
+        if osm_google_source(app, app.dialogs.text.trim(), &app.dialogs.a, &app.dialogs.b) {
+            return Err(tl!("Google imagery is disabled for OSM editing.").into());
+        }
         let mut p = json!({"url": app.dialogs.text.trim(), "overlay": app.dialogs.flag});
         if !matches!(app.dialogs.mode, "auto" | "new") {
             p["kind"] = json!(app.dialogs.mode);

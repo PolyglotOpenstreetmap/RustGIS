@@ -1,6 +1,7 @@
 //! OSM API 0.6 downloads. No recursive fetches.
 mod account;
 pub mod imagery;
+pub mod street;
 mod upload;
 use super::{model::ObjectId, xml};
 pub use account::{Account, Authorization};
