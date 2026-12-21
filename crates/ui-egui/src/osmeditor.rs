@@ -556,6 +556,28 @@ impl Panel {
         if let Some((op, description)) = &mut self.review {
             ui.label(description.as_str());
             let mut ready = true;
+            if let Operation::Merge { source, keep } = *op {
+                *op = Operation::ResolveMerge { source, keep, choices: Default::default() };
+            }
+            if let Operation::ResolveMerge { source, keep, choices } = op {
+                ui.weak(tl!("Only loaded references can be checked."));
+                if let (Some(from), Some(to)) = (data.get(ObjectId::Node(*source)), data.get(ObjectId::Node(*keep))) {
+                    for (key, value) in &from.tags {
+                        if let Some((_, retained)) = to.tags.iter().find(|(k, v)| k == key && v != value) {
+                            ui.label(format!("{} · {key}", tl!("Choose a value")));
+                            for (id, option) in [(*keep, retained), (*source, value)] {
+                                if ui.selectable_label(choices.get(key) == Some(option), format!("{} · {option}", id.0)).clicked() {
+                                    choices.insert(key.clone(), option.clone());
+                                }
+                            }
+                            ready &= choices.get(key).is_some_and(|v| v == retained || v == value);
+                        }
+                    }
+                } else {
+                    ready = false;
+                    ui.label(tl!("Missing merge node"));
+                }
+            }
             if let Operation::RouteSplit { visits, .. } | Operation::Cuts { visits, .. } = op {
                 ui.label(crate::i18n::fmt("{n} loaded visits · first = retained ID, second = new ID", &[("n", &visits.len().to_string())]));
                 egui::ScrollArea::vertical().id_salt("split-visits").max_height(190.).show_rows(

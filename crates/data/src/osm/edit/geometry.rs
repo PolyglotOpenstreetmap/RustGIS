@@ -22,6 +22,8 @@ pub enum Vertex {
 pub enum Operation {
     Point(Position),
     SnapPoint(EdgeSnap),
+    Connect { node: NodeId, original: Position, edge: EdgeSnap },
+    ResolveMerge { source: NodeId, keep: NodeId, choices: BTreeMap<String, String> },
     Draw(Vec<Vertex>),
     Area(Vec<Vertex>),
     Extend { way: i64, start: bool, points: Vec<Vertex> },
@@ -131,6 +133,35 @@ impl Editor {
             Ok(id)
         };
         let focus = match op {
+            Operation::Connect { node, original, edge } => {
+                let id = ObjectId::Node(node);
+                if position(data, node)? != original {
+                    return Err("The dragged node moved. Drag again.".into());
+                }
+                let Element::Way { nodes, .. } = &live(data, ObjectId::Way(edge.way()))?.element else {
+                    return Err("Expected way".into());
+                };
+                if nodes.contains(&node) {
+                    return Err("The node already belongs to this way".into());
+                }
+                for parent in data.parents(id).map(|p| p.parent).filter(|p| active(data, *p)) {
+                    if let Element::Way { nodes, .. } = &live(data, parent)?.element {
+                        for pair in nodes.windows(2).filter(|pair| pair.contains(&node)) {
+                            let other = if pair[0] == node { pair[1] } else { pair[0] };
+                            if position(data, other)? == edge.point() {
+                                return Err("Moving this node would collapse an edge".into());
+                            }
+                        }
+                    }
+                }
+                snap::stage(data, &mut batch, vec![(edge, node)])?;
+                if original != edge.point() {
+                    let mut moved = live(data, id)?.clone();
+                    moved.element = Element::Node { id: node, position: Some(edge.point()) };
+                    put(&mut batch, moved);
+                }
+                id
+            }
             Operation::SnapPoint(s) => {
                 let n = add(s.point())?;
                 snap::stage(data, &mut batch, vec![(s, n)])?;
@@ -277,7 +308,11 @@ impl Editor {
                 put(&mut batch, o);
                 ObjectId::Node(n)
             }
-            Operation::Merge { source, keep } => {
+            Operation::Merge { source, keep } | Operation::ResolveMerge { source, keep, .. } => {
+                let mut choices = match op {
+                    Operation::ResolveMerge { choices, .. } => choices,
+                    _ => BTreeMap::new(),
+                };
                 if source == keep {
                     return Err("Choose a different node".into());
                 }
@@ -286,19 +321,30 @@ impl Editor {
                 let id = ObjectId::Node(source);
                 let old = live(data, id)?;
                 let mut target = live(data, ObjectId::Node(keep))?.clone();
-                let retained = live(data, ObjectId::Node(keep))?;
-                let existing: BTreeMap<_, _> = retained.tags.iter().map(|(k, v)| (k, v)).collect();
-                let mut seen = BTreeSet::new();
-                if existing.len() != retained.tags.len() {
+                let existing: BTreeMap<_, _> = target.tags.iter().enumerate().map(|(i, (k, _))| (k.clone(), i)).collect();
+                if existing.len() != target.tags.len() {
                     return Err("Resolve duplicate target tags before merging".into());
                 }
+                let mut seen = BTreeSet::new();
                 for (k, v) in &old.tags {
-                    if !seen.insert(k) || existing.get(k).is_some_and(|value| *value != v) {
-                        return Err("Resolve conflicting or duplicate tags before merging".into());
+                    if !seen.insert(k) {
+                        return Err("Resolve duplicate source tags before merging".into());
                     }
-                    if !existing.contains_key(k) {
+                    if let Some(&i) = existing.get(k) {
+                        let value = &mut target.tags[i].1;
+                        if value != v {
+                            let chosen = choices.remove(k).ok_or("Resolve conflicting tags before merging")?;
+                            if chosen != *value && chosen != *v {
+                                return Err("Tag values changed. Review the merge again.".into());
+                            }
+                            *value = chosen;
+                        }
+                    } else {
                         target.tags.push((k.clone(), v.clone()));
                     }
+                }
+                if !choices.is_empty() {
+                    return Err("Tag conflicts changed. Review the merge again.".into());
                 }
                 if Some(&target) != data.get(target.id()) {
                     put(&mut batch, target);
@@ -416,6 +462,64 @@ mod tests {
     fn roundtrip(e: &Editor) -> Result<(), String> {
         let bytes = write(e.document()).map_err(|e| e.to_string())?;
         assert_eq!(&read(&bytes).map_err(|e| e.to_string())?, e.document());
+        Ok(())
+    }
+
+    #[test]
+    fn connecting_a_shared_node_is_one_reversible_edit() -> Result<(), String> {
+        let mut e = editor()?;
+        let node = NodeId(4);
+        let id = ObjectId::Node(node);
+        let data = &e.document().snapshot;
+        let original = position(data, node)?;
+        let edge = EdgeSnap::new(data, 1, 0, 0.5)?;
+        assert!(e.geometry(Operation::Connect { node, original, edge }).is_err());
+        assert!(!e.undo());
+
+        // Supply the missing neighbor of node 4 so both incident ways can be checked.
+        let mut doc = e.into_document();
+        doc.snapshot.exchange(ObjectId::Node(NodeId(-1)), &mut Some(created(Element::Node { id: NodeId(-1), position: Some(P) })));
+        let mut e = Editor::new(doc)?;
+        let before = write(e.document()).map_err(|e| e.to_string())?;
+        let relation = live(&e.document().snapshot, ObjectId::Relation(1))?.clone();
+        assert!(e.geometry(Operation::Connect { node, original: P, edge }).is_err());
+        assert!(e.geometry(Operation::Connect { node: NodeId(1), original: position(&e.document().snapshot, NodeId(1))?, edge }).is_err());
+        assert!(!e.undo());
+        assert_eq!(e.geometry(Operation::Connect { node, original, edge })?, id);
+        let data = &e.document().snapshot;
+        assert_eq!(position(data, node)?, edge.point());
+        assert_eq!(live(data, relation.id())?, &relation);
+        assert_eq!(data.parents(id).count(), 5);
+        assert_eq!(e.changes().len(), 2);
+        assert!(e.undo());
+        assert_eq!(write(e.document()).map_err(|e| e.to_string())?, before);
+        assert!(e.redo());
+        assert_eq!(position(&e.document().snapshot, node)?, edge.point());
+        roundtrip(&e)
+    }
+
+    #[test]
+    fn merge_requires_explicit_values_and_preserves_uncontested_tags() -> Result<(), String> {
+        use super::super::Edit;
+        let mut e = editor()?;
+        let source = NodeId(4);
+        let keep = NodeId(3);
+        let tag = |n, k: &str, v: &str| Edit::Tag(ObjectId::Node(n), k.into(), Some(v.into()));
+        e.apply([tag(source, "name", "A"), tag(keep, "name", "B"), tag(source, "ref", "42")])?;
+        let before = write(e.document()).map_err(|e| e.to_string())?;
+        let resolve = |value: &str| Operation::ResolveMerge { source, keep, choices: BTreeMap::from([("name".into(), value.into())]) };
+        assert!(e.geometry(Operation::Merge { source, keep }).is_err());
+        assert!(e.geometry(resolve("unknown")).is_err());
+        for value in ["A", "B"] {
+            e.geometry(resolve(value))?;
+            let data = &e.document().snapshot;
+            let tags = &live(data, ObjectId::Node(keep))?.tags;
+            assert!(tags.contains(&("name".into(), value.into())));
+            assert!(tags.contains(&("ref".into(), "42".into())));
+            assert_eq!(data.parents(ObjectId::Node(keep)).count(), 5);
+            assert!(e.undo());
+            assert_eq!(write(e.document()).map_err(|e| e.to_string())?, before);
+        }
         Ok(())
     }
 

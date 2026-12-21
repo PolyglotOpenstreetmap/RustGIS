@@ -56,6 +56,8 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
     let mut edge_hit = None;
     let snapping = panel.snap && !(if josm { modifiers.command } else { modifiers.alt });
     let drawing = snapping && panel.tool != Tool::Select;
+    let dragged = panel.basic.drag_node;
+    let connecting = dragged.is_some() && snapping;
     let mut candidates = Vec::new();
     let mut hits = Vec::new();
     let mut enclosed = Vec::new();
@@ -153,6 +155,8 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
         if selecting && !nodes.is_empty() && nodes.iter().all(|n| locate(*n).is_some_and(|p| inside(outline, p, josm))) {
             enclosed.push(o.id());
         }
+        let target = (drawing && !(matches!(panel.tool, Tool::Extend(_)) && panel.id == Some(o.id())))
+            || (connecting && !dragged.is_some_and(|n| nodes.contains(&n)));
         let stroke = if selected { Stroke::new(4., accent) } else { Stroke::new(2.5, ink) };
         for (index, pair) in nodes.windows(2).enumerate() {
             let (Some(a), Some(b)) = (locate(pair[0]), locate(pair[1])) else { continue };
@@ -194,7 +198,7 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
                 if d < 6. && !hits.contains(&o.id()) {
                     hits.push(o.id());
                 }
-                if drawing && d < 6. && !(matches!(panel.tool, Tool::Extend(_)) && panel.id == Some(o.id())) {
+                if target && d < 6. {
                     let v = b - a;
                     let fraction = (p - a).dot(v) / v.length_sq();
                     if fraction > 0. && fraction < 1. {
@@ -270,8 +274,7 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
     // With the dots left out, Snap still finds the nodes near the pointer: asked of the index
     // around it, so drawing joins what is there. Selection keeps to what is drawn.
     if crowd > DOTS
-        && panel.snap
-        && panel.tool != Tool::Select
+        && (drawing || connecting || (dragged.is_some() && josm && modifiers.command))
         && let Some(mouse) = pointer
         && let (Some(a), Some(b)) = (inverse(mouse - egui::vec2(nearest, nearest)), inverse(mouse + egui::vec2(nearest, nearest)))
     {
@@ -301,7 +304,7 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
     let closing = close && !matches!(panel.tool, Tool::Extend(_));
     let mut blocked = false;
     let mut edge = None;
-    if drawing && !closing && snap.is_none() && !candidates.is_empty() {
+    if (drawing || connecting) && !closing && snap.is_none() && !candidates.is_empty() {
         if candidates.len() > 1 {
             let preferred: Vec<_> = candidates.iter().copied().filter(|(w, _, _)| panel.id == Some(ObjectId::Way(*w))).collect();
             if preferred.len() == 1 {
@@ -388,6 +391,13 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
     if let Some(p) = panel.basic.drop_point.and_then(project) {
         painter.circle_filled(p, 6., accent);
     }
+    let original = dragged.and_then(|n| node_position(data, n));
+    let merge_target = node.filter(|_| dragged.is_some() && if josm { modifiers.command } else { snapping });
+    if let Some(p) = merge_target.and_then(locate) {
+        painter.circle_stroke(p, 9., Stroke::new(2., accent));
+    } else if connecting && let Some(p) = edge.and_then(|s| project(s.point())) {
+        painter.rect_stroke(egui::Rect::from_center_size(p, egui::vec2(14., 14.)), 2., Stroke::new(2., accent), egui::StrokeKind::Outside);
+    }
     let coord = pointer.and_then(inverse);
     let start = origin.and_then(inverse);
     let hit = node.map(ObjectId::Node).or(way);
@@ -464,16 +474,25 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
         let stopped = resp.drag_stopped_by(egui::PointerButton::Primary);
         if let Some(n) = panel.basic.drag_node {
             if let Some(p) = coord {
-                panel.basic.moves.insert(n, p);
+                panel.basic.moves.insert(n, edge.map_or(p, EdgeSnap::point));
             }
             if stopped {
                 panel.basic.cancel();
                 if let Some(p) = coord {
                     panel.focus(ObjectId::Node(n));
-                    if let Some(keep) = node.filter(|&target| target != n)
-                        && (if josm { modifiers.command } else { panel.snap && !modifiers.alt })
-                    {
+                    if blocked {
+                        panel.message = tl!("No move applied. Choose a single valid edge.").into();
+                    } else if let Some(keep) = merge_target {
                         panel.review = Some((Operation::Merge { source: n, keep }, format!("Merge node {} into {}?", n.0, keep.0)));
+                    } else if let (Some(edge), Some(original)) = (edge, original) {
+                        panel.review = Some((
+                            Operation::Connect { node: n, original, edge },
+                            format!(
+                                "Move node {} onto way {}? All ways using this node will move with it. Only loaded references are known.",
+                                n.0,
+                                edge.way()
+                            ),
+                        ));
                     } else {
                         panel.proposed = Some(p);
                     }
