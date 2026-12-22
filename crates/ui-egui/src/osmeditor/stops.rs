@@ -92,7 +92,12 @@ fn inspect(data: &Snapshot, route: i64) -> Result<Report, String> {
         }
         rows.push(Row { name: name.unwrap_or("—").to_owned(), sources, detail });
     }
-    let legs = pt::legs(data, route).map_err(|e| format!("Cannot trace route {route} ({e:?})"))?;
+    let legs = pt::legs(data, route).map_err(|e| match e {
+        pt::RouteError::TooLarge => {
+            format!("Route {route} passes too many way segments to trace in the memory left. Open a smaller area or close other data.")
+        }
+        e => format!("Cannot trace route {route} ({e:?})"),
+    })?;
     let mut mixes = BTreeMap::<_, Mix>::new();
     let mut departures = Vec::new();
     let mut end = 0;

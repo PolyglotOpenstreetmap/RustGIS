@@ -27,7 +27,17 @@ pub struct Legs {
     pub paths: Vec<Result<Range<usize>, Unresolved>>,
 }
 
+/// The edges traced whatever memory is left: about 60 MB of them.
+const FLOOR: usize = 1 << 20;
+
 pub fn legs(data: &Snapshot, route: i64) -> Result<Legs, RouteError> {
+    // An edge, and the place of a stop on it.
+    let bytes = size_of::<Edge>() + size_of::<(usize, usize)>();
+    legs_within(data, route, crate::memory::planned(FLOOR, usize::MAX, bytes as u64))
+}
+
+/// [`legs`], refused when the route passes more than `limit` edges.
+fn legs_within(data: &Snapshot, route: i64, limit: usize) -> Result<Legs, RouteError> {
     let visits = route_stops(data, route)?.visits;
     let network = bundles(data, [route]);
     let mut anchors: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
@@ -40,6 +50,15 @@ pub fn legs(data: &Snapshot, route: i64) -> Result<Legs, RouteError> {
             anchors.entry(id).or_default().push(i);
         }
     }
+    // A way is stored once but traced at each occurrence, so a small file can ask for a long path.
+    let total = network
+        .segments
+        .iter()
+        .flat_map(|s| &s.steps)
+        .fold(0usize, |n, step| n.saturating_add(step.occurrences.len().saturating_mul(step.nodes.len().saturating_sub(1))));
+    if total > limit {
+        return Err(RouteError::TooLarge);
+    }
     let mut steps = BTreeMap::new();
     for step in network.segments.iter().flat_map(|s| &s.steps) {
         for slot in &step.occurrences {
@@ -48,7 +67,7 @@ pub fn legs(data: &Snapshot, route: i64) -> Result<Legs, RouteError> {
     }
     let mut breaks = network.breaks.iter().map(|(slot, _)| slot.position).collect::<Vec<_>>();
     breaks.sort_unstable();
-    let mut result = Legs::default();
+    let mut result = Legs { edges: Vec::with_capacity(total), paths: vec![] };
     let mut positions = BTreeMap::new();
     let mut previous = None;
     for (slot, (occurrence, step)) in steps {
@@ -110,6 +129,10 @@ mod tests {
         assert_eq!(path.paths, [Ok(0..2), Ok(2..4)]);
         assert_eq!(path.edges[2].index, 1);
         assert_eq!(path.edges[2].occurrence.position, 5);
+        // Two edges, passed twice: four are traced, and refused by a limit of three.
+        let doc = xml::read(xml.as_bytes()).map_err(|e| e.to_string())?;
+        assert_eq!(legs_within(&doc.snapshot, 4, 4).map(|l| l.edges.len()), Ok(4));
+        assert_eq!(legs_within(&doc.snapshot, 4, 3).map(|l| l.edges.len()), Err(RouteError::TooLarge));
         let gap = run(&xml.replace(
             "<member type=\"way\" ref=\"9\" role=\"backward\"",
             r#"<member type="way" ref="8"/><member type="way" ref="9" role="backward""#,
