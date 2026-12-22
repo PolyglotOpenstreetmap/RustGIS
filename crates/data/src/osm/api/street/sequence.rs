@@ -78,18 +78,34 @@ impl Sequence {
     }
 
     pub fn step(&mut self, photo: &Photo, direction: Direction) -> Result<Photo, String> {
+        self.step_with(photo, direction, |path| photo.provider.get(path))
+    }
+
+    fn step_with(
+        &mut self,
+        photo: &Photo,
+        direction: Direction,
+        mut get: impl FnMut(&str) -> Result<Vec<u8>, String>,
+    ) -> Result<Photo, String> {
         let (group, _) = photo.sequence.as_ref().ok_or("Missing sequence")?;
         let provider = photo.provider;
-        if self.target(photo, direction)?.is_none() {
-            let bytes = provider.get(&format!("image_ids?sequence_id={group}"))?;
-            *self = Self::directory(group, &serde_json::from_slice(&bytes).map_err(|_| "Invalid sequence directory")?)?;
-        }
-        let id = self.target(photo, direction)?.ok_or("Missing sequence directory")?;
+        let id = match self.target(photo, direction) {
+            Ok(Some(id)) => id,
+            // A cached boundary or missing capture may be stale. Refresh once, then trust the new lookup.
+            Ok(None) | Err(_) if provider == Provider::Mapillary && valid(group) => {
+                *self = Self::default();
+                let bytes = get(&format!("image_ids?sequence_id={group}"))?;
+                *self = Self::directory(group, &serde_json::from_slice(&bytes).map_err(|_| "Invalid sequence directory")?)?;
+                self.target(photo, direction)?.ok_or("Missing sequence directory")?
+            }
+            Err(error) => return Err(error),
+            Ok(None) => return Err("Missing sequence directory".into()),
+        };
         let path = match provider {
             Provider::Panoramax => format!("collections/{group}/items/{id}"),
             Provider::Mapillary => format!("{id}?fields={MAP_FIELDS}"),
         };
-        let item = serde_json::from_slice(&provider.get(&path)?).map_err(|_| "Invalid sequence response")?;
+        let item = serde_json::from_slice(&get(&path)?).map_err(|_| "Invalid sequence response")?;
         provider.photo(&item).filter(|p| p.id == id && photo.same_sequence(p)).ok_or_else(|| "Unexpected photo or sequence".into())
     }
 }
@@ -142,6 +158,37 @@ mod tests {
         assert_eq!(seq.loaded(&photos, 0, Direction::Earlier), Some(1));
         assert!(Sequence::directory("s", &json!({"data":[{"id":"../x"}]})).is_err());
         assert!(Sequence::directory("s", &json!({"data":[],"paging":{"next":"more"}})).is_err());
+        Ok(())
+    }
+    #[test]
+    fn refreshes_stale_mapillary_directory_once_before_reporting_a_boundary() -> Result<(), String> {
+        let item = |id: &str| json!({"id":id,"sequence":"s","captured_at":11,"geometry":{"coordinates":[1,1]},"thumb_1024_url":"https://example.org/a"});
+        let photo = Provider::Mapillary.photo(&item("2")).ok_or("Invalid fixture")?;
+        for (ids, expected) in [(vec!["1"], 1), (vec!["1", "2"], 1), (vec!["2", "3"], 0)] {
+            let rows: Vec<_> = ids.iter().map(|id| json!({"id":id})).collect();
+            let mut seq = Sequence::directory("s", &json!({"data":rows}))?;
+            let mut refreshes = 0;
+            let next = seq.step_with(&photo, Direction::Later, |path| {
+                if path == "image_ids?sequence_id=s" {
+                    refreshes += 1;
+                    Ok(br#"{"data":[{"id":"2"},{"id":"3"}]}"#.to_vec())
+                } else {
+                    assert!(path.starts_with("3?fields="));
+                    Ok(item("3").to_string().into_bytes())
+                }
+            })?;
+            assert_eq!(next.id, "3");
+            assert_eq!(refreshes, expected);
+        }
+        let mut seq = Sequence::directory("s", &json!({"data":[{"id":"2"}]}))?;
+        let mut requests = 0;
+        let result = seq.step_with(&photo, Direction::Earlier, |path| {
+            assert_eq!(path, "image_ids?sequence_id=s");
+            requests += 1;
+            Ok(br#"{"data":[{"id":"2"}]}"#.to_vec())
+        });
+        assert_eq!(requests, 1);
+        assert_eq!(result.err().as_deref(), Some("No further capture in this direction"));
         Ok(())
     }
 }
