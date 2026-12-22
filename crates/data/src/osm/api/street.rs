@@ -1,5 +1,8 @@
 //! Read-only street photography near an explicitly requested map centre.
+mod sequence;
+pub use sequence::{Direction, Sequence};
 use serde_json::Value;
+const MAP_FIELDS: &str = "id,geometry,compass_angle,captured_at,thumb_1024_url,creator,is_pano,sequence";
 use std::io::Read;
 
 /// Recognisable Google imagery sources, including wrapped tile URLs. Match the
@@ -38,7 +41,11 @@ pub enum Provider {
     Mapillary,
 }
 
+#[derive(Clone)]
 pub struct Photo {
+    provider: Provider,
+    id: String,
+    adjacent: [Option<String>; 2],
     pub lon: f64,
     pub lat: f64,
     pub bearing: Option<f64>,
@@ -86,18 +93,28 @@ impl Provider {
         }
         let dx = (0.002 / y.to_radians().cos().max(0.25)).min(0.008);
         let bbox = format!("{:.6},{:.6},{:.6},{:.6}", (x - dx).max(-180.), (y - 0.002).max(-90.), (x + dx).min(180.), (y + 0.002).min(90.));
+        let path = match self {
+            Self::Panoramax => format!("search?bbox={bbox}&limit=50"),
+            Self::Mapillary => format!("images?bbox={bbox}&limit=50&fields={MAP_FIELDS}"),
+        };
+        self.parse(&self.get(&path)?, x, y)
+    }
+
+    fn get(self, path: &str) -> Result<Vec<u8>, String> {
         let req = match self {
-            Self::Panoramax => super::client().get(format!("https://api.panoramax.xyz/api/search?bbox={bbox}&limit=50")),
+            Self::Panoramax => super::client().get(format!("https://api.panoramax.xyz/api/{path}")),
             Self::Mapillary => {
                 let token = std::env::var("MAPILLARY_ACCESS_TOKEN")
                     .ok()
                     .filter(|v| !v.trim().is_empty())
                     .ok_or("Set MAPILLARY_ACCESS_TOKEN before starting RustGIS or open the Mapillary viewer.")?;
-                super::client().get(format!("https://graph.mapillary.com/images?bbox={bbox}&limit=50&fields=id,geometry,compass_angle,captured_at,thumb_1024_url,creator,is_pano,sequence")).header("Authorization",format!("OAuth {}",token.trim()))
+                super::client()
+                    .get(format!("https://graph.mapillary.com/{path}"))
+                    .header("Authorization", format!("OAuth {}", token.trim()))
             }
         };
         // The fixed API client refuses redirects. Never include a token or a response body in errors.
-        let mut reply = req.call().map_err(|_| format!("{} search failed", self.name()))?;
+        let mut reply = req.call().map_err(|_| format!("{} request failed", self.name()))?;
         if reply.status().as_u16() != 200 {
             return Err(format!("{} HTTP {}", self.name(), reply.status().as_u16()));
         }
@@ -106,7 +123,7 @@ impl Provider {
         if bytes.len() > 4 * 1024 * 1024 {
             return Err("Photo response exceeds 4 MiB".into());
         }
-        self.parse(&bytes, x, y)
+        Ok(bytes)
     }
 
     fn parse(self, bytes: &[u8], x: f64, y: f64) -> Result<Vec<Photo>, String> {
@@ -181,7 +198,20 @@ impl Provider {
             ),
         };
         let sequence = group.filter(|id| !id.is_empty()).zip(order).map(|(id, n)| (id.to_owned(), n));
-        Some(Photo { panorama, sequence, lon, lat, bearing, date, credit, viewer, preview: url.to_string() })
+        Some(Photo {
+            provider: self,
+            id: id.to_owned(),
+            adjacent: sequence::links(f),
+            panorama,
+            sequence,
+            lon,
+            lat,
+            bearing,
+            date,
+            credit,
+            viewer,
+            preview: url.to_string(),
+        })
     }
 }
 

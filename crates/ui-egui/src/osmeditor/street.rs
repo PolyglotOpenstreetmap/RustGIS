@@ -3,7 +3,7 @@ mod coverage;
 mod panorama;
 use crate::{RustGisApp, mapview::lonlat_to_screen};
 use rustgis_engine::{
-    data::osm::api::street::{Photo, Provider, google, neighbours},
+    data::osm::api::street::{Direction, Photo, Provider, Sequence, google, neighbours},
     geom::Coord,
     render::rustgis_tiles::{address::Reach, cache, s3},
 };
@@ -11,6 +11,7 @@ use std::{thread::JoinHandle, time::Duration};
 
 enum Answer {
     Places(Vec<Photo>),
+    Step(Sequence, Result<Box<Photo>, String>),
     Image(egui::ColorImage),
 }
 
@@ -22,6 +23,9 @@ pub(super) struct Viewer {
     index: usize,
     links: Vec<(usize, usize)>,
     pick_photos: bool,
+    follow: bool,
+    sequence: Sequence,
+    search_count: usize,
     job: Option<JoinHandle<Result<Answer, String>>>,
     message: String,
     textures: std::collections::VecDeque<(usize, egui::TextureHandle)>,
@@ -61,8 +65,64 @@ impl Viewer {
         }
     }
 
+    fn clear_search(&mut self) {
+        self.photos.clear();
+        self.links.clear();
+        self.textures.clear();
+        self.sequence = Sequence::default();
+        self.search_count = 0;
+        self.index = 0;
+        self.message.clear();
+    }
+
+    fn step(&mut self, direction: Direction) {
+        if let Some(i) = self.sequence.loaded(&self.photos, self.index, direction) {
+            self.visit(i, true);
+            return;
+        }
+        let photo = self.photos[self.index].clone();
+        let mut sequence = self.sequence.clone();
+        self.start(move || {
+            let result = sequence.step(&photo, direction).map(Box::new);
+            Ok(Answer::Step(sequence, result))
+        });
+    }
+
+    fn rebuild_links(&mut self) {
+        self.links = (0..self.photos.len()).filter_map(|i| neighbours(&self.photos, i)[1].map(|j| (i, j))).collect();
+    }
+
+    fn extend(&mut self, photo: Photo) {
+        if let Some(i) = self.photos.iter().position(|p| p.viewer == photo.viewer) {
+            self.visit(i, true);
+            return;
+        }
+        // Keep the search and a bounded trail. Never evict the current frame or a cached texture.
+        if self.photos.len() >= self.search_count + 32
+            && let Some(drop) =
+                (self.search_count..self.photos.len()).find(|&n| n != self.index && !self.textures.iter().any(|(i, _)| *i == n))
+        {
+            self.photos.remove(drop);
+            if self.index > drop {
+                self.index -= 1;
+            }
+            for (i, _) in &mut self.textures {
+                if *i > drop {
+                    *i -= 1;
+                }
+            }
+        }
+        self.photos.push(photo);
+        self.rebuild_links();
+        self.visit(self.photos.len() - 1, true);
+    }
+
     fn navigate(&mut self, i: usize) {
         let linked = self.links.contains(&(self.index, i)) || self.links.contains(&(i, self.index));
+        self.visit(i, linked);
+    }
+
+    fn visit(&mut self, i: usize, linked: bool) {
         let bearings = self.photos[self.index].bearing.zip(self.photos[i].bearing);
         let mut camera = std::mem::take(&mut self.camera);
         let preserve = linked && self.spherical;
@@ -98,12 +158,20 @@ impl Viewer {
         {
             match job.join().unwrap_or_else(|_| Err("Street photo task stopped".into())) {
                 Ok(Answer::Places(photos)) => {
-                    self.links = (0..photos.len()).filter_map(|i| neighbours(&photos, i)[1].map(|j| (i, j))).collect();
+                    self.search_count = photos.len();
                     self.photos = photos;
+                    self.rebuild_links();
                     if self.photos.is_empty() {
                         self.message = tl!("No photos found near this location.").into();
                     } else {
                         self.select(0);
+                    }
+                }
+                Ok(Answer::Step(sequence, result)) => {
+                    self.sequence = sequence;
+                    match result {
+                        Ok(photo) => self.extend(*photo),
+                        Err(error) => self.message = error,
                     }
                 }
                 Ok(Answer::Image(image)) => {
@@ -118,7 +186,7 @@ impl Viewer {
         }
     }
 
-    pub fn show(&mut self, app: &RustGisApp, ui: &mut egui::Ui, rect: egui::Rect) {
+    pub fn show(&mut self, app: &mut RustGisApp, ui: &mut egui::Ui, rect: egui::Rect) {
         if !self.open {
             return;
         }
@@ -137,16 +205,11 @@ impl Viewer {
                     ui.horizontal_wrapped(|ui| {
                         for provider in [Provider::Panoramax, Provider::Mapillary] {
                             if ui.selectable_value(&mut self.provider, provider, provider.name()).changed() {
-                                self.photos.clear(); self.links.clear();
-                                self.textures.clear();
-                                self.message.clear();
-                                self.index = 0;
+                                self.clear_search();
                             }
                         }
                         if ui.button(tl!("Search here")).clicked() {
-                            self.photos.clear(); self.links.clear();
-                            self.textures.clear();
-                            self.index = 0;
+                            self.clear_search();
                             let provider = self.provider;
                             self.start(move || provider.search(c.x, c.y).map(Answer::Places));
                         }
@@ -163,7 +226,8 @@ impl Viewer {
                     return;
                 }
                 ui.checkbox(&mut self.pick_photos,tl!("Pick photos on map"))
-                    .on_hover_text(tl!("With Select active, click a camera or a sequence line to view the nearest capture. Lines connect search results and can skip frames."));
+                    .on_hover_text(tl!("With Select active, click a camera or a sequence line to view the nearest capture. Lines connect loaded photos and can skip frames."));
+                let mut step=None;
                 let mut i = self.index;
                 let [previous, next] = neighbours(&self.photos, i);
                 ui.add_enabled_ui(self.job.is_none(), |ui| {
@@ -193,13 +257,27 @@ impl Viewer {
                         if ui.add_enabled(i + 1 < self.photos.len(), egui::Button::new(tl!("Next"))).clicked() {
                             i += 1;
                         }
-                        if !self.message.is_empty() && ui.button(tl!("Retry")).clicked() {
+                        if !self.message.is_empty() && !self.textures.iter().any(|(n, _)| *n == i) && ui.button(tl!("Retry")).clicked() {
                             self.select(i);
                         }
                     });
-                    if previous.is_some() || next.is_some() {
+                    let current = &self.photos[self.index];
+                    if current.can_step(Direction::Earlier) || current.can_step(Direction::Later) || self.follow {
+                        ui.checkbox(&mut self.follow, tl!("Follow sequence beyond search area"))
+                            .on_hover_text(tl!("Earlier and Later can request sequence metadata and photos outside this search."));
+                    }
+                    if self.follow {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(tl!("Sequence in search results"));
+                            ui.label(tl!("Provider sequence"));
+                            for (dir, label) in [(Direction::Earlier, tl!("Earlier")), (Direction::Later, tl!("Later"))] {
+                                if ui.add_enabled(current.can_step(dir), egui::Button::new(label)).clicked() {
+                                    step = Some(dir);
+                                }
+                            }
+                        });
+                    } else if previous.is_some() || next.is_some() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(tl!("Loaded sequence"));
                             if let Some(n) = previous
                                 && ui.button(tl!("Earlier")).clicked()
                             {
@@ -213,10 +291,16 @@ impl Viewer {
                         });
                     }
                 });
-                if i != self.index {
+                if let Some(direction) = step {
+                    self.step(direction);
+                } else if i != self.index {
                     self.navigate(i);
                 }
                 let photo = &self.photos[self.index];
+                if self.follow && ui.button(tl!("Centre map on photo")).clicked() {
+                    crate::mapview::follow(app, Coord::new(photo.lon, photo.lat), ui.input(|input| input.time));
+                    ui.ctx().request_repaint();
+                }
                 if let Some((_, texture)) = self.textures.iter().find(|(i, _)| *i == self.index) {
                     let size = texture.resolution_vec2();
                     if (size.x - 2. * size.y).abs() <= 2. {
