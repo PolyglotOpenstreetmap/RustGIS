@@ -15,6 +15,11 @@ impl Default for Camera {
 }
 
 impl Camera {
+    /// Keep looking at the same compass direction as the camera platform turns.
+    pub fn reorient(&mut self, from: f64, to: f64) {
+        self.yaw = (self.yaw + (from - to).to_radians() as f32).rem_euclid(TAU);
+    }
+
     fn drag(&mut self, delta: Vec2, width: f32) {
         let scale = 2. * (self.fov.to_radians() / 2.).tan() / width;
         self.yaw = (self.yaw - delta.x * scale).rem_euclid(TAU);
@@ -82,6 +87,14 @@ impl Camera {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sequence_turn_across_north_keeps_view() {
+        let mut camera = Camera { yaw: 5_f32.to_radians(), pitch: 0.2, fov: 65. };
+        camera.reorient(350., 10.);
+        assert!((camera.yaw.to_degrees() - 345.).abs() < 0.001);
+        assert_eq!((camera.pitch, camera.fov), (0.2, 65.));
+    }
+
     #[test]
     fn drag_wraps_and_clamps() {
         let mut cam = Camera::default();

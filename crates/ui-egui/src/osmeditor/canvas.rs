@@ -24,6 +24,7 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
     let mut background = std::mem::take(&mut app.osm_editor.imagery);
     background.paint(app, ui, rect);
     background.street.show(app, ui, rect);
+    let photo_click = background.street.coverage(app, ui, rect, resp);
     app.osm_editor.imagery = background;
     let panel = &app.osm_editor;
     let Some(editor) = panel.editor.clone() else { return };
@@ -413,7 +414,8 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
         insert = Some(Operation::Insert { way: id, at, point: Vertex::New(p) });
     }
     let panel = &mut app.osm_editor;
-    if panel.confirm
+    if photo_click
+        || panel.confirm
         || panel.changes_open
         || panel.stops.is_some()
         || panel.job.is_some()
