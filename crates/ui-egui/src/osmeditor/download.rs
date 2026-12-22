@@ -112,7 +112,13 @@ pub(super) struct Incoming {
 impl Panel {
     pub(super) fn update_buttons(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, id: ObjectId) {
         let Some(e) = &self.editor else { return };
-        if !e.allow_download() || self.job.is_some() || self.review.is_some() || self.proposed.is_some() || !self.vertices.is_empty() {
+        if !e.allow_download()
+            || self.job.is_some()
+            || self.basic.pending()
+            || self.review.is_some()
+            || self.proposed.is_some()
+            || !self.vertices.is_empty()
+        {
             return;
         }
         let mut get = None;

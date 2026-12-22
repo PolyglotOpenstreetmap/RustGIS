@@ -417,6 +417,10 @@ pub fn status_bar(app: &mut RustGisApp, ui: &mut Ui) {
                     crate::widgets::floating_scrolling_row(ui, "status_readouts", |ui| readouts(app, ui, &t));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    #[cfg(not(any(target_arch="wasm32",target_os="android",target_os="ios")))]
+                    if app.osm_editor.active() && let Some(action)=app.osm_editor.style_menu(ui){
+                        let _=app.run("ui.osmAction",serde_json::json!({"action":action}));
+                    }
                     // The CPU/GPU backend toggle, then the frame rate (live while the map moves,
                     // "— fps" when idle), then the last render's cost.
                     let gpu = app.map.gpu_enabled;
@@ -661,17 +665,25 @@ fn readouts(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     ui.spacing_mut().item_spacing.x = gap;
     ui.spacing_mut().button_padding.x = padding;
     sep(ui, t);
-    let n = app.session.map().selection_count();
-    ui.label(egui::RichText::new(crate::i18n::fmt("Selected Features: {n}", &[("n", &n.to_string())])).size(11.5).color(if n > 0 {
-        t.accent_text
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    let osm_count = app.osm_editor.active().then(|| app.osm_editor.selection_count());
+    #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+    let osm_count: Option<usize> = None;
+    if let Some(n) = osm_count {
+        ui.label(egui::RichText::new(crate::i18n::fmt("OSM selection · {n}", &[("n", &n.to_string())])).size(11.5).color(t.accent_text));
     } else {
-        t.text_dim
-    }));
-    if n > 0 {
-        let (r, resp) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::click());
-        icons::paint(ui.painter(), r, "clear_sel", t.icon, t.accent);
-        if resp.on_hover_text(tl!("Clear selection")).clicked() {
-            let _ = app.run("select.clear", Value::Null);
+        let n = app.session.map().selection_count();
+        ui.label(egui::RichText::new(crate::i18n::fmt("Selected Features: {n}", &[("n", &n.to_string())])).size(11.5).color(if n > 0 {
+            t.accent_text
+        } else {
+            t.text_dim
+        }));
+        if n > 0 {
+            let (r, resp) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::click());
+            icons::paint(ui.painter(), r, "clear_sel", t.icon, t.accent);
+            if resp.on_hover_text(tl!("Clear selection")).clicked() {
+                let _ = app.run("select.clear", Value::Null);
+            }
         }
     }
     // An export writing its file: its progress and Cancel.

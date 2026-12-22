@@ -9,7 +9,9 @@ use std::collections::BTreeMap;
 mod pairing;
 pub use pairing::Pairing;
 mod bundle;
+mod leg;
 pub use bundle::{Break, BundleSegment, Direction, Network, Placement, Step, bundles};
+pub use leg::{Edge, Legs, Unresolved, legs};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Access {
@@ -70,6 +72,8 @@ pub enum RouteError {
     Deleted,
     NotRoute,
     DuplicateType,
+    /// Tracing the route's ways would take more memory than is left for it.
+    TooLarge,
 }
 
 fn role(text: &str) -> Option<(Kind, Access)> {

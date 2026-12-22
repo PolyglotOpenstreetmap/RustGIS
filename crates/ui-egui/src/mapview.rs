@@ -1345,7 +1345,9 @@ fn main_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 app.map.camera_moved = true;
             }
         }
-        if resp.dragged() {
+        // An edit takes the drag first, then a pan moves the camera, then all is painted with it.
+        crate::osmeditor::begin_drag(app, ui, rect, &resp);
+        if resp.dragged() && app.osm_editor.pan(ui, &resp) {
             // As on the map: the grabbed ground stays under the pointer, tilted or not.
             drag_grabbed(app, rect, &resp, resp.drag_delta(), w, h);
             app.map.camera_moved = true;

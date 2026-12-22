@@ -34,13 +34,16 @@ impl Panel {
         if self.review.is_some() {
             return Some("Apply or cancel the geometry review first.");
         }
+        if self.basic.pending() || self.operation.is_some() {
+            return Some("Apply or cancel the pending edit first.");
+        }
         let drafting = !self.vertices.is_empty();
         let pending = drafting || self.proposed.is_some();
         match action {
             "undo" | "redo" => drafting.then_some("Finish or cancel the sketch first."),
             "changes" if !self.dirty() => Some("Nothing changed since the copy was opened or saved."),
             "changeset" if self.publish.uncertain => Some("Upload status needs verification. Check your OSM changesets."),
-            "point" if self.profile != interaction::Profile::Id => Some("The JOSM profile places a single node with Draw."),
+            "polygon" | "point" if self.profile != interaction::Profile::Id => Some("The JOSM profile places a single node with Draw."),
             "close" | "changes" => None,
             _ => pending.then_some("Finish or cancel the sketch or move first."),
         }
@@ -77,6 +80,7 @@ impl Panel {
             }
             "select" => self.tool = Tool::Select,
             "point" => self.tool = Tool::Point,
+            "polygon" => self.tool = Tool::Area,
             "draw" => self.tool = Tool::Draw,
             "snap" => self.snap = !self.snap,
             "undo" | "redo" => self.history(action == "undo"),
@@ -122,6 +126,7 @@ impl Panel {
             .is_none_or(|o| o.metadata.action == Some(Action::Delete))
             .then(|| data.objects().find(|o| o.metadata.action != Some(Action::Delete)).map(|o| o.id()))
             .flatten();
+        self.basic = Default::default();
         self.stops = None;
         self.session_saved = false;
         self.key.clear();
@@ -181,17 +186,6 @@ pub(crate) fn tab(app: &mut RustGisApp, ui: &mut egui::Ui) {
             why,
         );
     });
-    group(ui, "Interaction", |ui| {
-        let profile = app.osm_editor.profile;
-        col(ui, |ui| {
-            let josm = why(app, "josm");
-            let desc = "JOSM conventions: A draws, S selects, Enter finishes a node or a way.";
-            small_checked_for(ui, app, "keyboard", "JOSM", desc, run, params("josm"), profile == Profile::Josm, josm);
-            let id = why(app, "id");
-            let desc = "iD conventions: 1 places a point, 2 draws a line, Enter finishes it.";
-            small_checked_for(ui, app, "keyboard", "iD", desc, run, params("id"), profile == Profile::Id, id);
-        });
-    });
     group(ui, "Tools", |ui| {
         let profile = app.osm_editor.profile;
         let on = |app: &RustGisApp, tool: Tool| app.osm_editor.tool == tool;
@@ -224,6 +218,11 @@ pub(crate) fn tab(app: &mut RustGisApp, ui: &mut egui::Ui) {
             checked,
             draw,
         );
+        if profile == Profile::Id {
+            let why = why(app, "polygon");
+            let active = on(app, Tool::Area);
+            big_for(ui, app, "polygon_tool", "Area (3)", "Draw a closed way.", run, params("polygon"), active, why);
+        }
         col(ui, |ui| {
             let (snap, checked) = (why(app, "snap"), app.osm_editor.snap);
             small_checked_for(
@@ -231,12 +230,42 @@ pub(crate) fn tab(app: &mut RustGisApp, ui: &mut egui::Ui) {
                 app,
                 "vertices",
                 "Snap",
-                "Reuse a nearby existing node when placing or drawing.",
+                "Reuse a nearby node or insert a shared vertex on a way. Hold Ctrl in JOSM or Alt in iD to bypass.",
                 run,
                 params("snap"),
                 checked,
                 snap,
             );
+        });
+    });
+    group(ui, "Imagery", |ui| {
+        ui.menu_button(tl!("Imagery"), |ui| {
+            ui.add_enabled_ui(app.osm_editor.editor.is_some() && app.osm_editor.job.is_none(), |ui| {
+                if ui.button(tl!("Street imagery…")).clicked() {
+                    app.osm_editor.reveal();
+                    app.osm_editor.imagery.street.open = true;
+                    ui.close();
+                }
+                for (title, request) in
+                    [(tl!("Background and offsets"), None), (tl!("Find imagery"), Some(false)), (tl!("Refresh catalogues"), Some(true))]
+                {
+                    if ui.button(title).clicked() {
+                        app.osm_editor.reveal();
+                        app.osm_editor.imagery.picker.expand = true;
+                        app.osm_editor.imagery.picker.request = request;
+                        ui.close();
+                    }
+                }
+            });
+            ui.separator();
+            for (title, name) in [(tl!("Custom XYZ / TMS…"), "addTiles"), (tl!("WMS / WMTS service…"), "addService")] {
+                if ui.button(title).clicked() {
+                    ui.close();
+                    if let Err(e) = app.run("ui.dialog", json!({"name":name})) {
+                        app.osm_editor.message = e.to_string();
+                    }
+                }
+            }
         });
     });
     group(ui, "History", |ui| {

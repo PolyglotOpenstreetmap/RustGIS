@@ -4,6 +4,9 @@ This is the PolyglotOpenstreetmap fork's plan. Upstream has made no commitment t
 Keep ordinary PBF and Overpass GIS imports working as they do today. Editing needs a
 native graph because a rendered feature cannot recover member order or node identity.
 
+See the [basic editing plan](OSM-BASIC-EDITING.md) for the bottom-right
+style selector, desktop gestures and geometry tools. Section 6 describes the current UI.
+
 ## 1. Native snapshot — implemented
 
 [The model](../crates/data/src/osm/model.rs) follows the OSM
@@ -143,8 +146,8 @@ feature the reader does not know, or blocks compressed with LZMA, LZ4 or Zstanda
 and uncompressed blocks are read. A PBF file is not opened whole: **Open OSM file…** takes
 OSM XML only.
 
-The editor has three parts. The **OSM** ribbon tab holds its controls: the
-sources, the interaction profile, the tools, undo and redo, the saves and the
+The interaction style is at the far right of the status bar. The **OSM** ribbon tab holds the
+sources, the tools, undo and redo, the saves and the
 entry to the changeset form. The **OSM working copy** view tab, beside the map
 tabs, shows the canvas. The **OSM object** panel over the canvas holds the
 forms of the selected object: tags, position, way geometry, relation members,
@@ -175,7 +178,7 @@ Click a map's tab to see the GIS map again, at the extent you left it, and the
 working copy's tab to return. The copy stays open, edits and all, while a map,
 a layout or Model Designer is in view; its panel is hidden with it. The canvas
 draws and selects from the working snapshot after
-each edit, undo and redo. Pan by dragging the background and zoom with the
+each edit, undo and redo. Pan with right drag in JOSM style or background drag in iD style. Zoom with the
 wheel. Click a node or way to select it. Drag the selected node’s blue handle
 and apply or cancel the preview. In the example, moving Junction changes all
 three incident segments. Missing nodes interrupt the line.
@@ -193,8 +196,9 @@ you to zoom in. The index is updated with each edit, undo and redo.
 
 ### 6c. Creation
 
-Choose an interaction profile in **OSM → Interaction**. Both use the same snapshot,
-selection and undo stack. The profile lasts for this application session.
+Choose **OSM · iD** or **OSM · JOSM** at the bottom right of the working copy.
+Both use the same snapshot, selection and undo stack. The desktop saves the
+style in user preferences.
 Finish or cancel the current sketch or move before switching.
 
 | Profile | Selection | One new node | Way |
@@ -204,7 +208,7 @@ Finish or cancel the current sketch or move before switching.
 
 Backspace removes the last draft vertex. Escape cancels the draft or pending
 move. These are initial shortcuts inspired by each editor. The profiles do
-not yet cover all gestures, shortcuts or area tools. Run the [profile walkthrough](osm-profiles.jsonl),
+not yet cover every gesture or shortcut. Use **3** in iD style to draw a closed way. Run the [profile walkthrough](osm-profiles.jsonl),
 which ends by switching to the map tab and back,
 with the desktop `ui_shot` example.
 
@@ -219,8 +223,12 @@ use **Insert existing node**.
 
 Enable **Snap** in **OSM → Tools** to reuse a nearby existing node when placing a point or
 drawing a way. The orange ring marks a target within ten screen points.
-Snapping does not insert a node into a segment. With snapping off, overlapping
-points retain distinct IDs.
+If no node is nearby, a square marks an edge within six screen points.
+The label identifies the way and the one-based starting vertex of the
+segment. Finish the sketch to insert a shared node in the original way.
+A point placed on a segment inserts the node immediately. Undo reverses
+the entire edit in one step. With snapping off, overlapping points retain
+distinct IDs. For a demonstration run [the snapping walkthrough](osm-edge-snap.jsonl).
 
 **Merge into another node** retains the entered target’s position and redirects
 loaded references, including repeated relation members in their original slots.
@@ -242,8 +250,8 @@ The example’s original ways belong to a route and require a split review.
    tags and meet end to start. A join that creates a ring is refused.
 3. **Reverse** changes node order. Inspect **References** and undo to compare.
 
-Split, join and reverse require complete open ways. Join and reverse
-require no loaded parent relations. Reverse accepts a limited set of tags to avoid changing direction
+Join and reverse require complete open ways. Split also accepts multiple selected cuts on a complete open way, or two or more cuts on an eligible closed line without loaded parents. Join and reverse
+accept compatible route memberships as described in 7c. Reverse accepts a limited set of tags to avoid changing direction
 semantics. Route split propagation is described in 7c. Only loaded references
 are known. Check the original extract before using the exported copy.
 
@@ -252,30 +260,141 @@ Run the [editing walkthrough](osm-editing.jsonl) from the repository root with
 
 ### 6f. Tracing imagery — desktop prototype
 
-Add a georeferenced raster with **Add Data**, or add imagery through
-**Home → Add → Basemap → Add Tile Layer**. In the working copy expand
-**OSM imagery** at the top right. Choose a visible project raster or a
-compatible raster tile source. Project vector layers stay hidden so the
-original OSM geometry cannot be mistaken for the current edit. This view
-uses the flat map camera. Globe imagery is unsupported.
+Open an OSM working copy and choose **OSM Editor → Imagery → Find imagery**.
+Both JOSM and iD interaction styles share the same picker. The first search
+requests the [JOSM directory](https://josm.openstreetmap.de/maps) and the
+[Editor Layer Index](https://osmlab.github.io/editor-layer-index/imagery.geojson).
+It sends no viewport or OSM objects to either directory. **Local GeoJSON…**
+instead reads a local Editor Layer Index file up to 16 MiB.
 
-**Hide imagery**, opacity, brightness and contrast affect the working canvas.
-On Web Mercator maps the east and north controls shift the image in approximate
-ground metres without moving nodes. Offsets are remembered separately for each
-source and 0.1° map-centre cell while the copy is open. Crossing a cell boundary
-can change the applied offset. Reset the correction before checking another
-alignment. These visual settings are not written to the project or XML.
+**Nearby** filters the loaded catalogues at the map centre. Pan to change
+the results without fetching the catalogues again. Filter by name, star
+favourites, or choose from the last twelve catalogue layers used. Favourites
+and recent results outside the current coverage are disabled. The picker
+shows attribution, zoom limits, dates and resolution where supplied. Check
+the provider’s terms and permission to trace. Inclusion in a directory
+does not grant permission.
 
-To find regional sources, download the [Editor Layer Index GeoJSON](https://osmlab.github.io/editor-layer-index/imagery.geojson).
-Pan to the area and choose **Search local Editor Layer Index…**. This searches
-a local file up to 16 MiB at the current centre. Repeat the search after moving.
-Only supported HTTPS photo and historical photo TMS templates with attribution
-text are listed. The picker skips unsupported placeholders, WMS and entries
-requiring special configuration. Verify the provider, URL, licence and tracing
-permissions before using a source. The directory cannot grant permission.
-**Add online layer to project** adds an anonymous raster tile layer using
-RustGIS’s normal map command. This changes the GIS project and can contact
-the provider. It does not modify the OSM snapshot.
+**Add online layer to project** selects the source for tracing and adds
+an anonymous raster layer to the GIS project unless already visible.
+This contacts the provider for the visible tiles. It leaves the OSM
+snapshot untouched. Only supported HTTPS photographic templates with
+attribution are listed. These include XYZ/TMS, template-based WMTS and
+JOSM WMS entries advertising Web Mercator with supported placeholders.
+For other sources use **Imagery → Custom XYZ / TMS…** or **WMS / WMTS
+service…**. Use **Add Data** for a georeferenced raster.
+
+Open **Imagery → Background and offsets** or expand **OSM imagery**
+in the upper right to choose a visible project raster or compatible tile
+layer. Project vector layers stay hidden while tracing. Use the flat map.
+**Hide imagery**, opacity, brightness and contrast affect only the working
+canvas. On Web Mercator maps the east and north controls shift the image
+in approximate ground metres without moving nodes. Offsets are remembered
+per source and 0.1° map-centre cell while the copy is open. Check alignment
+after crossing a cell boundary. These visual settings stay out of the
+project and XML.
+
+#### Cache behaviour
+
+- **Find imagery** reads the local copies for seven days after each
+  successful check. The next search then checks for updates. **Refresh**
+  requests a check immediately. Each source uses its own ETag and
+  Last-Modified validators when available. A failed download or invalid
+  document leaves the previous usable copy available. Each response is
+  limited to 24 MiB. No catalogue checks run on a timer.
+- **Cache public tiles on disk** is opt-in per anonymous raster source.
+  Enable it only if the provider permits storage. It applies to future
+  requests. Eligible direct HTTPS images need explicit public caching
+  and a positive remaining max-age. Responses with cookies, Vary or
+  restrictive directives are excluded. Entries expire within 24 hours.
+  The cache uses 1,024 slots of at most 512 KiB per image. Different
+  requests can evict each other. No areas are prefetched.
+- The RustGIS cache folder holds the catalogues under `osm-imagery` and
+  tile slots under `osm-imagery/tiles`. With RustGIS closed, clearing
+  this folder forces fresh downloads. The configuration file
+  `osm-imagery.json` stores template hashes for favourites, recent
+  selections and cache permissions. Offline directory search does not
+  guarantee offline imagery. Use a local raster or tile archive for that.
+
+### 6g. Street imagery — desktop prototype
+
+In either interaction mode, open **OSM Editor → Imagery → Street imagery…**.
+Centre the map and choose **Search here**. RustGIS sends a roughly 440 m
+wide search box to the selected provider and loads the nearest preview
+among up to 50 results. Panning alone does not trigger a search.
+
+- Panoramax works without credentials. For Mapillary searches, set
+  `MAPILLARY_ACCESS_TOKEN` before launching RustGIS. The web viewer
+  link also works without configuring a token in RustGIS.
+- Map markers show photo positions and the selected camera direction
+  when available. Browse by distance from the search centre, independent
+  of capture sequence. Check the date and credit, zoom and drag the flat
+  preview, or open the provider viewer for panoramic navigation.
+- RustGIS keeps up to four recent previews in memory for the current
+  search. Street imagery does not change OSM objects.
+- The editor excludes recognisable Google backgrounds and offers no
+  Google Street View option. Filtering uses hostnames, names, filenames
+  and credits. It cannot establish the origin of unlabelled files or
+  disguised proxies. Check tracing permissions before using any source.
+  Ordinary GIS work outside the OSM editor is unaffected.
+
+### 6h. Panoramic street imagery — desktop prototype
+
+The street imagery list marks pictures reported as **360°** by Panoramax
+or Mapillary. A matching 2∶1 preview opens as a perspective view inside a
+textured sphere. Toggle **360° view** on any 2∶1 preview to correct missing
+or inaccurate metadata. Other aspect ratios keep the flat viewer.
+
+Drag to look around, scroll over the picture to zoom, or set the horizontal
+field of view from 25° to 110°. **Reset view** restores the centre of the
+photo at 90°. When a compass bearing is available, a cone on the map follows
+the horizontal viewing direction and angle. Its length is symbolic. Heading
+accuracy depends on the provider. There is no depth or distance measurement.
+
+**Previous** and **Next** follow the photo list. **Earlier** and **Later**
+move within the selected sequence, using Panoramax collection rank or
+Mapillary capture time. By default only loaded pictures are available,
+so steps can skip frames. See 6j for provider navigation.
+Distance-based selection normally resets the view. Navigation uses
+the existing preview cache and does not prefetch the rest of the sequence.
+
+### 6i. Clickable photographic coverage — desktop prototype
+
+After **Search here**, enable **Pick photos on map** in the street imagery
+window. With **Select** active, hover to highlight a camera and click to
+open it. Clicking a sequence line chooses the closer endpoint. Cameras
+take priority over overlapping lines. Use the photo list for coincident
+captures. Disable picking or close the viewer to select OSM objects under
+the markers. Drawing, modified clicks and pending moves retain their
+usual editing behaviour in both interaction modes.
+
+Arrows indicate capture order. Brighter links mark the local steps available
+through **Earlier** and **Later**. Moving between linked 360° pictures
+with known bearings preserves compass direction, pitch and field of view.
+Links are straight connections between loaded photos from the current
+provider. They may skip frames and do not establish continuous coverage
+or the path taken between cameras. No extra searches run while panning.
+
+### 6j. Follow a capture sequence beyond the search area — desktop prototype
+
+After **Search here**, enable **Follow sequence beyond search area**.
+**Earlier** and **Later** then use the provider's sequence order, even
+when the next capture is outside the search box. **Centre map on photo**
+moves the map to the selected camera at the current zoom. The map stays
+where it is until requested. No additional photos are requested on pan.
+
+Panoramax supplies previous and next links. RustGIS accepts IDs from
+the same collection and builds requests to the fixed API host. Mapillary
+uses the authenticated sequence directory and a single image lookup.
+One directory is cached in memory. Partial directories, more than 50,000
+entries and metadata responses above 4 MiB are rejected. At a boundary
+the control is disabled or the viewer reports that there is no further
+capture. A metadata failure leaves the selected capture in place.
+
+RustGIS retains the original distance-ordered search results, appending
+up to 32 additional captures in discovery order. Four recent previews
+remain in memory. Disable following to step among loaded photos only.
+A new search or provider switch clears the trail.
 
 ## 7. Ordered relation editing
 
@@ -309,21 +428,28 @@ for an insertion is separate from the selected occurrence’s existing role.
 Run the [relation walkthrough](osm-relations.jsonl) from the repository root
 with `cargo run -p rustgis-ui-egui --example ui_shot -- doc/osm-relations.jsonl`.
 
-### 7c. Relation-aware splitting — desktop prototype
+### 7c. Route-aware way editing — desktop prototype
 
 Select Main path (way -2) in **walk.osm**, expand **Way geometry**, choose
 position 2 and **Split here**. Review each loaded relation ID and one-based
 position. The first half keeps the way ID. The second gets a new temporary ID.
 The original visit at #1 becomes first then second. The return at #3 becomes
 second then first. Both copies keep the original role. Empty, absent or
-unrecognized roles require an explicit traversal order for every occurrence.
+unrecognized path roles require an explicit traversal order for every occurrence.
+Stop and platform roles block the edit.
 The choice controls order only. It never rewrites the original role.
 
 **Cancel** leaves the document unchanged. **Apply geometry** updates the ways,
 all reviewed route members and their reverse references together. One undo
-restores the original snapshot. Parents other than live relations with a
-single `type=route` tag block the operation. In particular, turn restrictions
+restores the original snapshot. Active parents must have a single
+`type=route` tag. In particular, turn restrictions
 require a different policy. Only loaded references can be checked.
+
+Combine the split halves and inspect the two visits again. Each matching
+pair collapses in place, keeping the selected ID. The middle way stays
+between the outbound and return visits. Reverse Main path and check that
+the roles at #1 and #3 swap while the member IDs stay in the same order.
+See the [way editing rules](OSM-BASIC-EDITING.md#editing-route-ways).
 
 Run `cargo run -p rustgis-ui-egui --example ui_shot -- doc/osm-route-split.jsonl`
 for a combined walkthrough over a small synthetic grid. Run the same command with
@@ -502,11 +628,14 @@ runs and preserve disconnected and unresolved evidence. Use
 `rustgis_data::osm::pt::bundles(&snapshot, route_ids)` with the full selection
 of routes to compare. See the [real route checks](BUNDLESEGMENT.md#route-checks).
 
-### 10c–10e. Remaining layers — planned
+### 10c. Leg — selected route prototype
+
+Open **Inspect stops** and enable **Legs between the stops**. See the [Leg specification](LEG.md) for placement and overlap rules.
+
+### 10d–10e. Remaining layers — deferred until basic OSM editing is reviewed
 
 | Phase | Layer | First design question |
 | --- | --- | --- |
-| 10c | Leg | Which evidence connects consecutive visits when a route has gaps or branches? |
 | 10d | Trip | How should an ordered route traversal represent loops and partial routes without schedules? |
 | 10e | Line | Which OSM evidence groups variants when route masters are missing or inconsistent? |
 

@@ -102,7 +102,7 @@ enum Done {
     Located(Option<rustgis_engine::data::osm::spatial::Whereabouts>),
     Session,
     Export,
-    Catalog(Vec<catalog::Entry>),
+    Catalog(Vec<catalog::Entry>, String),
     Loaded(Editor),
     Saved,
 }
@@ -143,6 +143,7 @@ fn same_file(a: &str, b: &str) -> bool {
 
 #[derive(Default)]
 pub(super) struct Panel {
+    basic: basic::State,
     stops: Option<stops::Report>,
     publish: publish::Publish,
     launcher: Option<[f64; 4]>,
@@ -196,6 +197,8 @@ enum Tool {
     Select,
     Point,
     Draw,
+    Area,
+    Extend(bool),
 }
 
 impl Panel {
@@ -272,6 +275,7 @@ impl Panel {
     }
 
     fn focus(&mut self, id: ObjectId) {
+        self.basic = Default::default();
         self.stops = None;
         self.tool = Tool::Select;
         self.review = None;
@@ -349,12 +353,11 @@ impl Panel {
                         self.review_download(doc);
                     }
                 }
-                Ok(Ok(Done::Catalog(rows))) if !job.cancel.load(Ordering::Relaxed) => {
-                    self.message =
-                        crate::i18n::fmt("{n} compatible imagery sources at the search centre.", &[("n", &rows.len().to_string())]);
-                    self.imagery.rows = rows;
+                Ok(Ok(Done::Catalog(rows, status))) if !job.cancel.load(Ordering::Relaxed) => {
+                    self.message = crate::i18n::fmt("{n} compatible imagery entries loaded.", &[("n", &rows.len().to_string())]);
+                    self.imagery.picker.install(rows, status);
                 }
-                Ok(Ok(Done::Catalog(_))) => self.message = tl!("Cancelled").into(),
+                Ok(Ok(Done::Catalog(..))) => self.message = tl!("Cancelled").into(),
                 Ok(Ok(Done::Loaded(editor))) if !job.cancel.load(Ordering::Relaxed) => {
                     self.editor = Some(Arc::new(editor));
                     self.message.clear();
@@ -524,6 +527,9 @@ impl Panel {
                     if self.stop_inspector(ui, ctx, id) {
                         return;
                     }
+                    if self.basic_controls(ui, id) {
+                        return;
+                    }
                     self.form(ui, id);
                     ui.separator();
                     self.update_buttons(ui, ctx, id);
@@ -549,8 +555,38 @@ impl Panel {
         if let Some((op, description)) = &mut self.review {
             ui.label(description.as_str());
             let mut ready = true;
-            if let Operation::RouteSplit { visits, .. } = op {
-                ui.label(crate::i18n::fmt("{n} loaded visits · first = retained ID, second = new ID", &[("n", &visits.len().to_string())]));
+            if let Operation::Merge { source, keep } = *op {
+                *op = Operation::ResolveMerge { source, keep, choices: Default::default() };
+            }
+            if let Operation::ResolveMerge { source, keep, choices } = op {
+                ui.weak(tl!("Only loaded references can be checked."));
+                if let (Some(from), Some(to)) = (data.get(ObjectId::Node(*source)), data.get(ObjectId::Node(*keep))) {
+                    for (key, value) in &from.tags {
+                        if let Some((_, retained)) = to.tags.iter().find(|(k, v)| k == key && v != value) {
+                            ui.label(format!("{} · {key}", tl!("Choose a value")));
+                            for (id, option) in [(*keep, retained), (*source, value)] {
+                                if ui.selectable_label(choices.get(key) == Some(option), format!("{} · {option}", id.0)).clicked() {
+                                    choices.insert(key.clone(), option.clone());
+                                }
+                            }
+                            ready &= choices.get(key).is_some_and(|v| v == retained || v == value);
+                        }
+                    }
+                } else {
+                    ready = false;
+                    ui.label(tl!("Missing merge node"));
+                }
+            }
+            match op {
+                Operation::Reverse(way) => basic::way_review(ui, data, *way, None),
+                Operation::Join { way, other } => basic::way_review(ui, data, *way, Some(*other)),
+                _ => {}
+            }
+            if let Operation::RouteSplit { visits, .. } | Operation::Cuts { visits, .. } = op {
+                ui.label(crate::i18n::fmt(
+                    "{n} loaded visits · the first part in way order keeps the ID",
+                    &[("n", &visits.len().to_string())],
+                ));
                 egui::ScrollArea::vertical().id_salt("split-visits").max_height(190.).show_rows(
                     ui,
                     ui.spacing().interact_size.y,
@@ -562,13 +598,13 @@ impl Panel {
                                 ui.label(format!("{} #{}", v.relation, v.index + 1));
                                 if matches!(v.role.as_deref(), Some("forward" | "backward")) {
                                     ui.label(if v.backward == Some(true) {
-                                        tl!("backward · second → first")
+                                        tl!("backward · reverse order")
                                     } else {
-                                        tl!("forward · first → second")
+                                        tl!("forward · original order")
                                     });
                                 } else {
-                                    ui.selectable_value(&mut v.backward, Some(false), "1 → 2");
-                                    ui.selectable_value(&mut v.backward, Some(true), "2 → 1");
+                                    ui.selectable_value(&mut v.backward, Some(false), tl!("Forward"));
+                                    ui.selectable_value(&mut v.backward, Some(true), tl!("Backward"));
                                     ui.add(egui::Label::new(format!("{:?}", v.role.as_deref().unwrap_or(""))).truncate());
                                 }
                             });
@@ -596,8 +632,9 @@ impl Panel {
         }
         let mut next = None;
         let mut edit = None;
-        interaction::draft(ui, self.profile, &mut self.tool, &mut self.vertices, &mut self.operation);
-        if self.tool == Tool::Draw && self.operation.is_none() {
+        let mut bulk = None;
+        interaction::draft(ui, id, self.profile, &mut self.tool, &mut self.vertices, &mut self.operation);
+        if matches!(self.tool, Tool::Area | Tool::Draw | Tool::Extend(_)) && self.operation.is_none() {
             return;
         }
         if let Some(o) = data.get(id) {
@@ -720,7 +757,7 @@ impl Panel {
                             self.operation = Some(Operation::Disconnect { way: *way, at });
                         }
                         if ui.button(tl!("Reverse")).clicked() {
-                            self.operation = Some(Operation::Reverse(*way));
+                            self.review = Some((Operation::Reverse(*way), crate::i18n::fmt("Reverse way {way}?", &[("way", &way.to_string())])));
                         }
                     });
                     ui.label(tl!("Other way ID (retain selected way)"));
@@ -789,6 +826,30 @@ impl Panel {
                 let value = (!self.remove).then(|| self.value.clone());
                 let old = o.tags.iter().find(|(k, _)| *k == self.key).map(|(_, v)| v.as_str()).unwrap_or("—");
                 ui.label(format!("{old}  →  {}", value.as_deref().unwrap_or("—")));
+                if !self.basic.extra.is_empty() {
+                    let selection = std::iter::once(id).chain(self.basic.extra.iter().copied());
+                    let mut old_values = std::collections::BTreeMap::new();
+                    let mut duplicate = false;
+                    for target in selection.clone() {
+                        if let Some(obj) = data.get(target) {
+                            let mut values = obj.tags.iter().filter(|(k, _)| *k == self.key);
+                            *old_values.entry(values.next().map(|(_, v)| v.as_str())).or_insert(0usize) += 1;
+                            duplicate |= values.next().is_some();
+                        }
+                    }
+                    ui.collapsing(tl!("Review tag across selection"), |ui| {
+                        egui::ScrollArea::vertical().id_salt("osm-values").max_height(90.).show(ui, |ui| {
+                            for (v, n) in old_values {
+                                ui.label(format!("{n} × {} → {}", v.unwrap_or("—"), value.as_deref().unwrap_or("—")));
+                            }
+                        });
+                        if duplicate {
+                            ui.label(tl!("Resolve duplicate keys individually first."));
+                        } else if ui.button(tl!("Apply tag to selection")).clicked() {
+                            bulk = Some(selection.map(|target| Edit::Tag(target, self.key.clone(), value.clone())).collect::<Vec<_>>());
+                        }
+                    });
+                }
                 if ui.add_enabled(count <= 1 || self.resolve, egui::Button::new(tl!("Apply tag"))).clicked() {
                     edit = Some(if count > 1 {
                         Edit::ResolveDuplicates(id, self.key.clone(), value)
@@ -825,13 +886,16 @@ impl Panel {
         } else {
             ui.label(tl!("Object missing from this extract."));
         }
+        let mut deleted = false;
         let outcome = if let Some(op) = self.operation.take() {
+            let delete = matches!(op, Operation::Delete(_));
             Some(editor.geometry(op).map(|id| {
                 next = Some(id);
+                deleted = delete;
                 1
             }))
         } else {
-            edit.map(|e| editor.apply([e]))
+            bulk.map(|edits| editor.apply(edits)).or_else(|| edit.map(|e| editor.apply([e])))
         };
         if let Some(result) = outcome {
             match result {
@@ -847,10 +911,19 @@ impl Panel {
             }
         }
         if let Some(n) = next {
-            if editor.document().snapshot.get(n).is_some() {
-                self.focus(n);
+            let data = &editor.document().snapshot;
+            let focus = if data.get(n).is_some_and(|o| o.metadata.action != Some(Action::Delete)) {
+                Some(n)
+            } else if !deleted {
+                // A reference to an object this copy doesn't hold: the selection stays.
+                None
             } else {
-                self.message = format!("Missing {}", label(n));
+                data.objects().find(|o| o.metadata.action != Some(Action::Delete)).map(|o| o.id())
+            };
+            if let Some(other) = focus {
+                self.focus(other);
+            } else {
+                self.message = crate::i18n::fmt("Missing {object}", &[("object", &label(n))]);
             }
         }
     }
@@ -866,6 +939,7 @@ fn node_position(data: &Snapshot, id: NodeId) -> Option<Position> {
 }
 
 mod areapicker;
+mod basic;
 mod canvas;
 mod catalog;
 mod changes;
@@ -873,12 +947,14 @@ mod download;
 mod files;
 mod imagery;
 mod interaction;
+mod picker;
 mod publish;
 mod relation;
 mod stops;
+mod street;
 mod toolbar;
 mod view;
-pub(super) use canvas::handle;
+pub(super) use canvas::{begin_drag, handle};
 pub(super) use toolbar::tab;
 pub(super) use view::{fit_pending, follow_view, leave, tab_name, take_fit, with_map_camera};
 
@@ -925,6 +1001,35 @@ mod tests {
         assert_eq!(panel.slot, 2);
         assert_eq!(panel.role, "stop_exit_only");
         assert!(panel.stops.is_none());
+    }
+
+    /// A link to an object the copy doesn't hold leaves the selection; a deletion moves it on.
+    #[test]
+    fn a_missing_reference_keeps_the_selection_and_a_deletion_moves_it() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = crate::RustGisApp::with_sample();
+        app.start(&Default::default()).unwrap();
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1280.0, 800.0)).build_ui_state(
+            |ui, app: &mut crate::RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        let xml = r#"<osm version="0.6"><node id="1" lat="50" lon="4"/><node id="2" lat="51" lon="4"/>
+            <relation id="42"><member type="way" ref="9" role=""/></relation></osm>"#;
+        h.state_mut().run("ui.osmTags", serde_json::json!({"object":"relation 42","text":xml})).unwrap();
+        settle(&mut h);
+        h.get_by_label("Open member").click();
+        settle(&mut h);
+        let panel = &h.state().osm_editor;
+        assert_eq!((panel.id, panel.message.as_str()), (Some(ObjectId::Relation(42)), "Missing way 9"));
+
+        let gone = ObjectId::Node(NodeId(1));
+        h.state_mut().osm_editor.focus(gone);
+        h.state_mut().osm_editor.operation = Some(Operation::Delete(gone));
+        settle(&mut h);
+        assert_eq!(h.state().osm_editor.id, Some(ObjectId::Node(NodeId(2))));
     }
 
     #[test]
@@ -1135,8 +1240,7 @@ mod tests {
         steps(&mut h);
         // The editor's controls are on the OSM tab, and the copy has a view tab beside the map's.
         for label in [
-            "JOSM",
-            "iD",
+            "Area (3)",
             "Select",
             "Point (1)",
             "Line (2)",
@@ -1165,8 +1269,10 @@ mod tests {
         steps(&mut h);
         assert!(h.state().osm_editor.active() && h.state().osm_editor.needs_save());
         assert_eq!(h.state().osm_editor.id, id);
-        // The profile is switched from the ribbon, and changes the tools offered.
-        h.get_by_role_and_label(Role::Button, "JOSM").click();
+        // The profile is switched from the status bar, and changes the tools offered.
+        h.get_by_label("OSM · iD").click();
+        steps(&mut h);
+        h.get_by_label("JOSM").click();
         steps(&mut h);
         assert!(h.query_by_label("Draw (A)").is_some() && h.query_by_label("Point (1)").is_none());
         // Undo takes the edit back, and Redo brings it again. (The title bar has an Undo of its
@@ -1267,7 +1373,7 @@ mod tests {
         h.state_mut().run("ui.osmEdit", serde_json::json!({"layer": layer})).unwrap();
         settle(&mut h);
         assert!(h.state().osm_editor.active(), "{}", h.state().osm_editor.message);
-        assert!(h.query_by_label("JOSM").is_some() && h.query_by_label("iD").is_some());
+        assert!(h.query_by_label("OSM · iD").is_some());
         // Asked for again, the copy already open is shown as it is.
         h.state_mut().run("ui.osmEdit", serde_json::json!({"layer": layer})).unwrap();
         assert!(h.state().osm_editor.active() && !h.state().osm_editor.message.contains("Close the current"));

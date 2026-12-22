@@ -1,0 +1,25 @@
+{"width": 1280, "height": 800, "pixelsPerPoint": 1}
+{"cmd": "project.new", "params": {"name": "Snap to an edge"}}
+{"cmd": "map.zoomToExtent", "params": {"extent": [-2, 58, 12, 72]}}
+{"cmd": "ui.osmTags", "params": {"object": "way -1", "text": "<osm version=\"0.6\" upload=\"never\"><node id=\"-1\" lat=\"60\" lon=\"0\"/><node id=\"-2\" lat=\"70\" lon=\"10\"/><way id=\"-1\"><nd ref=\"-1\"/><nd ref=\"-2\"/></way></osm>"}}
+{"steps": 10}
+{"cmd": "ui.osmAction", "params": {"action": "snap"}}
+{"steps": 4}
+{"cmd": "ui.osmAction", "params": {"action": "id"}}
+{"steps": 3}
+{"key": "2"}
+{"steps": 3}
+{"pointer": [775, 514]}
+{"steps": 3}
+{"shot": "osm-edge-mercator-id.png"}
+{"key": "Escape"}
+{"steps": 3}
+{"cmd": "ui.osmAction", "params": {"action": "josm"}}
+{"steps": 3}
+{"key": "A"}
+{"steps": 3}
+{"pointer": [775, 514]}
+{"steps": 3}
+{"shot": "osm-edge-mercator-josm.png"}
+{"key": "Escape"}
+{"steps": 3}
