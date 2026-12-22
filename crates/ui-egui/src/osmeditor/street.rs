@@ -235,28 +235,28 @@ impl Viewer {
         }
         let paint = ui.painter_at(rect);
         let panoramic = self.spherical && self.textures.iter().any(|(i, _)| *i == self.index);
-        for (i, p) in self.photos.iter().enumerate() {
+        'photos: for (i, p) in self.photos.iter().enumerate() {
             if let Some(point) = lonlat_to_screen(app, rect, Coord::new(p.lon, p.lat)).filter(|q| rect.contains(*q)) {
                 paint.circle_filled(point, 3., egui::Color32::from_rgb(0, 170, 135));
                 if i == self.index {
                     let stroke = egui::Stroke::new(3., egui::Color32::from_rgb(0, 200, 150));
                     paint.circle_stroke(point, 11., stroke);
-                    if let Some(a) = p.bearing.map(f64::to_radians)
-                        && let Some(t) = lonlat_to_screen(
-                            app,
-                            rect,
-                            Coord::new(p.lon + 0.0001 * a.sin() / p.lat.to_radians().cos().max(0.001), p.lat + 0.0001 * a.cos()),
-                        )
-                        && t.is_finite()
-                        && t.distance(point) > 0.
-                    {
-                        let mut direction = (t - point).normalized();
+                    // Tilt and globe projection change angles. Project each geographic ray separately.
+                    let direction_at = |a: f64| {
+                        let target = Coord::new(p.lon + 0.0001 * a.sin() / p.lat.to_radians().cos().max(0.001), p.lat + 0.0001 * a.cos());
+                        let delta = lonlat_to_screen(app, rect, target)? - point;
+                        (delta.is_finite() && delta.length_sq() > 0.).then(|| delta.normalized())
+                    };
+                    if let Some(bearing) = p.bearing {
+                        let heading = bearing.to_radians() + if panoramic { f64::from(self.camera.yaw) } else { 0. };
+                        let Some(direction) = direction_at(heading) else { continue };
+                        paint.arrow(point, direction * 27., stroke);
                         if panoramic {
-                            direction = egui::emath::Rot2::from_angle(self.camera.yaw) * direction;
-                            let half = self.camera.fov.to_radians() / 2.;
+                            let half = f64::from(self.camera.fov).to_radians() / 2.;
                             let mut cone = vec![point];
                             for step in -8..=8 {
-                                cone.push(point + egui::emath::Rot2::from_angle(half * step as f32 / 8.) * direction * 46.);
+                                let Some(ray) = direction_at(heading + half * f64::from(step) / 8.) else { continue 'photos };
+                                cone.push(point + ray * 46.);
                             }
                             paint.add(egui::Shape::convex_polygon(
                                 cone,
@@ -264,7 +264,6 @@ impl Viewer {
                                 egui::Stroke::new(1., stroke.color),
                             ));
                         }
-                        paint.arrow(point, direction * 27., stroke);
                     }
                 }
             }
