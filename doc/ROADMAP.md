@@ -338,6 +338,25 @@ among up to 50 results. Panning alone does not trigger a search.
   disguised proxies. Check tracing permissions before using any source.
   Ordinary GIS work outside the OSM editor is unaffected.
 
+### 6h. Panoramic street imagery — desktop prototype
+
+The street imagery list marks pictures reported as **360°** by Panoramax
+or Mapillary. A matching 2∶1 preview opens as a perspective view inside a
+textured sphere. Toggle **360° view** on any 2∶1 preview to correct missing
+or inaccurate metadata. Other aspect ratios keep the flat viewer.
+
+Drag to look around, scroll over the picture to zoom, or set the horizontal
+field of view from 25° to 110°. **Reset view** restores the centre of the
+photo at 90°. When a compass bearing is available, a cone on the map follows
+the horizontal viewing direction and angle. Its length is symbolic. Heading
+accuracy depends on the provider. There is no depth or distance measurement.
+
+**Previous** and **Next** retain distance order. **Earlier** and **Later**
+move within the selected sequence, using Panoramax collection rank or
+Mapillary capture time. Only pictures in the current search are available,
+so steps can skip frames. Each selection resets the view. Navigation uses
+the existing preview cache and does not prefetch the rest of the sequence.
+
 ## 7. Ordered relation editing
 
 ### 7a. Edit a single occurrence

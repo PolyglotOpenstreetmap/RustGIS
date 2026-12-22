@@ -1,7 +1,8 @@
 //! Explicit, read-only searches. The photo window never takes over map editing gestures.
+mod panorama;
 use crate::{RustGisApp, mapview::lonlat_to_screen};
 use rustgis_engine::{
-    data::osm::api::street::{Photo, Provider, google},
+    data::osm::api::street::{Photo, Provider, google, neighbours},
     geom::Coord,
     render::rustgis_tiles::{address::Reach, cache, s3},
 };
@@ -21,6 +22,8 @@ pub(super) struct Viewer {
     job: Option<JoinHandle<Result<Answer, String>>>,
     message: String,
     textures: std::collections::VecDeque<(usize, egui::TextureHandle)>,
+    camera: panorama::Camera,
+    spherical: bool,
     zoom: f32,
     offset: egui::Vec2,
 }
@@ -57,6 +60,8 @@ impl Viewer {
 
     fn select(&mut self, i: usize) {
         self.index = i;
+        self.camera = panorama::Camera::default();
+        self.spherical = self.photos.get(i).is_some_and(|p| p.panorama);
         self.offset = egui::Vec2::ZERO;
         self.zoom = 1.;
         self.message.clear();
@@ -139,6 +144,7 @@ impl Viewer {
                     return;
                 }
                 let mut i = self.index;
+                let [previous, next] = neighbours(&self.photos, i);
                 ui.add_enabled_ui(self.job.is_none(), |ui| {
                     ui.horizontal_wrapped(|ui| {
                         if ui.add_enabled(i > 0, egui::Button::new(tl!("Previous"))).clicked() {
@@ -151,7 +157,14 @@ impl Viewer {
                                     ui.selectable_value(
                                         &mut i,
                                         n,
-                                        format!("#{} · {:.6}, {:.6} · {}", n + 1, item.lat, item.lon, item.date),
+                                        format!(
+                                            "#{}{} · {:.6}, {:.6} · {}",
+                                            n + 1,
+                                            if item.panorama { " 360°" } else { "" },
+                                            item.lat,
+                                            item.lon,
+                                            item.date
+                                        ),
                                     );
                                 }
                             },
@@ -163,6 +176,21 @@ impl Viewer {
                             self.select(i);
                         }
                     });
+                    if previous.is_some() || next.is_some() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(tl!("Sequence in search results"));
+                            if let Some(n) = previous
+                                && ui.button(tl!("Earlier")).clicked()
+                            {
+                                i = n;
+                            }
+                            if let Some(n) = next
+                                && ui.button(tl!("Later")).clicked()
+                            {
+                                i = n;
+                            }
+                        });
+                    }
                 });
                 if i != self.index {
                     self.select(i);
@@ -170,17 +198,31 @@ impl Viewer {
                 let photo = &self.photos[self.index];
                 if let Some((_, texture)) = self.textures.iter().find(|(i, _)| *i == self.index) {
                     let size = texture.resolution_vec2();
-                    let fit = (ui.available_width() / size.x).min(380. / size.y).min(1.);
-                    let (area, response) = ui.allocate_exact_size(size * fit, egui::Sense::drag());
-                    let old = self.zoom;
-                    ui.add(egui::Slider::new(&mut self.zoom, 1.0..=5.).text(tl!("Zoom")));
-                    self.offset += egui::Vec2::splat(0.5 / old - 0.5 / self.zoom);
-                    let span = egui::Vec2::splat(1. / self.zoom);
-                    if response.dragged() {
-                        self.offset -= response.drag_delta() / area.size() / self.zoom;
+                    if (size.x - 2. * size.y).abs() <= 2. {
+                        ui.checkbox(&mut self.spherical, tl!("360° view"));
+                    } else {
+                        self.spherical = false;
                     }
-                    self.offset = self.offset.clamp(egui::Vec2::ZERO, egui::Vec2::splat(1.) - span);
-                    ui.painter().image(texture.id(), area, egui::Rect::from_min_size(self.offset.to_pos2(), span), egui::Color32::WHITE);
+                    if self.spherical {
+                        self.camera.show(ui, texture.id());
+                    } else {
+                        let fit = (ui.available_width() / size.x).min(380. / size.y).min(1.);
+                        let (area, response) = ui.allocate_exact_size(size * fit, egui::Sense::drag());
+                        let old = self.zoom;
+                        ui.add(egui::Slider::new(&mut self.zoom, 1.0..=5.).text(tl!("Zoom")));
+                        self.offset += egui::Vec2::splat(0.5 / old - 0.5 / self.zoom);
+                        let span = egui::Vec2::splat(1. / self.zoom);
+                        if response.dragged() {
+                            self.offset -= response.drag_delta() / area.size() / self.zoom;
+                        }
+                        self.offset = self.offset.clamp(egui::Vec2::ZERO, egui::Vec2::splat(1.) - span);
+                        ui.painter().image(
+                            texture.id(),
+                            area,
+                            egui::Rect::from_min_size(self.offset.to_pos2(), span),
+                            egui::Color32::WHITE,
+                        );
+                    }
                 }
                 ui.label(&photo.credit);
                 let heading = photo.bearing.map(|a| format!(" · {a:.0}°")).unwrap_or_default();
@@ -192,6 +234,7 @@ impl Viewer {
             return;
         }
         let paint = ui.painter_at(rect);
+        let panoramic = self.spherical && self.textures.iter().any(|(i, _)| *i == self.index);
         for (i, p) in self.photos.iter().enumerate() {
             if let Some(point) = lonlat_to_screen(app, rect, Coord::new(p.lon, p.lat)).filter(|q| rect.contains(*q)) {
                 paint.circle_filled(point, 3., egui::Color32::from_rgb(0, 170, 135));
@@ -207,7 +250,21 @@ impl Viewer {
                         && t.is_finite()
                         && t.distance(point) > 0.
                     {
-                        paint.arrow(point, (t - point).normalized() * 27., stroke);
+                        let mut direction = (t - point).normalized();
+                        if panoramic {
+                            direction = egui::emath::Rot2::from_angle(self.camera.yaw) * direction;
+                            let half = self.camera.fov.to_radians() / 2.;
+                            let mut cone = vec![point];
+                            for step in -8..=8 {
+                                cone.push(point + egui::emath::Rot2::from_angle(half * step as f32 / 8.) * direction * 46.);
+                            }
+                            paint.add(egui::Shape::convex_polygon(
+                                cone,
+                                egui::Color32::from_rgba_unmultiplied(0, 200, 150, 60),
+                                egui::Stroke::new(1., stroke.color),
+                            ));
+                        }
+                        paint.arrow(point, direction * 27., stroke);
                     }
                 }
             }

@@ -46,6 +46,25 @@ pub struct Photo {
     pub credit: String,
     pub viewer: String,
     pub preview: String,
+    pub panorama: bool,
+    /// Provider sequence and capture order (collection rank or Unix milliseconds).
+    sequence: Option<(String, i64)>,
+}
+
+/// Return the previous and next captures within this search, regardless of distance order.
+pub fn neighbours(photos: &[Photo], selected: usize) -> [Option<usize>; 2] {
+    let Some((id, _)) = photos.get(selected).and_then(|p| p.sequence.as_ref()) else { return [None; 2] };
+    let mut group: Vec<_> = photos
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| {
+            let (key, order) = p.sequence.as_ref()?;
+            (key == id).then_some((*order, i))
+        })
+        .collect();
+    group.sort_unstable();
+    let Some(at) = group.iter().position(|&(_, i)| i == selected) else { return [None; 2] };
+    [at.checked_sub(1).map(|i| group[i].1), group.get(at + 1).map(|v| v.1)]
 }
 
 impl Provider {
@@ -74,7 +93,7 @@ impl Provider {
                     .ok()
                     .filter(|v| !v.trim().is_empty())
                     .ok_or("Set MAPILLARY_ACCESS_TOKEN before starting RustGIS or open the Mapillary viewer.")?;
-                super::client().get(format!("https://graph.mapillary.com/images?bbox={bbox}&limit=50&fields=id,geometry,compass_angle,captured_at,thumb_1024_url,creator")).header("Authorization",format!("OAuth {}",token.trim()))
+                super::client().get(format!("https://graph.mapillary.com/images?bbox={bbox}&limit=50&fields=id,geometry,compass_angle,captured_at,thumb_1024_url,creator,is_pano,sequence")).header("Authorization",format!("OAuth {}",token.trim()))
             }
         };
         // The fixed API client refuses redirects. Never include a token or a response body in errors.
@@ -149,13 +168,42 @@ impl Provider {
         {
             return None;
         }
-        Some(Photo { lon, lat, bearing, date, credit, viewer, preview: url.to_string() })
+        let (panorama, group, order) = match self {
+            Self::Panoramax => (
+                p["pers:interior_orientation"]["field_of_view"].as_f64() == Some(360.),
+                f["collection"].as_str(),
+                p["geovisio:rank_in_collection"].as_i64(),
+            ),
+            Self::Mapillary => (
+                f["is_pano"].as_bool() == Some(true),
+                f["sequence"].as_str().or_else(|| f["sequence"]["id"].as_str()),
+                f["captured_at"].as_i64(),
+            ),
+        };
+        let sequence = group.filter(|id| !id.is_empty()).zip(order).map(|(id, n)| (id.to_owned(), n));
+        Some(Photo { panorama, sequence, lon, lat, bearing, date, credit, viewer, preview: url.to_string() })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sequence_navigation_uses_capture_order_within_one_sequence() -> Result<(), String> {
+        let rows = Provider::Mapillary.parse(br#"{"data":[
+        {"id":"1","geometry":{"coordinates":[4,51]},"sequence":"s","captured_at":20,"is_pano":true,"thumb_1024_url":"https://example.org/a"},
+        {"id":"2","geometry":{"coordinates":[4.1,51]},"sequence":"other","captured_at":19,"thumb_1024_url":"https://example.org/b"},
+        {"id":"3","geometry":{"coordinates":[4.2,51]},"sequence":"s","captured_at":10,"thumb_1024_url":"https://example.org/c"},
+        {"id":"4","geometry":{"coordinates":[4.3,51]},"sequence":"s","captured_at":30,"thumb_1024_url":"https://example.org/d"}
+        ]}"#,4.,51.)?;
+        assert!(rows[0].panorama);
+        assert!(!rows[1].panorama);
+        assert_eq!(neighbours(&rows, 0), [Some(2), Some(3)]);
+        assert_eq!(neighbours(&rows, 1), [None, None]);
+        assert_eq!(neighbours(&rows, 3), [Some(0), None]);
+        Ok(())
+    }
+
     #[test]
     fn google_sources_are_excluded_but_matrix_names_are_not() {
         for u in [
@@ -174,12 +222,15 @@ mod tests {
     fn nearby_photos_are_sorted_and_provider_links_are_fixed() -> Result<(), String> {
         let rows=Provider::Panoramax.parse(br#"{"features":[
         {"id":"a","geometry":{"coordinates":[4.2,51]},"assets":{"sd":{"href":"https://example.org/a.jpg"}}},
-        {"id":"b","geometry":{"coordinates":[4.1,51]},"assets":{"thumb":{"href":"https://example.org/b.jpg"}},"properties":{"view:azimuth":45}},
+        {"id":"b","geometry":{"coordinates":[4.1,51]},"assets":{"thumb":{"href":"https://example.org/b.jpg"}},"collection":"abc","properties":{"geovisio:rank_in_collection":2,"view:azimuth":45,"pers:interior_orientation":{"field_of_view":360}}},
         {"id":"c","geometry":{"coordinates":[4,51]},"assets":{"sd":{"href":"https://maps.google.com/photo"}}}
         ]}"#,4.,51.)?;
         assert_eq!(rows.len(), 2);
         assert!(rows[0].viewer.ends_with("pic=b"));
         assert_eq!(rows[0].bearing, Some(45.));
+        assert!(rows[0].panorama);
+        assert_eq!(rows[0].sequence, Some(("abc".to_owned(), 2)));
+        assert!(!rows[1].panorama);
         let photos=Provider::Mapillary.parse(br#"{"data":[{"id":"123","geometry":{"coordinates":[4,51]},"captured_at":1609459200000,"thumb_1024_url":"https://example.org/1.jpg","creator":{"username":"Mapper"}}]}"#,4.,51.)?;
         assert_eq!(photos[0].date, "2021-01-01");
         assert!(photos[0].credit.contains("Mapper"));
