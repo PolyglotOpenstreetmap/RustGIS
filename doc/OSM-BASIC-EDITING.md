@@ -257,7 +257,7 @@ aligning it to north. Refuse an impossible fit with locked corners.
 
 ## Implementation and review
 
-Keep one command implementation in `crates/data/src/osm/edit`. UI styles
+Keep one command implementation in `crates/osm-editor/src/edit`. UI styles
 translate gestures to typed requests. A pure planner reads one snapshot
 and returns changes, affected references and warnings. Render the proposal
 without mutating the snapshot. Reject stale proposals. Commit a complete

@@ -1,7 +1,7 @@
 //! Shared selection and edit previews. Gestures are translated here before editing the snapshot.
 use super::*;
 use interaction::Profile;
-use rustgis_engine::data::osm::edit::{Transform, transform};
+use rustgis_osm_editor::edit::{Transform, transform};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]

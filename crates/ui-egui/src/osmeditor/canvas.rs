@@ -2,9 +2,9 @@
 use super::*;
 use crate::mapview::{lonlat_to_screen, screen_to_lonlat};
 use egui::{Color32, Pos2, Stroke};
-use rustgis_engine::data::osm::edit::EdgeSnap;
 use rustgis_engine::data::osm::spatial::Area;
 use rustgis_engine::geom::Coord;
+use rustgis_osm_editor::edit::EdgeSnap;
 
 /// Above this many nodes in the cells a view touches, node dots are left out: ways are drawn and
 /// picked, and the selected node keeps its handle.
@@ -502,7 +502,7 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
                 && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO)
             {
                 let (x, y) = basic::offset(a, p);
-                if let Err(e) = panel.plan(rustgis_engine::data::osm::edit::Transform::Translate(x, y)) {
+                if let Err(e) = panel.plan(rustgis_osm_editor::edit::Transform::Translate(x, y)) {
                     panel.message = e;
                 }
                 ui.ctx().request_repaint();
@@ -513,7 +513,7 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
                 if let Some(a) = panel.basic.anchor.take() {
                     let (x, y) = basic::offset(a, p);
                     panel.basic.moving = false;
-                    if let Err(e) = panel.plan(rustgis_engine::data::osm::edit::Transform::Translate(x, y)) {
+                    if let Err(e) = panel.plan(rustgis_osm_editor::edit::Transform::Translate(x, y)) {
                         panel.message = e;
                     }
                 } else {
@@ -565,7 +565,7 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
             return;
         }
         if panel.basic.drag_way {
-            use rustgis_engine::data::osm::edit::Transform;
+            use rustgis_osm_editor::edit::Transform;
             panel.basic.pixels += resp.drag_delta().y;
             if let Some((a, p)) = panel.basic.anchor.zip(coord) {
                 let (x, y) = basic::offset(a, p);

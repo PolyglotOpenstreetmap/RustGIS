@@ -7,6 +7,28 @@ native graph because a rendered feature cannot recover member order or node iden
 See the [basic editing plan](OSM-BASIC-EDITING.md) for the bottom-right
 style selector, desktop gestures and geometry tools. Section 6 describes the current UI.
 
+## Working on the editor and street imagery
+
+Both libraries live in this Cargo workspace. Changes to either local dependency
+are picked up by the desktop app on the next build.
+
+- [rustgis-osm-editor](../crates/osm-editor/src/lib.rs) owns edit operations,
+  undo, sessions and the native OSM API. The shared OSM model and readers stay in
+  [rustgis-data](../crates/data/src/osm.rs).
+- [rustgis-horizontal-imagery](../crates/horizontal-imagery/src/lib.rs) owns
+  street photo searches and sequence navigation. Its optional `egui` feature
+  adds the viewer, coverage and panorama controls. The desktop
+  [map adapter](../crates/ui-egui/src/osmeditor/street.rs) supplies projection,
+  camera movement, picking policy and translation.
+
+Run these from the repository root.
+
+```sh
+cargo test -p rustgis-osm-editor
+cargo test -p rustgis-horizontal-imagery --features egui
+cargo check -p rustgis-ui-egui
+```
+
 ## 1. Native snapshot — implemented
 
 [The model](../crates/data/src/osm/model.rs) follows the OSM
@@ -458,7 +480,7 @@ fixed. Neither walkthrough needs a network connection.
 
 ## 8. Session history and local changes
 
-The local [Editor](../crates/data/src/osm/edit.rs) owns an XML document. Call
+The local [Editor](../crates/osm-editor/src/edit.rs) owns an XML document. Call
 `preview` to obtain changed objects without touching history, then `apply` with
 the intended edits in order. Positions refer to the list after preceding operations
 in the batch. A failed operation discards the batch. Undo and redo exchange the

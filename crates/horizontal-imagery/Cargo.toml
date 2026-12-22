@@ -1,0 +1,21 @@
+[package]
+name = "rustgis-horizontal-imagery"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Street-level imagery providers, sequences and panorama viewer"
+
+[lints]
+workspace = true
+
+[features]
+egui = ["dep:egui", "dep:rustgis-tiles", "dep:rustgis-geom", "dep:image"]
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rustgis-tiles = { workspace = true, optional = true }
+rustgis-geom = { workspace = true, optional = true }
+image = { workspace = true, optional = true, features = ["jpeg", "webp"] }
+rustgis-data.workspace = true
+serde_json.workspace = true
+url.workspace = true
+egui = { workspace = true, optional = true }

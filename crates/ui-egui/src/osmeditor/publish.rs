@@ -1,6 +1,6 @@
 //! Sign-in and upload are desktop user gestures. No project or command can invoke them.
 use super::*;
-use rustgis_engine::data::osm::api::{Account, Authorization, Preview, Receipt};
+use rustgis_osm_editor::api::{Account, Authorization, Preview, Receipt};
 
 #[derive(Default)]
 pub(super) struct Publish {

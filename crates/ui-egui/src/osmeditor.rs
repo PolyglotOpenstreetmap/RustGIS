@@ -4,11 +4,11 @@
 use rustgis_engine::data::{
     io, open_guard,
     osm::{
-        edit::{Edit, Editor, Operation, Vertex},
         model::{Action, Element, Member, NodeId, ObjectId, Position, Snapshot},
         pbf, xml,
     },
 };
+use rustgis_osm_editor::edit::{Edit, Editor, Operation, Vertex};
 use serde_json::Value;
 use std::{
     io::{Read, Write},
@@ -94,8 +94,8 @@ enum OpenSource {
 
 enum Done {
     Stops(stops::Report),
-    Authorized(rustgis_engine::data::osm::api::Account),
-    Uploaded(rustgis_engine::data::osm::api::Receipt),
+    Authorized(rustgis_osm_editor::api::Account),
+    Uploaded(rustgis_osm_editor::api::Receipt),
     Incoming(xml::Document),
     Opened(Editor, ObjectId, Option<[f64; 4]>, OpenSource),
     /// Where the data of a file is, for a part of it to be chosen.

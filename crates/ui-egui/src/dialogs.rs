@@ -2936,7 +2936,7 @@ fn gpkg_discard(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
 
 fn osm_google_source(app: &RustGisApp, url: &str, name: &str, credit: &str) -> bool {
     #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
-    return app.osm_editor.active() && rustgis_engine::data::osm::api::street::google(url, name, credit);
+    return app.osm_editor.active() && rustgis_horizontal_imagery::street::google(url, name, credit);
     #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
     {
         let _ = (app, url, name, credit);

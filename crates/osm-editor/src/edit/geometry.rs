@@ -6,8 +6,8 @@ mod snap;
 #[path = "transform.rs"]
 mod transform;
 use super::{Action, Batch, Editor, Element, NodeId, Object, ObjectId, Position};
-use crate::osm::model::{Metadata, Snapshot};
 pub use route::Visit;
+use rustgis_data::osm::model::{Metadata, Snapshot};
 pub use snap::EdgeSnap;
 use std::collections::{BTreeMap, BTreeSet};
 pub use transform::{Transform, transform};
@@ -460,7 +460,7 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::osm::xml::{read, write};
+    use rustgis_data::osm::xml::{read, write};
     const P: Position = Position { lon_e7: 123, lat_e7: 456 };
     fn editor() -> Result<Editor, String> {
         Editor::new(read(br#"<osm version="0.6">
@@ -673,7 +673,7 @@ mod tests {
 
     #[test]
     fn reject_unsafe_way_changes_without_recording_history() -> Result<(), String> {
-        let mut e = Editor::new(read(include_bytes!("../walk.osm")).map_err(|e| e.to_string())?)?;
+        let mut e = Editor::new(read(include_bytes!("../../../data/src/osm/walk.osm")).map_err(|e| e.to_string())?)?;
         assert!(e.geometry(Operation::Split { way: -2, at: 1 }).is_err());
         assert!(e.geometry(Operation::Join { way: -2, other: -1 }).is_err());
         assert!(e.geometry(Operation::Merge { source: NodeId(-4), keep: NodeId(-1) }).is_err());
@@ -687,7 +687,7 @@ mod basic_tests {
     use super::*;
     #[test]
     fn multiple_cuts_follow_each_visit() -> Result<(), String> {
-        let doc=crate::osm::xml::read(br#"<osm version="0.6"><node id="1" lat="0" lon="0"/><node id="2" lat="1" lon="0"/><node id="3" lat="1" lon="1"/><node id="4" lat="1" lon="2"/>
+        let doc=rustgis_data::osm::xml::read(br#"<osm version="0.6"><node id="1" lat="0" lon="0"/><node id="2" lat="1" lon="0"/><node id="3" lat="1" lon="1"/><node id="4" lat="1" lon="2"/>
         <way id="1"><nd ref="1"/><nd ref="2"/><nd ref="3"/><nd ref="4"/></way>
         <relation id="2"><member type="way" ref="1" role="forward"/><member type="way" ref="1" role="backward"/><tag k="type" v="route"/></relation></osm>"#).map_err(|e|e.to_string())?;
         let mut e = Editor::new(doc)?;
@@ -705,7 +705,8 @@ mod basic_tests {
 
     #[test]
     fn reshape_and_close_without_losing_identity() -> Result<(), String> {
-        let mut e = Editor::new(crate::osm::xml::read(include_bytes!("../walk.osm")).map_err(|e| e.to_string())?)?;
+        let mut e =
+            Editor::new(rustgis_data::osm::xml::read(include_bytes!("../../../data/src/osm/walk.osm")).map_err(|e| e.to_string())?)?;
         let point = |x, y| Vertex::New(Position { lon_e7: x, lat_e7: y });
         assert!(e.geometry(Operation::Area(vec![point(0, 0), point(1, 1), point(2, 2)])).is_err());
         // A second node in the first one's place doesn't close the ring; the first one itself does.

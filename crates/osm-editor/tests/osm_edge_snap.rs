@@ -1,12 +1,12 @@
 //! Snapped geometry and its source edges must be one reversible graph change.
 use rustgis_data::osm::{
-    edit::{EdgeSnap, Edit, Editor, Operation, Vertex},
     model::{Element, NodeId, ObjectId, Position},
     xml,
 };
+use rustgis_osm_editor::edit::{EdgeSnap, Edit, Editor, Operation, Vertex};
 
 fn copy() -> Result<Editor, String> {
-    Editor::new(xml::read(include_bytes!("../src/osm/walk.osm")).map_err(|e| e.to_string())?)
+    Editor::new(xml::read(include_bytes!("../../data/src/osm/walk.osm")).map_err(|e| e.to_string())?)
 }
 
 fn nodes(e: &Editor, id: ObjectId) -> Result<&[NodeId], String> {

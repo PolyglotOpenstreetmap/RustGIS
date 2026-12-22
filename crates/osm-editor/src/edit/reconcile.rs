@@ -1,6 +1,6 @@
 //! Recheck the incoming snapshot at commit time. Never infer deletion from absence.
 use super::{Editor, ObjectId};
-use crate::osm::xml;
+use rustgis_data::osm::xml;
 use std::collections::BTreeSet;
 
 #[derive(Default)]

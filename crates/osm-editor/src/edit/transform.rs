@@ -262,10 +262,11 @@ mod tests {
     use super::*;
     #[test]
     fn spacing_closure_and_batch_history() -> Result<(), String> {
-        let mut e = Editor::new(crate::osm::xml::read(include_bytes!("../walk.osm")).map_err(|e| e.to_string())?)?;
+        let mut e =
+            Editor::new(rustgis_data::osm::xml::read(include_bytes!("../../../data/src/osm/walk.osm")).map_err(|e| e.to_string())?)?;
         let a = ObjectId::Way(-1);
         let b = ObjectId::Way(-2);
-        let before = crate::osm::xml::read(include_bytes!("../walk.osm")).map_err(|e| e.to_string())?;
+        let before = rustgis_data::osm::xml::read(include_bytes!("../../../data/src/osm/walk.osm")).map_err(|e| e.to_string())?;
         let moves = transform(&before.snapshot, &[a, b], Transform::Translate(2., 3.))?;
         assert_eq!(moves.len(), 4);
         e.apply(moves.into_iter().map(|(id, p)| super::super::super::Edit::Move(id, p)))?;

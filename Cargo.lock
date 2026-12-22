@@ -5349,7 +5349,6 @@ dependencies = [
  "futures-core",
  "geo",
  "geozero",
- "getrandom 0.3.4",
  "hayro",
  "hayro-font",
  "i_overlay 9.2.1",
@@ -5461,6 +5460,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustgis-horizontal-imagery"
+version = "0.11.0"
+dependencies = [
+ "egui",
+ "image",
+ "rustgis-data",
+ "rustgis-geom",
+ "rustgis-tiles",
+ "serde_json",
+ "url",
+]
+
+[[package]]
 name = "rustgis-keychain"
 version = "0.11.0"
 dependencies = [
@@ -5511,6 +5523,21 @@ dependencies = [
  "serde_json",
  "tiny-skia 0.12.0",
  "winit",
+]
+
+[[package]]
+name = "rustgis-osm-editor"
+version = "0.11.0"
+dependencies = [
+ "base64 0.23.1",
+ "getrandom 0.3.4",
+ "roxmltree",
+ "rustgis-data",
+ "rustgis-geom",
+ "serde_json",
+ "sha2 0.11.3",
+ "ureq",
+ "url",
 ]
 
 [[package]]
@@ -5615,6 +5642,8 @@ dependencies = [
  "rustgis-assistant",
  "rustgis-data",
  "rustgis-engine",
+ "rustgis-horizontal-imagery",
+ "rustgis-osm-editor",
  "rustgis-plugins",
  "rustgis-tiles",
  "rustix 1.1.6",

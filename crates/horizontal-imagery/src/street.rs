@@ -102,13 +102,13 @@ impl Provider {
 
     fn get(self, path: &str) -> Result<Vec<u8>, String> {
         let req = match self {
-            Self::Panoramax => super::client().get(format!("https://api.panoramax.xyz/api/{path}")),
+            Self::Panoramax => rustgis_data::http::osm_client().get(format!("https://api.panoramax.xyz/api/{path}")),
             Self::Mapillary => {
                 let token = std::env::var("MAPILLARY_ACCESS_TOKEN")
                     .ok()
                     .filter(|v| !v.trim().is_empty())
                     .ok_or("Set MAPILLARY_ACCESS_TOKEN before starting RustGIS or open the Mapillary viewer.")?;
-                super::client()
+                rustgis_data::http::osm_client()
                     .get(format!("https://graph.mapillary.com/{path}"))
                     .header("Authorization", format!("OAuth {}", token.trim()))
             }
@@ -164,7 +164,7 @@ impl Provider {
                 let creator = f["creator"]["username"].as_str().unwrap_or("Mapillary contributor");
                 let date = f["captured_at"]
                     .as_i64()
-                    .and_then(|t| crate::date::Date::from_days(t.div_euclid(86_400_000)))
+                    .and_then(|t| rustgis_data::date::Date::from_days(t.div_euclid(86_400_000)))
                     .map(|d| d.to_string())
                     .unwrap_or_default();
                 (

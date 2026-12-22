@@ -197,7 +197,7 @@ fn directory(
     let mut bytes = header.to_string().into_bytes();
     bytes.push(b'\n');
     bytes.extend_from_slice(&body);
-    let status = match crate::io::replace_atomic(path, &bytes) {
+    let status = match rustgis_data::io::replace_atomic(path, &bytes) {
         Ok(()) => "checked".to_owned(),
         Err(e) => format!("not saved ({e})"),
     };
@@ -206,7 +206,7 @@ fn directory(
 
 /// Load both independent catalogues. A failed refresh never discards a usable copy.
 pub fn load(refresh: bool, cancel: &AtomicBool) -> Result<(Vec<Value>, String), String> {
-    let dir = crate::dirs::cache_dir().ok_or("No cache directory")?.join("osm-imagery");
+    let dir = rustgis_data::dirs::cache_dir().ok_or("No cache directory")?.join("osm-imagery");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_secs();
     let mut rows = Vec::new();

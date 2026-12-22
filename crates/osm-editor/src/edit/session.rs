@@ -1,7 +1,7 @@
 //! Versioned local recovery files. Each line contains a strict, compact OSM XML
 //! document. Batch prefixes identify absent objects, which XML cannot represent.
 use super::{Batch, Editor, NodeId, ObjectId};
-use crate::osm::xml;
+use rustgis_data::osm::xml;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
@@ -151,7 +151,7 @@ mod tests {
 
     #[test]
     fn restart_preserves_history_checkpoint_and_route_order() -> Result<(), String> {
-        let mut e = Editor::new(xml::read(include_bytes!("../walk.osm")).map_err(|e| e.to_string())?)?;
+        let mut e = Editor::new(xml::read(include_bytes!("../../../data/src/osm/walk.osm")).map_err(|e| e.to_string())?)?;
         let initial = xml::write(e.document()).map_err(|e| e.to_string())?;
         let visits = e.split_preview(-2, 1)?;
         let id = e.geometry(Operation::RouteSplit { way: -2, at: 1, visits })?;
@@ -186,7 +186,7 @@ mod tests {
             bytes.extend_from_slice(&Sha256::digest(&bytes));
             assert!(Editor::resume(&bytes).is_err());
         }
-        let e = Editor::new(xml::read(include_bytes!("../walk.osm")).map_err(|e| e.to_string())?)?;
+        let e = Editor::new(xml::read(include_bytes!("../../../data/src/osm/walk.osm")).map_err(|e| e.to_string())?)?;
         let mut bytes = e.session_bytes(ObjectId::Way(-2))?;
         bytes[20] ^= 1;
         assert!(Editor::resume(&bytes).is_err());

@@ -100,7 +100,7 @@ pub(super) fn build(features: Vec<Value>, cancel: &AtomicBool) -> Result<Vec<Ent
         let (Some(name), Some(url), Some(credit)) = (p["name"].as_str(), p["url"].as_str(), p["attribution"]["text"].as_str()) else {
             continue;
         };
-        if rustgis_engine::data::osm::api::street::google(url, name, credit)
+        if rustgis_horizontal_imagery::street::google(url, name, credit)
             || name.trim().is_empty()
             || name.len() > 256
             || url.len() > 4096

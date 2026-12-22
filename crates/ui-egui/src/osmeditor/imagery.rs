@@ -71,7 +71,7 @@ impl Background {
         let map = app.session.map();
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0., ui.visuals().extreme_bg_color);
-        use rustgis_engine::data::osm::api::street::google;
+        use rustgis_horizontal_imagery::street::google;
         let mut excluded = false;
         let mut sources = vec![];
         for (i, t) in map.tiles.iter().enumerate() {
