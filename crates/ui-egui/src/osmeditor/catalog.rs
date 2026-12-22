@@ -100,7 +100,8 @@ pub(super) fn build(features: Vec<Value>, cancel: &AtomicBool) -> Result<Vec<Ent
         let (Some(name), Some(url), Some(credit)) = (p["name"].as_str(), p["url"].as_str(), p["attribution"]["text"].as_str()) else {
             continue;
         };
-        if name.trim().is_empty()
+        if rustgis_engine::data::osm::api::street::google(url, name, credit)
+            || name.trim().is_empty()
             || name.len() > 256
             || url.len() > 4096
             || credit.trim().is_empty()
@@ -167,7 +168,9 @@ mod tests {
         denied["properties"]["permission_osm"] = json!("no");
         let mut token = feature.clone();
         token["properties"]["url"] = json!("https://example.invalid/{z}/{x}/{y}?key={apikey}");
-        let rows = build(vec![denied, token, feature], &flag)?;
+        let mut google = feature.clone();
+        google["properties"]["url"] = json!("https://mt0.google.com/{z}/{x}/{y}");
+        let rows = build(vec![denied, token, google, feature], &flag)?;
         assert_eq!(rows.len(), 1);
         assert!(rows[0].covers(4.4, 51.2));
         assert_eq!(rows[0].params["anonymous"], true);

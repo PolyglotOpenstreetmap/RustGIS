@@ -1,0 +1,189 @@
+//! Read-only street photography near an explicitly requested map centre.
+use serde_json::Value;
+use std::io::Read;
+
+/// Recognisable Google imagery sources, including wrapped tile URLs. Match the
+/// host separately so e.g. a Belgian WMTS matrix called GoogleMapsVL is usable.
+pub fn google(address: &str, name: &str, credit: &str) -> bool {
+    let lower = address.to_ascii_lowercase();
+    let host = lower.split_once("://").map_or(lower.as_str(), |(_, s)| s).split(['/', '?', '#']).next().unwrap_or_default();
+    let host = host.rsplit('@').next().unwrap_or_default().split(':').next().unwrap_or_default().trim_end_matches('.');
+    let domains = [
+        "googleapis.com",
+        "googleusercontent.com",
+        "ggpht.com",
+        "gstatic.com",
+        "google.cn",
+        "google.com",
+        "google.nl",
+        "google.be",
+        "goo.gl",
+        "googleearth.com",
+    ];
+    if domains.iter().any(|d| host == *d || host.ends_with(&format!(".{d}"))) || host.contains(".google.") || host.starts_with("google.") {
+        return true;
+    }
+    [name, credit].iter().any(|s| s.split(|c: char| !c.is_alphanumeric()).any(|w| w.eq_ignore_ascii_case("google")))
+        || ["googlemaps", "googleearth", "googlesatellite", "googlestreetview"].iter().any(|word| {
+            [name, credit, lower.split('?').next().unwrap_or_default()]
+                .iter()
+                .any(|s| s.to_ascii_lowercase().replace([' ', '-', '_'], "").contains(word))
+        })
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Provider {
+    #[default]
+    Panoramax,
+    Mapillary,
+}
+
+pub struct Photo {
+    pub lon: f64,
+    pub lat: f64,
+    pub bearing: Option<f64>,
+    pub date: String,
+    pub credit: String,
+    pub viewer: String,
+    pub preview: String,
+}
+
+impl Provider {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Panoramax => "Panoramax",
+            Self::Mapillary => "Mapillary",
+        }
+    }
+    pub fn viewer(self, x: f64, y: f64) -> String {
+        match self {
+            Self::Panoramax => format!("https://panoramax.xyz/#map=18/{y:.6}/{x:.6}"),
+            Self::Mapillary => format!("https://www.mapillary.com/app/?lat={y:.6}&lng={x:.6}&z=18"),
+        }
+    }
+    pub fn search(self, x: f64, y: f64) -> Result<Vec<Photo>, String> {
+        if !(-180.0..=180.).contains(&x) || !(-90.0..=90.).contains(&y) {
+            return Err("Invalid map centre".into());
+        }
+        let dx = (0.002 / y.to_radians().cos().max(0.25)).min(0.008);
+        let bbox = format!("{:.6},{:.6},{:.6},{:.6}", (x - dx).max(-180.), (y - 0.002).max(-90.), (x + dx).min(180.), (y + 0.002).min(90.));
+        let req = match self {
+            Self::Panoramax => super::client().get(format!("https://api.panoramax.xyz/api/search?bbox={bbox}&limit=50")),
+            Self::Mapillary => {
+                let token = std::env::var("MAPILLARY_ACCESS_TOKEN")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .ok_or("Set MAPILLARY_ACCESS_TOKEN before starting RustGIS or open the Mapillary viewer.")?;
+                super::client().get(format!("https://graph.mapillary.com/images?bbox={bbox}&limit=50&fields=id,geometry,compass_angle,captured_at,thumb_1024_url,creator")).header("Authorization",format!("OAuth {}",token.trim()))
+            }
+        };
+        // The fixed API client refuses redirects. Never include a token or a response body in errors.
+        let mut reply = req.call().map_err(|_| format!("{} search failed", self.name()))?;
+        if reply.status().as_u16() != 200 {
+            return Err(format!("{} HTTP {}", self.name(), reply.status().as_u16()));
+        }
+        let mut bytes = Vec::new();
+        reply.body_mut().as_reader().take(4 * 1024 * 1024 + 1).read_to_end(&mut bytes).map_err(|_| "Incomplete photo response")?;
+        if bytes.len() > 4 * 1024 * 1024 {
+            return Err("Photo response exceeds 4 MiB".into());
+        }
+        self.parse(&bytes, x, y)
+    }
+
+    fn parse(self, bytes: &[u8], x: f64, y: f64) -> Result<Vec<Photo>, String> {
+        let root: Value = serde_json::from_slice(bytes).map_err(|_| "Invalid photo response")?;
+        let key = if self == Self::Panoramax { "features" } else { "data" };
+        let rows = root[key].as_array().ok_or("Missing photo list")?;
+        let mut photos: Vec<_> = rows.iter().take(50).filter_map(|f| self.photo(f)).collect();
+        let distance = |p: &Photo| ((p.lon - x) * y.to_radians().cos()).hypot(p.lat - y);
+        photos.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
+        Ok(photos)
+    }
+
+    fn photo(self, f: &Value) -> Option<Photo> {
+        let id = f["id"].as_str()?;
+        if id.is_empty() || id.len() > 80 || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+            return None;
+        }
+        let xy = &f["geometry"]["coordinates"];
+        let (lon, lat) = (xy[0].as_f64()?, xy[1].as_f64()?);
+        if !(-180.0..=180.).contains(&lon) || !(-90.0..=90.).contains(&lat) {
+            return None;
+        }
+        let p = &f["properties"];
+        let (preview, bearing, date, credit, viewer) = match self {
+            Self::Panoramax => {
+                let url = f["assets"]["sd"]["href"].as_str().or_else(|| f["assets"]["thumb"]["href"].as_str())?;
+                let creator = p["geovisio:producer"].as_str().unwrap_or("unknown contributor");
+                let license = p["license"].as_str().unwrap_or("check licence");
+                (
+                    url,
+                    p["view:azimuth"].as_f64(),
+                    p["datetime"].as_str().unwrap_or_default().to_owned(),
+                    format!("Panoramax · {creator} · {license}"),
+                    format!("https://panoramax.xyz/#pic={id}"),
+                )
+            }
+            Self::Mapillary => {
+                let creator = f["creator"]["username"].as_str().unwrap_or("Mapillary contributor");
+                let date = f["captured_at"]
+                    .as_i64()
+                    .and_then(|t| crate::date::Date::from_days(t.div_euclid(86_400_000)))
+                    .map(|d| d.to_string())
+                    .unwrap_or_default();
+                (
+                    f["thumb_1024_url"].as_str()?,
+                    f["compass_angle"].as_f64(),
+                    date,
+                    format!("Mapillary · {creator} · CC BY-SA 4.0"),
+                    format!("https://www.mapillary.com/app/?pKey={id}"),
+                )
+            }
+        };
+        let url = url::Url::parse(preview).ok()?;
+        if url.scheme() != "https"
+            || url.host_str().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || google(url.as_str(), "", &credit)
+        {
+            return None;
+        }
+        Some(Photo { lon, lat, bearing, date, credit, viewer, preview: url.to_string() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn google_sources_are_excluded_but_matrix_names_are_not() {
+        for u in [
+            "https://mt1.google.com/vt",
+            "https://maps.googleapis.com/maps/api/streetview",
+            "rustgis-anonymous:https://khms.google.be./tiles",
+            "https://streetviewpixels-pa.googleapis.com/",
+        ] {
+            assert!(google(u, "", ""));
+        }
+        assert!(google("", "Google Satellite", ""));
+        assert!(google("", "", "© Google"));
+        assert!(!google("https://geo.api.vlaanderen.be/wmts?tileMatrixSet=GoogleMapsVL", "Flanders", "Digitaal Vlaanderen"));
+    }
+    #[test]
+    fn nearby_photos_are_sorted_and_provider_links_are_fixed() -> Result<(), String> {
+        let rows=Provider::Panoramax.parse(br#"{"features":[
+        {"id":"a","geometry":{"coordinates":[4.2,51]},"assets":{"sd":{"href":"https://example.org/a.jpg"}}},
+        {"id":"b","geometry":{"coordinates":[4.1,51]},"assets":{"thumb":{"href":"https://example.org/b.jpg"}},"properties":{"view:azimuth":45}},
+        {"id":"c","geometry":{"coordinates":[4,51]},"assets":{"sd":{"href":"https://maps.google.com/photo"}}}
+        ]}"#,4.,51.)?;
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].viewer.ends_with("pic=b"));
+        assert_eq!(rows[0].bearing, Some(45.));
+        let photos=Provider::Mapillary.parse(br#"{"data":[{"id":"123","geometry":{"coordinates":[4,51]},"captured_at":1609459200000,"thumb_1024_url":"https://example.org/1.jpg","creator":{"username":"Mapper"}}]}"#,4.,51.)?;
+        assert_eq!(photos[0].date, "2021-01-01");
+        assert!(photos[0].credit.contains("Mapper"));
+        assert!(photos[0].viewer.ends_with("pKey=123"));
+        Ok(())
+    }
+}

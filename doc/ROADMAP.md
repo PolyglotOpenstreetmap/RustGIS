@@ -316,6 +316,28 @@ project and XML.
   selections and cache permissions. Offline directory search does not
   guarantee offline imagery. Use a local raster or tile archive for that.
 
+### 6g. Street imagery — desktop prototype
+
+In either interaction mode, open **OSM Editor → Imagery → Street imagery…**.
+Centre the map and choose **Search here**. RustGIS sends a roughly 440 m
+wide search box to the selected provider and loads the nearest preview
+among up to 50 results. Panning alone does not trigger a search.
+
+- Panoramax works without credentials. For Mapillary searches, set
+  `MAPILLARY_ACCESS_TOKEN` before launching RustGIS. The web viewer
+  link also works without configuring a token in RustGIS.
+- Map markers show photo positions and the selected camera direction
+  when available. Browse by distance from the search centre, independent
+  of capture sequence. Check the date and credit, zoom and drag the flat
+  preview, or open the provider viewer for panoramic navigation.
+- RustGIS keeps up to four recent previews in memory for the current
+  search. Street imagery does not change OSM objects.
+- The editor excludes recognisable Google backgrounds and offers no
+  Google Street View option. Filtering uses hostnames, names, filenames
+  and credits. It cannot establish the origin of unlabelled files or
+  disguised proxies. Check tracing permissions before using any source.
+  Ordinary GIS work outside the OSM editor is unaffected.
+
 ## 7. Ordered relation editing
 
 ### 7a. Edit a single occurrence

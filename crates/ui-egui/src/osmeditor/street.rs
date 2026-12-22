@@ -1,0 +1,216 @@
+//! Explicit, read-only searches. The photo window never takes over map editing gestures.
+use crate::{RustGisApp, mapview::lonlat_to_screen};
+use rustgis_engine::{
+    data::osm::api::street::{Photo, Provider, google},
+    geom::Coord,
+    render::rustgis_tiles::{address::Reach, cache, s3},
+};
+use std::{thread::JoinHandle, time::Duration};
+
+enum Answer {
+    Places(Vec<Photo>),
+    Image(egui::ColorImage),
+}
+
+#[derive(Default)]
+pub(super) struct Viewer {
+    pub open: bool,
+    provider: Provider,
+    photos: Vec<Photo>,
+    index: usize,
+    job: Option<JoinHandle<Result<Answer, String>>>,
+    message: String,
+    textures: std::collections::VecDeque<(usize, egui::TextureHandle)>,
+    zoom: f32,
+    offset: egui::Vec2,
+}
+
+fn preview(url: &str) -> Result<Answer, String> {
+    let reply =
+        cache::download_blocking_with_origin_within(&s3::anonymous(url), 6 * 1024 * 1024, Duration::from_secs(20), &[], Reach::Public)
+            .map_err(|_| "Photo unavailable. Try another location or open the provider viewer.")?;
+    if google(reply.origin.url(), "", "") {
+        return Err("Google imagery is disabled for OSM editing.".into());
+    }
+    let mut reader =
+        image::ImageReader::new(std::io::Cursor::new(reply.bytes)).with_guessed_format().map_err(|_| "Unknown photo format")?;
+    if !matches!(reader.format(), Some(image::ImageFormat::Jpeg | image::ImageFormat::WebP | image::ImageFormat::Png)) {
+        return Err("Unsupported photo format".into());
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let photo = reader.decode().map_err(|_| "Cannot decode street photo")?.thumbnail(1600, 1200).into_rgb8();
+    Ok(Answer::Image(egui::ColorImage::from_rgb([photo.width() as usize, photo.height() as usize], photo.as_raw())))
+}
+
+impl Viewer {
+    fn start(&mut self, task: impl FnOnce() -> Result<Answer, String> + Send + 'static) {
+        self.message.clear();
+        match std::thread::Builder::new().name("osm-street".into()).spawn(task) {
+            Ok(job) => self.job = Some(job),
+            Err(e) => self.message = e.to_string(),
+        }
+    }
+
+    fn select(&mut self, i: usize) {
+        self.index = i;
+        self.offset = egui::Vec2::ZERO;
+        self.zoom = 1.;
+        self.message.clear();
+        if self.textures.iter().any(|(id, _)| *id == i) {
+            return;
+        }
+        if let Some(photo) = self.photos.get(i) {
+            let url = photo.preview.clone();
+            self.start(move || preview(&url));
+        }
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        if self.job.as_ref().is_some_and(|job| job.is_finished())
+            && let Some(job) = self.job.take()
+        {
+            match job.join().unwrap_or_else(|_| Err("Street photo task stopped".into())) {
+                Ok(Answer::Places(photos)) => {
+                    self.photos = photos;
+                    if self.photos.is_empty() {
+                        self.message = tl!("No photos found near this location.").into();
+                    } else {
+                        self.select(0);
+                    }
+                }
+                Ok(Answer::Image(image)) => {
+                    self.textures.push_front((self.index, ctx.load_texture("street-preview", image, egui::TextureOptions::LINEAR)));
+                    self.textures.truncate(4);
+                }
+                Err(e) => self.message = e,
+            }
+        }
+        if self.job.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    pub fn show(&mut self, app: &RustGisApp, ui: &mut egui::Ui, rect: egui::Rect) {
+        if !self.open {
+            return;
+        }
+        self.poll(ui.ctx());
+        let map = app.session.map();
+        let Some(c) = map.to_lonlat(map.camera.center).filter(|p| p.is_finite()) else { return };
+        let mut open = true;
+        egui::Window::new(tl!("Street imagery"))
+            .open(&mut open)
+            .default_width(420.)
+            .default_pos(rect.left_top() + egui::vec2(12., 16.))
+            .vscroll(true)
+            .show(ui.ctx(), |ui| {
+                ui.weak(tl!("Search sends a small box around the map centre to the selected provider and loads the nearest preview."));
+                ui.add_enabled_ui(self.job.is_none(), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for provider in [Provider::Panoramax, Provider::Mapillary] {
+                            if ui.selectable_value(&mut self.provider, provider, provider.name()).changed() {
+                                self.photos.clear();
+                                self.textures.clear();
+                                self.message.clear();
+                                self.index = 0;
+                            }
+                        }
+                        if ui.button(tl!("Search here")).clicked() {
+                            self.photos.clear();
+                            self.textures.clear();
+                            self.index = 0;
+                            let provider = self.provider;
+                            self.start(move || provider.search(c.x, c.y).map(Answer::Places));
+                        }
+                    });
+                });
+                ui.hyperlink_to(tl!("Open map centre in provider viewer"), self.provider.viewer(c.x, c.y));
+                if self.job.is_some() {
+                    ui.spinner();
+                }
+                if !self.message.is_empty() {
+                    ui.label(&self.message);
+                }
+                if self.photos.is_empty() {
+                    return;
+                }
+                let mut i = self.index;
+                ui.add_enabled_ui(self.job.is_none(), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add_enabled(i > 0, egui::Button::new(tl!("Previous"))).clicked() {
+                            i -= 1;
+                        }
+                        egui::ComboBox::from_id_salt("street-photo").selected_text(format!("{} / {}", i + 1, self.photos.len())).show_ui(
+                            ui,
+                            |ui| {
+                                for (n, item) in self.photos.iter().enumerate() {
+                                    ui.selectable_value(
+                                        &mut i,
+                                        n,
+                                        format!("#{} · {:.6}, {:.6} · {}", n + 1, item.lat, item.lon, item.date),
+                                    );
+                                }
+                            },
+                        );
+                        if ui.add_enabled(i + 1 < self.photos.len(), egui::Button::new(tl!("Next"))).clicked() {
+                            i += 1;
+                        }
+                        if !self.message.is_empty() && ui.button(tl!("Retry")).clicked() {
+                            self.select(i);
+                        }
+                    });
+                });
+                if i != self.index {
+                    self.select(i);
+                }
+                let photo = &self.photos[self.index];
+                if let Some((_, texture)) = self.textures.iter().find(|(i, _)| *i == self.index) {
+                    let size = texture.resolution_vec2();
+                    let fit = (ui.available_width() / size.x).min(380. / size.y).min(1.);
+                    let (area, response) = ui.allocate_exact_size(size * fit, egui::Sense::drag());
+                    let old = self.zoom;
+                    ui.add(egui::Slider::new(&mut self.zoom, 1.0..=5.).text(tl!("Zoom")));
+                    self.offset += egui::Vec2::splat(0.5 / old - 0.5 / self.zoom);
+                    let span = egui::Vec2::splat(1. / self.zoom);
+                    if response.dragged() {
+                        self.offset -= response.drag_delta() / area.size() / self.zoom;
+                    }
+                    self.offset = self.offset.clamp(egui::Vec2::ZERO, egui::Vec2::splat(1.) - span);
+                    ui.painter().image(texture.id(), area, egui::Rect::from_min_size(self.offset.to_pos2(), span), egui::Color32::WHITE);
+                }
+                ui.label(&photo.credit);
+                let heading = photo.bearing.map(|a| format!(" · {a:.0}°")).unwrap_or_default();
+                ui.label(format!("{} · {:.6}, {:.6}{heading}", photo.date, photo.lat, photo.lon));
+                ui.hyperlink_to(tl!("Open original photo"), &photo.viewer);
+            });
+        self.open = open;
+        if !open {
+            return;
+        }
+        let paint = ui.painter_at(rect);
+        for (i, p) in self.photos.iter().enumerate() {
+            if let Some(point) = lonlat_to_screen(app, rect, Coord::new(p.lon, p.lat)).filter(|q| rect.contains(*q)) {
+                paint.circle_filled(point, 3., egui::Color32::from_rgb(0, 170, 135));
+                if i == self.index {
+                    let stroke = egui::Stroke::new(3., egui::Color32::from_rgb(0, 200, 150));
+                    paint.circle_stroke(point, 11., stroke);
+                    if let Some(a) = p.bearing.map(f64::to_radians)
+                        && let Some(t) = lonlat_to_screen(
+                            app,
+                            rect,
+                            Coord::new(p.lon + 0.0001 * a.sin() / p.lat.to_radians().cos().max(0.001), p.lat + 0.0001 * a.cos()),
+                        )
+                        && t.is_finite()
+                        && t.distance(point) > 0.
+                    {
+                        paint.arrow(point, (t - point).normalized() * 27., stroke);
+                    }
+                }
+            }
+        }
+    }
+}

@@ -188,6 +188,10 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, c: Coord) {
     ui.separator();
     submenu_row(ui, "tools", tl!("Quick Analysis"), |ui| quick_analysis(app, ui, c));
     ui.separator();
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    if app.osm_editor.active() {
+        return;
+    }
     let zoom = web_zoom(app.session.map().ground_res(), app.session.map().center_lonlat().y);
     if menu_row(ui, "map", tl!("View In Google Maps"), "", true).clicked() {
         app.ui.open_url = Some(google_maps_url(c, zoom));

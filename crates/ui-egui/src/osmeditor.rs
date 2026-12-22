@@ -945,6 +945,7 @@ mod picker;
 mod publish;
 mod relation;
 mod stops;
+mod street;
 mod toolbar;
 mod view;
 pub(super) use canvas::handle;
