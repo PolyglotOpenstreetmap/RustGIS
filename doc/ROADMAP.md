@@ -354,8 +354,25 @@ accuracy depends on the provider. There is no depth or distance measurement.
 **Previous** and **Next** retain distance order. **Earlier** and **Later**
 move within the selected sequence, using Panoramax collection rank or
 Mapillary capture time. Only pictures in the current search are available,
-so steps can skip frames. Each selection resets the view. Navigation uses
+so steps can skip frames. Distance-based selection normally resets the view. Navigation uses
 the existing preview cache and does not prefetch the rest of the sequence.
+
+### 6i. Clickable photographic coverage — desktop prototype
+
+After **Search here**, enable **Pick photos on map** in the street imagery
+window. With **Select** active, hover to highlight a camera and click to
+open it. Clicking a sequence line chooses the closer endpoint. Cameras
+take priority over overlapping lines. Use the photo list for coincident
+captures. Disable picking or close the viewer to select OSM objects under
+the markers. Drawing, modified clicks and pending moves retain their
+usual editing behaviour in both interaction modes.
+
+Arrows indicate capture order. Brighter links mark the steps available
+through **Earlier** and **Later**. Moving between linked 360° pictures
+with known bearings preserves compass direction, pitch and field of view.
+Links are straight connections within the current provider's search
+results. They may skip frames and do not establish continuous coverage
+or the path taken between cameras. No extra searches run while panning.
 
 ## 7. Ordered relation editing
 

@@ -1,4 +1,5 @@
 //! Explicit, read-only searches. The photo window never takes over map editing gestures.
+mod coverage;
 mod panorama;
 use crate::{RustGisApp, mapview::lonlat_to_screen};
 use rustgis_engine::{
@@ -19,6 +20,8 @@ pub(super) struct Viewer {
     provider: Provider,
     photos: Vec<Photo>,
     index: usize,
+    links: Vec<(usize, usize)>,
+    pick_photos: bool,
     job: Option<JoinHandle<Result<Answer, String>>>,
     message: String,
     textures: std::collections::VecDeque<(usize, egui::TextureHandle)>,
@@ -58,6 +61,21 @@ impl Viewer {
         }
     }
 
+    fn navigate(&mut self, i: usize) {
+        let linked = self.links.contains(&(self.index, i)) || self.links.contains(&(i, self.index));
+        let bearings = self.photos[self.index].bearing.zip(self.photos[i].bearing);
+        let mut camera = std::mem::take(&mut self.camera);
+        let preserve = linked && self.spherical;
+        self.select(i);
+        if preserve
+            && self.spherical
+            && let Some((from, to)) = bearings
+        {
+            camera.reorient(from, to);
+            self.camera = camera;
+        }
+    }
+
     fn select(&mut self, i: usize) {
         self.index = i;
         self.camera = panorama::Camera::default();
@@ -80,6 +98,7 @@ impl Viewer {
         {
             match job.join().unwrap_or_else(|_| Err("Street photo task stopped".into())) {
                 Ok(Answer::Places(photos)) => {
+                    self.links = (0..photos.len()).filter_map(|i| neighbours(&photos, i)[1].map(|j| (i, j))).collect();
                     self.photos = photos;
                     if self.photos.is_empty() {
                         self.message = tl!("No photos found near this location.").into();
@@ -118,14 +137,14 @@ impl Viewer {
                     ui.horizontal_wrapped(|ui| {
                         for provider in [Provider::Panoramax, Provider::Mapillary] {
                             if ui.selectable_value(&mut self.provider, provider, provider.name()).changed() {
-                                self.photos.clear();
+                                self.photos.clear(); self.links.clear();
                                 self.textures.clear();
                                 self.message.clear();
                                 self.index = 0;
                             }
                         }
                         if ui.button(tl!("Search here")).clicked() {
-                            self.photos.clear();
+                            self.photos.clear(); self.links.clear();
                             self.textures.clear();
                             self.index = 0;
                             let provider = self.provider;
@@ -143,6 +162,8 @@ impl Viewer {
                 if self.photos.is_empty() {
                     return;
                 }
+                ui.checkbox(&mut self.pick_photos,tl!("Pick photos on map"))
+                    .on_hover_text(tl!("With Select active, click a camera or a sequence line to view the nearest capture. Lines connect search results and can skip frames."));
                 let mut i = self.index;
                 let [previous, next] = neighbours(&self.photos, i);
                 ui.add_enabled_ui(self.job.is_none(), |ui| {
@@ -193,7 +214,7 @@ impl Viewer {
                     }
                 });
                 if i != self.index {
-                    self.select(i);
+                    self.navigate(i);
                 }
                 let photo = &self.photos[self.index];
                 if let Some((_, texture)) = self.textures.iter().find(|(i, _)| *i == self.index) {
@@ -230,13 +251,56 @@ impl Viewer {
                 ui.hyperlink_to(tl!("Open original photo"), &photo.viewer);
             });
         self.open = open;
-        if !open {
-            return;
+    }
+
+    /// Return true only when the photo overlay owns this click.
+    pub fn coverage(&mut self, app: &RustGisApp, ui: &egui::Ui, rect: egui::Rect, resp: &egui::Response) -> bool {
+        if !self.open || self.photos.is_empty() {
+            return false;
         }
         let paint = ui.painter_at(rect);
+        let points: Vec<_> =
+            self.photos.iter().map(|p| lonlat_to_screen(app, rect, Coord::new(p.lon, p.lat)).filter(|q| rect.contains(*q))).collect();
+        let mut clicked = false;
+        if self.pick_photos {
+            for &(i, j) in &self.links {
+                if let (Some(a), Some(b)) = (points[i], points[j]) {
+                    let active = i == self.index || j == self.index;
+                    let stroke = if active {
+                        egui::Stroke::new(3., egui::Color32::from_rgb(0, 220, 170))
+                    } else {
+                        egui::Stroke::new(2., egui::Color32::from_rgb(0, 140, 130))
+                    };
+                    paint.line_segment([a, b], stroke);
+                    if a.distance(b) > 28. {
+                        let dir = (b - a).normalized();
+                        paint.arrow(a.lerp(b, 0.5) - dir * 6., dir * 12., stroke);
+                    }
+                }
+            }
+            let panel = &app.osm_editor;
+            if panel.tool == super::Tool::Select
+                && !panel.basic.pending()
+                && panel.proposed.is_none()
+                && panel.operation.is_none()
+                && ui.input(|input| input.modifiers.is_none())
+                && let Some(cursor) = resp.hover_pos().filter(|p| rect.contains(*p))
+                && let Some(i) = coverage::pick(&points, &self.links, cursor)
+            {
+                ui.ctx().set_cursor_icon(if self.job.is_none() { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Wait });
+                if let Some(p) = points[i] {
+                    paint.circle_stroke(p, 7., egui::Stroke::new(2., egui::Color32::WHITE));
+                }
+                clicked = resp.clicked();
+                if clicked && self.job.is_none() && i != self.index {
+                    self.navigate(i);
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
         let panoramic = self.spherical && self.textures.iter().any(|(i, _)| *i == self.index);
         'photos: for (i, p) in self.photos.iter().enumerate() {
-            if let Some(point) = lonlat_to_screen(app, rect, Coord::new(p.lon, p.lat)).filter(|q| rect.contains(*q)) {
+            if let Some(point) = points[i] {
                 paint.circle_filled(point, 3., egui::Color32::from_rgb(0, 170, 135));
                 if i == self.index {
                     let stroke = egui::Stroke::new(3., egui::Color32::from_rgb(0, 200, 150));
@@ -268,5 +332,6 @@ impl Viewer {
                 }
             }
         }
+        clicked
     }
 }
