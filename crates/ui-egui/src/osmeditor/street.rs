@@ -4,6 +4,23 @@ use rustgis_engine::geom::Coord;
 use rustgis_horizontal_imagery::viewer::MapView;
 pub(super) use rustgis_horizontal_imagery::viewer::Viewer;
 
+impl super::Panel {
+    pub(crate) fn open_street(&mut self) {
+        self.street.open = true;
+    }
+}
+
+pub(crate) fn show_street(app: &mut RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: &egui::Response) -> bool {
+    if !app.osm_editor.street.open {
+        return false;
+    }
+    let mut viewer = std::mem::take(&mut app.osm_editor.street);
+    viewer.show(app, ui, rect);
+    let clicked = viewer.coverage(app, ui, rect, resp);
+    app.osm_editor.street = viewer;
+    clicked
+}
+
 impl MapView for RustGisApp {
     fn center(&self) -> Option<Coord> {
         let map = self.session.map();
@@ -16,6 +33,10 @@ impl MapView for RustGisApp {
 
     fn follow(&mut self, position: Coord, time: f64) {
         mapview::follow(self, position, time);
+    }
+
+    fn supports_photo_picking(&self) -> bool {
+        self.osm_editor.active()
     }
 
     fn can_pick_photo(&self) -> bool {

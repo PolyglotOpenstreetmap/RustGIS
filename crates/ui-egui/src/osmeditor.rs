@@ -152,6 +152,7 @@ pub(super) struct Panel {
     area: Option<files::AreaPick>,
     incoming: Option<download::Incoming>,
     imagery: imagery::Background,
+    street: street::Viewer,
     tool: Tool,
     profile: interaction::Profile,
     vertices: Vec<Vertex>,
@@ -955,6 +956,7 @@ mod street;
 mod toolbar;
 mod view;
 pub(super) use canvas::{begin_drag, handle};
+pub(super) use street::show_street;
 pub(super) use toolbar::tab;
 pub(super) use view::{fit_pending, follow_view, leave, tab_name, take_fit, with_map_camera};
 

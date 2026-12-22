@@ -12,6 +12,10 @@ pub trait MapView {
     fn center(&self) -> Option<Coord>;
     fn project(&self, rect: egui::Rect, position: Coord) -> Option<egui::Pos2>;
     fn follow(&mut self, position: Coord, time: f64);
+    /// Read-only overlays on a project map leave clicks to the active GIS tool.
+    fn supports_photo_picking(&self) -> bool {
+        true
+    }
     fn can_pick_photo(&self) -> bool;
     fn translate(text: &str) -> &str;
 }
@@ -43,15 +47,58 @@ pub struct Viewer {
     offset: egui::Vec2,
 }
 
-fn preview(url: &str) -> Result<Answer, String> {
-    let reply =
-        cache::download_blocking_with_origin_within(&s3::anonymous(url), 6 * 1024 * 1024, Duration::from_secs(20), &[], Reach::Public)
-            .map_err(|_| "Photo unavailable. Try another location or open the provider viewer.")?;
-    if google(reply.origin.url(), "", "") {
-        return Err("Google imagery is disabled for OSM editing.".into());
+const MAX_PREVIEW: usize = 6 * 1024 * 1024;
+
+/// Only these fixed, anonymous Panoramax asset endpoints can use the system
+/// proxy. Reconstruct the path from the picture UUID and require an exact
+/// match. All other provider URLs must use the public-only checked resolver.
+fn fixed_asset(photo: &Photo) -> Option<String> {
+    let id = photo.panoramax_id()?;
+    if id.len() != 36 || !id.bytes().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() })
+    {
+        return None;
     }
-    let mut reader =
-        image::ImageReader::new(std::io::Cursor::new(reply.bytes)).with_guessed_format().map_err(|_| "Unknown photo format")?;
+    let path = format!("{}/{}/{}/{}/{}", &id[..2], &id[2..4], &id[4..6], &id[6..8], &id[9..]);
+    for base in ["https://images.panoramax.osm.be/derivatives", "https://panoramax-storage-public-fast.s3.gra.perf.cloud.ovh.net/derivates"]
+    {
+        for size in ["sd", "thumb"] {
+            let url = format!("{base}/{path}/{size}.jpg");
+            if url == photo.preview {
+                return Some(url);
+            }
+        }
+    }
+    None
+}
+
+fn preview(photo: &Photo) -> Result<Answer, String> {
+    const UNAVAILABLE: &str = "Photo unavailable. Retry or select another capture.";
+    let bytes = if let Some(url) = fixed_asset(photo) {
+        // The shared fixed-host client never follows redirects or sends account credentials.
+        let mut reply = rustgis_data::http::osm_client().get(url).call().map_err(|_| UNAVAILABLE)?;
+        if reply.status().as_u16() != 200 {
+            return Err(UNAVAILABLE.into());
+        }
+        reply.body_mut().with_config().limit(MAX_PREVIEW as u64).read_to_vec().map_err(|_| UNAVAILABLE)?
+    } else {
+        let reply = cache::download_blocking_with_origin_within(
+            &s3::anonymous(&photo.preview),
+            MAX_PREVIEW,
+            Duration::from_secs(20),
+            &[],
+            Reach::Public,
+        )
+        .map_err(|_| UNAVAILABLE)?;
+        if google(reply.origin.url(), "", "") {
+            return Err("Google imagery is disabled for OSM editing.".into());
+        }
+        reply.bytes
+    };
+    decode(bytes)
+}
+
+fn decode(bytes: Vec<u8>) -> Result<Answer, String> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|_| "Unknown photo format")?;
     if !matches!(reader.format(), Some(image::ImageFormat::Jpeg | image::ImageFormat::WebP | image::ImageFormat::Png)) {
         return Err("Unsupported photo format".into());
     }
@@ -155,12 +202,12 @@ impl Viewer {
             return;
         }
         if let Some(photo) = self.photos.get(i) {
-            let url = photo.preview.clone();
-            self.start(move || preview(&url));
+            let photo = photo.clone();
+            self.start(move || preview(&photo));
         }
     }
 
-    fn poll<M: MapView>(&mut self, ctx: &egui::Context) {
+    fn poll(&mut self, ctx: &egui::Context) {
         if self.job.as_ref().is_some_and(|job| job.is_finished())
             && let Some(job) = self.job.take()
         {
@@ -170,7 +217,7 @@ impl Viewer {
                     self.photos = photos;
                     self.rebuild_links();
                     if self.photos.is_empty() {
-                        self.message = M::translate("No photos found near this location.").into();
+                        self.message = "No photos found near this location.".into();
                     } else {
                         self.select(0);
                     }
@@ -189,25 +236,21 @@ impl Viewer {
                 Err(e) => self.message = e,
             }
         }
-        if self.job.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(100));
-        }
     }
 
     pub fn show<M: MapView>(&mut self, app: &mut M, ui: &mut egui::Ui, rect: egui::Rect) {
         if !self.open {
             return;
         }
-        self.poll::<M>(ui.ctx());
-        let Some(c) = app.center().filter(|p| p.is_finite()) else { return };
+        self.poll(ui.ctx());
+        let center = app.center().filter(|p| p.is_finite());
         let mut open = true;
         egui::Window::new(M::translate("Street imagery"))
             .open(&mut open)
-            .default_width(420.)
+            .default_width(480.)
             .default_pos(rect.left_top() + egui::vec2(12., 16.))
             .vscroll(true)
             .show(ui.ctx(), |ui| {
-                ui.weak(M::translate("Search sends a small box around the map centre to the selected provider and loads the nearest preview."));
                 ui.add_enabled_ui(self.job.is_none(), |ui| {
                     ui.horizontal_wrapped(|ui| {
                         for provider in [Provider::Panoramax, Provider::Mapillary] {
@@ -215,26 +258,43 @@ impl Viewer {
                                 self.clear_search();
                             }
                         }
-                        if ui.button(M::translate("Search here")).clicked() {
+                        if ui.add_enabled(center.is_some(), egui::Button::new(M::translate("View nearby photos"))).clicked()
+                            && let Some(c) = center
+                        {
                             self.clear_search();
                             let provider = self.provider;
                             self.start(move || provider.search(c.x, c.y).map(Answer::Places));
                         }
                     });
                 });
-                ui.hyperlink_to(M::translate("Open map centre in provider viewer"), self.provider.viewer(c.x, c.y));
+                if center.is_none() {
+                    ui.label(M::translate("Move the map centre to a valid geographic location to search."));
+                } else if self.photos.is_empty() && self.job.is_none() {
+                    ui.label(M::translate("Centre the map, then choose View nearby photos to see the closest capture here."));
+                    ui.weak(M::translate("Searching sends a small area around the map centre to the selected provider."));
+                    if self.provider == Provider::Mapillary && self.message.is_empty() {
+                        ui.weak(M::translate("Mapillary requires MAPILLARY_ACCESS_TOKEN. Panoramax needs no token."));
+                    }
+                }
                 if self.job.is_some() {
-                    ui.spinner();
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(M::translate(if self.photos.is_empty() { "Finding nearby photos…" } else { "Loading capture…" }));
+                    });
                 }
                 if !self.message.is_empty() {
-                    ui.label(&self.message);
+                    ui.label(M::translate(&self.message));
                 }
                 if self.photos.is_empty() {
                     return;
                 }
-                ui.checkbox(&mut self.pick_photos,M::translate("Pick photos on map"))
-                    .on_hover_text(M::translate("With Select active, click a camera or a sequence line to view the nearest capture. Lines connect loaded photos and can skip frames."));
-                let mut step=None;
+                ui.separator();
+                self.picture::<M>(ui);
+                if app.supports_photo_picking() {
+                    ui.checkbox(&mut self.pick_photos, M::translate("Pick photos on map"))
+                        .on_hover_text(M::translate("With Select active, click a camera or a sequence line to view the nearest capture. Lines connect loaded photos and can skip frames."));
+                }
+                let mut step = None;
                 let mut i = self.index;
                 let [previous, next] = neighbours(&self.photos, i);
                 ui.add_enabled_ui(self.job.is_none(), |ui| {
@@ -298,50 +358,55 @@ impl Viewer {
                         });
                     }
                 });
+                let photo = &self.photos[self.index];
+                if ui.button(M::translate("Centre map on photo")).clicked() {
+                    app.follow(Coord::new(photo.lon, photo.lat), ui.input(|input| input.time));
+                    ui.ctx().request_repaint();
+                }
+                ui.label(&photo.credit);
+                let heading = photo.bearing.map(|a| format!(" · {a:.0}°")).unwrap_or_default();
+                ui.label(format!("{} · {:.6}, {:.6}{heading}", photo.date, photo.lat, photo.lon));
+                ui.collapsing(M::translate("Source"), |ui| {
+                    ui.hyperlink_to(M::translate("Open provider website in browser"), &photo.viewer);
+                });
                 if let Some(direction) = step {
                     self.step(direction);
                 } else if i != self.index {
                     self.navigate(i);
                 }
-                let photo = &self.photos[self.index];
-                if self.follow && ui.button(M::translate("Centre map on photo")).clicked() {
-                    app.follow( Coord::new(photo.lon, photo.lat), ui.input(|input| input.time));
-                    ui.ctx().request_repaint();
-                }
-                if let Some((_, texture)) = self.textures.iter().find(|(i, _)| *i == self.index) {
-                    let size = texture.resolution_vec2();
-                    if (size.x - 2. * size.y).abs() <= 2. {
-                        ui.checkbox(&mut self.spherical, M::translate("360° view"));
-                    } else {
-                        self.spherical = false;
-                    }
-                    if self.spherical {
-                        self.camera.show(ui, texture.id(), M::translate);
-                    } else {
-                        let fit = (ui.available_width() / size.x).min(380. / size.y).min(1.);
-                        let (area, response) = ui.allocate_exact_size(size * fit, egui::Sense::drag());
-                        let old = self.zoom;
-                        ui.add(egui::Slider::new(&mut self.zoom, 1.0..=5.).text(M::translate("Zoom")));
-                        self.offset += egui::Vec2::splat(0.5 / old - 0.5 / self.zoom);
-                        let span = egui::Vec2::splat(1. / self.zoom);
-                        if response.dragged() {
-                            self.offset -= response.drag_delta() / area.size() / self.zoom;
-                        }
-                        self.offset = self.offset.clamp(egui::Vec2::ZERO, egui::Vec2::splat(1.) - span);
-                        ui.painter().image(
-                            texture.id(),
-                            area,
-                            egui::Rect::from_min_size(self.offset.to_pos2(), span),
-                            egui::Color32::WHITE,
-                        );
-                    }
-                }
-                ui.label(&photo.credit);
-                let heading = photo.bearing.map(|a| format!(" · {a:.0}°")).unwrap_or_default();
-                ui.label(format!("{} · {:.6}, {:.6}{heading}", photo.date, photo.lat, photo.lon));
-                ui.hyperlink_to(M::translate("Open original photo"), &photo.viewer);
             });
         self.open = open;
+        // A click can start a worker after this frame's poll.
+        if self.open && self.job.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    fn picture<M: MapView>(&mut self, ui: &mut egui::Ui) {
+        if let Some((_, texture)) = self.textures.iter().find(|(i, _)| *i == self.index) {
+            let size = texture.resolution_vec2();
+            if (size.x - 2. * size.y).abs() <= 2. {
+                ui.checkbox(&mut self.spherical, M::translate("360° view"));
+            } else {
+                self.spherical = false;
+            }
+            if self.spherical {
+                self.camera.show(ui, texture.id(), M::translate);
+                ui.weak(M::translate("Drag to look around. Scroll to zoom."));
+            } else {
+                let fit = (ui.available_width().max(1.) / size.x).min(380. / size.y).min(1.);
+                let (area, response) = ui.allocate_exact_size(size * fit, egui::Sense::drag());
+                let old = self.zoom;
+                ui.add(egui::Slider::new(&mut self.zoom, 1.0..=5.).text(M::translate("Zoom")));
+                self.offset += egui::Vec2::splat(0.5 / old - 0.5 / self.zoom);
+                let span = egui::Vec2::splat(1. / self.zoom);
+                if response.dragged() {
+                    self.offset -= response.drag_delta() / area.size() / self.zoom;
+                }
+                self.offset = self.offset.clamp(egui::Vec2::ZERO, egui::Vec2::splat(1.) - span);
+                ui.painter().image(texture.id(), area, egui::Rect::from_min_size(self.offset.to_pos2(), span), egui::Color32::WHITE);
+            }
+        }
     }
 
     /// Return true only when the photo overlay owns this click.
@@ -352,7 +417,7 @@ impl Viewer {
         let paint = ui.painter_at(rect);
         let points: Vec<_> = self.photos.iter().map(|p| app.project(rect, Coord::new(p.lon, p.lat)).filter(|q| q.is_finite())).collect();
         let mut clicked = false;
-        if self.pick_photos {
+        if self.pick_photos && app.supports_photo_picking() {
             for &(i, j) in &self.links {
                 if let (Some(a), Some(b)) = (points[i], points[j]) {
                     let active = i == self.index || j == self.index;
@@ -419,5 +484,107 @@ impl Viewer {
             }
         }
         clicked
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Map;
+    impl MapView for Map {
+        fn center(&self) -> Option<Coord> {
+            Some(Coord::new(4.35, 50.85))
+        }
+        fn project(&self, _: egui::Rect, _: Coord) -> Option<egui::Pos2> {
+            None
+        }
+        fn follow(&mut self, _: Coord, _: f64) {}
+        fn can_pick_photo(&self) -> bool {
+            false
+        }
+        fn translate(text: &str) -> &str {
+            text
+        }
+    }
+
+    fn assert_embedded(provider: Provider, photo: Photo, image: egui::ColorImage) {
+        let ctx = egui::Context::default();
+        let texture = ctx.load_texture("capture", image, egui::TextureOptions::LINEAR);
+        let id = texture.id();
+        let panorama = photo.panorama;
+        let mut viewer = Viewer { open: true, provider, photos: vec![photo], ..Default::default() };
+        viewer.textures.push_front((0, texture));
+        viewer.select(0);
+        let mut rendered = false;
+        for _ in 0..3 {
+            let mut frame = ctx.run_ui(Default::default(), |ui| viewer.show(&mut Map, ui, ui.max_rect()));
+            frame.textures_delta.clear();
+            assert!(!frame.platform_output.commands.iter().any(|cmd| matches!(cmd, egui::OutputCommand::OpenUrl(_))));
+            for draw in ctx.tessellate(frame.shapes, frame.pixels_per_point) {
+                if let egui::epaint::Primitive::Mesh(mesh) = draw.primitive
+                    && mesh.texture_id == id
+                {
+                    assert_eq!(mesh.indices.len() > 6, panorama);
+                    rendered = true;
+                }
+            }
+        }
+        assert!(rendered);
+        assert!(viewer.job.is_none());
+    }
+
+    fn pano() -> Result<Photo, String> {
+        Provider::Panoramax
+            .parse(
+                br#"{"features":[{"id":"12345678-9abc-4def-8123-456789abcdef",
+          "geometry":{"coordinates":[4.35,50.85]},"properties":{"pers:interior_orientation":{"field_of_view":360}},
+          "assets":{"sd":{"href":"https://images.panoramax.osm.be/derivatives/12/34/56/78/9abc-4def-8123-456789abcdef/sd.jpg"}}}]}"#,
+                4.35,
+                50.85,
+            )?
+            .pop()
+            .ok_or("Missing panorama".into())
+    }
+
+    #[test]
+    fn only_exact_provider_asset_paths_use_fixed_client() -> Result<(), String> {
+        let mut p = pano()?;
+        assert_eq!(fixed_asset(&p).as_ref(), Some(&p.preview));
+        let url = p.preview.clone();
+        for other in
+            [url.replace(".be/", ".be.example/"), url.replace("/12/", "/00/"), format!("{url}?redirect=1"), url.replace("sd.jpg", "hd.jpg")]
+        {
+            p.preview = other;
+            assert!(fixed_asset(&p).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn both_providers_render_in_the_window_without_opening_a_browser() -> Result<(), String> {
+        let flat = Provider::Mapillary
+            .parse(
+                br#"{"data":[{"id":"456","geometry":{"coordinates":[4.35,50.85]},
+            "thumb_1024_url":"https://example.org/capture.jpg","is_pano":false}]}"#,
+                4.35,
+                50.85,
+            )?
+            .pop()
+            .ok_or("Missing capture")?;
+        assert_embedded(Provider::Mapillary, flat, egui::ColorImage::filled([160, 120], egui::Color32::BLUE));
+        assert_embedded(Provider::Panoramax, pano()?, egui::ColorImage::filled([256, 128], egui::Color32::RED));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "queries public Panoramax imagery near Brussels"]
+    fn panoramax_preview_loads_in_process() -> Result<(), String> {
+        let photos = Provider::Panoramax.search(4.35003, 50.847226)?;
+        let photo = photos.first().ok_or("No photos")?;
+        let Answer::Image(image) = preview(photo)? else { return Err("No image".into()) };
+        assert!(image.width() > 0 && image.height() > 0);
+        assert_embedded(Provider::Panoramax, photo.clone(), image);
+        Ok(())
     }
 }

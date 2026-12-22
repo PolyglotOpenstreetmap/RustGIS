@@ -36,7 +36,6 @@ struct Key {
 
 #[derive(Default)]
 pub(super) struct Background {
-    pub(super) street: super::street::Viewer,
     pub(super) picker: super::picker::Picker,
     pub(super) pending: bool,
     selected: Option<u64>,

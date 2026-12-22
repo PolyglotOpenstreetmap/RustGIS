@@ -3,7 +3,7 @@ name = "rustgis-ui-egui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "RustGIS L6: the ribbon egui front end (ribbon, panes, map view); swappable"
+description = "RustGIS L7: the ribbon egui front end (ribbon, panes, map view); swappable"
 
 [lints]
 workspace = true

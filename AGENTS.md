@@ -90,11 +90,13 @@ measures.
 | L0 | `geom` | coordinates, extents, projections, geodesic measurement |
 | L1 | `data` | features and attributes, file formats, database providers (PostGIS and MySQL through pure-Rust clients, desktop only; GeoPackage in the browser through a pure-Rust `sqlite` reader), queries, rasters; GDAL and DuckDB through their programs |
 | L2 | `map`, `analysis`, `tiles`, `keychain` | layers and symbology; geoprocessing tools; web map tiles; the system's secret store |
+| L2 | `osm-editor` | OSM edit history, working copies and API operations |
 | L3 | `render`, `plugins`, `geolibre` | map rendering and export; WebAssembly plugins; the GeoLibre tool suite (its program natively, its WASI runner in the browser) |
 | L4 | `engine` | `Session`, undo, the command registry, the sample project |
 | L5 | `assistant` | the AI Assistant (sans I/O); file, network and plugin commands wait for approval |
-| L6 | `ui-egui` | ribbon, panes, map view, attribute table, dialogs |
-| L7 | `ui-touch` | the phone interface around `ui-egui`'s map view |
+| L6 | `horizontal-imagery` | Street photography providers and optional egui viewer |
+| L7 | `ui-egui` | ribbon, panes, map view, attribute table, dialogs |
+| L8 | `ui-touch` | the phone interface around `ui-egui`'s map view |
 | apps | `rustgis`, `rustgis-cli`, `rustgis-web`, `rustgis-python`, `rustgis-mobile` | desktop, command line, browser, Python package, Android and iOS |
 
 - **Everything is a command**: a `CommandSpec` in `crates/engine/src/cmd/*.rs`. UI-only
