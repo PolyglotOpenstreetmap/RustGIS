@@ -351,10 +351,11 @@ photo at 90°. When a compass bearing is available, a cone on the map follows
 the horizontal viewing direction and angle. Its length is symbolic. Heading
 accuracy depends on the provider. There is no depth or distance measurement.
 
-**Previous** and **Next** retain distance order. **Earlier** and **Later**
+**Previous** and **Next** follow the photo list. **Earlier** and **Later**
 move within the selected sequence, using Panoramax collection rank or
-Mapillary capture time. Only pictures in the current search are available,
-so steps can skip frames. Distance-based selection normally resets the view. Navigation uses
+Mapillary capture time. By default only loaded pictures are available,
+so steps can skip frames. See 6j for provider navigation.
+Distance-based selection normally resets the view. Navigation uses
 the existing preview cache and does not prefetch the rest of the sequence.
 
 ### 6i. Clickable photographic coverage — desktop prototype
@@ -367,12 +368,33 @@ captures. Disable picking or close the viewer to select OSM objects under
 the markers. Drawing, modified clicks and pending moves retain their
 usual editing behaviour in both interaction modes.
 
-Arrows indicate capture order. Brighter links mark the steps available
+Arrows indicate capture order. Brighter links mark the local steps available
 through **Earlier** and **Later**. Moving between linked 360° pictures
 with known bearings preserves compass direction, pitch and field of view.
-Links are straight connections within the current provider's search
-results. They may skip frames and do not establish continuous coverage
+Links are straight connections between loaded photos from the current
+provider. They may skip frames and do not establish continuous coverage
 or the path taken between cameras. No extra searches run while panning.
+
+### 6j. Follow a capture sequence beyond the search area — desktop prototype
+
+After **Search here**, enable **Follow sequence beyond search area**.
+**Earlier** and **Later** then use the provider's sequence order, even
+when the next capture is outside the search box. **Centre map on photo**
+moves the map to the selected camera at the current zoom. The map stays
+where it is until requested. No additional photos are requested on pan.
+
+Panoramax supplies previous and next links. RustGIS accepts IDs from
+the same collection and builds requests to the fixed API host. Mapillary
+uses the authenticated sequence directory and a single image lookup.
+One directory is cached in memory. Partial directories, more than 50,000
+entries and metadata responses above 4 MiB are rejected. At a boundary
+the control is disabled or the viewer reports that there is no further
+capture. A metadata failure leaves the selected capture in place.
+
+RustGIS retains the original distance-ordered search results, appending
+up to 32 additional captures in discovery order. Four recent previews
+remain in memory. Disable following to step among loaded photos only.
+A new search or provider switch clears the trail.
 
 ## 7. Ordered relation editing
 
