@@ -192,6 +192,11 @@ exclude this working copy. Reopen the exported file to refresh the GIS layers.
 
 ## 6. Node and way editing — desktop prototype
 
+### 6a. MapCSS styling
+
+Choose **OSM → Imagery → MapCSS style…** to edit the appearance of the working copy.
+The [MapCSS guide](MapCSS.md) covers the supported rules, example and limits.
+
 ### 6b. Live geometry
 
 Open the working copy as in phase 5. Its editing canvas is a view of its own:

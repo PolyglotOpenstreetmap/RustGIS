@@ -93,6 +93,7 @@ enum OpenSource {
 }
 
 enum Done {
+    Style(Result<Option<String>, String>),
     Stops(stops::Report),
     Authorized(rustgis_osm_editor::api::Account),
     Uploaded(rustgis_osm_editor::api::Receipt),
@@ -153,6 +154,7 @@ pub(super) struct Panel {
     incoming: Option<download::Incoming>,
     imagery: imagery::Background,
     street: street::Viewer,
+    styles: mapcss::Styles,
     tool: Tool,
     profile: interaction::Profile,
     vertices: Vec<Vertex>,
@@ -337,6 +339,11 @@ impl Panel {
         {
             self.publish.uploading = false;
             match job.handle.join() {
+                Ok(Ok(Done::Style(result))) => {
+                    if !job.cancel.load(Ordering::Relaxed) || job.saving {
+                        self.styles.finish(result);
+                    }
+                }
                 Ok(Ok(Done::Stops(report))) => {
                     if !job.cancel.load(Ordering::Relaxed) {
                         self.stops = Some(report);
@@ -420,6 +427,9 @@ impl Panel {
         // The panel goes with the copy's view: over a map or a layout it would only be in the way.
         if self.editor.is_some() && !self.view.shown {
             return;
+        }
+        if self.styles.open {
+            self.style_window(ctx);
         }
         if self.changes_open && self.job.is_none() && self.incoming.is_none() && !self.publish.reviewing() {
             self.changes_window(ctx);
@@ -948,11 +958,13 @@ mod download;
 mod files;
 mod imagery;
 mod interaction;
+mod mapcss;
 mod picker;
 mod publish;
 mod relation;
 mod stops;
 mod street;
+mod style_paint;
 mod toolbar;
 mod view;
 pub(super) use canvas::{begin_drag, handle};

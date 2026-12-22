@@ -1,0 +1,28 @@
+/* Streets, buildings and public transport */
+way[highway] {
+    color: #f7c665;
+    width: 4;
+    casing-color: #684927;
+    casing-width: 1;
+}
+way[highway=footway], way[highway=path] {
+    color: #db5d45;
+    width: 2;
+}
+area[building] {
+    color: #865944;
+    fill-color: #da9672;
+    fill-opacity: 0.45;
+}
+node[highway=bus_stop], node[public_transport] {
+    symbol-shape: square;
+    symbol-size: 12;
+    symbol-fill-color: #007d74;
+    symbol-stroke-color: white;
+    symbol-stroke-width: 2;
+}
+node|z15-[name], way|z15-[highway][name] {
+    text: name;
+    text-color: #342236;
+    font-size: 13;
+}

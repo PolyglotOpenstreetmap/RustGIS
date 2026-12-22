@@ -237,6 +237,11 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
         }
     }
     let legs = panel.stops.as_ref().filter(|r| r.show_legs);
+    let map = app.session.map();
+    let zoom = crate::mapmenu::web_zoom(map.ground_res(), map.center_lonlat().y).floor() as u8;
+    let sheet = &panel.styles.sheet;
+    let mut decorations = style_paint::Decorations::default();
+    let fills = painter.add(egui::Shape::Noop);
     for id in ways {
         let Some(o) = data.get(ObjectId::Way(id)) else { continue };
         let Element::Way { nodes, .. } = &o.element else { continue };
@@ -249,15 +254,28 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
         }
         let target = (drawing && !(matches!(panel.tool, Tool::Extend(_)) && panel.id == Some(o.id())))
             || (connecting && !dragged.is_some_and(|n| nodes.contains(&n)));
-        let stroke = if selected { Stroke::new(4., accent) } else { Stroke::new(2.5, ink) };
+        let style = sheet.style(o, zoom, selected);
+        let mut anchor = None;
+        let mut length = 0.;
+        let stroke = style_paint::stroke(&style, ink);
+        let casing = style_paint::casing(&style, stroke);
+        if legs.is_none() && style.fill_color.is_some() {
+            let count = nodes.len().saturating_sub(1);
+            decorations.fill(&style, count, nodes.iter().take(count).map(|id| locate(*id)));
+        }
         for (index, pair) in nodes.windows(2).enumerate() {
             let (Some(a), Some(b)) = (locate(pair[0]), locate(pair[1])) else { continue };
             if !rect.intersects(egui::Rect::from_two_pos(a, b)) {
                 continue;
             }
-            let stroke = if let Some(report) = legs
-                && !selected
-            {
+            let stroke = if selected {
+                if style.color.is_some() && legs.is_none() {
+                    painter.line_segment([a, b], Stroke::new(stroke.width + 4., accent));
+                    stroke
+                } else {
+                    Stroke::new(stroke.width.max(4.), accent)
+                }
+            } else if let Some(report) = legs {
                 if let Some(color) = report.colors.get(&(id, index)) {
                     painter.line_segment([a, b], Stroke::new(8., Color32::WHITE));
                     Stroke::new(5., *color)
@@ -265,8 +283,18 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
                     Stroke::new(1.5, Color32::from_gray(175))
                 }
             } else {
+                if let Some(outer) = casing {
+                    painter.line_segment([a, b], outer);
+                }
                 stroke
             };
+            if style.text.is_some() && legs.is_none() && a.distance_sq(b) > length {
+                let mid = a.lerp(b, 0.5);
+                if rect.contains(mid) {
+                    anchor = Some(mid);
+                    length = a.distance_sq(b);
+                }
+            }
             painter.line_segment([a, b], stroke);
             if selected
                 && relation.is_none()
@@ -298,6 +326,12 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
                 }
             }
         }
+        if let Some(point) = anchor {
+            decorations.label(&painter, point - egui::vec2(0., stroke.width * 0.5 + 2.), &style);
+        }
+    }
+    if !decorations.fills.is_empty() {
+        painter.set(fills, std::mem::take(&mut decorations.fills));
     }
 
     // Crowded: only the selected node, which keeps its handle and label.
@@ -330,7 +364,21 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
         if legs.is_some() && !selected {
             continue;
         }
-        painter.circle_filled(p, 4., if selected { accent } else { ink });
+        let style = sheet.style(o, zoom, selected);
+        let custom =
+            style.symbol_shape.is_some() || style.symbol_size.is_some() || style.color.is_some() || style.symbol_fill_color.is_some();
+        let radius = style.symbol_size.unwrap_or(8.) * 0.5;
+        if selected && (!custom || legs.is_some()) {
+            painter.circle_filled(p, 4., accent);
+        } else {
+            if selected {
+                painter.circle_filled(p, radius * 1.5 + 2., accent);
+            }
+            style_paint::symbol(&painter, p, &style, ink);
+            if !selected && node != Some(id) {
+                decorations.label(&painter, p - egui::vec2(0., radius + 2.), &style);
+            }
+        }
         if selected
             && panel.basic.extra.is_empty()
             && !panel.basic.pending()
@@ -338,7 +386,7 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
             && panel.tool == Tool::Select
             && panel.job.is_none()
         {
-            painter.circle_stroke(p, 8., Stroke::new(3., ink));
+            painter.circle_stroke(p, radius + 4., Stroke::new(3., ink));
         }
         if selected || node == Some(id) {
             let title = o.tags.iter().find(|(k, _)| k == "name").map(|(_, v)| v.chars().take(50).collect::<String>()).unwrap_or_default();
@@ -351,6 +399,7 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
             );
         }
     }
+    decorations.notice(&painter);
     // With the dots left out, Snap still finds the nodes near the pointer: asked of the index
     // around it, so drawing joins what is there. Selection keeps to what is drawn.
     if crowd > DOTS

@@ -71,6 +71,7 @@ impl Panel {
             }
             "download" => self.download_dialog(bounds),
             "show" => {}
+            "mapcss" => self.styles.open = true,
             "josm" | "id" => {
                 let profile = if action == "josm" { Profile::Josm } else { Profile::Id };
                 if self.profile != profile {
@@ -240,6 +241,16 @@ pub(crate) fn tab(app: &mut RustGisApp, ui: &mut egui::Ui) {
     });
     group(ui, "Imagery", |ui| {
         ui.menu_button(tl!("Imagery"), |ui| {
+            let reason = why(app, "mapcss");
+            let button = ui.add_enabled(reason.is_none(), egui::Button::new(tl!("MapCSS style…")));
+            if let Some(reason) = reason {
+                button.on_disabled_hover_text(crate::i18n::t(reason));
+            } else if button.clicked() {
+                ui.close();
+                if let Err(e) = app.run(run, params("mapcss")) {
+                    app.osm_editor.message = e.to_string();
+                }
+            }
             if ui.button(tl!("Street imagery…")).clicked() {
                 ui.close();
                 if let Err(e) = app.run("ui.streetImagery", Value::Null) {
