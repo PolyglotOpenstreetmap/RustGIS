@@ -32,7 +32,6 @@ impl Panel {
             || self.stops.is_some()
             || self.job.is_some()
             || self.confirm
-            || self.changes_open
             || self.operation.is_some()
             || ctx.egui_wants_keyboard_input()
         {

@@ -11339,9 +11339,18 @@ impl RustGisApp {
                     chrome::status_bar(app, ui);
                 },
             );
-            holdwatch::step(self, || tl_raw!("left and right panes"), |app| panes::show(app, ui));
-            holdwatch::step(self, || tl_raw!("attribute table"), |app| table::show(app, ui));
-            holdwatch::step(self, || tl_raw!("time bar"), |app| timebar::show(app, ui));
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+            let editing = self.osm_editor.active();
+            #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+            let editing = false;
+            if editing {
+                #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+                osmeditor::workspace::show(self, ui);
+            } else {
+                holdwatch::step(self, || tl_raw!("left and right panes"), |app| panes::show(app, ui));
+                holdwatch::step(self, || tl_raw!("attribute table"), |app| table::show(app, ui));
+                holdwatch::step(self, || tl_raw!("time bar"), |app| timebar::show(app, ui));
+            }
             let view: fn() -> &'static str = if self.mb.shown() {
                 || tl_raw!("Model Designer")
             } else if self.session.active_layout.is_some() && !layoutview::detached(self) {

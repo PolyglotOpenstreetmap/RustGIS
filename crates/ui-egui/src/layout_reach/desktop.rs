@@ -120,6 +120,15 @@ const START_PAGES: [&str; 2] = ["open", "about"];
 fn surfaces() -> Vec<Surface> {
     let cities = ("layer.select", json!({"layer": "Cities"}));
     let mut all: Vec<Surface> = Vec::new();
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    all.push(
+        Surface::new(
+            "OSM workspace",
+            vec![("ui.osmTags", json!({"object":"node 1","text":r#"<osm version="0.6"><node id="1" lat="50" lon="4"/></osm>"#}))],
+            |app, _| app.osm_editor.active(),
+        )
+        .whole(),
+    );
     // The Imagery extension's tab too: it is on by default.
     let imagery = rustgis_engine::extensions::tab_id("imagery");
     for tab in crate::ribbon::TABS.into_iter().map(String::from).chain([imagery]) {

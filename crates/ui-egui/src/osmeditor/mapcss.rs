@@ -77,6 +77,12 @@ impl Styles {
         if !self.open {
             return;
         }
+        let mut open = true;
+        egui::Window::new(tl!("MapCSS styles")).open(&mut open).default_width(510.).vscroll(true).show(ctx, |ui| self.controls(ctx, ui));
+        self.open = open;
+    }
+
+    pub(super) fn controls(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         if self.loading.as_ref().is_some_and(|job| job.is_finished())
             && let Some(job) = self.loading.take()
         {
@@ -88,12 +94,7 @@ impl Styles {
                 Err(e) => self.error = e,
             }
         }
-        let mut open = true;
-        egui::Window::new(tl!("MapCSS styles")).open(&mut open).default_width(510.).vscroll(true).show(ctx, |ui| self.controls(ctx, ui));
-        self.open = open;
-    }
 
-    fn controls(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         ui.label(tl!("Style the OSM working copy. Changes apply to this session only."));
         if self.loading.is_some() {
             ui.spinner();

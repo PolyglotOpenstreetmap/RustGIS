@@ -153,6 +153,7 @@ pub(super) struct Panel {
     incoming: Option<download::Incoming>,
     imagery: imagery::Background,
     styles: mapcss::Styles,
+    inspector_hidden: bool,
     tool: Tool,
     profile: interaction::Profile,
     vertices: Vec<Vertex>,
@@ -216,6 +217,8 @@ impl Panel {
     }
 
     fn fresh(&mut self) -> Self {
+        // Keep the draft and applied rules, but do not open a window over the GIS map.
+        self.styles.open = false;
         Self {
             styles: std::mem::take(&mut self.styles),
             profile: self.profile,
@@ -282,6 +285,7 @@ impl Panel {
     }
 
     fn focus(&mut self, id: ObjectId) {
+        self.inspector_hidden = false;
         self.basic = Default::default();
         self.stops = None;
         self.tool = Tool::Select;
@@ -319,7 +323,9 @@ impl Panel {
     }
 
     pub(super) fn show(&mut self, ctx: &egui::Context) {
-        self.styles.show(ctx);
+        if !self.open() {
+            self.styles.show(ctx);
+        }
         if !self.visible {
             return;
         }
@@ -424,12 +430,9 @@ impl Panel {
                 Err(_) => self.message = "OSM operation failed".into(),
             }
         }
-        // The panel goes with the copy's view: over a map or a layout it would only be in the way.
-        if self.editor.is_some() && !self.view.shown {
+        // The active copy has a dock. Only setup and file prompts need standalone windows.
+        if self.editor.is_some() {
             return;
-        }
-        if self.changes_open && self.job.is_none() && self.incoming.is_none() && !self.publish.reviewing() {
-            self.changes_window(ctx);
         }
         let Some(id) = self.id else {
             let title = if self.launcher.is_some() {
@@ -480,81 +483,81 @@ impl Panel {
             .resizable(true)
             .vscroll(true)
             .show(ctx, |ui| {
-                ui.heading(label(id));
-                ui.add(egui::Label::new(egui::RichText::new(&self.source).weak()).truncate()).on_hover_text(&self.source);
-                if let Some(job) = &self.job {
-                    ui.spinner();
-                    if self.publish.uploading {
-                        ui.label(tl!("Uploading changeset. Wait for the server response."));
-                        ctx.request_repaint_after(std::time::Duration::from_millis(100));
-                        return;
-                    }
-                    ui.label(tl!("Processing OSM copy…"));
-                    if ui.button(tl!("Cancel")).clicked() {
-                        job.cancel.store(true, Ordering::Relaxed);
-                    }
-                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
-                    return;
-                }
-                // Asked only of unsaved edits: a save or an undo back to the saved state answers it.
-                self.confirm &= self.needs_save();
-                if self.confirm {
-                    ui.scroll_to_rect(ui.min_rect(), Some(egui::Align::Min));
-                    ui.label(tl!("The working copy has unsaved changes."));
-                    ui.horizontal(|ui| {
-                        if ui.button(tl!("Discard changes")).clicked() {
-                            *self = self.fresh();
-                        }
-                        if ui.button(tl!("Keep editing")).clicked() {
-                            self.confirm = false;
-                        }
-                    });
-                    if !self.visible {
-                        return;
-                    }
-                }
-                if self.editor.is_none() {
-                    ui.label(tl!(
-                        "Choose the original .osm file to edit a separate copy. It opens in a view tab of its own beside the map."
-                    ));
-                    if ui.button(tl!("Choose OSM file…")).clicked()
-                        && let Some(path) = crate::dialogs::pick_open(&["osm"], "OpenStreetMap XML")
-                    {
-                        self.source = path.clone();
-                        self.start(ctx, false, move |cancel| load(Path::new(&path), id, cancel).map(Done::Loaded));
-                    }
-                } else {
-                    if self.publish.reviewing() {
-                        self.preview_form(ui, ctx);
-                        return;
-                    }
-                    if self.incoming.is_some() {
-                        self.merge_form(ui);
-                        return;
-                    }
-                    if self.stop_inspector(ui, ctx, id) {
-                        return;
-                    }
-                    if self.basic_controls(ui, id) {
-                        return;
-                    }
-                    self.form(ui, id);
-                    ui.separator();
-                    self.update_buttons(ui, ctx, id);
-                    self.publish_controls(ui, ctx);
-                    ui.weak(tl!(
-                        "Save, session and export are on the OSM tab, separate from project saves. Export does not save the session."
-                    ));
-                }
-                if !self.message.is_empty() {
-                    ui.label(&self.message);
-                }
-                // A copy that is open closes from the OSM tab or its view tab; before a file was
-                // chosen there is neither.
-                if self.editor.is_none() && !self.busy() && ui.button(tl!("Close")).clicked() {
+                self.inspector(ui, ctx, id);
+            });
+    }
+
+    fn inspector(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, id: ObjectId) {
+        ui.heading(label(id));
+        ui.add(egui::Label::new(egui::RichText::new(&self.source).weak()).truncate()).on_hover_text(&self.source);
+        if let Some(job) = &self.job {
+            ui.spinner();
+            if self.publish.uploading {
+                ui.label(tl!("Uploading changeset. Wait for the server response."));
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                return;
+            }
+            ui.label(tl!("Processing OSM copy…"));
+            if ui.button(tl!("Cancel")).clicked() {
+                job.cancel.store(true, Ordering::Relaxed);
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
+        // Asked only of unsaved edits: a save or an undo back to the saved state answers it.
+        self.confirm &= self.needs_save();
+        if self.confirm {
+            ui.scroll_to_rect(ui.min_rect(), Some(egui::Align::Min));
+            ui.label(tl!("The working copy has unsaved changes."));
+            ui.horizontal(|ui| {
+                if ui.button(tl!("Discard changes")).clicked() {
                     *self = self.fresh();
                 }
+                if ui.button(tl!("Keep editing")).clicked() {
+                    self.confirm = false;
+                }
             });
+            if !self.visible {
+                return;
+            }
+        }
+        if self.editor.is_none() {
+            ui.label(tl!("Choose the original .osm file to edit a separate copy. It opens in a view tab of its own beside the map."));
+            if ui.button(tl!("Choose OSM file…")).clicked()
+                && let Some(path) = crate::dialogs::pick_open(&["osm"], "OpenStreetMap XML")
+            {
+                self.source = path.clone();
+                self.start(ctx, false, move |cancel| load(Path::new(&path), id, cancel).map(Done::Loaded));
+            }
+        } else {
+            if self.publish.reviewing() {
+                self.preview_form(ui, ctx);
+                return;
+            }
+            if self.incoming.is_some() {
+                self.merge_form(ui);
+                return;
+            }
+            if self.stop_inspector(ui, ctx, id) {
+                return;
+            }
+            if self.basic_controls(ui, id) {
+                return;
+            }
+            self.form(ui, id);
+            ui.separator();
+            self.update_buttons(ui, ctx, id);
+            self.publish_controls(ui, ctx);
+            ui.weak(tl!("Save, session and export are on the OSM tab, separate from project saves. Export does not save the session."));
+        }
+        if !self.message.is_empty() {
+            ui.label(&self.message);
+        }
+        // A copy that is open closes from the OSM tab or its view tab; before a file was
+        // chosen there is neither.
+        if self.editor.is_none() && !self.busy() && ui.button(tl!("Close")).clicked() {
+            *self = self.fresh();
+        }
     }
 
     fn form(&mut self, ui: &mut egui::Ui, id: ObjectId) {
@@ -963,6 +966,7 @@ mod stops;
 mod street;
 mod toolbar;
 mod view;
+pub(super) mod workspace;
 pub(super) use canvas::{begin_drag, handle};
 pub(super) use toolbar::tab;
 pub(super) use view::{fit_pending, follow_view, leave, tab_name, take_fit, with_map_camera};
@@ -1266,6 +1270,28 @@ mod tests {
             assert!(h.query_all_by_role_and_label(Role::Button, label).next().is_some(), "{label} on the OSM tab");
         }
         assert!(h.query_by_label("OSM object").is_some(), "the object's panel goes with the copy's view");
+        // Panel visibility is independent of the copy, selection and history.
+        h.get_by_role_and_label(Role::Button, "Object inspector").click();
+        steps(&mut h);
+        assert!(h.query_by_label("OSM object").is_none());
+        for button in ["Working copy changes", "Background and offsets", "Street imagery", "MapCSS styles"] {
+            h.get_by_role_and_label(Role::Button, button).click();
+            steps(&mut h);
+            let p = &h.state().osm_editor;
+            assert!(match button {
+                "Working copy changes" => p.changes_open,
+                "Background and offsets" => p.imagery.picker.expand,
+                "Street imagery" => p.imagery.street.open,
+                _ => p.styles.open,
+            });
+            h.get_by_role_and_label(Role::Button, button).click();
+            steps(&mut h);
+        }
+        h.get_by_role_and_label(Role::Button, "Object inspector").click();
+        steps(&mut h);
+        assert!(h.query_by_label("OSM object").is_some());
+        assert_eq!(h.state().osm_editor.id, id);
+        assert!(h.state().osm_editor.needs_save());
         // Only one working copy is open: the sources wait for it to be closed.
         assert!(h.state().osm_editor.why_not("open").is_some() && h.state().osm_editor.why_not("download").is_some());
         // The map's tab shows the map as it was, and the copy stays open behind its own tab.

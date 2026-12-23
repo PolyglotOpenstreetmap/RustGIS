@@ -100,7 +100,10 @@ impl Panel {
                     self.queued = Some(Queued::Output(path, false));
                 }
             }
-            "changeset" => self.publish.open = !self.publish.open,
+            "changeset" => {
+                self.inspector_hidden = false;
+                self.publish.open = !self.publish.open;
+            }
             "close" => {
                 if self.needs_save() {
                     self.confirm = true;
@@ -149,30 +152,37 @@ pub(crate) fn tab(app: &mut RustGisApp, ui: &mut egui::Ui) {
     let params = |action: &str| json!({"action": action});
     let why = |app: &RustGisApp, action: &str| app.osm_editor.why_not(action);
     group(ui, "Working Copy", |ui| {
-        col(ui, |ui| {
-            for (icon, label, desc, action) in [
-                ("add_data", "Open OSM file…", "Open an .osm XML file as a separate working copy.", "open"),
-                ("history", "Open OSM session…", "Reopen a saved session with its edit history.", "session"),
-                ("web_data", "Download OSM data…", "Fetch an object or an area from api.openstreetmap.org for local editing.", "download"),
-            ] {
-                let why = why(app, action);
-                small_checked_for(ui, app, icon, label, desc, run, params(action), false, why);
-            }
-        });
-        col(ui, |ui| {
-            let why = why(app, "area");
-            small_checked_for(
-                ui,
-                app,
-                "zoom_box",
-                "Open area of file…",
-                "Open a part of an .osm or .osm.pbf file of any size: pick the file, then drag a box on a map of where its data is.",
-                run,
-                params("area"),
-                false,
-                why,
-            );
-        });
+        if !app.osm_editor.active() {
+            col(ui, |ui| {
+                for (icon, label, desc, action) in [
+                    ("add_data", "Open OSM file…", "Open an .osm XML file as a separate working copy.", "open"),
+                    ("history", "Open OSM session…", "Reopen a saved session with its edit history.", "session"),
+                    (
+                        "web_data",
+                        "Download OSM data…",
+                        "Fetch an object or an area from api.openstreetmap.org for local editing.",
+                        "download",
+                    ),
+                ] {
+                    let why = why(app, action);
+                    small_checked_for(ui, app, icon, label, desc, run, params(action), false, why);
+                }
+            });
+            col(ui, |ui| {
+                let why = why(app, "area");
+                small_checked_for(
+                    ui,
+                    app,
+                    "zoom_box",
+                    "Open area of file…",
+                    "Open a part of an .osm or .osm.pbf file of any size: pick the file, then drag a box on a map of where its data is.",
+                    run,
+                    params("area"),
+                    false,
+                    why,
+                );
+            });
+        }
         let why = why(app, "close");
         big_for(
             ui,
@@ -186,58 +196,60 @@ pub(crate) fn tab(app: &mut RustGisApp, ui: &mut egui::Ui) {
             why,
         );
     });
-    group(ui, "Tools", |ui| {
-        let profile = app.osm_editor.profile;
-        let on = |app: &RustGisApp, tool: Tool| app.osm_editor.tool == tool;
-        let (select, checked) = (why(app, "select"), on(app, Tool::Select));
-        big_for(
-            ui,
-            app,
-            "select",
-            "Select",
-            "Click a node or a way to select it. Drag the selected node to move it.",
-            run,
-            params("select"),
-            checked,
-            select,
-        );
-        if profile == Profile::Id {
-            let (point, checked) = (why(app, "point"), on(app, Tool::Point));
-            big_for(ui, app, "point_tool", "Point (1)", "Click to place a node.", run, params("point"), checked, point);
-        }
-        let (draw, checked) = (why(app, "draw"), on(app, Tool::Draw));
-        let label = if profile == Profile::Id { "Line (2)" } else { "Draw (A)" };
-        big_for(
-            ui,
-            app,
-            "line_tool",
-            label,
-            "Click vertices, then finish the way in the panel or with Enter.",
-            run,
-            params("draw"),
-            checked,
-            draw,
-        );
-        if profile == Profile::Id {
-            let why = why(app, "polygon");
-            let active = on(app, Tool::Area);
-            big_for(ui, app, "polygon_tool", "Area (3)", "Draw a closed way.", run, params("polygon"), active, why);
-        }
-        col(ui, |ui| {
-            let (snap, checked) = (why(app, "snap"), app.osm_editor.snap);
-            small_checked_for(
+    if !app.osm_editor.active() {
+        group(ui, "Tools", |ui| {
+            let profile = app.osm_editor.profile;
+            let on = |app: &RustGisApp, tool: Tool| app.osm_editor.tool == tool;
+            let (select, checked) = (why(app, "select"), on(app, Tool::Select));
+            big_for(
                 ui,
                 app,
-                "vertices",
-                "Snap",
-                "Reuse a nearby node or insert a shared vertex on a way. Hold Ctrl in JOSM or Alt in iD to bypass.",
+                "select",
+                "Select",
+                "Click a node or a way to select it. Drag the selected node to move it.",
                 run,
-                params("snap"),
+                params("select"),
                 checked,
-                snap,
+                select,
             );
+            if profile == Profile::Id {
+                let (point, checked) = (why(app, "point"), on(app, Tool::Point));
+                big_for(ui, app, "point_tool", "Point (1)", "Click to place a node.", run, params("point"), checked, point);
+            }
+            let (draw, checked) = (why(app, "draw"), on(app, Tool::Draw));
+            let label = if profile == Profile::Id { "Line (2)" } else { "Draw (A)" };
+            big_for(
+                ui,
+                app,
+                "line_tool",
+                label,
+                "Click vertices, then finish the way in the panel or with Enter.",
+                run,
+                params("draw"),
+                checked,
+                draw,
+            );
+            if profile == Profile::Id {
+                let why = why(app, "polygon");
+                let active = on(app, Tool::Area);
+                big_for(ui, app, "polygon_tool", "Area (3)", "Draw a closed way.", run, params("polygon"), active, why);
+            }
+            col(ui, |ui| {
+                let (snap, checked) = (why(app, "snap"), app.osm_editor.snap);
+                small_checked_for(
+                    ui,
+                    app,
+                    "vertices",
+                    "Snap",
+                    "Reuse a nearby node or insert a shared vertex on a way. Hold Ctrl in JOSM or Alt in iD to bypass.",
+                    run,
+                    params("snap"),
+                    checked,
+                    snap,
+                );
+            });
         });
-    });
+    }
     group(ui, "Imagery", |ui| {
         ui.menu_button(tl!("Imagery"), |ui| {
             ui.add_enabled_ui(app.osm_editor.editor.is_some() && app.osm_editor.job.is_none(), |ui| {
@@ -270,6 +282,9 @@ pub(crate) fn tab(app: &mut RustGisApp, ui: &mut egui::Ui) {
     });
     group(ui, "Style", |ui| {
         if ui.button(tl!("MapCSS…")).clicked() {
+            if app.osm_editor.open() {
+                app.osm_editor.reveal();
+            }
             app.osm_editor.styles.open = true;
         }
     });
