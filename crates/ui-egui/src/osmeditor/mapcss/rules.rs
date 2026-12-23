@@ -78,13 +78,14 @@ impl Sheet {
     }
 
     pub fn paint<'a, 'b, I: Iterator<Item = &'b Tags>>(&self, kind: Kind, zoom: u8, tags: &'a Tags, parents: impl Fn() -> I) -> Paint<'a> {
+        let parent_tags = std::cell::LazyCell::new(|| parents().collect::<Vec<_>>());
         let mut result = Paint::default();
         for rule in &self.0 {
             if !rule.selectors.iter().any(|s| {
                 s.kind.is_none_or(|k| k == kind)
                     && s.zoom.contains(&zoom)
                     && matches(tags, &s.tests)
-                    && s.parent.as_ref().is_none_or(|tests| parents().any(|t| matches(t, tests)))
+                    && s.parent.as_ref().is_none_or(|tests| parent_tags.iter().any(|t| matches(t, tests)))
             }) {
                 continue;
             }
@@ -352,5 +353,21 @@ mod tests {
         }
         assert!(Sheet::parse(&"node{}".repeat(129)).is_err());
         assert!(Sheet::parse(&" ".repeat(LIMIT + 1)).is_err());
+    }
+
+    #[test]
+    fn parent_lookup_is_lazy_and_shared_across_selectors() -> Result<(), String> {
+        let sheet = Sheet::parse("relation[route=bus] > way {width: 2;} relation[route=tram] > way {width: 4;}")?;
+        let calls = std::cell::Cell::new(0);
+        let tags = [("route".into(), "tram".into())];
+        let parents = || {
+            calls.set(calls.get() + 1);
+            std::iter::once(tags.as_slice())
+        };
+        sheet.paint(Kind::Node, 12, &[], parents);
+        assert_eq!(calls.get(), 0);
+        assert_eq!(sheet.paint(Kind::Way, 12, &[], parents).width, Some(4.));
+        assert_eq!(calls.get(), 1);
+        Ok(())
     }
 }

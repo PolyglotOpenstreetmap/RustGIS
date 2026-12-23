@@ -215,8 +215,14 @@ impl Panel {
         self.job.is_some() || self.queued.is_some()
     }
 
-    fn fresh(&self) -> Self {
-        Self { profile: self.profile, snap: self.snap, view: self.view.closed(), ..Default::default() }
+    fn fresh(&mut self) -> Self {
+        Self {
+            styles: std::mem::take(&mut self.styles),
+            profile: self.profile,
+            snap: self.snap,
+            view: self.view.closed(),
+            ..Default::default()
+        }
     }
 
     pub(super) fn select(&mut self, p: &Value) -> Result<(), String> {

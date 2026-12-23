@@ -29,6 +29,20 @@ fn read(path: &str) -> Result<String, String> {
     Ok(source)
 }
 
+// Translate only on the UI thread, including errors returned by the reader.
+fn error_text(error: &str) -> String {
+    use crate::i18n;
+    if let Some((line, reason)) = error.strip_prefix("Line ").and_then(|s| s.split_once(" — ")) {
+        return i18n::fmt("Line {line} — {reason}", &[("line", line), ("reason", i18n::t_raw(reason))]);
+    }
+    match error {
+        "Style reader stopped" => tl!("Style reader stopped").into(),
+        "Choose a regular MapCSS file" => tl!("Choose a regular MapCSS file").into(),
+        "MapCSS exceeds 64 KiB" => tl!("MapCSS exceeds 64 KiB").into(),
+        other => i18n::t(other).into(),
+    }
+}
+
 impl Styles {
     pub fn paint<'a>(&self, data: &Snapshot, object: &'a rustgis_engine::data::osm::model::Object, zoom: u8) -> rules::Paint<'a> {
         let Some(sheet) = &self.active else { return Default::default() };
@@ -121,7 +135,7 @@ impl Styles {
             ui.label(if self.active.is_some() { tl!("MapCSS active") } else { tl!("Default style active") });
         });
         if !self.error.is_empty() {
-            ui.colored_label(ui.visuals().error_fg_color, &self.error);
+            ui.colored_label(ui.visuals().error_fg_color, error_text(&self.error));
         }
         ui.weak(tl!("Use node, way or relation > member rules with tag and zoom filters. Maximum 64 KiB."));
     }
@@ -139,5 +153,16 @@ mod tests {
         styles.apply();
         assert!(styles.active.is_some());
         assert!(styles.error.starts_with("Line 1"));
+    }
+
+    #[test]
+    fn reset_keeps_the_style_and_unapplied_draft() {
+        let mut panel = super::super::Panel::default();
+        panel.styles.draft = TRANSIT.into();
+        panel.styles.apply();
+        panel.styles.draft = "unfinished".into();
+        let fresh = panel.fresh();
+        assert_eq!(fresh.styles.draft, "unfinished");
+        assert!(fresh.styles.active.is_some());
     }
 }
