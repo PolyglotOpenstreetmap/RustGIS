@@ -14,6 +14,23 @@ const LINES: usize = 80_000;
 /// The side, in screen points, of a block of the overview.
 const BLOCK: f32 = 12.;
 
+// Clip the segment parametrically before choosing the label anchor.
+fn visible_midpoint(rect: egui::Rect, a: Pos2, b: Pos2) -> Option<Pos2> {
+    let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+    for (start, delta, min, max) in [(a.x, b.x - a.x, rect.left(), rect.right()), (a.y, b.y - a.y, rect.top(), rect.bottom())] {
+        if delta == 0. {
+            if !(min..=max).contains(&start) {
+                return None;
+            }
+            continue;
+        }
+        let (u, v) = ((min - start) / delta, (max - start) / delta);
+        lo = lo.max(u.min(v));
+        hi = hi.min(u.max(v));
+    }
+    (lo <= hi).then(|| a.lerp(b, (lo + hi) * 0.5))
+}
+
 fn distance(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     let v = b - a;
     let t = ((p - a).dot(v) / v.length_sq().max(f32::EPSILON)).clamp(0., 1.);
@@ -238,6 +255,9 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
         }
     }
     let legs = panel.stops.as_ref().filter(|r| r.show_legs);
+    let map = app.session.map();
+    let zoom = crate::mapmenu::web_zoom(map.ground_res(), map.center_lonlat().y).floor() as u8;
+    let mut labels_left = 200;
     for id in ways {
         let Some(o) = data.get(ObjectId::Way(id)) else { continue };
         let Element::Way { nodes, .. } = &o.element else { continue };
@@ -250,7 +270,9 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
         }
         let target = (drawing && !(matches!(panel.tool, Tool::Extend(_)) && panel.id == Some(o.id())))
             || (connecting && !dragged.is_some_and(|n| nodes.contains(&n)));
-        let stroke = if selected { Stroke::new(4., accent) } else { Stroke::new(2.5, ink) };
+        let style = if selected || legs.is_some() { Default::default() } else { panel.styles.paint(data, o, zoom) };
+        let stroke = if selected { Stroke::new(4., accent) } else { Stroke::new(style.width.unwrap_or(2.5), style.color.unwrap_or(ink)) };
+        let mut label = style.text;
         for (index, pair) in nodes.windows(2).enumerate() {
             let (Some(a), Some(b)) = (locate(pair[0]), locate(pair[1])) else { continue };
             if !rect.intersects(egui::Rect::from_two_pos(a, b)) {
@@ -269,6 +291,20 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
                 stroke
             };
             painter.line_segment([a, b], stroke);
+            if labels_left > 0
+                && label.is_some()
+                && let Some(anchor) = visible_midpoint(rect, a, b)
+                && let Some(text) = label.take()
+            {
+                painter.text(
+                    anchor,
+                    egui::Align2::CENTER_BOTTOM,
+                    text.chars().take(50).collect::<String>(),
+                    egui::FontId::proportional(13.),
+                    style.text_color.unwrap_or(ui.visuals().text_color()),
+                );
+                labels_left -= 1;
+            }
             if selected
                 && relation.is_none()
                 && panel.tool == Tool::Select
@@ -311,6 +347,19 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
     } else {
         Box::new(data.nodes_in(view).filter(move |n| Some(*n) != moving).chain(moving))
     };
+    let draw_title = |id: NodeId, p: Pos2, o: &rustgis_engine::data::osm::model::Object| {
+        let title = o.tags.iter().find(|(k, _)| k == "name").map(|(_, v)| v.chars().take(50).collect::<String>()).unwrap_or_default();
+        painter.text(
+            p + egui::vec2(10., -10.),
+            egui::Align2::LEFT_BOTTOM,
+            format!("{} {title}", id.0),
+            egui::FontId::proportional(13.),
+            ui.visuals().text_color(),
+        );
+    };
+    // Keep one spare because the final hover target gets its own title.
+    let mut labels = Vec::new();
+    let mut hovered = None;
     for id in dots {
         let Some(o) = data.get(ObjectId::Node(id)) else { continue };
         let Some(p) = locate(id).filter(|p| rect.contains(*p)) else { continue };
@@ -331,7 +380,26 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
         if legs.is_some() && !selected {
             continue;
         }
-        painter.circle_filled(p, 4., if selected { accent } else { ink });
+        if selected {
+            painter.circle_filled(p, 4., accent);
+        } else {
+            let style = panel.styles.paint(data, o, zoom);
+            let size = style.size.unwrap_or(8.);
+            let fill = style.fill.unwrap_or(ink);
+            match style.shape {
+                mapcss::Shape::Circle => {
+                    painter.circle_filled(p, size * 0.5, fill);
+                }
+                mapcss::Shape::Square => {
+                    painter.rect_filled(egui::Rect::from_center_size(p, egui::Vec2::splat(size)), 0., fill);
+                }
+            }
+            if labels.len() <= labels_left
+                && let Some(text) = style.text
+            {
+                labels.push((id, p + egui::vec2(size * 0.5 + 3., 0.), text, style.text_color.unwrap_or(ui.visuals().text_color())));
+            }
+        }
         if selected
             && panel.basic.extra.is_empty()
             && !panel.basic.pending()
@@ -342,15 +410,18 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
             painter.circle_stroke(p, 8., Stroke::new(3., ink));
         }
         if selected || node == Some(id) {
-            let title = o.tags.iter().find(|(k, _)| k == "name").map(|(_, v)| v.chars().take(50).collect::<String>()).unwrap_or_default();
-            painter.text(
-                p + egui::vec2(10., -10.),
-                egui::Align2::LEFT_BOTTOM,
-                format!("{} {title}", id.0),
-                egui::FontId::proportional(13.),
-                ui.visuals().text_color(),
-            );
+            if selected {
+                draw_title(id, p, o);
+            } else {
+                hovered = Some((id, p, o));
+            }
         }
+    }
+    for (_, pos, text, color) in labels.into_iter().filter(|(id, ..)| Some(*id) != node).take(labels_left) {
+        painter.text(pos, egui::Align2::LEFT_CENTER, text.chars().take(50).collect::<String>(), egui::FontId::proportional(13.), color);
+    }
+    if let Some((id, p, o)) = hovered.filter(|(id, ..)| Some(*id) == node) {
+        draw_title(id, p, o);
     }
     // With the dots left out, Snap still finds the nodes near the pointer: asked of the index
     // around it, so drawing joins what is there. Selection keeps to what is drawn.
@@ -843,5 +914,20 @@ mod tests {
         let panel = &h.state().osm_editor;
         assert!(!panel.basic.pending() && panel.basic.moves.is_empty() && panel.proposed.is_none());
         assert!(panel.message.contains("Nothing was changed"), "{}", panel.message);
+    }
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::*;
+    #[test]
+    fn label_uses_visible_portion() {
+        let a = egui::pos2(0., 5.);
+        let b = egui::pos2(1000., 5.);
+        let rect = egui::Rect::from_min_max(Pos2::ZERO, egui::pos2(100., 10.));
+        for (start, end) in [(a, b), (b, a)] {
+            assert!(visible_midpoint(rect, start, end).is_some_and(|p| p.distance(egui::pos2(50., 5.)) < 0.001));
+        }
+        assert!(visible_midpoint(rect, egui::pos2(0., 20.), egui::pos2(100., 20.)).is_none());
     }
 }

@@ -152,6 +152,7 @@ pub(super) struct Panel {
     area: Option<files::AreaPick>,
     incoming: Option<download::Incoming>,
     imagery: imagery::Background,
+    styles: mapcss::Styles,
     tool: Tool,
     profile: interaction::Profile,
     vertices: Vec<Vertex>,
@@ -214,8 +215,14 @@ impl Panel {
         self.job.is_some() || self.queued.is_some()
     }
 
-    fn fresh(&self) -> Self {
-        Self { profile: self.profile, snap: self.snap, view: self.view.closed(), ..Default::default() }
+    fn fresh(&mut self) -> Self {
+        Self {
+            styles: std::mem::take(&mut self.styles),
+            profile: self.profile,
+            snap: self.snap,
+            view: self.view.closed(),
+            ..Default::default()
+        }
     }
 
     pub(super) fn select(&mut self, p: &Value) -> Result<(), String> {
@@ -312,6 +319,7 @@ impl Panel {
     }
 
     pub(super) fn show(&mut self, ctx: &egui::Context) {
+        self.styles.show(ctx);
         if !self.visible {
             return;
         }
@@ -947,6 +955,7 @@ mod download;
 mod files;
 mod imagery;
 mod interaction;
+mod mapcss;
 mod picker;
 mod publish;
 mod relation;
