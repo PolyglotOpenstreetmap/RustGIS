@@ -1,6 +1,6 @@
 # MapCSS in the OSM editor
 
-Open an OSM working copy and choose **OSM → Imagery → MapCSS style…**.
+Open an OSM working copy and choose **OSM Editor → Style → MapCSS…**.
 Choose **Load example** and **Apply** to try [the sample stylesheet](../crates/osm-editor/examples/streets.mapcss).
 With [walk.osm](../crates/data/src/osm/walk.osm), the two footways turn red.
 Zoom in to level 15 or closer to see their names.

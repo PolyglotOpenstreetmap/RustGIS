@@ -194,7 +194,7 @@ exclude this working copy. Reopen the exported file to refresh the GIS layers.
 
 ### 6a. MapCSS styling
 
-Choose **OSM → Imagery → MapCSS style…** to edit the appearance of the working copy.
+Choose **OSM Editor → Style → MapCSS…** to edit the appearance of the working copy.
 The [MapCSS guide](MapCSS.md) covers the supported rules, example and limits.
 
 ### 6b. Live geometry

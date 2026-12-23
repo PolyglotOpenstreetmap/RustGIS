@@ -241,16 +241,6 @@ pub(crate) fn tab(app: &mut RustGisApp, ui: &mut egui::Ui) {
     });
     group(ui, "Imagery", |ui| {
         ui.menu_button(tl!("Imagery"), |ui| {
-            let reason = why(app, "mapcss");
-            let button = ui.add_enabled(reason.is_none(), egui::Button::new(tl!("MapCSS style…")));
-            if let Some(reason) = reason {
-                button.on_disabled_hover_text(crate::i18n::t(reason));
-            } else if button.clicked() {
-                ui.close();
-                if let Err(e) = app.run(run, params("mapcss")) {
-                    app.osm_editor.message = e.to_string();
-                }
-            }
             if ui.button(tl!("Street imagery…")).clicked() {
                 ui.close();
                 if let Err(e) = app.run("ui.streetImagery", Value::Null) {
@@ -279,6 +269,17 @@ pub(crate) fn tab(app: &mut RustGisApp, ui: &mut egui::Ui) {
                 }
             }
         });
+    });
+    group(ui, "Style", |ui| {
+        let reason = why(app, "mapcss");
+        let button = ui.add_enabled(reason.is_none(), egui::Button::new(tl!("MapCSS…")));
+        if let Some(reason) = reason {
+            button.on_disabled_hover_text(crate::i18n::t(reason));
+        } else if button.clicked()
+            && let Err(e) = app.run(run, params("mapcss"))
+        {
+            app.osm_editor.message = e.to_string();
+        }
     });
     group(ui, "History", |ui| {
         col(ui, |ui| {
