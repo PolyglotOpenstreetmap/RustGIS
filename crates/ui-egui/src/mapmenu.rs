@@ -95,7 +95,7 @@ pub(crate) fn wrap_lon(lon: f64) -> f64 {
 }
 
 /// The web map zoom level showing `ground_res` metres per pixel at latitude `lat`.
-fn web_zoom(ground_res: f64, lat: f64) -> f64 {
+pub(crate) fn web_zoom(ground_res: f64, lat: f64) -> f64 {
     let z = (156_543.033_92 * lat.to_radians().cos().abs() / ground_res).log2();
     if z.is_finite() { z } else { 12.0 }
 }

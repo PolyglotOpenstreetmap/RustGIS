@@ -268,6 +268,11 @@ pub(crate) fn tab(app: &mut RustGisApp, ui: &mut egui::Ui) {
             }
         });
     });
+    group(ui, "Style", |ui| {
+        if ui.button(tl!("MapCSS…")).clicked() {
+            app.osm_editor.styles.open = true;
+        }
+    });
     group(ui, "History", |ui| {
         col(ui, |ui| {
             for (icon, label, desc, action) in [

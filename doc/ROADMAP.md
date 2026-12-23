@@ -396,6 +396,14 @@ up to 32 additional captures in discovery order. Four recent previews
 remain in memory. Disable following to step among loaded photos only.
 A new search or provider switch clears the trail.
 
+### MapCSS working-copy styles — desktop prototype
+
+Use **OSM Editor → Style → MapCSS…** to load or paste local rules and
+apply the public transport example. Node and way styling uses current
+tags, zoom and direct relation membership. See the [MapCSS guide](MAPCSS.md)
+for supported syntax, limits and examples. Keep validation rules separate
+from rendering and review broader compatibility before adding dependencies.
+
 ## 7. Ordered relation editing
 
 ### 7a. Edit a single occurrence
