@@ -145,6 +145,18 @@ impl Panel {
     }
 }
 
+fn buttons(ui: &mut egui::Ui, app: &mut RustGisApp, actions: &[commands::Action]) {
+    for chunk in actions.chunks(3) {
+        col(ui, |ui| {
+            for cmd in chunk {
+                let why = app.osm_editor.why_not(cmd.id);
+                let checked = cmd.id == "changes" && app.osm_editor.changes_open;
+                small_checked_for(ui, app, cmd.icon, cmd.label, cmd.description, "ui.osmAction", json!({"action":cmd.id}), checked, why);
+            }
+        });
+    }
+}
+
 /// The tab's groups. A control that can't run now is drawn disabled, with the reason in its tooltip.
 pub(crate) fn tab(app: &mut RustGisApp, ui: &mut egui::Ui) {
     use interaction::Profile;
@@ -153,35 +165,7 @@ pub(crate) fn tab(app: &mut RustGisApp, ui: &mut egui::Ui) {
     let why = |app: &RustGisApp, action: &str| app.osm_editor.why_not(action);
     group(ui, "Working Copy", |ui| {
         if !app.osm_editor.active() {
-            col(ui, |ui| {
-                for (icon, label, desc, action) in [
-                    ("add_data", "Open OSM file…", "Open an .osm XML file as a separate working copy.", "open"),
-                    ("history", "Open OSM session…", "Reopen a saved session with its edit history.", "session"),
-                    (
-                        "web_data",
-                        "Download OSM data…",
-                        "Fetch an object or an area from api.openstreetmap.org for local editing.",
-                        "download",
-                    ),
-                ] {
-                    let why = why(app, action);
-                    small_checked_for(ui, app, icon, label, desc, run, params(action), false, why);
-                }
-            });
-            col(ui, |ui| {
-                let why = why(app, "area");
-                small_checked_for(
-                    ui,
-                    app,
-                    "zoom_box",
-                    "Open area of file…",
-                    "Open a part of an .osm or .osm.pbf file of any size: pick the file, then drag a box on a map of where its data is.",
-                    run,
-                    params("area"),
-                    false,
-                    why,
-                );
-            });
+            buttons(ui, app, commands::OPEN);
         }
         let why = why(app, "close");
         big_for(
@@ -250,6 +234,21 @@ pub(crate) fn tab(app: &mut RustGisApp, ui: &mut egui::Ui) {
             });
         });
     }
+    if app.osm_editor.active() {
+        group(ui, "Workspace", |ui| {
+            col(ui, |ui| {
+                let p = &mut app.osm_editor;
+                ui.menu_button(tl!("Tools"), |ui| workspace::tools(p, ui, true));
+                ui.menu_button(tl!("Panels"), |ui| workspace::panels(p, ui, true));
+            })
+        });
+        group(ui, "Edit", |ui| {
+            col(ui, |ui| {
+                let p = &mut app.osm_editor;
+                edit_menus(ui, p);
+            })
+        });
+    }
     group(ui, "Imagery", |ui| {
         ui.menu_button(tl!("Imagery"), |ui| {
             ui.add_enabled_ui(app.osm_editor.editor.is_some() && app.osm_editor.job.is_none(), |ui| {
@@ -289,32 +288,40 @@ pub(crate) fn tab(app: &mut RustGisApp, ui: &mut egui::Ui) {
         }
     });
     group(ui, "History", |ui| {
-        col(ui, |ui| {
-            for (icon, label, desc, action) in [
-                ("back", "Undo", "Undo the last change to the working copy.", "undo"),
-                ("run", "Redo", "Redo the change you undid.", "redo"),
-                ("history", "Changes", "Review the changes since the copy was opened or saved, and restore that copy.", "changes"),
-            ] {
-                let (why, checked) = (why(app, action), action == "changes" && app.osm_editor.changes_open);
-                small_checked_for(ui, app, icon, label, desc, run, params(action), checked, why);
-            }
-        });
+        buttons(ui, app, commands::HISTORY);
     });
     group(ui, "Save", |ui| {
-        col(ui, |ui| {
-            for (icon, label, desc, action) in [
-                ("save_as", "Save new copy…", "Write the working copy to a new .osm file, checked by reading it back.", "save"),
-                ("save", "Save session…", "Includes the working copy, original metadata and edit history.", "saveSession"),
-                ("export_layer", "Export changes…", "Includes pending OSM actions and temporary objects, even after saving XML.", "export"),
-            ] {
-                let why = why(app, action);
-                small_checked_for(ui, app, icon, label, desc, run, params(action), false, why);
-            }
-        });
+        buttons(ui, app, commands::SAVE);
     });
     group(ui, "OpenStreetMap", |ui| {
         let (why, checked) = (why(app, "changeset"), app.osm_editor.publish.open);
         let desc = "Sign in, write the changeset comment and preview the upload in the panel. Nothing is uploaded from here.";
         big_for(ui, app, "up", "Changeset", desc, run, params("changeset"), checked, why);
     });
+}
+
+fn edit_menus(ui: &mut egui::Ui, p: &mut Panel) {
+    let why = p.why_not("select").map(crate::i18n::t).or_else(|| {
+        (p.confirm || p.stops.is_some() || p.tool != Tool::Select || !matches!(p.id, Some(ObjectId::Node(_) | ObjectId::Way(_))))
+            .then_some(tl!("Select a node or way and finish pending reviews first."))
+    });
+    for (group, title) in [(commands::Group::Geometry, tl!("Geometry")), (commands::Group::Shape, tl!("Shape"))] {
+        let response = ui.add_enabled_ui(why.is_none(), |ui| {
+            ui.menu_button(title, |ui| {
+                for cmd in commands::commands(p.profile).into_iter().filter(|c| c.group == group) {
+                    let mut button = egui::Button::new(tl!(cmd.name));
+                    if let Some(shortcut) = cmd.shortcut {
+                        button = button.shortcut_text(ui.ctx().format_shortcut(&shortcut));
+                    }
+                    if ui.add(button).clicked() {
+                        p.basic.request = Some(cmd.name);
+                        ui.close();
+                    }
+                }
+            })
+        });
+        if let Some(reason) = why {
+            response.response.on_disabled_hover_text(reason);
+        }
+    }
 }

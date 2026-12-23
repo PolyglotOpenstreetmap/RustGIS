@@ -954,6 +954,7 @@ mod basic;
 mod canvas;
 mod catalog;
 mod changes;
+mod commands;
 mod download;
 mod files;
 mod imagery;

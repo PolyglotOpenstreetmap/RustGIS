@@ -702,7 +702,7 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
             }
             resp.context_menu(|ui| {
                 ui.set_max_width(230.);
-                basic::menu(ui, &mut panel.basic);
+                basic::menu(ui, &mut panel.basic, panel.profile);
                 if panel.basic.request == Some("Move") {
                     panel.basic.anchor = panel.basic.context.take();
                 }

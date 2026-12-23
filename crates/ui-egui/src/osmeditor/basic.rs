@@ -142,38 +142,11 @@ impl Panel {
         }
     }
     pub(super) fn basic_shortcut(&mut self, ctx: &egui::Context) -> bool {
-        use egui::{Key::*, Modifiers};
-        let josm = self.profile == Profile::Josm;
-        if josm && ctx.input_mut(|i| i.consume_key(Modifiers::ALT, J)) {
-            self.basic.request = Some("Remove vertex");
-            return true;
-        }
-        if josm && ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, B)) {
-            self.basic.request = Some("Distribute");
-            return true;
-        }
-        for (key, name) in [
-            (Q, "Square"),
-            (O, "Circle"),
-            (Delete, "Delete"),
-            (C, "Combine"),
-            (if josm { P } else { X }, "Split"),
-            (if josm { L } else { S }, "Straighten"),
-            (if josm { R } else { V }, "Reverse"),
-            (if josm { G } else { D }, "Disconnect"),
-            (M, if josm { "Merge" } else { "Move" }),
-            (if josm { J } else { A }, if josm { "Join node" } else { "Continue" }),
-        ] {
-            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key)) {
-                self.basic.request = Some(name);
-                return true;
-            }
-        }
-        if !josm && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, R)) {
-            self.basic.request = Some("Rotate");
-            return true;
-        }
-        false
+        let Some(name) = commands::pressed(self.profile, ctx) else {
+            return false;
+        };
+        self.basic.request = Some(name);
+        true
     }
     fn selection(&self) -> Vec<ObjectId> {
         self.id.into_iter().chain(self.basic.extra.iter().copied()).collect()
@@ -398,12 +371,7 @@ impl Panel {
             });
         }
         ui.collapsing(tl!("Edit geometry"), |ui| {
-            ui.weak(if self.profile == Profile::Josm {
-                tl!("P split · M merge · R reverse · L align · Q square")
-            } else {
-                tl!("X split · M move · V reverse · S straighten · Q square")
-            });
-            menu(ui, &mut self.basic);
+            menu(ui, &mut self.basic, self.profile);
             ui.horizontal_wrapped(|ui| {
                 ui.label(tl!("East / north (m)"));
                 ui.add(egui::DragValue::new(&mut self.basic.distance).speed(0.1));
@@ -475,27 +443,19 @@ pub(super) fn way_review(ui: &mut egui::Ui, data: &Snapshot, way: i64, other: Op
     );
 }
 
-pub(super) fn menu(ui: &mut egui::Ui, b: &mut State) {
+pub(super) fn menu(ui: &mut egui::Ui, b: &mut State, profile: Profile) {
     ui.horizontal_wrapped(|ui| {
-        for name in [
-            "Move",
-            "Continue",
-            "Split",
-            "Combine",
-            "Reverse",
-            "Merge",
-            "Disconnect",
-            "Join node",
-            "Remove vertex",
-            "Straighten",
-            "Distribute",
-            "Square",
-            "Circle",
-            "Reflect",
-            "Delete",
-        ] {
-            if ui.button(tl!(name)).clicked() {
-                b.request = Some(name);
+        for cmd in commands::commands(profile) {
+            // The inspector supplies a separate angle input with its Rotate button.
+            if cmd.name == "Rotate" {
+                continue;
+            }
+            let mut response = ui.button(tl!(cmd.name));
+            if let Some(shortcut) = cmd.shortcut {
+                response = response.on_hover_text(ui.ctx().format_shortcut(&shortcut));
+            }
+            if response.clicked() {
+                b.request = Some(cmd.name);
             }
         }
     });

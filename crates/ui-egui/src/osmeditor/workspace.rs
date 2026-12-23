@@ -1,6 +1,6 @@
 //! Desktop OSM workspace. The map keeps its usual camera and status bar.
 //! Dock visibility is independent of the working copy and its undo history.
-use super::{Panel, Tool, interaction::Profile};
+use super::{Panel, Tool, commands};
 use crate::RustGisApp;
 use egui::Ui;
 
@@ -13,27 +13,37 @@ fn icon(ui: &mut Ui, name: &str, title: &str, active: bool, why: Option<&str>) -
     response.on_hover_text(title).on_disabled_hover_text(why.unwrap_or_default()).clicked()
 }
 
-fn rail(app: &mut RustGisApp, ui: &mut Ui) {
-    let p = &mut app.osm_editor;
-    let id = p.profile == Profile::Id;
-    for (action, name, title, checked) in [
-        ("select", "select", if id { tl!("Select") } else { tl!("Select (S)") }, p.tool == Tool::Select),
-        ("point", "point_tool", tl!("Point (1)"), p.tool == Tool::Point),
-        ("draw", "line_tool", if id { tl!("Line (2)") } else { tl!("Draw (A)") }, matches!(p.tool, Tool::Draw | Tool::Extend(_))),
-        ("polygon", "polygon_tool", tl!("Area (3)"), p.tool == Tool::Area),
-        ("snap", "vertices", tl!("Snap"), p.snap),
-    ] {
-        if !id && matches!(action, "polygon" | "point") {
-            continue;
-        }
-        if icon(ui, name, title, checked, p.why_not(action).map(crate::i18n::t)) {
-            let _ = p.act(action, [0.; 4]);
+fn control(ui: &mut Ui, in_menu: bool, name: &str, title: &str, active: bool, why: Option<&str>) -> bool {
+    if !in_menu {
+        return icon(ui, name, title, active, why);
+    }
+    let clicked =
+        ui.add_enabled(why.is_none(), egui::Button::new(title).selected(active)).on_disabled_hover_text(why.unwrap_or_default()).clicked();
+    if clicked {
+        ui.close();
+    }
+    clicked
+}
+
+pub(super) fn tools(p: &mut Panel, ui: &mut Ui, in_menu: bool) {
+    for cmd in commands::tools(p.profile) {
+        let checked = match cmd.action {
+            "select" => p.tool == Tool::Select,
+            "draw" => matches!(p.tool, Tool::Draw | Tool::Extend(_)),
+            "point" => p.tool == Tool::Point,
+            "polygon" => p.tool == Tool::Area,
+            _ => p.snap,
+        };
+        if control(ui, in_menu, cmd.icon, tl!(cmd.title), checked, p.why_not(cmd.action).map(crate::i18n::t)) {
+            let _ = p.act(cmd.action, [0.; 4]);
             p.inspector_hidden = false;
         }
     }
-    ui.separator();
+}
+
+pub(super) fn panels(p: &mut Panel, ui: &mut Ui, in_menu: bool) {
     let lock = p.needs_inspector().then_some(tl!("Finish the current operation before hiding the inspector."));
-    if icon(ui, "table", tl!("Object inspector"), !p.inspector_hidden, lock) {
+    if control(ui, in_menu, "table", tl!("Object inspector"), !p.inspector_hidden, lock) {
         p.inspector_hidden = !p.inspector_hidden;
     }
     for (name, title, open) in [
@@ -42,10 +52,16 @@ fn rail(app: &mut RustGisApp, ui: &mut Ui) {
         ("picture", tl!("Street imagery"), &mut p.imagery.street.open),
         ("symbology", tl!("MapCSS styles"), &mut p.styles.open),
     ] {
-        if icon(ui, name, title, *open, None) {
+        if control(ui, in_menu, name, title, *open, None) {
             *open = !*open;
         }
     }
+}
+
+fn rail(app: &mut RustGisApp, ui: &mut Ui) {
+    tools(&mut app.osm_editor, ui, false);
+    ui.separator();
+    panels(&mut app.osm_editor, ui, false);
     ui.separator();
     if icon(ui, "back", tl!("Return to GIS and keep the working copy open"), false, None) {
         super::leave(app);
@@ -90,6 +106,7 @@ impl Panel {
             || self.publish.reviewing()
             || self.incoming.is_some()
             || self.review.is_some()
+            || self.basic.request.is_some()
             || self.basic.pending()
             || self.operation.is_some()
             || self.proposed.is_some()

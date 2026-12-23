@@ -166,8 +166,21 @@ undo history. **Close Copy** ends the editing session.
 - The **OSM** ribbon retains undo, redo, imagery, save, export and
   changeset controls. The status bar shows the selection count.
 
-Later phases cover a shared command registry and menus (UI-3), a
-configurable toolbar (UI-4), saved layouts and undocking (UI-5), tag
+### UI-3. Shared commands and menus — in progress
+
+With Select active, select a node or way and open **Geometry** or **Shape**
+in the OSM ribbon. Both menus show shortcuts for the current interaction
+profile. For example, **Reverse** uses R in JOSM and V in iD. Switching
+profiles updates the shortcuts. An action opens the object inspector if
+it needs to show a preview or explain a selection problem.
+
+The **Workspace** group offers **Tools** and **Panels** menus with the same
+choices as the left rail. Drawing tools share their shortcuts with the
+keyboard handler. The **Edit** menus, object inspector and context menu
+share geometry commands. File and history buttons also use shared command
+definitions in preparation for the configurable toolbar.
+
+Later phases cover a configurable toolbar (UI-4), saved layouts and undocking (UI-5), tag
 presets (UI-6), relation editing (UI-7), PT panels (UI-8) and contextual
 iD operations (UI-9).
 
