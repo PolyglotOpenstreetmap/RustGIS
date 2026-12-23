@@ -72,9 +72,18 @@ fn view_rect(app: &RustGisApp, ctx: &egui::Context) -> Option<Rect> {
     app.map.view_rect.filter(|(r, at)| frame.saturating_sub(*at) <= 1 && r.is_positive()).map(|(r, _)| r)
 }
 
-/// Whether the map has finished drawing: no tiles on the way and no tilted frame being drawn.
-fn settled(app: &RustGisApp) -> bool {
-    rustgis_engine::render::rustgis_tiles::cache::in_flight() == 0 && !app.map.drawing()
+/// Whether the map has finished drawing: no tiles on the way, no frame being drawn, and no
+/// streamed layer's view rows still being read or not yet taken in (a landed read stays pending
+/// until the next frame installs and draws it) (#4370).
+pub(crate) fn settled(app: &RustGisApp) -> bool {
+    rustgis_engine::render::rustgis_tiles::cache::in_flight() == 0 && map_drawn(app)
+}
+
+/// The map view's part of [`settled`]: no frame being drawn and no view rows awaited.
+pub(crate) fn map_drawn(app: &RustGisApp) -> bool {
+    let (width, height) = app.session.view_size;
+    let view = rustgis_engine::render::View { width, height, pixels_per_point: 1.0, camera: app.session.map().camera, sky: true };
+    !app.map.drawing() && !crate::mapview::awaits_rows(app.session.map(), &view)
 }
 
 /// Drives the relay's screen snapshot, if one is waiting: called every frame after the relay

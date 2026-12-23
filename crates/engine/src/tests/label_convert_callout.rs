@@ -95,22 +95,50 @@ fn without_callouts_the_annotation_has_no_line_fields() {
     assert!(s.notices_since(mark).iter().all(|n| !n.text.contains("callout")));
 }
 
-/// A class that repels (#4528) without callouts draws lines the annotation has no setting to draw:
-/// they are dropped, and said.
+/// A class that repels (#4528) with callouts off keeps the lines it draws too: its annotation draws
+/// them from the same features, its callouts on at their shortest reach.
 #[test]
-fn the_lines_of_labels_moved_apart_are_said_to_be_dropped() {
+fn the_lines_of_labels_moved_apart_are_kept() {
     let mut s = world();
     let repel = json!({"layer": "Cities", "repel": {"maxOverlaps": null}, "clearance": 10, "otherPositions": false});
     s.run("labels.placement", &repel).unwrap();
     let before = lines(&s, "Cities");
-    assert!(!before.is_empty(), "the sample view leaves some city labels moved apart, with a line");
+    assert!(!firm(&before).is_empty(), "the sample view leaves some city labels moved apart, with a line");
     let mark = s.notice_mark();
     s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
-    assert!(lines(&s, "Cities Annotation").is_empty(), "the annotation draws none");
-    let said: Vec<_> =
-        s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedCalloutLine)).cloned().collect();
-    let expected = format!("Cities Annotation: {} line(s) to labels moved apart (repel) weren't kept", before.len());
-    assert!(said.len() == 1 && said[0].text.starts_with(&expected), "{expected}: {:?}", said.iter().map(|n| &n.text).collect::<Vec<_>>());
+    let said = s.notices_since(mark);
+    assert!(said.iter().all(|n| n.loss() != Some(rustgis_data::loss::LossCode::DroppedCalloutLine)), "none dropped");
+    let layer = s.map().layer_by_name("Cities Annotation").unwrap();
+    let from = layer.dataset.field_index("FROM_X").unwrap();
+    let held = (0..layer.dataset.features.len()).filter(|row| !layer.dataset.value(*row, from).is_null()).count();
+    assert_eq!(held, before.len(), "a point is kept for each line the map draws, and for no other label");
+    let class = &layer.labels.default;
+    assert_eq!((class.repel, class.callout), (None, Some(5.0)));
+    assert_eq!(class.callout_from, Some(["FROM_X".to_owned(), "FROM_Y".to_owned()]));
+    let (kept, after) = (placed(&s, "Cities Annotation"), lines(&s, "Cities Annotation"));
+    let mut compared = 0;
+    for (text, [fx, fy, ..]) in firm(&before) {
+        // (The annotation's own labels crowd each other, so a font's widths can leave one out whole.)
+        if !kept.iter().any(|(t, _)| t == text) {
+            continue;
+        }
+        compared += 1;
+        let got = after.iter().find(|(t, _)| t == text).unwrap_or_else(|| panic!("{text}: its annotation draws no line"));
+        assert!(near([got.1[0], got.1[1]], [*fx, *fy]), "{text}: the line starts at {:?}, not its feature {:?}", &got.1[..2], [fx, fy]);
+    }
+    assert!(compared > 0, "the annotation places some labels whose lines are checked");
+}
+
+/// A class that repels and draws no line (none of its labels moved) keeps its callouts off.
+#[test]
+fn a_class_that_repels_without_a_line_gets_no_callouts() {
+    let mut s = world();
+    s.run("labels.placement", &json!({"layer": "Cities", "repel": {"minSegment": 500}})).unwrap();
+    assert!(lines(&s, "Cities").is_empty(), "no line that long in the sample view");
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    let layer = s.map().layer_by_name("Cities Annotation").unwrap();
+    assert!(layer.labels.default.callout.is_none() && layer.labels.default.callout_from.is_none());
+    assert!(layer.dataset.field_index("FROM_X").is_none());
 }
 
 /// The same class with callouts on keeps its lines, so nothing is said to be dropped.
@@ -568,4 +596,147 @@ fn deleting_a_field_that_two_causes_lose_lines_for_says_it_in_one_notice() {
         .collect();
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].contains("Other"), "{said:?}");
+}
+
+/// The annotation of Cities with its labels off and a line setting its layer can't read: the
+/// setting is kept (as a refresh or opening keeps one), the labels draw nothing meanwhile.
+fn off_with_unread_line() -> Session {
+    let mut s = crowded();
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    let id = s.map().layer_by_name("Cities Annotation").unwrap().id;
+    let l = s.map_mut().layer_mut(id).unwrap();
+    l.labels.enabled = false;
+    l.labels.default.callout_from = Some(["gone_x".into(), "gone_y".into()]);
+    assert!(l.labels.default.callout.is_some() && l.labels.default.callout_line_unread(&l.dataset));
+    s
+}
+
+fn lines_said(s: &Session, mark: u64) -> usize {
+    s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedCalloutLine)).count()
+}
+
+/// Every command that turns labels on, with the parameters that do it (#4737).
+const TURN_ON: [(&str, &str); 3] =
+    [("labels.enable", r#"{}"#), ("labels.field", r#"{"field": "TEXT"}"#), ("labels.by", r#"{"text": "TEXT"}"#)];
+
+#[test]
+fn turning_labels_on_with_an_unreadable_line_setting_says_so_once_whatever_the_command() {
+    for (command, extra) in TURN_ON {
+        let mut s = off_with_unread_line();
+        let mut p: serde_json::Value = serde_json::from_str(extra).unwrap();
+        p["layer"] = json!("Cities Annotation");
+        let mark = s.notice_mark();
+        s.run(command, &p).unwrap();
+        assert!(s.map().layer_by_name("Cities Annotation").unwrap().labels.enabled, "{command}: the labels turn on");
+        assert_eq!(lines_said(&s, mark), 1, "{command}");
+        let said = s.notices_since(mark).iter().find(|n| n.loss().is_some()).unwrap().text.clone();
+        assert!(
+            said.starts_with("Cities Annotation: 1 label class(es) have callout lines that start at fields the layer doesn't give"),
+            "{command}: {said}"
+        );
+    }
+}
+
+#[test]
+fn labels_already_on_or_a_readable_line_or_callouts_off_say_nothing_when_turned_on() {
+    for (command, extra) in TURN_ON {
+        let say = |prepare: &dyn Fn(&mut rustgis_map::Layer)| {
+            let mut s = off_with_unread_line();
+            let id = s.map().layer_by_name("Cities Annotation").unwrap().id;
+            prepare(s.map_mut().layer_mut(id).unwrap());
+            let mut p: serde_json::Value = serde_json::from_str(extra).unwrap();
+            p["layer"] = json!("Cities Annotation");
+            let mark = s.notice_mark();
+            if command == "labels.enable" {
+                p["on"] = json!(true);
+            }
+            s.run(command, &p).unwrap();
+            lines_said(&s, mark)
+        };
+        // Already on: it was said when the setting broke, not when something else is changed.
+        assert_eq!(say(&|l| l.labels.enabled = true), 0, "{command}: already on");
+        // The fields read: nothing to say.
+        assert_eq!(say(&|l| l.labels.default.callout_from = Some(["FROM_X".into(), "FROM_Y".into()])), 0, "{command}: readable");
+        // Callouts off: no line is drawn, so none is lost.
+        assert_eq!(say(&|l| l.labels.default.callout = None), 0, "{command}: callouts off");
+    }
+}
+
+#[test]
+fn a_refused_label_command_turns_nothing_on_and_says_nothing() {
+    let mut s = off_with_unread_line();
+    let mark = s.notice_mark();
+    // Refused inside the change itself (a class that isn't there), after the labels' state was read.
+    for (command, extra) in TURN_ON.into_iter().skip(1) {
+        let mut p: serde_json::Value = serde_json::from_str(extra).unwrap();
+        p["layer"] = json!("Cities Annotation");
+        p["class"] = json!("no such class");
+        assert!(s.run(command, &p).is_err(), "{command}");
+    }
+    assert!(s.run("labels.field", &json!({"layer": "Cities Annotation", "field": "no_such_field"})).is_err());
+    assert!(!s.map().layer_by_name("Cities Annotation").unwrap().labels.enabled);
+    assert_eq!(lines_said(&s, mark), 0);
+}
+
+#[test]
+fn labels_by_turns_labels_on_only_when_the_class_has_a_text_expression_and_says_it_then() {
+    let mut s = off_with_unread_line();
+    let mark = s.notice_mark();
+    // A size alone, on a class with no text expression, leaves the labels off.
+    s.run("labels.by", &json!({"layer": "Cities Annotation", "size": "10"})).unwrap();
+    assert!(!s.map().layer_by_name("Cities Annotation").unwrap().labels.enabled);
+    assert_eq!(lines_said(&s, mark), 0);
+    // Once the class has one, any call that leaves it there turns them on, and says it.
+    s.run("labels.by", &json!({"layer": "Cities Annotation", "text": "TEXT"})).unwrap();
+    assert_eq!(lines_said(&s, mark), 1);
+    let id = s.map().layer_by_name("Cities Annotation").unwrap().id;
+    s.map_mut().layer_mut(id).unwrap().labels.enabled = false;
+    s.run("labels.by", &json!({"layer": "Cities Annotation", "size": "12"})).unwrap();
+    assert!(s.map().layer_by_name("Cities Annotation").unwrap().labels.enabled);
+    assert_eq!(lines_said(&s, mark), 2);
+}
+
+#[test]
+fn a_layer_whose_fields_have_not_come_yet_says_nothing_when_turned_on() {
+    let mut s = off_with_unread_line();
+    let ds = s.map().layer_by_name("Cities Annotation").unwrap().dataset.clone();
+    let path = std::env::temp_dir().join(format!("rustgis-4737-{}.shp", std::process::id()));
+    assert!(!path.exists());
+    rustgis_data::io::write_path(&ds, &path).unwrap();
+    let handle = rustgis_data::source::open_path(&path, None).unwrap();
+    let source = rustgis_map::source::SourceLayer::from_path(path.to_str().unwrap(), None, handle);
+    let id = s.map_mut().add_streamed("Pending", source);
+    let l = s.map_mut().layer_mut(id).unwrap();
+    // As a saved layer without its fields (a project written by hand) opens.
+    l.dataset.fields.clear();
+    l.labels.enabled = false;
+    l.labels.default.callout = Some(60.0);
+    l.labels.default.callout_from = Some(["FROM_X".into(), "FROM_Y".into()]);
+    assert!(l.fields_come_later());
+    let mark = s.notice_mark();
+    let ran = s.run("labels.enable", &json!({"layer": "Pending"}));
+    for ext in ["shp", "shx", "dbf", "prj", "cpg"] {
+        std::fs::remove_file(path.with_extension(ext)).ok();
+    }
+    ran.unwrap();
+    assert!(s.map().layer_by_name("Pending").unwrap().labels.enabled);
+    assert_eq!(lines_said(&s, mark), 0, "the fields may still read: the source says it once they are known");
+}
+
+/// `labels.convert` inside a script prepares and places labels on a copy off the window thread
+/// (`OnACopy::UnlessItTouchesFiles`) and replays the recorded annotation layer cleanly (#4956).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn labels_convert_in_script_prepares_on_a_copy_and_replays() {
+    let mut s = crowded();
+    let params = json!({"script": "labels.convert {\"layer\": \"Cities\"}\nlayer.visibility {\"layer\": \"Cities Annotation\", \"visible\": false}"});
+    let ahead = crate::cmd::reads::read_ahead(&mut s, "script.run", &params).unwrap();
+    assert!(ahead.reads(), "script starting with labels.convert must prepare on a copy");
+    let control = rustgis_analysis::control::Control::stoppable();
+    let done = ahead.run(&control).unwrap();
+    let out = crate::cmd::reads::read_land(&mut s, done).unwrap();
+    assert_eq!(out["ran"].as_array().map(Vec::len), Some(2), "{out}");
+    let ann = s.map().layer_by_name("Cities Annotation").expect("annotation layer created");
+    assert!(!ann.visible, "second script step bound to the replayed annotation layer");
+    assert!(!ann.dataset.features.is_empty());
 }

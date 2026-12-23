@@ -30,6 +30,16 @@ impl RuntimeAccounts {
     pub(super) fn restored_since(&self) -> bool {
         self.arcgis.is_current() && self.copernicus.is_current() && self.web.is_current() && self.earthdata.restored_since()
     }
+    /// Refreshes only this session's web login snapshot after an export's `opens` step activated
+    /// a remembered login; every other store stays bound to admission.
+    pub(super) fn with_current_web(&self, s: &crate::Session) -> Result<Self, String> {
+        Ok(Self {
+            arcgis: self.arcgis.clone(),
+            earthdata: self.earthdata.clone(),
+            copernicus: self.copernicus.clone(),
+            web: crate::render::rustgis_tiles::logins::account_identity(s.web_logins.session_id())?,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,6 +110,11 @@ impl Kind {
             Kind::Plugin { within, .. } | Kind::Item { within, .. } => within.is_agent(),
             Kind::User | Kind::Peer => false,
         }
+    }
+    /// Whether a model wrote this caller's calls itself: the Assistant's or an MCP agent's (any
+    /// access level), not a plugin or saved item it runs, whose calls their authors wrote.
+    pub(super) fn model_written(&self) -> bool {
+        matches!(self, Kind::Assistant(_) | Kind::Agent { .. })
     }
     /// Whether a scope of this kind may exercise reserved connection/account authority in the
     /// operation `node` it is running (an Assistant or an agent below full access only in one it
@@ -272,6 +287,12 @@ pub(crate) struct Continuation {
     pub(super) tables: Vec<(u32, serde_json::Value)>,
     pub(super) time_sources: Option<Vec<(u64, u32, String)>>,
     pub(super) s3: Option<Vec<crate::render::rustgis_tiles::s3::AccountIdentity>>,
+}
+
+impl Continuation {
+    pub(crate) fn started_on(&self) -> crate::StartedOn {
+        crate::StartedOn::new(self.opened, self.map, self.node.only_layer())
+    }
 }
 
 /// A deferred local source open belongs to the project installed by its own command.

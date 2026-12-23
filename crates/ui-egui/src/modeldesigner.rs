@@ -494,7 +494,10 @@ fn landed(app: &mut RustGisApp, landed: crate::Landed) {
     let res = match landed {
         crate::Landed::Ran(res) => res,
         crate::Landed::NotRun(why) => {
-            app.mb.log(crate::i18n::fmt("Run failed: {error}", &[("error", &why)]), LogKind::Error);
+            app.mb.log(
+                crate::diagnosticlog::lead_code(&why, |why| crate::i18n::fmt_raw("Run failed: {error}", &[("error", why)])),
+                LogKind::Error,
+            );
             return;
         }
     };
@@ -533,7 +536,9 @@ fn landed(app: &mut RustGisApp, landed: crate::Landed) {
             };
             app.mb.log(line, LogKind::Ok);
         }
-        Err(e) => app.mb.log(crate::i18n::fmt("Run failed: {error}", &[("error", &e)]), LogKind::Error),
+        Err(e) => app
+            .mb
+            .log(crate::diagnosticlog::lead_code(&e, |e| crate::i18n::fmt_raw("Run failed: {error}", &[("error", e)])), LogKind::Error),
     }
     app.map.invalidate();
 }
@@ -546,12 +551,16 @@ fn export(app: &mut RustGisApp) {
             let bytes = v["text"].as_str().unwrap_or("").as_bytes().to_vec();
             if app.services.download.is_some() {
                 app.download_bytes(&name, bytes);
-            } else if let Some(path) = crate::dialogs::pick_save(&name, &["json"], tl!("RustGIS model")) {
-                if let Err(e) = rustgis_engine::data::io::write_atomic(std::path::Path::new(&path), &bytes) {
-                    app.mb.log(e.to_string(), LogKind::Error);
-                } else {
-                    app.mb.log(crate::i18n::fmt("Exported to {path}.", &[("path", &path)]), LogKind::Ok);
-                }
+            } else {
+                let _ = app.ask_save(&name, &["json"], tl!("RustGIS model"), move |app, picked| {
+                    let Some(path) = picked else { return Ok(Value::Null) };
+                    if let Err(e) = rustgis_engine::data::io::write_atomic(std::path::Path::new(&path), &bytes) {
+                        app.mb.log(e.to_string(), LogKind::Error);
+                    } else {
+                        app.mb.log(crate::i18n::fmt("Exported to {path}.", &[("path", &path)]), LogKind::Ok);
+                    }
+                    Ok(Value::Null)
+                });
             }
         }
         Err(e) => app.mb.log(e, LogKind::Error),
@@ -799,7 +808,7 @@ fn toolbar(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, problems: &[model::Pro
                 }
                 let models: Vec<String> = app.session.project.models.iter().map(|m| m.name.clone()).collect();
                 ui.add_enabled_ui(!models.is_empty(), |ui| {
-                    ui.menu_button(tl!("Open"), |ui| {
+                    crate::widgets::menu_button(ui, tl!("Open"), egui::PopupCloseBehavior::CloseOnClick, |ui| {
                         for m in &models {
                             if ui.button(m).clicked() {
                                 if app.mb.saved_as.as_deref() != Some(m) {
@@ -809,7 +818,6 @@ fn toolbar(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, problems: &[model::Pro
                             }
                         }
                     })
-                    .response
                     .on_hover_text(tl!("Open a model of this project"));
                 });
                 if ui.button(tl!("Save")).on_hover_text(tl!("Save the model in the project")).clicked() {
@@ -1624,6 +1632,7 @@ fn tool_settings(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, i: usize, n: &Mo
                 .iter()
                 .filter(|l| match (p.kind, kind) {
                     (ParamKind::PolygonLayer, _) => l.geometry_type() == GeometryType::Polygon,
+                    (ParamKind::LineLayer, _) => l.geometry_type() == GeometryType::Polyline,
                     (ParamKind::PointLayer, _) => l.geometry_type() == GeometryType::Point,
                     (_, PortKind::Raster) => l.is_raster(),
                     (_, PortKind::Vector) => !l.is_raster(),
@@ -1922,11 +1931,14 @@ fn log_ui(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, problems: &[model::Prob
                 }
             }
         }
-        for (line, kind) in &app.mb.log {
+        for (i, (line, kind)) in app.mb.log.iter().enumerate() {
             let c = match kind {
                 LogKind::Info => t.text,
                 LogKind::Ok => t.green,
-                LogKind::Error => t.red,
+                LogKind::Error => {
+                    ui.push_id(i, |ui| crate::diagnosticlog::error_line(ui, line, |text| text.size(11.5).color(t.red)));
+                    continue;
+                }
             };
             ui.label(egui::RichText::new(line).size(11.5).color(c));
         }
@@ -2031,8 +2043,12 @@ mod tests {
     use super::*;
 
     fn harness(app: RustGisApp) -> egui_kittest::Harness<'static, RustGisApp> {
+        harness_sized(app, vec2(1300.0, 800.0))
+    }
+
+    fn harness_sized(app: RustGisApp, size: egui::Vec2) -> egui_kittest::Harness<'static, RustGisApp> {
         let mut fonts = false;
-        egui_kittest::Harness::builder().with_size(vec2(1300.0, 800.0)).build_ui_state(
+        egui_kittest::Harness::builder().with_size(size).build_ui_state(
             move |ui, app: &mut RustGisApp| {
                 if !fonts {
                     crate::theme::install_fonts(ui.ctx(), &[], None);
@@ -2045,6 +2061,73 @@ mod tests {
             },
             app,
         )
+    }
+
+    #[test]
+    fn forty_saved_models_stay_reachable_in_the_open_menu() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = RustGisApp::with_sample();
+        app.run("ui.modelDesigner", Value::Null).unwrap();
+        app.session.project.models = (0..40)
+            .map(|i| rustgis_engine::project::Model {
+                name: format!("Saved {i:02}"),
+                graph: Some(ModelGraph::default()),
+                ..Default::default()
+            })
+            .collect();
+        let mut h = harness_sized(app, vec2(1280.0, 720.0));
+        h.run_steps(2);
+        let open = |h: &mut egui_kittest::Harness<'_, RustGisApp>| {
+            h.get_by_label("Open").click();
+            h.run_steps(4);
+            assert!(h.query_by_label("Saved 00").is_some(), "the Open menu opens");
+        };
+
+        open(&mut h);
+        h.get_by_label("Saved 39").scroll_to_me();
+        h.run_steps(3);
+        let last = h.get_by_label("Saved 39").rect();
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
+        assert!(window.contains_rect(last), "the last model is reachable within the window: {last:?}");
+
+        let bar = egui::pos2(last.max.x + 7.0, last.center().y);
+        h.event(egui::Event::PointerMoved(bar));
+        h.run();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: bar,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.run();
+        }
+        h.run_steps(2);
+        assert!(h.query_by_label("Saved 39").is_some(), "a scroll bar click keeps the Open menu open");
+
+        let outside = egui::pos2(1275.0, 715.0);
+        h.event(egui::Event::PointerMoved(outside));
+        h.run();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: outside,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.run();
+        }
+        h.run_steps(2);
+        assert!(h.query_by_label("Saved 39").is_none(), "a click outside closes the Open menu");
+
+        open(&mut h);
+        h.get_by_label("Saved 39").scroll_to_me();
+        h.run();
+        h.get_by_label("Saved 39").click();
+        h.run_steps(2);
+        assert_eq!(h.state().mb.saved_as.as_deref(), Some("Saved 39"), "the last model can be picked");
+        assert!(h.query_by_label("Saved 38").is_none(), "picking a model closes the Open menu");
     }
 
     #[test]

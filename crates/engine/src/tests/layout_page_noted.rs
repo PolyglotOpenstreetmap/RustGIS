@@ -198,7 +198,12 @@ fn a_failure_the_layer_had_still_to_say_is_said_beside_the_copys() {
     assert_ne!(live, copied, "the two reads should fail differently");
     let mark = s.notice_mark();
     s.land_noted(&mut copy);
-    assert_eq!((said(&s, mark, live), said(&s, mark, &copied)), (1, 1));
+    let code = rustgis_data::error::ErrorCode::from_message(&copied).unwrap();
+    let detail = copied.strip_prefix(&format!("[{}] ", code.spec().id)).unwrap();
+    assert_eq!(said(&s, mark, live), 1);
+    let copied_notices: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains(detail)).collect();
+    assert_eq!(copied_notices.len(), 1);
+    assert_eq!(rustgis_data::error::ErrorCode::from_message(&copied_notices[0].text), Some(code));
 }
 
 #[test]
@@ -375,6 +380,8 @@ fn utm(dir: &Dir, places: &[&str]) -> Session {
     );
     std::fs::write(&path, text).unwrap();
     let mut s = Session::new(Project::default());
+    // A Web Mercator map, which draws the points through longitude/latitude.
+    s.project.crs_from_first_layer = false;
     s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
     s.run("layout.new", &json!({"page": "a4", "template": "map"})).unwrap();
     s

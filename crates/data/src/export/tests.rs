@@ -102,6 +102,7 @@ impl FeatureSource for Runs {
             null_text: Vec::new(),
             notes: Default::default(),
             not_utf8: Vec::new(),
+            every_row: None,
         })
     }
     fn visits_chunks(&self) -> bool {
@@ -237,7 +238,8 @@ fn a_streamed_export_writes_what_a_whole_export_writes() {
                 let streamed = write_chunks_in(src.as_ref(), &layer, &a, crs, 2048).unwrap();
                 let what = format!("{format} to .{ext} in {}", crs.label());
                 if matches!(ext, "shp" | "kml" | "kmz" | "gpx") {
-                    let (written, lonlat_extent) = crate::io::write_path_placed(&whole, &b, crs, &GpkgTable::default()).unwrap();
+                    let (written, lonlat_extent) =
+                        crate::io::write_path_placed(&whole, &b, crs, &GpkgTable::default(), Default::default()).unwrap();
                     let target = a.to_string_lossy();
                     let whole_target = b.to_string_lossy();
                     let mut format_notes =
@@ -253,6 +255,7 @@ fn a_streamed_export_writes_what_a_whole_export_writes() {
                         lonlat_extent: Some(lonlat_extent),
                         declaration_changes: written.declaration_changes,
                         read_notes: src.info().notes.clone(),
+                        written_geometry: Some(whole.geometry_type),
                         ..Default::default()
                     };
                     assert_eq!(streamed, expected, "{what}");
@@ -296,8 +299,11 @@ fn a_streamed_export_writes_what_a_whole_export_writes() {
                     not_utf8_in: src.text_encoding(),
                     utc_dates,
                     fine_dates: if ext == "gpkg" { crate::io::fine_dates(whole.features.rows(), &whole.fields) } else { Vec::new() },
+                    text_in_dates: if ext == "gpkg" { crate::io::text_in_dates(whole.features.rows(), &whole.fields) } else { Vec::new() },
+                    unheld_yes_no: if ext == "gpkg" { crate::io::unheld_yes_no(&whole) } else { Vec::new() },
                     written_values: if ext == "fgb" { crate::io::written_values(whole.features.rows(), &whole.fields) } else { Vec::new() },
                     date_messages: Vec::new(),
+                    written_geometry: Some(whole.geometry_type),
                     ..Default::default()
                 };
                 assert_eq!(streamed, expected, "{what}");
@@ -324,7 +330,7 @@ fn projected_shapefile_export_reports_the_same_extent_and_losses_in_chunks() {
     let streamed = write_chunks_in(&src, &ds, &path, crs, 1).unwrap();
     let parts = ["shp", "shx", "dbf", "prj", "cpg"];
     let bytes = parts.map(|ext| std::fs::read(path.with_extension(ext)).unwrap());
-    let (whole, extent) = crate::io::write_path_placed(&ds, &path, crs, &GpkgTable::default()).unwrap();
+    let (whole, extent) = crate::io::write_path_placed(&ds, &path, crs, &GpkgTable::default(), Default::default()).unwrap();
     assert_eq!(extent.max_y, 100.0);
     assert_eq!(whole.left_out, 1);
     assert_eq!(bytes, parts.map(|ext| std::fs::read(path.with_extension(ext)).unwrap()));
@@ -336,6 +342,7 @@ fn projected_shapefile_export_reports_the_same_extent_and_losses_in_chunks() {
             unplaced: 1,
             not_utf8_in: src.text_encoding(),
             lonlat_extent: Some(extent),
+            written_geometry: Some(GeometryType::Point),
             ..Default::default()
         }
     );
@@ -394,7 +401,7 @@ fn streamed_export_counts_query_omissions_across_chunks() {
     assert_eq!((exported.written, exported.query.filtered, exported.left_out), (3, ds.features.len() - 3, 0));
     let written = read_back(&path);
     let count_field = written.field_index("count").unwrap();
-    let counts = (0..written.features.len()).map(|row| written.value(row, count_field).clone()).collect::<Vec<_>>();
+    let counts = (0..written.features.len()).map(|row| written.value(row, count_field).to_value()).collect::<Vec<_>>();
     assert_eq!(counts, [Value::Int(4), Value::Int(5), Value::Int(6)]);
     std::fs::remove_dir_all(d).unwrap();
 }
@@ -424,8 +431,8 @@ fn geojson_reports_the_same_renames_for_whole_and_chunked_exports() {
             let back = read_back(&path);
             assert_eq!(back.fields[0].name, "v");
             assert_eq!(back.fields[1].name, if duplicate { "v_1" } else { "V" });
-            assert_eq!((back.value(0, 0), back.value(0, 1)), (&Value::Int(3), &Value::Int(4)));
-            assert_eq!((back.value(1, 0), back.value(1, 1)), (&Value::Int(5), &Value::Int(6)));
+            assert_eq!((back.value(0, 0), back.value(0, 1)), (crate::ValueRef::Int(3), crate::ValueRef::Int(4)));
+            assert_eq!((back.value(1, 0), back.value(1, 1)), (crate::ValueRef::Int(5), crate::ValueRef::Int(6)));
         }
     }
 }
@@ -972,5 +979,85 @@ fn streamed_xml_matches_whole_writer_and_counts_losses() {
         let notes = crate::io::export_losses_notes(&ds, ext, name, &path.to_string_lossy()).unwrap();
         assert_eq!(exported.format_notes, notes, "{ext}");
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// `write_dataset_filtered` streams an in-memory dataset without cloning it, matching the rows
+/// and `@row_number` semantics of `filter_dataset` + `write_path_placed` while preserving
+/// GeoPackage `text_in_dates` and `unheld_yes_no` counts.
+#[test]
+fn write_dataset_filtered_matches_whole_filter_and_gpkg_losses() {
+    let dir = folder("dataset-filtered");
+    let mut ds = Dataset::new(
+        "Pts",
+        GeometryType::Point,
+        vec![Field::new("n", FieldType::Integer), Field::new("when", FieldType::Date), Field::new("flag", FieldType::Boolean)],
+    );
+    for i in 0..5i64 {
+        let when = if i == 2 { Value::Text("not-a-date".into()) } else { Value::Text("2025-01-01".into()) };
+        let flag = if i == 4 { Value::Text("maybe".into()) } else { Value::Bool(true) };
+        ds.push(Some(Geometry::Point(Coord::new(i as f64, 10.0))), vec![Value::Int(i), when, flag]);
+    }
+    let query = Some("@row_number >= 2");
+    let csv_stream = dir.join("stream.csv");
+    let csv_whole = dir.join("whole.csv");
+    let (exported, _) = write_dataset_filtered(&ds, &csv_stream, Crs::LonLat, &GpkgTable::default(), Default::default(), query).unwrap();
+    let mut whole = std::borrow::Cow::Borrowed(&ds);
+    let report = filter_dataset(&mut whole, query).unwrap();
+    crate::io::write_path_placed(&whole, &csv_whole, Crs::LonLat, &GpkgTable::default(), Default::default()).unwrap();
+    assert_eq!(exported.query, report);
+    assert_eq!(exported.written, 4);
+    assert_eq!(std::fs::read_to_string(&csv_stream).unwrap(), std::fs::read_to_string(&csv_whole).unwrap());
+
+    let gpkg_path = dir.join("stream.gpkg");
+    let (gpkg_exp, _) = write_dataset_filtered(&ds, &gpkg_path, Crs::LonLat, &GpkgTable::default(), Default::default(), query).unwrap();
+    assert_eq!(gpkg_exp.written, 4);
+    assert_eq!(gpkg_exp.text_in_dates, vec![0, 1, 0]);
+    assert_eq!(gpkg_exp.unheld_yes_no, vec![0, 0, 1]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A GeoParquet in spatial order: a layer held in memory is written with its rows reordered by
+/// location, whole or through a definition query, and in the layer's order when that is asked.
+#[test]
+fn geoparquet_rows_reordered_by_location() {
+    use crate::source::parquet::{GeoParquetVersion, ParquetLayout, ParquetSource};
+    let dir = folder("spatial-order");
+    let mut ds = Dataset::new("p", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+    for i in 0..40i64 {
+        // Rows alternate between two places far apart.
+        let x = if i % 2 == 0 { 0.0 } else { 100.0 } + i as f64 * 0.01;
+        ds.push(Some(Geometry::Point(Coord::new(x, x))), vec![Value::Int(i)]);
+    }
+    let v2 = ParquetLayout { version: GeoParquetVersion::V2_0, ..Default::default() };
+    let ns = |path: &Path| -> Vec<i64> {
+        let src = ParquetSource::open_path(path, "p").unwrap();
+        let batch = src.read(&Request::all()).unwrap();
+        batch
+            .features
+            .into_iter()
+            .map(|f| match f.into_parts().2.first() {
+                Some(Value::Int(n)) => *n,
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    };
+    let sides = |n: &[i64]| n.windows(2).filter(|w| w[0] % 2 != w[1] % 2).count();
+    let whole = dir.join("whole.parquet");
+    crate::io::write_path_placed(&ds, &whole, Crs::LonLat, &GpkgTable::default(), v2).unwrap();
+    let n = ns(&whole);
+    assert_eq!((n.len(), sides(&n)), (40, 1), "{n:?}");
+    let queried = dir.join("queried.parquet");
+    write_dataset_filtered(&ds, &queried, Crs::LonLat, &GpkgTable::default(), v2, Some("n >= 10")).unwrap();
+    let n = ns(&queried);
+    assert_eq!((n.len(), sides(&n)), (30, 1), "{n:?}");
+    let kept = dir.join("kept.parquet");
+    crate::io::write_path_placed(&ds, &kept, Crs::LonLat, &GpkgTable::default(), ParquetLayout { spatial_order: Some(false), ..v2 })
+        .unwrap();
+    assert_eq!(ns(&kept), (0..40).collect::<Vec<_>>());
+    // A query that picks rows by their place in the layer keeps the layer's order.
+    let numbered = dir.join("numbered.parquet");
+    write_dataset_filtered(&ds, &numbered, Crs::LonLat, &GpkgTable::default(), v2, Some("@row_number <= 10")).unwrap();
+    assert_eq!(ns(&numbered), (0..10).collect::<Vec<_>>());
     std::fs::remove_dir_all(dir).unwrap();
 }

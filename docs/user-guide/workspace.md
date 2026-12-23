@@ -19,10 +19,12 @@ refuses a project saved with a layout open; save it on the map view for it to op
 A project file holds the features of every layer loaded whole (GeoJSON, KML/KMZ, GPX, and
 Shapefiles of up to 100,000 features), so a project of many such layers grows large. How large a
 project can be saved and opened follows the computer's memory: on the desktop, as much as a
-quarter of it holds open (about 800 MiB of project for every 16 GB), from 512 MiB up to 4 GiB; in
+quarter of it holds open (about 1.3 GiB of project for every 16 GB), from 512 MiB up to 4 GiB; in
 the web app and a 32-bit build, 512 MiB. Save refuses a project past it, rather than writing one that can't be opened
 again, and Open refuses a larger file, saying its size, the limit, and how much memory a computer
-needs to open it. A project saved on a
+needs to open it. Save and Open also refuse a project whose shapes take over four times
+that limit in memory, as a file with millions of empty or one-point parts does (Open applies the same
+limit to map and layer files). A project saved on a
 computer with more memory may need one like it to open. A project package (`.rgispkg`) holds
 at most 1 GiB once unzipped (256 MiB in the web app), its project and its files together, as zip
 archives do here; the package file itself is smaller. `gp.env` reports the limit as
@@ -207,6 +209,17 @@ isn't itself an entry in the log, as a saved file is). **Clear Log** empties it 
   larger folder, a header that couldn't be read, a data file elsewhere or missing, a linked ER Mapper
   dataset), a fingerprint of that path carries `incomplete`, saying why, and has no size, time or
   digest; these marks are kept when an entry's list is cut to 100.
+  The desktop and the phone show a project before its plain local raster files are read, so
+  its `project.open` entry (and that of `project.openText` or a project made from a template)
+  names each such file with `incomplete` set to `read after the project showed: not listed`
+  until the read lands; the entry then lists the file as any input. A read that fails, is
+  cancelled, is reloaded first or is stopped by another project opening keeps the mark and gives
+  why in parentheses. A file that two layers read keeps its mark until both reads have landed, and
+  for good, with why, if either failed; what each read saw is listed. A layer removed while its file
+  is read never lands, so its file's mark stays. An entry cleared from the log before the read lands
+  is not brought back, and one left with logging turned off keeps its mark as it was. Files
+  landing past the 100-fingerprint limit are counted in `inputs_omitted` and in the entry's one
+  omission notice, which is updated as more land.
   Older exported entries lack these optional fields, so their version and inputs are unknown.
 - **For the session only:** the log is kept in memory, across the projects opened or made in the
   session, until RustGIS closes or the log is cleared. A saved project, its recovery copy, a
@@ -236,6 +249,31 @@ JSON column, followed by plugin, project, RustGIS version, inputs as JSON and th
 any other extension (a `.json`, a project) is refused, whatever `format` is given.
 `project.clearLog` empties it (leaving its own entry) and `project.logCommands {"on": false}` stops
 it (what is there stays).
+
+`project.sessionScript {"format"?, "path"?}` writes the log as a script that does the session's
+work again in a new session: Python for the [`rustgis` package](../python.md) (`"format":
+"python"`, the default), or one `command-id {json}` line each (`"format": "command"`), which the
+Script pane, `script.run` and the MCP `run` tool take. Each entry is a numbered comment with its
+time, then its command. An entry the script can't run as it ran is a comment saying why: one that
+failed, one whose parameters were cut or had a secret taken out, one a plugin asked for while it
+ran, one that read a file that is no longer there, an undo or redo after a step the script
+doesn't make as it was made (it would take back another), any undo or redo in the command format
+(a script is one undo step), and the commands that read or write
+the log and the history's code. The log doesn't keep the view or which map and layer were active:
+a map export notes that it drew the view of the time, and a command that leaves out its layer acts
+on the one active when the script runs. In the command format, a script the session ran
+(`script.run`, the `run` tool) is written as its own lines, since a script can't run a script, and
+a script past 10,000 lines says to run it in parts. A log that starts in a project already open
+starts the script by opening its file, when that is known (not saved elsewhere since). What the
+log no longer holds, cleared or turned off, is said at the top, and with a
+[`dropped.session-commands`](loss-codes.md#dropped.session-commands) notice. With a `path` (a
+`.py`, `.sh` or `.txt` file) it is written there too. Without a path the answer has
+`{fileName, text, commands, comments}`; with one it has `{fileName, commands, comments, path}` and
+the file, not the answer, holds the script text (in the browser nothing is
+written at `path`: the command answers with a pending download, and the answer once it is delivered
+keeps `text`). History's **Save as Python Script…**
+covers geoprocessing runs only; a [notebook](layouts.md#presentations-and-notebooks) (`notebook.save`) holds code you write
+yourself.
 
 ### GeoLibre projects
 
@@ -330,7 +368,17 @@ opacity, the opacity applied to each of its layers. Web tile layers (XYZ, and WM
 outside it. The layers draw in the layer tree's order, also when the project sets an order of
 its own (noted). The map takes the project's
 coordinate system and its saved view (or its layers' extent, when that view shows none of them),
-with no basemap and no graticule, as QGIS draws it. A project in degrees (EPSG:4326 and other supported
+with no basemap and no graticule, as QGIS draws it. When the project's or a layer's authority
+code is QGIS-local (`USER:…`), blank, or unknown, RustGIS builds the coordinate system from its
+embedded WKT (preferred) or PROJ definition, keeping its datum transformation (`TOWGS84` /
+`+towgs84`) when present and noting any datum approximation or unusable definition. The map takes
+such a system as its projection only when an EPSG or ESRI code names it; a custom one leaves the
+map in Web Mercator, with an
+[`approximated.map-projection`](loss-codes.md#approximated.map-projection) notice. For sources
+without a coordinate system of their own (such as an ASCII grid or Shapefile without a `.prj`
+file, or a DXF), the layer's embedded definition supplies the source coordinate system without
+overriding a standalone `.prj` on an ASCII grid or Shapefile (the DXF reader never reads a `.prj`
+sidecar, so DXF always takes the layer's definition). A project in degrees (EPSG:4326 and other supported
 longitude/latitude systems) opens in the Equirectangular projection, the plate carrée QGIS draws
 it in; a map QGIS turned keeps its rotation. The project's bookmarks come in at their places (from
 the coordinate system each was saved in), turned as QGIS turns them; their groups are noted. Its
@@ -367,18 +415,30 @@ Each layer keeps its look:
   or there are more than 200 rules, or they are too long for one expression, every feature is
   drawn with the first rule's symbol, noted; when no rule draws (each switched off, or none with
   a symbol), nothing is drawn, as with QGIS's null renderer (an extrusion the layer had is taken
-  off). The inverted polygon and merged feature renderers
-  are drawn by the renderer inside them, noted. The point cluster renderer becomes
+  off). The inverted polygon renderer becomes
+  [Fill outside](cartography.md#fill-outside) and the merged feature renderer
+  [Merge features](cartography.md#merge-features), each drawn with the renderer inside it; the
+  inverted polygon renderer's "Merge polygons before rendering", or a merged feature renderer
+  around it, turns on both. As in QGIS, Fill outside goes only on a polygon layer and Merge
+  features on a polygon or line layer (on another, the renderer inside draws it, noted), and an
+  inverted polygon renderer around a merged feature renderer draws nothing, noted. Where the
+  layer draws its features apart (styled feature by feature, extruded, or read in place from its
+  file), the setting is kept and the notes say why. A style without either turns off the layer's
+  own Merge features and Fill outside, as QGIS's renderer replaces the one it had, noted. The point cluster renderer becomes
   [clusters](cartography.md#layer-effects) on a point layer and the point displacement renderer
   [displacement](cartography.md#layer-effects), each drawing its points with the renderer inside
   it (around a renderer that draws nothing, nothing is grouped): its distance in millimetres, points, pixels or inches as points, held to 1 to 200 (one in
   map units or metres, which RustGIS can't group by, as QGIS's default 3 mm, noted); a cluster's
-  symbol as the circle (its first simple marker's size, fill and outline colour) and the number
+  symbol as the circle (its first simple marker's size, fill and outline colour; a fill set by
+  `@cluster_color` alone, QGIS's points' colour, is read as the points' own colour, the first
+  point's where they differ, noted for a layer with classes; a symbol faded keeps its opacity
+  over a single symbol's colour and is noted over classes) and the number
   written on it (a font marker writing `@cluster_size`, in its colour, at four fifths of the
   circle as QGIS's default symbol does); a displacement's placement (ring, concentric rings or
   grid), its ring's colour (none where it is clear) and width, the room added to the ring, and its
   centre symbol's fill, outline and size, a circle (a clear one draws nothing and keeps its
-  room, as in QGIS; one with no simple marker is drawn empty, its room kept). Other symbol
+  room, as in QGIS, and is none where it has no size and no outline; one with no simple marker is
+  drawn empty, its room kept). Other symbol
   layers, settings set by expressions (drawn with their fixed values), shapes other than a
   circle and a displacement's labels beside each displaced point (the layer's own labels stay
   at each point's place) are noted. Points of
@@ -391,7 +451,9 @@ Each layer keeps its look:
   one is drawn, noted. The 2.5D renderer becomes an
   [extrusion](cartography.md#layer-effects): the roofs' colour as the fill, raised by its height
   (a number above 0, a field, or a field times a number above 0, in the layer's units and
-  converted to metres; features whose field holds no number above 0 lie flat, counted, or for a
+  converted to metres; a field may give a height for rows it holds no number in, as
+  `coalesce(to_real("floors"), 4)`; features whose field holds no number above 0 (or, with such
+  a height, a number of 0 or less) lie flat, counted, or for a
   layer read in place said without a count; another expression, a layer in degrees or a missing
   field lies flat, and an extrusion the layer had is taken off), walls shaded when its wall
   shading is on and a cast shadow when its shadow is. The roofs rise straight up RustGIS's
@@ -408,10 +470,15 @@ Each layer keeps its look:
   doesn't read on the layer, or measures geometry, is left out, each point counting 1, noted);
   its fixed maximum, or none for the densest place in the view; and its colour ramp, a gradient
   with its stops or a preset ramp's colours, each over an equal share of the densities as in
-  QGIS. RustGIS fades the lowest densities to transparent where QGIS paints its ramp's first
-  colour over the whole view, picks its own render quality (noted where QGIS's isn't its
-  default), draws no diagram over a heat map and
-  shows the layer's point symbol in the legend, not a colour bar: each noted. A negative weight
+  QGIS. RustGIS fades the lowest fifth of the densities in from transparent, so the ramp's
+  colours there are made as much more opaque, and a ramp that starts clear draws as in QGIS
+  where it grows opaque no faster than that fade; where it does (or has too many stops for the
+  positions this adds), RustGIS draws it fainter there, or otherwise between its own stops, noted. Where QGIS paints its ramp's
+  first colour over the whole view, RustGIS still fades it. RustGIS
+  picks its own render quality (noted where QGIS's isn't its default), draws no diagram over a
+  heat map and
+  draws its own colour bar in the legend, without QGIS's legend settings and labels: each noted. A
+  negative weight
   adds nothing in RustGIS, where QGIS takes it off (noted for a heat map with a weight). A layer
   that isn't of points, or a raster, takes no heat map, noted, and a style with another renderer
   takes a heat map's place, noted, as does a heat map style replacing a layer's own heat map
@@ -527,6 +594,14 @@ or one shifted or turned) leaves its colours and outline widths by expression ou
 does a line of several strokes. They apply to every feature, so a layer whose classes set different
 ones (or one with a class switched off) leaves them out, noted. One using a
 function or variable it lacks, or a field the layer hasn't, is noted and left out.
+
+A size (or a line's width) QGIS's size assistant scales from a field's range of values, straight or
+by area, with features of no value at the symbol's own size, comes in as RustGIS's own: Proportional
+Symbols for points of one symbol sized by area, else the layer's size by field (beside its classes,
+or a line's width). Any other assistant of a size, a width or an angle (Flannery's or another
+exponent, points of one symbol sized straight, another size for no value, an expression's values),
+and of a label's size or angle, comes in as the expression that scales as it does; a curve drawn by
+hand isn't followed (noted: its values scale without it), and a colour assistant isn't read, noted.
 
 The project's print layouts come in as [layouts](layouts.md) of the project, each page a layout of
 its own (a second page as `Plan (page 2)`), named as QGIS names them (numbered when the project has
@@ -654,14 +729,23 @@ raster as it was. On a raster still loading (a remote file), the bands can't be 
 style is applied, noted as unchecked, and a band the file hasn't is drawn from its last band.
 In the desktop app the style file and its raster image and SVG markers' files are read in the
 background, with Cancel: the layer is styled once they are read, and a cancelled import leaves it as it was.
+For a call by the Assistant, an MCP agent or a plugin, Import QGIS Style reads only marker
+pictures embedded in the style; a picture named by file is drawn as a circle and noted as
+`dropped.style-picture`, whatever approval the user gave. A QGIS project import from an attached
+agent with an explicit full grant follows the same rule. The user's own imports read the pictures.
+A picture that cannot be read for any caller is drawn as a circle and noted as
+[`dropped.marker-picture`](loss-codes.md#dropped.marker-picture). This includes a missing or
+unreadable file, an address RustGIS does not read, an image or import limit, and a relative name
+when the import has no folder.
 
 A file added with a QGIS style of its base name beside it (`landuse.qml` beside `landuse.tif`,
 `roads.qml` beside `roads.shp`) takes that style, as QGIS applies it when it opens the file: Add
 Data reads it as Import QGIS Style does, with the same notes, names each layer the file gave, and
 says that the style was applied (or why it wasn't, leaving the layer as it was added). One Undo
 removes the layer and its style. `"qgisStyle": false` in `layer.addData` leaves it unapplied.
-Since the style and the pictures it names can be anywhere, the Assistant asks before adding a
-local file that can take one at every access level, unless it passes `"qgisStyle": false`. A
+For the Assistant, agents and plugins the style is one of the files Add Data lists before it
+runs, and only the pictures embedded in it are read, whatever the call was allowed or approved:
+those it names by file could be anywhere, and are noted as not read. A
 ZIP or KMZ, a folder (a File Geodatabase) and the layers of a QGIS or GeoLibre project take no
 style beside them: a project's layers keep the project's own style. Saved in a RustGIS project,
 a layer keeps the style it has there when the project is opened again.
@@ -672,11 +756,66 @@ layers in the same way, a ZIP's included, and isn't opened as a file of its own.
 embedded in such a style are read; one it names by its file is noted. A file that opens a dialog
 first (a DXF drawing, a text opened with Add Delimited Text) or doesn't open doesn't take it,
 and that is said: once its layer is added, apply the style with Import QGIS Style. The same style can be given
-to `layer.addDataBytes` and `layer.addDataText` as `"qgisStyleText"`.
+to `layer.addDataBytes` and `layer.addDataText` as `"qgisStyleText"`. Such style text reads only
+embedded pictures for every caller; a picture it names by file is reported as
+[`dropped.marker-picture`](loss-codes.md#dropped.marker-picture).
 
 RustGIS works out a map's scale with the OGC's 0.28 mm screen pixel, QGIS at 96 pixels to the
 inch, so the same view is a larger scale in QGIS; scales from QGIS (reference scales, visibility
 ranges) are multiplied by 0.945 on the way in, so a layer shows at the same zoom in both.
+
+The other way, **Export QGIS Style…** in the Symbology pane (`style.exportQgis={"layer": "Roads",
+"path": "…/roads.qml"}`) writes a feature layer's look as a QGIS layer style, which Import QGIS
+Style (and QGIS) reads back: its Single Symbol, Unique Values or Graduated Colors renderer with each
+class's symbol and label, a point layer's Proportional Symbols and the sizes (a line's widths) by a
+field's range of values on a plain marker or line (as QGIS's size assistant), its markers (shapes and font characters) and points' stacked marks, its
+lines' stacked strokes with their dashes, offsets, caps and joins, markers and hash marks along
+them (as QGIS's marker and hashed lines) and arrows (as its arrow lines), its polygons' fills
+(colours, hatch lines, dots, and gradient and shapeburst fills with their colour stops) and outline,
+sizes, colours and angles from fields or expressions (and a point's angle from a field) on a plain
+marker, line or fill, its symbol levels, opacity, blending and visibility range, and its reference
+scale. Around the renderer it writes the layer's drop shadow and outer glow as the
+renderer's effects; Merge features and Fill outside polygons as QGIS's merged feature and inverted
+polygon renderers (both: "Merge polygons before rendering"); point clusters and point displacement
+as QGIS's renderers of them, with the cluster's circle and number, filled with the points' own
+colour (`@cluster_color`) where it has no fill of its own, and the displacement's placement, ring
+and centre symbol; a heat map as QGIS's heat map renderer, its ramp faded in over the lowest fifth
+as RustGIS draws it (QGIS paints a ramp's first colour over the whole view), with the places it
+turns (a custom ramp's own stops, the edges between a qualitative ramp's swatches), and its weight
+counting nothing where it gives no number, as RustGIS counts it; and an extrusion as QGIS's 2.5D
+renderer, its height in the layer's units (with its fixed height for rows whose field holds no
+number, and for every row where the layer no longer has the field), the walls in the roof's colour,
+lit where RustGIS lights them, with QGIS's shadow for a cast shadow, raised straight up the map. Its
+labels are written as QGIS's: the Default class alone (on and with no clause) as simple labels, else
+each class a rule of rule-based labels by its clause (a class switched off, switched off), with its
+text (a field or an expression), font (QGIS's Sans Serif where it has none), size, colour, weight
+and slant, letter spacing, halo as QGIS's buffer, background, wrapping and line alignment,
+placement, offset, distance from its line, repeat and overrun along a line, weight as QGIS's label
+priority, scale range, and size, colour and angle by expression; the layer's features are an
+obstacle to labels only where RustGIS's are. Graduated Colors' first and last classes are written
+open, as RustGIS draws a value below the first bound or above the last in those classes. Symbol
+sizes are written in millimetres, which QGIS takes at 96 pixels to the inch as RustGIS's points are,
+label sizes in points, and scales divided by 0.945. What the style can't hold yet (label callouts,
+other places tried round a point, every label drawn where they crowd, diagrams, sizes, widths,
+colours and angles by field or expression on stacked symbols, masks, points'
+hash marks, lines of markers and arrows), isn't in a
+style at all (definition queries, which QGIS keeps on the layer as its filter, and time windows),
+QGIS has no setting for (bins, display filters, draw priority, an extrusion's base and walls facing
+away, and labels' viewing distances, stacking, smaller sizes, order by expression, room round them,
+duplicates left out, repel, guides, names fitted to their lines and other places tried along a line
+or inside a polygon), a style can't keep undrawn (Merge features or Fill outside kept but not drawn,
+clusters or
+displacement kept under a heat map) or a 2.5D renderer can't draw (an extrusion of a layer with
+classes, or of a layer in degrees, written flat) is said with
+[`dropped.qgis-export`](loss-codes.md#dropped.qgis-export), as are the point symbols kept under a
+heat map; sizes by a field's range under an expression's, left out, classes, label classes, label text, sizes,
+colours and angles by an expression, written as RustGIS has it, labels beside a line's middle,
+written centred on it, image markers, written as circles, gradient and shapeburst fills, written as
+their first colour, and an extrusion, raised by QGIS on the map rather than in RustGIS's oblique
+view, with [`approximated.qgis-export`](loss-codes.md#approximated.qgis-export). A heat map's weight
+gets a plain notice: a weight below 0, if there is one, takes heat off in QGIS (RustGIS adds
+nothing), and a field of text's values that aren't numbers count 1 there. A raster's or a graphics
+layer's style isn't written.
 
 ## Layers pane terminology
 
@@ -764,7 +903,9 @@ Tab, Enter, Space and arrow key bindings can override their usual keyboard navig
 Click a displayed key to remove it, **Reset {key}** (for example, **Reset Ctrl+T**) to restore a default key, or **Reset All** to restore
 all defaults. These changes are saved as a user preference on this device. Copy, Cut and Paste stay
 fixed. While typing, shortcuts without Ctrl/⌘ are paused, including Shift and Alt combinations. During
-first-person navigation, unmodified shortcuts are paused except Escape, Home and Delete. Browsers may
+first-person navigation, unmodified shortcuts are paused, except Escape, Home and Delete, while the
+map has the keys, and W A S D Q E walk the map only then; in a layout, the attribute table and the
+Layers pane they work as usual. Browsers may
 reserve some shortcuts. In Command Search, right-click a command and choose **Keyboard Shortcuts**
 to open it in the editor. If saved preferences are unreadable or exceed the supported limits, the
 original value is preserved and edits apply only to the current session. **Reset All** explicitly
@@ -876,7 +1017,9 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
           step replays on that layer whichever is selected then; where two layers share a name it
           replays on the first, so rename one first (the recording says so). A command holding a password, key or token (a database
           connection, a signed address) isn't recorded, nor is data added from a download, which is
-          kept for the session only. A plain `key` parameter that doesn't read as an access key (a
+          kept for the session only, nor are Paste Symbology, Paste Layers, and Paste or Paste
+          Special from the menu, which use what was copied in the session (a paste with the
+          keyboard is recorded with the text it pasted). A plain `key` parameter that doesn't read as an access key (a
           field or a lookup key, say) is recorded, and the recording warns that it might be one:
           delete that step before sharing the task if it is.
     - **Edit Steps** gives each step ▲ ▼ to reorder it, **Edit** for its title and instructions, and
@@ -898,6 +1041,10 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
   follow. That scale stops at the map's farthest and closest zooms: a frame far smaller than a
   view already zoomed out near the farthest shows only the middle of the view, cut on one side
   or both, which the export says (`dropped.view-extent`), as Export Map, Export Orbit and the time animation do for theirs, and a frame larger than a view at the closest zoom shows more ground round it. A frame whose centre the map's projection can't place, such as one on the way to a keyframe outside a UTM zone, ends the export with an error naming the keyframes it falls between; nothing is written.
+  The frames are drawn from a copy of the map made as the export starts. In the desktop app **Export** draws them
+  in the background, so the window stays free: the status bar shows the export, how far it has come
+  and **Cancel**, which stops it between frames and writes nothing, so a file already at that path
+  stays as it was. From a script or the command line the command runs to its end before it answers.
   Between two keyframes the view turns the short way round (from 350° to 10° it turns 20°
   through north) and tilts as smoothly as it moves. A keyframe added before RustGIS kept bearing
   and pitch follows the view's own as it is when the animation plays or is exported. A project
@@ -948,7 +1095,12 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
 - **Profile**: elevation profiles along clicked points or selected lines, auto-completed to the
   raster's edge, or across a line (a cross section), with gain, loss and a chart. Move the pointer
   along the chart to read the distance and elevation there and see that place marked on the map; a
-  place with no elevation reads *no data*.
+  place with no elevation, off the raster or on no-data, reads *no data*, and a notice
+  ([`dropped.calculation-result`](loss-codes.md#dropped.calculation-result)) counts the points
+  without one. On a raster read in place from a file, the pane's profiles
+  read the overview the layer holds, and a notice
+  ([`approximated.overview`](loss-codes.md#approximated.overview)) says so; run through
+  `rustgis-cli mcp` (not attached to the app) or a script outside the app, `profile.*` reads the part of the file under the line.
 - **Infographics** (Home tab) summarise what's in view: counts, totals and top categories.
   **Chart this layer…** on a layer's card offers **Bar** and **Scatter**. For a scatter plot,
   choose numeric X and Y fields. Each feature with two finite values adds one point, including
@@ -1006,6 +1158,12 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
   next start and isn't saved with a project. **Full Extent**, the framing of a layer just added or
   opened, **By Coordinates** (which keeps the current scale unless you give one) and a globe keep
   their own views.
+  **Settings › Zoom › Scale List** sets the scales the status bar's scale drop-down (**▾** beside
+  the scale) offers, such as 1:500, 1:1,000 and 1:2,500 for detailed work: type one scale a line
+  (1:1,000, 1000 or 1k), up to 40 of them, and click **Apply**; **Use Default** brings back the
+  default list (1:5,000 to 1:100,000,000). The list is sorted and a repeated scale is left out
+  (`ui.scaleList={"scales": [500, 1000, 2500]}`, `null` for the default list). It is remembered for
+  the next start and isn't saved with a project.
 - **Start-up**: **Settings › Start-up** sets what RustGIS opens with: **Start With** the World Atlas
   sample or a blank map, or, in the desktop app, **Last Project** (the `.rgis` project last opened
   or saved) or **Choose Project…** (one you pick once), the **Projection** the map opens in (a

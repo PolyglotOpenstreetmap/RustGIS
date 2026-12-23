@@ -31,8 +31,10 @@ pub(super) fn read(l: Node, geometry: Option<&str>, layer: &str, report: &mut Re
                 flatten(root, Vec::new(), (None, None), Vec::new(), &mut rules, 0, &mut left);
             }
             if left > 0 {
-                report.skipped(
+                report.lost(
                     layer,
+                    super::NoteKind::Skipped,
+                    rustgis_data::loss::LossCode::DroppedOverLimit,
                     format!("{left} of its label rules, past the {} RustGIS reads or nested more than 32 deep", MAX_LABEL_CLASSES * 4),
                 );
             }
@@ -103,7 +105,12 @@ pub(super) fn read(l: Node, geometry: Option<&str>, layer: &str, report: &mut Re
         return None;
     }
     if classes.len() > MAX_LABEL_CLASSES {
-        report.skipped(layer, format!("label rules past the first {MAX_LABEL_CLASSES}"));
+        report.lost(
+            layer,
+            super::NoteKind::Skipped,
+            rustgis_data::loss::LossCode::DroppedOverLimit,
+            format!("label rules past the first {MAX_LABEL_CLASSES}"),
+        );
         classes.truncate(MAX_LABEL_CLASSES);
     }
     // A simple labeling is the Default class; rules are classes of their own, Default off.
@@ -325,11 +332,15 @@ fn class(
         overrun,
         show_all: false,
         weight: crate::symbology::DEFAULT_LABEL_WEIGHT,
+        priority: None,
+        priority_reversed: false,
         clearance: crate::symbology::DEFAULT_LABEL_CLEARANCE,
         remove_duplicates: None,
         callout: None,
         repel: None,
         callout_from: None,
+        callout_dot: false,
+        line_style: Default::default(),
         square_to: None,
         guide: None,
         fit: Default::default(),
@@ -376,6 +387,14 @@ fn data_defined(settings: Node, size_unit: &str, by: &mut LabelBy, layer: &str, 
         };
         if slot.is_none() {
             *slot = Some(text);
+            if super::symbol::curved(property) {
+                report.lost(
+                    layer,
+                    super::NoteKind::Approximated,
+                    rustgis_data::loss::LossCode::ApproximatedQgisImport,
+                    super::symbol::CURVED,
+                );
+            }
         } else {
             // Both rotations set: the first is kept, the other noted.
             left.push(name);

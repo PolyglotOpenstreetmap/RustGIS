@@ -57,6 +57,9 @@ lerc-reader = { workspace = true }
 lerc-core = { workspace = true }
 # A fast seeded hash for the dictionaries a read builds its text columns with (`columns`).
 foldhash = "0.2"
+# Identifies accidental changes to the saved project used for desktop recovery, and fingerprints
+# flagged geometry (`wkb::fingerprint`) on every target.
+twox-hash = { version = "2.1.5", default-features = false, features = ["xxhash3_128"] }
 
 # A Shapefile's `.dbf` header holds the day it was written, which `dbase` reads from `time`'s
 # clock. Without this feature that clock is std's, which panics in the browser, so a Shapefile
@@ -78,8 +81,6 @@ webpki-roots = { workspace = true }
 # Native web clients verify servers with the system's trust (see `http`).
 # Hashes a source's files, to tell whether they changed since a layer was read (`sync`).
 sha2 = { workspace = true }
-# Identifies accidental changes to the saved project used for desktop recovery.
-twox-hash = { version = "2.1.5", default-features = false, features = ["xxhash3_128"] }
 getrandom = "0.3"
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip", "platform-verifier"] }
 # Private temporary workspaces for downloaded JPEG 2000 conversion through GDAL.
@@ -98,6 +99,10 @@ rustls-native-certs = "0.8"
 [target.'cfg(all(unix, not(target_arch = "wasm32")))'.dependencies]
 # Safe effective-UID and no-follow operations for private Shapefile index caches.
 rustix = { version = "1.1", features = ["process", "fs"] }
+
+# File link count on Windows via GetFileInformationByHandle without unsafe (#5158).
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1"
 
 [features]
 # PDF pages read as rasters, GeoPDFs placed by their coordinates (#2336): the desktop, command line
@@ -126,6 +131,8 @@ proptest = { workspace = true }
 lerc-writer = "0.5"
 # Building FlatGeobuf geometries no writer makes (the version flatgeobuf uses).
 flatbuffers = "25.12"
+# A second Deflate decoder for the streams the raster writers make (the version already in the tree).
+zlib-rs = { version = "0.6", default-features = false, features = ["rust-allocator"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 # Writing the 7z packages the unpack tests read (#4159).

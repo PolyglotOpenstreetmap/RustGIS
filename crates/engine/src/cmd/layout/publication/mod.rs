@@ -81,6 +81,76 @@ pub(in crate::cmd::layout) fn landscape_suits(aspect: f64, short: f64, long: f64
     map_w(long, short) > 1.03 * map_w(short, long)
 }
 
+enum PublicationOutcome {
+    Done(Value),
+    RetrySources(Vec<String>),
+}
+
+/// Default Sources for a publication sheet at `scales` (or all shown layers when `None`), capped at
+/// [`MAX_PUBLICATION_LINES`] with a `dropped.copyright` notice when credits are left out.
+fn collect_default_sources(
+    map: &rustgis_map::Map,
+    scales: Option<&[f64]>,
+) -> (crate::render::MapCredits, Option<rustgis_data::loss::Note>) {
+    let mut info = crate::render::map_credits(map, scales);
+    let cut_loss = (info.credits.len() > MAX_PUBLICATION_LINES).then(|| {
+        let total = info.credits.len();
+        let dropped = total - MAX_PUBLICATION_LINES;
+        info.credits.truncate(MAX_PUBLICATION_LINES);
+        rustgis_data::loss::Note::loss(
+            rustgis_data::loss::LossCode::DroppedCopyright,
+            format!("{dropped} of {total} credits left out of Sources, which holds at most {MAX_PUBLICATION_LINES}"),
+        )
+    });
+    (info, cut_loss)
+}
+
+/// Warnings for visible layers whose credits are missing, not yet read or unreadable when Sources
+/// was filled by default (#5081).
+fn push_credit_warnings(warnings: &mut Vec<String>, info: &crate::render::MapCredits) {
+    if !info.uncredited_layers.is_empty() {
+        let n = info.uncredited_layers.len();
+        let names = crate::names_said(&info.uncredited_layers);
+        let msg = if n == 1 {
+            format!("1 visible layer has no credit ({names}): set one with layer.credit, or give \"sources\"")
+        } else {
+            format!("{n} visible layers have no credit ({names}): set credits with layer.credit, or give \"sources\"")
+        };
+        warnings.push(msg);
+    }
+    if !info.uncredited_tiles.is_empty() {
+        let n = info.uncredited_tiles.len();
+        let names = crate::names_said(&info.uncredited_tiles);
+        let msg = if n == 1 {
+            format!("1 visible tile layer has no credit ({names}): give \"sources\"")
+        } else {
+            format!("{n} visible tile layers have no credit ({names}): give \"sources\"")
+        };
+        warnings.push(msg);
+    }
+    if !info.pending_tiles.is_empty() {
+        let n = info.pending_tiles.len();
+        let names = crate::names_said(&info.pending_tiles);
+        let msg = if n == 1 {
+            format!("1 visible tile layer's credit isn't known yet ({names}): draw the map first, or give \"sources\"")
+        } else {
+            format!("{n} visible tile layers' credits aren't known yet ({names}): draw the map first, or give \"sources\"")
+        };
+        warnings.push(msg);
+    }
+    if !info.failed_tiles.is_empty() {
+        let n = info.failed_tiles.len();
+        let msg = if let [(name, err)] = info.failed_tiles.as_slice() {
+            let name = crate::names_said(std::slice::from_ref(name));
+            format!("1 visible tile layer's credit couldn't be read ({name}: {err}): give \"sources\"")
+        } else {
+            let names: Vec<String> = info.failed_tiles.iter().map(|(name, _)| name.clone()).collect();
+            format!("{n} visible tile layers' credits couldn't be read ({}): give \"sources\"", crate::names_said(&names))
+        };
+        warnings.push(msg);
+    }
+}
+
 /// `layout.publication`: a finished sheet or figure of the active map, its extent fitted at a
 /// round scale, with a graticule, legend, scale bar and north arrow; a sheet adds a frame, title,
 /// subtitle and a footer of two boxed columns (sources, cartographic reference) with a note and
@@ -95,8 +165,29 @@ pub(in crate::cmd::layout) fn landscape_suits(aspect: f64, short: f64, long: f64
 /// and where the projection stretches, up to four moved frames per scale on their own (in Web
 /// Mercator, the two moved up and down)
 /// (#1379; the whole command took about 0.7 s on a 14 MB geology map, 0.2 s before the search, and
-/// 0.9 s with its layers read in place).
+/// 0.9 s with its layers read in place). When a sheet fills Sources from layer credits by default
+/// (#5081), fitting reconciles credits before `sync_to_frame` or `frame_coverage` runs (pure
+/// layout math); only if legend placement shifts scale across a layer's scale threshold (or a
+/// cold local archive finishes reading during layout) does a second full render pass run (at most
+/// twice total, roughly doubling the single-pass cost in that rare case; tile credit lookups
+/// themselves are non-blocking).
 pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResult {
+    let mut settled = None;
+    for pass in 0..3 {
+        match publication_inner(s, p, settled, pass < 2)? {
+            PublicationOutcome::Done(out) => return Ok(out),
+            PublicationOutcome::RetrySources(credits) => settled = Some(credits),
+        }
+    }
+    Err("layout.publication could not settle its default Sources: give \"sources\"".into())
+}
+
+fn publication_inner(
+    s: &mut Session,
+    p: &Value,
+    settled_sources: Option<Vec<String>>,
+    can_retry_sources: bool,
+) -> Result<PublicationOutcome, String> {
     let (auto, profile) = publication_profile(p)?;
     let (sheet, page_w, page_h) = (profile.sheet, profile.width, profile.height);
     let slide = rustgis_map::layout::is_slide_page(profile.id);
@@ -139,7 +230,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     let plane = rectangle.unwrap_or_else(|| projected_extent(s, &extent));
     let one = |k: &str| texts_of(p, k).map(|t| t.map(|t| t.join(" ")).filter(|t| !t.trim().is_empty()));
     let (title, subtitle, note) = (one("title")?, one("subtitle")?, one("note")?);
-    let sources = texts_of(p, "sources")?.unwrap_or_default();
+    let sources_given = texts_of(p, "sources")?;
     let reference = texts_of(p, "reference")?;
     // The language its own words are written in (#3740): what is given is written as given.
     let language = sheet_language(p)?.unwrap_or(SheetLanguage::ENGLISH);
@@ -273,6 +364,38 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     let (ring_l, ring_r) = (ring(labelled.left, ring_side), ring(labelled.right, ring_side));
     let (ring_t, ring_b) = (ring(labelled.top, ring_end), ring(labelled.bottom, ring_end));
     let reference = reference.unwrap_or_else(|| language.reference(step.is_some()).map(Into::into).to_vec());
+    // Without an explicit `sources` key, a sheet fills Sources from the visible layers' distinct
+    // credits (tile basemap and overlay attributions last) and warns about visible layers without
+    // a credit (#5081).
+    let sources_auto = sources_given.is_none() && sheet;
+    let sources = match sources_given {
+        Some(given) => given,
+        None if !sheet => Vec::new(),
+        None => match settled_sources {
+            Some(credits) => credits,
+            None if mosaic => {
+                // Start mosaics with empty provisional Sources so layers outside every frame's
+                // scale range cannot overflow the footer before `fit_frame` and `panel_views`
+                // settle the real per-frame scales below.
+                Vec::new()
+            }
+            None => {
+                // Initial frame estimate for the first page-layout pass (mirrors Classic/Panel/Edge
+                // margins below); reconciled against the fitted frame right after `fit_frame` and
+                // again after surround placement settles.
+                let texts_h = if style == Style::Panel { 50.0 } else { 100.0 } * k;
+                let sides_w = if style == Style::Edge { 0.0 } else { 30.0 * k };
+                let est_w =
+                    (if style.has_column() { 0.68 * (page_w - sides_w) } else { page_w - sides_w } - ring_l - ring_r - 2.0 * room_side)
+                        .max(1.0);
+                let est_h = (page_h - texts_h - ring_t - ring_b - 2.0 * room_end).max(1.0);
+                let sources_scale = fit_frame(s.map(), &extent, rectangle.as_ref(), whole_globe, (est_w, est_h))
+                    .map(|(c, fitted)| crate::render::layout::frame_render_scale(s.map(), c, fixed_scale.unwrap_or(fitted)));
+                collect_default_sources(s.map(), sources_scale.as_ref().map(std::slice::from_ref)).0.credits
+            }
+        },
+    };
+    let mut sources_cut_loss = None;
     let step_said = step.map_or_else(
         || "—".to_string(),
         |x| match step_y {
@@ -322,8 +445,8 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     // holding it is wider than the box with the name in it, the text is stored as it is and its
     // element wraps to the box when drawn, so it still follows a rename of the map; its box is
     // sized by the lines the page draws it in, which measures a line's ink.
-    let broken = |t: &str, w: f64, pt: f64, bold: bool, align: TextAlign, font: FontFamily| {
-        let (t, w) = (fill(t), w.max(1.0));
+    let broken_inner = |t: &str, w: f64, pt: f64, bold: bool, align: TextAlign, font: FontFamily, expand_sheet: bool| {
+        let (t, w) = (if expand_sheet { fill(t) } else { t.to_string() }, w.max(1.0));
         let width = |x: &str| match font {
             FontFamily::Serif => crate::render::report::serif_width_mm(&drawn(x), pt as f32, bold),
             FontFamily::Sans => crate::render::report::width_mm(&drawn(x), pt as f32, bold),
@@ -339,8 +462,10 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             Broken::from(crate::render::report::wrap_with(&t, w, width))
         }
     };
+    let broken = |t: &str, w: f64, pt: f64, bold: bool, align: TextAlign, font: FontFamily| broken_inner(t, w, pt, bold, align, font, true);
     let wrap_as = |t: &str, w: f64, pt: f64, bold: bool| broken(t, w, pt, bold, TextAlign::Left, FontFamily::Sans);
     let wrap = |t: &str, w: f64, pt: f64| wrap_as(t, w, pt, false);
+    let wrap_auto_source = |t: &str, w: f64, pt: f64| broken_inner(t, w, pt, false, TextAlign::Left, FontFamily::Sans, false);
     let pitch = crate::render::layout::line_pitch_mm;
     let ink = Rgba::rgb(0x2B, 0x26, 0x20);
     let soft = Rgba::rgb(0x5E, 0x55, 0x47);
@@ -370,7 +495,11 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                 // Filled first, so `{projection}` reads in capitals too; the live tokens left keep
                 // their case (wrap_as fills again, which then finds nothing).
                 let head = wrap_as(&capitals(&fill(&head)), tw, head_pt, true);
-                let parts: Vec<Broken> = texts.iter().map(|t| wrap(t, tw, body_pt)).filter(|b| !b.lines.is_empty()).collect();
+                let parts: Vec<Broken> = if sources_auto && name == "Sources" {
+                    texts.iter().map(|t| wrap_auto_source(t, tw, body_pt)).filter(|b| !b.lines.is_empty()).collect()
+                } else {
+                    texts.iter().map(|t| wrap(t, tw, body_pt)).filter(|b| !b.lines.is_empty()).collect()
+                };
                 let text = parts.iter().map(|b| b.text.as_str()).collect::<Vec<_>>().join("\n");
                 // One of them wrapping as drawn wraps their element, so all are measured so.
                 let body = if parts.iter().any(|b| b.wrap) {
@@ -1203,6 +1332,24 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         }
         panel_views.push((panel_center, panel.scale.unwrap_or(fitted)));
     }
+    let frame_render_scales = |map: &rustgis_map::Map, center: Coord, scale: f64| -> Vec<f64> {
+        let mut scales = Vec::with_capacity(1 + panel_views.len());
+        scales.push(crate::render::layout::frame_render_scale(map, center, scale));
+        for &(panel_center, panel_scale) in &panel_views {
+            scales.push(crate::render::layout::frame_render_scale(map, panel_center, panel_scale));
+        }
+        scales
+    };
+    if sources_auto {
+        let scales = frame_render_scales(s.map(), center, scale);
+        let (fitted_info, _) = collect_default_sources(s.map(), Some(&scales));
+        if fitted_info.credits != sources {
+            if !can_retry_sources {
+                return Err("layout.publication could not settle its default Sources: give \"sources\"".into());
+            }
+            return Ok(PublicationOutcome::RetrySources(fitted_info.credits));
+        }
+    }
     warnings.extend(panels_warning(
         &too_small,
         "is at a scale that doesn't show its whole extent",
@@ -1281,6 +1428,8 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         None => (0.3 * fw.min(fh)).clamp(18.0, 45.0),
     };
     let mut locator_cut = None;
+    let mut locator_losses: Vec<rustgis_data::loss::Note> = Vec::new();
+    let mut globe_map: Option<(Option<usize>, rustgis_map::Map)> = None;
     let globe_locator = match locators.contains(&Locator::Globe) {
         false => None,
         true => {
@@ -1315,12 +1464,13 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             // so the project keeps a sketch of the layers for it, not a second full copy of them.
             let tolerance_m = globe * 1e-4;
             // What Simplify left alone or changed beyond simplifying in what the sketch keeps (a
-            // latitude past a pole taken as the pole, a polygon left as it was): said in the
-            // warnings, one per kind (#1811).
+            // latitude past a pole taken as the pole, a polygon left as it was, a valid polygon made
+            // invalid, #4520): said in the warnings, one per kind (#1811).
             let notes = std::cell::Cell::new(rustgis_analysis::SimplifyNotes::default());
             // On the locator, sub-tolerance rings keep their outline rather than becoming triangles.
             let sketch = |g: &rustgis_data::Geometry| {
                 let (mut simple, mut said) = rustgis_analysis::simplify_geometry(g, tolerance_m);
+                let mut restored = false;
                 if let (rustgis_data::Geometry::Polygon(original), rustgis_data::Geometry::Polygon(reduced)) = (g, &mut simple) {
                     for (original, reduced) in original.iter().flatten().zip(reduced.iter_mut().flatten()) {
                         let mut extent = Extent::EMPTY;
@@ -1337,8 +1487,14 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                             // The ring as it was: its vertices past a pole stay where they were.
                             said.past_pole = said.past_pole.saturating_sub(rustgis_analysis::past_pole(original.iter()));
                             *reduced = original.clone();
+                            restored = true;
                         }
                     }
+                }
+                // What it keeps is counted again for validity (#4520): a ring put back may undo a
+                // problem, or meet a simplified one.
+                if restored {
+                    said.recount_invalid(g, &simple);
                 }
                 match &simple {
                     rustgis_data::Geometry::Polygon(polys) if polys.iter().flatten().all(|ring| ring.len() >= 4) => {
@@ -1379,7 +1535,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                     // Sized once: the layer keeps these rows, so no spare capacity is left behind.
                     let mut features = rustgis_data::Features::from(Vec::with_capacity(lonlat.features.len()));
                     for f in lonlat.features.rows() {
-                        features.push_parts(f.id(), f.geometry().map(sketch), f.values().cloned().collect());
+                        features.push_parts(f.id(), f.geometry().map(sketch), f.values().map(|v| v.to_value()).collect());
                     }
                     layer.dataset.features = features;
                     layer.touch_geometry();
@@ -1389,15 +1545,20 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                 })
                 .collect::<Result<_, String>>()?;
             // All but reaching beyond 85.05°, which any world map does (`without_polar`).
-            warnings.extend(notes.get().without_polar().messages("the globe locator, simplifying its polygons"));
-            let name = m.name.clone();
-            match orphan.and_then(|i| s.project.maps.get_mut(i)) {
-                Some(old) => {
-                    *old = m;
-                    warnings.push(format!("the map '{name}', which no layout showed, is replaced by this sheet's globe"));
+            // Route coded losses through `Session::say` alone (not `warnings` too) so `--strict`,
+            // Python, MCP and desktop see each loss once with its code (#4520).
+            for note in notes.get().without_polar().notes("the globe locator, simplifying its polygons") {
+                if note.loss.is_some() {
+                    locator_losses.push(note);
+                } else {
+                    warnings.push(note.text);
                 }
-                None => s.project.maps.push(m),
             }
+            let name = m.name.clone();
+            if orphan.and_then(|i| s.project.maps.get(i)).is_some() {
+                warnings.push(format!("the map '{name}', which no layout showed, is replaced by this sheet's globe"));
+            }
+            globe_map = Some((orphan, m));
             Some((name, globe, FrameShape::Circle, center))
         }
     };
@@ -1595,12 +1756,12 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     if let Some(known) = sizes.filter(|_| column.is_none() && content_h > 0.0) {
         let need = |room: (f64, f64)| known.iter().position(|size| whole(*size).0 <= room.0 && whole(*size).1 <= room.1);
         let flat = s.map().flat();
-        let at = flat.forward_checked(center).filter(|_| !plane.is_empty());
+        let at = flat.forward_checked_unnoted(center).filter(|_| !plane.is_empty());
         if let Some(at) = at.filter(|_| coverage.as_ref().is_some_and(|c| need(free_room(c)).is_none())) {
             let (centred, asked_scale) = (center, scale);
-            let ground_at = flat.ground_per_unit(at);
+            let ground_at = s.map().plane_ground_per_unit(at);
             let continuous = coverage.as_ref().is_some_and(|(gw, gh, cells)| {
-                let mm = 1000.0 * flat.ground_per_unit(plane.center()) * s.map().body().ratio() / asked_scale;
+                let mm = 1000.0 * s.map().plane_ground_per_unit(plane.center()) * s.map().body().ratio() / asked_scale;
                 let (half_w, half_h) = (plane.width() * mm / 2.0, plane.height() * mm / 2.0);
                 let (gw, gh) = (*gw as usize, *gh as usize);
                 let (mut inside, mut inside_drawn, mut outside, mut outside_drawn) = (0usize, 0usize, 0usize, 0usize);
@@ -1644,7 +1805,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                 passes.into_iter().filter(|(factor, veil)| (!*veil || continuous) && (*factor == 1.0 || (sheet && fixed_scale.is_none())))
             {
                 let tried = if factor == 1.0 { asked_scale } else { round_scale(asked_scale * factor) };
-                let mm = 1000.0 * flat.ground_per_unit(plane.center()) * s.map().body().ratio() / tried;
+                let mm = 1000.0 * s.map().plane_ground_per_unit(plane.center()) * s.map().body().ratio() / tried;
                 // How far the extent, centred, can go each way and stay inside that side's margin
                 // (a figure labels only its left and bottom edges, so they differ).
                 let (half_w, half_h) = (plane.width() * mm / 2.0, plane.height() * mm / 2.0);
@@ -1732,7 +1893,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                         continue;
                     }
                     let (cx, cy) = (at.x - dx / mm, at.y + dy / mm);
-                    let there = if still { Some(centred) } else { flat.inverse(Coord::new(cx, cy)) };
+                    let there = if still { Some(centred) } else { flat.inverse_unnoted(Coord::new(cx, cy)) };
                     let Some(there) = there else { continue };
                     // A frame is drawn at its own centre's ground scale, which a move changes where
                     // the projection stretches (Web Mercator's, with the latitude; a conic's, a
@@ -1747,8 +1908,8 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                     // A sheet then goes on to the scales tried after this one (zooming out, said); a
                     // figure keeps its scale, so with no move left the legend is laid out where the
                     // map is, as at any place no move makes room (#3514).
-                    let ground_here = flat.ground_per_unit(Coord::new(cx, cy));
-                    let here_mm = mm * ground_here / flat.ground_per_unit(plane.center());
+                    let ground_here = s.map().plane_ground_per_unit(Coord::new(cx, cy));
+                    let here_mm = mm * ground_here / s.map().plane_ground_per_unit(plane.center());
                     let clip = (
                         fx + fw / 2.0 + (plane.min_x - cx) * here_mm,
                         fy + fh / 2.0 - (plane.max_y - cy) * here_mm,
@@ -1860,6 +2021,21 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                 }
             }
         }
+    }
+    if sources_auto {
+        // Re-collect unconditionally at the settled frame scales so both legend-driven scale
+        // changes and background local archive metadata reads that completed during layout are
+        // reflected in Sources and warnings.
+        let scales = frame_render_scales(s.map(), center, scale);
+        let (final_info, final_cut_loss) = collect_default_sources(s.map(), Some(&scales));
+        if final_info.credits != sources {
+            if !can_retry_sources {
+                return Err("layout.publication could not settle its default Sources: give \"sources\"".into());
+            }
+            return Ok(PublicationOutcome::RetrySources(final_info.credits));
+        }
+        sources_cut_loss = final_cut_loss;
+        push_credit_warnings(&mut warnings, &final_info);
     }
     if !context.is_empty() {
         warnings.push(format!(
@@ -2230,7 +2406,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             covered(r) == 0.0
                 // A measured grid's lines aren't traced, so the box stays under one.
                 && grid.as_ref().is_none_or(|_| {
-                    step.is_some_and(|step| !graticule_crosses(s, center, scale, (fw, fh), (r.0 - fx, r.1 - fy, r.2, r.3), step))
+                    step.is_some_and(|step| !graticule_crosses(s, center, scale, (fw, fh), (r.0 - fx, r.1 - fy, r.2, r.3), (step, step_y.unwrap_or(step))))
                 })
                 && crate::render::layout::without_graticule(s.map_mut(), hide, |map| {
                     crate::render::layout::frame_plain_under(map, center, scale, (fw, fh), (r.0 - fx, r.1 - fy, r.2, r.3), 384)
@@ -2311,6 +2487,8 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                     show_layer_names: LayerNames::Shown,
                     class_labels: Default::default(),
                     hidden_classes: Default::default(),
+                    headings: Default::default(),
+                    patches: Default::default(),
                     show_counts: Default::default(),
                     subtitle: Default::default(),
                     sizes: Default::default(),
@@ -2425,11 +2603,23 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     }
     // Every element by name and id, for `layout.update`.
     let elements = element_list(&l);
+    if let Some((orphan, m)) = globe_map {
+        match orphan.and_then(|idx| s.project.maps.get_mut(idx)) {
+            Some(old) => *old = m,
+            None => s.project.maps.push(m),
+        }
+    }
     s.project.layouts.push(l);
     let i = s.project.layouts.len() - 1;
     s.active_layout = Some(i);
     for cut in [name_cut, locator_cut].into_iter().flatten() {
         s.notify(cut, false);
+    }
+    for note in locator_losses {
+        s.say(note);
+    }
+    if let Some(note) = sources_cut_loss {
+        s.say(note);
     }
     if mosaic {
         for said in panel_ignored_keys(p) {
@@ -2457,9 +2647,9 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     // One locator's map by name; two, both names, the inset's first.
     let mut named_maps: Vec<String> = locator_maps.into_iter().map(|(_, (map, ..))| map).collect();
     let locator = if named_maps.len() > 1 { json!(named_maps) } else { json!(named_maps.pop()) };
-    Ok(
+    Ok(PublicationOutcome::Done(
         json!({"layout": i, "name": name, "profile": profile.id, "page": [w, h], "scale": scale, "grid": step, "locator": locator, "style": style.code(), "arrangement": arrangement_used, "legendColumns": legend.as_ref().map(|_| legend_cols), "mapShift": [map_shift.0, map_shift.1], "veiled": veiled.is_some(), "legendBox": legend_rect.is_some() && !legend_bare, "elements": elements, "moved": moved, "coverage": coverage_written, "warnings": warnings}),
-    )
+    ))
 }
 
 /// What a publication's legend shows on a frame, and the room it asks for.
@@ -2639,10 +2829,10 @@ pub(in crate::cmd::layout) fn publication_legend_box(p: &Value) -> Result<bool, 
     }
 }
 
-/// Whether a line of a graticule every `step` degrees crosses `under` (mm from the top left of a
+/// Whether a graticule line crosses `under` (mm from the top left of a
 /// frame `size` mm wide and tall showing the active map at 1:`scale` around `center`): the
 /// rectangle's longitudes or latitudes, read on a grid of points over it, run past a multiple of
-/// the step. A point off the projection, or longitudes over half the globe apart, count as
+/// their respective step. A point off the projection, or longitudes over half the globe apart, count as
 /// crossed.
 pub(in crate::cmd::layout) fn graticule_crosses(
     s: &Session,
@@ -2650,23 +2840,32 @@ pub(in crate::cmd::layout) fn graticule_crosses(
     scale: f64,
     (fw, fh): (f64, f64),
     under: Rect,
-    step: f64,
+    (step, step_y): (f64, f64),
 ) -> bool {
     const N: usize = 8;
     let flat = s.map().flat();
-    let Some(at) = flat.forward_checked(center) else { return true };
-    let paper_mm_per_unit = 1000.0 * flat.ground_per_unit(at) * s.map().body().ratio() / scale;
+    let Some(at) = flat.forward_checked_unnoted(center) else { return true };
+    let paper_mm_per_unit = 1000.0 * s.map().plane_ground_per_unit(at) * s.map().body().ratio() / scale;
     let (mut lon, mut lat) = ((f64::INFINITY, f64::NEG_INFINITY), (f64::INFINITY, f64::NEG_INFINITY));
     for i in 0..=N {
         for j in 0..=N {
             let x = under.0 + under.2 * i as f64 / N as f64 - fw / 2.0;
             let y = under.1 + under.3 * j as f64 / N as f64 - fh / 2.0;
-            let Some(ll) = flat.inverse(Coord::new(at.x + x / paper_mm_per_unit, at.y - y / paper_mm_per_unit)) else { return true };
+            let Some(ll) = flat.inverse_unnoted(Coord::new(at.x + x / paper_mm_per_unit, at.y - y / paper_mm_per_unit)) else {
+                return true;
+            };
             (lon, lat) = ((lon.0.min(ll.x), lon.1.max(ll.x)), (lat.0.min(ll.y), lat.1.max(ll.y)));
         }
     }
-    let crossed = |(lo, hi): (f64, f64)| (lo / step).floor() != (hi / step).floor() || (lo / step).fract() == 0.0;
-    !step.is_finite() || step <= 0.0 || lon.1 - lon.0 > 180.0 || crossed(lon) || crossed(lat)
+    let crossed = |(lo, hi): (f64, f64), step: f64| {
+        if !step.is_finite() || step <= 0.0 {
+            return true;
+        }
+        // Match the minimum interval in graticule_lines on both axes.
+        let step = step.max(0.001);
+        (lo / step).floor() != (hi / step).floor() || (lo / step).fract() == 0.0
+    };
+    lon.1 - lon.0 > 180.0 || crossed(lon, step) || crossed(lat, step_y)
 }
 
 /// Whether the publication may veil what lies outside the extent when nothing else leaves its

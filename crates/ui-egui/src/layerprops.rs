@@ -335,14 +335,15 @@ fn source(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
         if crate::reloaddata::supported(l) && ui.button(tl!("Reload Data")).on_hover_text(tl!(crate::reloaddata::HELP)).clicked() {
             run(app, "ui.reloadData", json!({"layer": l.id}));
         }
+        crate::panes::units_button(app, ui, l);
         if !l.is_raster() && ui.button(tl!("Define Projection…")).clicked() {
             run(app, "ui.dialog", json!({"name": "defineProjection"}));
         }
     });
 }
 
-/// When and how the layer draws: its visibility range, transparency, masking, a raster's blend or
-/// a feature layer's reference scale, its depth priority and, for a polygon layer, its extrusion.
+/// When and how the layer draws: its visibility range, transparency, masking, a raster's blend and
+/// tone or a feature layer's reference scale, its depth priority and, for a polygon layer, its extrusion.
 fn display(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
     heading(ui, "Visibility Range", t);
     crate::ribbon::scale_range_rows(app, ui, l, "layer_properties_scale", 12.5);
@@ -355,6 +356,12 @@ fn display(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
     crate::panes::transparency_row(app, ui, l);
     if l.is_raster() {
         blend_row(app, ui, l);
+        egui::CollapsingHeader::new(tl!("Tone")).id_salt(("layer_properties_tone", l.id)).default_open(l.tone.is_some()).show(ui, |ui| {
+            if let Some(mut p) = crate::ribbon::tone_rows(ui, ("properties", l.instance_id()), l.tone) {
+                p["layer"] = json!(l.id);
+                run(app, "layer.tone", p);
+            }
+        });
     }
     mask_row(app, ui, l);
     if !l.is_raster() && !l.graphics {
@@ -388,7 +395,7 @@ fn extrusion(app: &mut RustGisApp, ui: &mut Ui, l: &Layer) {
             .selected_text(shown)
             .width(160.0)
             .show_ui(ui, |ui| {
-                crate::ribbon::extrusion_type_choices(ui, app, l.id, x, &fields);
+                crate::ribbon::extrusion_type_choices(ui, app, l.id, x, &fields, |ui, on, label| ui.radio(on, label));
             })
             .response
             .labelled_by(input_label.id);
@@ -409,7 +416,7 @@ fn extrusion(app: &mut RustGisApp, ui: &mut Ui, l: &Layer) {
             .selected_text(shown)
             .width(160.0)
             .show_ui(ui, |ui| {
-                crate::ribbon::extrusion_base_choices(ui, app, l.id, x, &fields);
+                crate::ribbon::extrusion_base_choices(ui, app, l.id, x, &fields, |ui, on, label| ui.radio(on, label));
             })
             .response
             .labelled_by(input_label.id)
@@ -647,7 +654,7 @@ fn query(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                 );
             }
             Some(Shown::Invalid(e)) => {
-                ui.label(RichText::new(crate::i18n::fmt("Invalid: {error}", &[("error", e)])).small().color(t.red));
+                crate::diagnosticlog::invalid_expression(ui, e, t);
             }
             Some(Shown::Failed(e)) => {
                 ui.label(RichText::new(e).small().color(t.red));
@@ -973,6 +980,27 @@ mod tests {
         assert!(h.query_by_label("octets 88 to 4971").is_some(), "the source is hidden when the cells can't be read");
     }
 
+    /// A raster whose file couldn't be read with a coded error says the cause on the Source tab,
+    /// without the code, and keeps the whole message under Technical details.
+    #[test]
+    fn the_source_tab_says_a_coded_raster_read_error_without_the_code() {
+        let mut app = with_cities();
+        let raster = add_raster(&mut app);
+        let coded = "[error.file-not-found] /data/dem.tif: i/o: No such file or directory (os error 2)";
+        let r = app.session.map_mut().layer_mut(raster).and_then(|l| l.raster.as_mut()).unwrap();
+        (r.data, r.error) = (None, Some(coded.into()));
+        app.run("ui.pane.layerProperties", json!({"layer": raster, "tab": "source"})).unwrap();
+        let mut h = harness(app);
+        h.run();
+        assert!(h.query_by_label("The raster's data couldn't be read.").is_some());
+        let cause = crate::diagnosticlog::plain_cause(coded).unwrap();
+        assert!(h.query_by_label(&cause).is_some(), "{cause} isn't shown");
+        assert!(h.query_by_label_contains("[error.").is_none(), "the code is shown");
+        h.get_by_label("Technical details").click();
+        h.run();
+        assert!(h.query_by_label(coded).is_some(), "the whole message isn't under Technical details");
+    }
+
     fn query_box(h: &egui_kittest::Harness<'static, RustGisApp>) -> String {
         h.get_by_role_and_label(Role::MultilineTextInput, "Where").value().unwrap_or_default()
     }
@@ -1086,6 +1114,40 @@ mod tests {
         assert!(h.state().session.notices_since(mark).iter().any(|n| n.text.contains("no field of this layer holds dates")));
     }
 
+    /// Tone on a raster's Display tab (#5200): one setting a change, one undo step, and Reset; a
+    /// feature layer has none.
+    #[test]
+    fn the_display_tab_sets_a_rasters_tone() {
+        let mut app = with_cities();
+        let raster = add_raster(&mut app);
+        let mut h = harness(app);
+        h.run();
+        open_tab(&mut h, "Display");
+        assert!(h.query_by_label("Tone").is_none(), "a feature layer takes no tone");
+        h.state_mut().session.run("layer.select", &json!({"layer": raster})).unwrap();
+        h.run_steps(2);
+        h.get_by_label("Tone").click();
+        h.run();
+        let tone = |h: &egui_kittest::Harness<'static, RustGisApp>| h.state().session.map().layer(raster).unwrap().tone;
+        assert!(h.get_by_role_and_label(Role::Button, "Reset").accesskit_node().is_disabled(), "nothing to take off");
+        let steps = h.state().session.undo_depth();
+        let track = h.get_by_role_and_label(Role::Slider, "Brightness").rect();
+        let at = track.right_center() - egui::vec2(1.0, 0.0);
+        h.event(egui::Event::PointerMoved(at));
+        h.run();
+        for pressed in [true, false] {
+            let button = egui::PointerButton::Primary;
+            h.event(egui::Event::PointerButton { pos: at, button, pressed, modifiers: egui::Modifiers::NONE });
+            h.run();
+        }
+        let set = tone(&h).expect("the track click sets a tone");
+        assert!(set.brightness > 80.0 && set.saturation == 0.0 && set.contrast == 0.0, "{set:?}");
+        assert_eq!(h.state().session.undo_depth(), steps + 1);
+        h.get_by_role_and_label(Role::Button, "Reset").click();
+        h.run();
+        assert_eq!(tone(&h), None);
+    }
+
     /// A raster has no Query or Time tab: the pane shows General instead, and the tab comes back
     /// with the next feature layer.
     #[test]
@@ -1185,6 +1247,12 @@ mod tests {
         let mut h = harness(app);
         finish_query_count(&mut h);
         open_tab(&mut h, "Query");
+        type_query(&mut h, "(1");
+        h.get_by_label("Invalid: The expression is missing a closing parenthesis.");
+        assert!(h.get_by_role_and_label(Role::Button, "Apply").accesskit_node().is_disabled());
+        h.get_by_role_and_label(Role::MultilineTextInput, "Where").click();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.key_press(egui::Key::Backspace);
         type_query(&mut h, "no_such_field > 1");
         assert!(h.query_by_label_contains("Invalid:").is_some(), "the error is shown");
         h.get_by_role_and_label(Role::Button, "Apply").click();

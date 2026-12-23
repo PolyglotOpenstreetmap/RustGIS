@@ -6,7 +6,8 @@
 //! beyond the project (files, the network, the user's own automation) need the user's approval
 //! first ([`gate`]).
 
-use rustgis_engine::data::{Value as Attr, progress, query, value::cmp_number};
+use rustgis_engine::data::cmd_error::CmdError;
+use rustgis_engine::data::{Value as Attr, ValueRef as AttrRef, progress, query, value::cmp_number};
 use rustgis_engine::policy::{Call, Outcome, Permit, Scope};
 use rustgis_engine::{Session, analysis, project};
 use serde_json::{Value, json};
@@ -59,19 +60,19 @@ pub fn defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "search_commands",
-            description: "Search RustGIS commands (map navigation, layers, symbology, labels, selection, editing, layouts, export…) by words. Returns each command's id, label, ribbon location and parameters.",
+            description: "Search RustGIS commands (map navigation, layers, symbology, labels, selection, editing, layouts, export…) by words. Returns how many match and the best ones, each as {id, label, keys, changesProject}: keys lists its parameter keys, an optional one ending in ?. Give ids to read commands' full parameter help (types, defaults, what each key does) instead.",
             schema: json!({
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Words to look for, e.g. \"basemap\", \"label field\", \"zoom layer\""},
-                    "limit": {"type": "integer", "description": "At most this many (default 12)"}
-                },
-                "required": ["query"]
+                    "limit": {"type": "integer", "description": "At most this many hits (default 8)"},
+                    "ids": {"type": "array", "items": {"type": "string"}, "maxItems": MAX_HELP_IDS, "description": "Command ids whose full help to give (at most 5), e.g. [\"layer.addUrl\"]; with or instead of query"}
+                }
             }),
         },
         ToolDef {
             name: "run_command",
-            description: "Run a RustGIS command by id with JSON parameters (see search_commands for ids and parameters). Project edits are undoable. For edit.addPoint, newLayer:true creates a new Points layer regardless of selection (omit layer). Source publication and other external file writes cannot be undone. Commands that read or write files, use the network or replace the project ask the user first. A notice that reports lost data with a loss code is also in the result's losses, as {code, kind, text, action}; for an assumed.* code, ask the user rather than guess.",
+            description: "Run a RustGIS command by id with JSON parameters, e.g. {\"command\": \"layer.zoomTo\", \"params\": {\"layer\": \"Cities\"}} (search_commands finds ids and their keys). Project edits are undoable. Use project.needsAttention to find what needs attention in the project (missing or unreadable layer sources, and layers whose features Check Geometry flagged as invalid this session, one row per layer with a count), with what to do and the actions that fix it; attention.features lists a row's flagged features a page at a time, each with actions that take that one feature by its row, id and fingerprint; attention.exclude says features (by fingerprint) or a whole layer need no attention, with a required reason the user gave, saved with the project and undoable (the user approves each, seeing the reason); attention.include takes that back and attention.exclusions lists them. Source publication and other external file writes cannot be undone. Commands that read or write files, use the network or replace the project ask the user first. A notice that reports lost data with a loss code is also in the result's losses, as {code, kind, text, action}; for an assumed.* code, ask the user rather than guess. A call with a key the command doesn't read is refused and changes nothing; its error names the key and lists the command's parameters.",
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -83,7 +84,7 @@ pub fn defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "search_tools",
-            description: "Search geoprocessing tools (buffer, clip, dissolve, spatial join, statistics, raster analysis…) by words. Returns each tool's id, name, toolbox and summary.",
+            description: "Search geoprocessing tools (buffer, clip, dissolve, spatial join, statistics, raster analysis…) by words. Returns each tool's id, name, toolbox, summary and params, in brief: name:kind each, ? when it may be left out, =its default.",
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -95,7 +96,7 @@ pub fn defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "describe_tool",
-            description: "A geoprocessing tool's parameters: name, kind, whether required, default and help.",
+            description: "A geoprocessing tool's parameters in full: name, kind, whether required, default and help (search_tools already lists them in brief).",
             schema: json!({
                 "type": "object",
                 "properties": {"tool": {"type": "string", "description": "Tool id"}},
@@ -104,7 +105,7 @@ pub fn defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "run_tool",
-            description: "Run a geoprocessing tool. Its output is added to the map as a new layer, or to the project as a standalone table (for example Summary Statistics), whose name the result gives (use it as the input of a next step; read a table with read_features). One undo step. As for run_command, a notice that reports lost data with a loss code is also in the result's losses, as {code, kind, text, action}.",
+            description: "Run a geoprocessing tool. Its output is added to the map as a new layer, or to the project as a standalone table (for example Summary Statistics), whose name the result gives (use it as the input of a next step; read a table with read_features). One undo step. As for run_command, a notice that reports lost data with a loss code is also in the result's losses, as {code, kind, text, action}. A parameter the tool doesn't read is refused, changing nothing; the error names it and lists the tool's parameters.",
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -116,7 +117,7 @@ pub fn defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "run",
-            description: "Run several RustGIS commands in one call, as one undo step (none when its lines only read the project, moved the view, exported, left a request, or ran a command that reports it changed nothing, such as a move to where the layers already are; a line that sets a value to the one it has still counts): a script with one `command-id {json}` per line (# starts a comment), e.g. `map.basemap {\"name\": \"ocean\"}`. A failing line stops the script, nothing it did to the project is kept (a file an earlier line wrote stays written), and the error names the line. Returns {success, result (the last command's), lines, layersAdded, notices, losses ({code, kind, text, action} for each notice that reports lost data with a loss code), error, duration_s}. Each line follows the same rules as run_command.",
+            description: "Run several RustGIS commands in one call, as one undo step (none when its lines only read the project, moved the view, exported, left a request, or ran a command that reports it changed nothing, such as a move to where the layers already are; a line that sets a value to the one it has still counts): a script with one `command-id {json}` per line (# starts a comment), e.g. `layer.addSample {\"name\": \"cities\"}` then `layer.zoomTo {\"layer\": \"Cities\"}` then `map.basemap {\"name\": \"ocean\"}` on three lines. A failing line stops the script, nothing it did to the project is kept (a file an earlier line wrote stays written), and the error names the line. Returns {success, result (the last command's), lines, layersAdded, notices, losses ({code, kind, text, action} for each notice that reports lost data with a loss code), error, duration_s}. Each line follows the same rules as run_command.",
             schema: json!({
                 "type": "object",
                 "properties": {"script": {"type": "string", "description": "One command per line: id {json}"}},
@@ -226,9 +227,17 @@ pub(crate) fn selects_layer(name: &str, args: &Value) -> bool {
     }
 }
 
+fn list_layers_params(args: &Value) -> Value {
+    json!({
+        "nameFilter": str_arg(args, "name_filter"),
+        "includeFields": args.get("include_fields").and_then(Value::as_bool).unwrap_or(true),
+    })
+}
+
 /// The executor's strict envelope is the only input to engine planning.
 pub fn policy_call(call: &ToolCall) -> Result<Option<Call>, String> {
     let c = match call.name.as_str() {
+        "list_layers" => Some(Call::command("info.project", list_layers_params(&call.args))),
         "run_command" => Some(Call::command(&str_arg(&call.args, "command").ok_or("command is required")?, params_arg(&call.args)?)),
         "run_tool" => Some(Call::tool(&str_arg(&call.args, "tool").ok_or("tool is required")?, params_arg(&call.args)?)),
         "run" => Some(Call::script(call.args.get("script").and_then(Value::as_str).ok_or("script is required")?)),
@@ -431,7 +440,7 @@ fn draw_map(s: &mut Session, region: Option<[f64; 4]>, asked: (Option<f64>, Opti
     s.view_size = view_size;
     let (png, w, h) = drawn?;
     let m = s.map();
-    let c = m.center_lonlat();
+    let centre = centre_text(m);
     let smaller = if (w, h) != (asked_w, asked_h) {
         format!(", smaller than the {asked_w:.0} x {asked_h:.0} asked, to fit the {:.2} MB a picture may weigh", max as f64 / 1e6)
     } else {
@@ -439,7 +448,7 @@ fn draw_map(s: &mut Session, region: Option<[f64; 4]>, asked: (Option<f64>, Opti
     };
     let shown = match region {
         Some([west, south, east, north]) => format!("region {west}, {south}, {east}, {north} (west, south, east, north)"),
-        None => format!("centre {:.4}, {:.4} (lon, lat), scale 1:{:.0}", c.x, c.y, m.scale()),
+        None => format!("centre {centre}, scale 1:{:.0}", m.scale()),
     };
     let caption = format!("Map \"{}\", {} layers, {shown}, {w:.0} x {h:.0} px{smaller}.", m.name, m.layers.len());
     Ok((caption, png, w as u32, h as u32))
@@ -510,12 +519,12 @@ fn draw_layout(
 }
 
 /// Runs a call; `Err` is a result the model is told failed.
-pub fn run(s: &mut Session, call: &ToolCall, scope: Scope, permit: Option<Permit>) -> Result<String, String> {
+pub fn run(s: &mut Session, call: &ToolCall, scope: Scope, permit: Option<Permit>) -> Result<String, CmdError> {
     run_with_budget(s, call, DEFAULT_OUTPUT_TOKENS, scope, permit)
 }
 
 /// Runs a call with a per-result token estimate, capped by the absolute ceiling.
-pub fn run_with_budget(s: &mut Session, call: &ToolCall, tokens: usize, scope: Scope, permit: Option<Permit>) -> Result<String, String> {
+pub fn run_with_budget(s: &mut Session, call: &ToolCall, tokens: usize, scope: Scope, permit: Option<Permit>) -> Result<String, CmdError> {
     run_tracking_pending(s, call, tokens, scope, permit).map(|(content, _)| content)
 }
 
@@ -526,13 +535,13 @@ pub(crate) fn run_tracking_pending(
     tokens: usize,
     scope: Scope,
     permit: Option<Permit>,
-) -> Result<(String, bool), String> {
+) -> Result<(String, bool), CmdError> {
     // Script failures are structured JSON: clean their error field before serialization.
     if call.name == "run" {
         return run_script(s, call, tokens, scope, permit);
     }
     run_with_budget_inner(s, call, tokens, scope, permit).map_err(|e| match e {
-        Failure::Plain(e) => public_error(&e),
+        Failure::Plain(e) => public_error(&e).into(),
         Failure::Clean(e) => e,
     })
 }
@@ -541,7 +550,7 @@ pub(crate) fn run_tracking_pending(
 /// cleaned already, with the codes of its losses added after cleaning ([`error_with_notices`]).
 enum Failure {
     Plain(String),
-    Clean(String),
+    Clean(CmdError),
 }
 
 impl From<String> for Failure {
@@ -596,6 +605,34 @@ fn run_with_budget_inner(
     scope: Scope,
     permit: Option<Permit>,
 ) -> Result<(String, bool), Failure> {
+    if call.name == "list_layers" {
+        let engine = policy_call(call)?.ok_or("missing list adapter")?;
+        let params = list_layers_params(&call.args);
+        let said = Said::now(s);
+        let standalone_mcp = matches!(scope.principal(), rustgis_engine::policy::Principal::Agent { users_project: false, .. });
+        let in_memory_fallback = |s: &mut Session, scope: Scope| -> Result<Value, CmdError> {
+            s.with_scope(scope, |s| rustgis_engine::cmd::project::info_without_archive_metadata(s, &params))
+                .map_err(CmdError::from)
+                .and_then(|r| r.map_err(CmdError::from))
+        };
+        let result = match permit {
+            Some(p) => s.run_permitted(scope, p, &engine),
+            None if standalone_mcp => match s.review(&scope, &engine) {
+                Outcome::Allowed => s.run_scoped(scope, &engine),
+                // A standalone MCP server cannot display an approval card. Fall back to in-memory
+                // project state inside the caller's scope, emitting a notice for any archive whose
+                // source-layer names were not read.
+                Outcome::NeedsApproval(_) => in_memory_fallback(s, scope),
+                Outcome::Refused(error) => return Err(error.into()),
+            },
+            None => s.run_scoped(scope, &engine),
+        }
+        .map_err(|e| Failure::Clean(e.map_message(|e| public_error(&e))))?;
+        let mut withheld = Withheld::default();
+        let value = public_metadata(result, 0, &mut withheld);
+        let value = with_notice_text(value, said.notices(s).into_iter().map(public_text).collect());
+        return Ok((finish_result(s, value, tokens, withheld), false));
+    }
     if matches!(call.name.as_str(), "run_command" | "run_tool") {
         if call.name == "run_command" && str_arg(&call.args, "command").is_some_and(|id| id.starts_with("ui.")) {
             return Err("ui.* commands only open panes and dialogs; the assistant can't use them".into());
@@ -606,7 +643,7 @@ fn run_with_budget_inner(
             Some(p) => s.run_permitted(scope, p, &engine),
             None => s.run_scoped(scope, &engine),
         }
-        .map_err(|e| Failure::Clean(error_with_notices(e, s, &said, tokens)))?;
+        .map_err(|e| Failure::Clean(e.map_message(|e| error_with_notices(e, s, &said, tokens))))?;
         let pending = pending_call_edit(s, call, &result);
         return Ok((command_result(s, result, &before, &said, tokens), pending));
     }
@@ -637,31 +674,13 @@ fn pending_edit(s: &Session, id: &str, result: &Value) -> bool {
 }
 
 fn run_read(s: &mut Session, call: &ToolCall, tokens: usize) -> Result<String, String> {
-    let max_bytes = output_bytes(tokens);
     let a = &call.args;
     let v = match call.name.as_str() {
-        "list_layers" => s.run(
-            "info.project",
-            &json!({"nameFilter": str_arg(a, "name_filter"), "includeFields": a.get("include_fields").and_then(Value::as_bool).unwrap_or(true)}),
-        )?,
         "search_commands" => search_commands(s, a)?,
         "search_tools" => search_tools(a)?,
         "describe_tool" => describe_tool(a)?,
         "read_features" => read_features(s, a)?,
-        "search_docs" => crate::docs::search(&str_arg(a, "query").unwrap_or_default(), limit_arg(a, 8, 30))?,
-        "read_doc" => {
-            return crate::docs::read_with_budget(
-                &str_arg(a, "page").unwrap_or_default(),
-                str_arg(a, "section").as_deref(),
-                match a.get("offset") {
-                    None => 1,
-                    Some(v) => v.as_u64().filter(|n| *n > 0).ok_or("offset must be a positive integer (1-based line)")?,
-                },
-                limit_arg(a, 2000, 2000),
-                max_bytes,
-            )
-            .map(|v| v.to_string());
-        }
+        "search_docs" | "read_doc" => return docs_call(s, call, tokens, &[]),
         // Fails the way a bug in RustGIS would, for the agent's panic guard.
         #[cfg(test)]
         "test_panic" => panic!("a test tool panicked"),
@@ -674,6 +693,35 @@ fn run_read(s: &mut Session, call: &ToolCall, tokens: usize) -> Result<String, S
         let v = public_metadata(v, 0, &mut withheld);
         Ok(finish_result(s, v, tokens, withheld))
     }
+}
+
+/// Runs `search_docs` or `read_doc` over the documentation and `skills`, the skills switched on,
+/// which read as pages `skills/<name>`: for a client that has tools but can't read resources or
+/// prompts, where the MCP server offers skills too.
+pub(crate) fn run_docs(s: &mut Session, call: &ToolCall, scope: Scope, skills: &[crate::skills::Skill]) -> Result<String, CmdError> {
+    s.with_scope(scope, |s| docs_call(s, call, DEFAULT_OUTPUT_TOKENS, skills))?.map_err(|e| public_error(&e).into())
+}
+
+fn docs_call(s: &mut Session, call: &ToolCall, tokens: usize, skills: &[crate::skills::Skill]) -> Result<String, String> {
+    let a = &call.args;
+    if call.name == "read_doc" {
+        return crate::docs::read_with_skills(
+            &str_arg(a, "page").unwrap_or_default(),
+            str_arg(a, "section").as_deref(),
+            match a.get("offset") {
+                None => 1,
+                Some(v) => v.as_u64().filter(|n| *n > 0).ok_or("offset must be a positive integer (1-based line)")?,
+            },
+            limit_arg(a, 2000, 2000),
+            output_bytes(tokens),
+            skills,
+        )
+        .map(|v| v.to_string());
+    }
+    let v = crate::docs::search_with(&str_arg(a, "query").unwrap_or_default(), limit_arg(a, 8, 30), skills)?;
+    let mut withheld = Withheld::default();
+    let v = public_metadata(v, 0, &mut withheld);
+    Ok(finish_result(s, v, tokens, withheld))
 }
 
 /// How deep a result is searched for runtime login addresses; what is deeper is withheld.
@@ -931,8 +979,9 @@ fn with_new_layers(r: Value, s: &Session, before: &[(String, Vec<u32>)]) -> Valu
 /// request or reported they changed nothing. A failing line stops the script and nothing it did
 /// to the project is kept (files it wrote stay). The answer is
 /// `{success, result, lines, layersAdded, notices, losses, error, duration_s}`, where `result` is the
-/// last command's; a failure is an `Err` holding the same JSON.
-fn run_script(s: &mut Session, call: &ToolCall, tokens: usize, scope: Scope, permit: Option<Permit>) -> Result<(String, bool), String> {
+/// last command's; a failure is an `Err` holding the same JSON, with the error's `code`, `subject`
+/// and `outcome` when known.
+fn run_script(s: &mut Session, call: &ToolCall, tokens: usize, scope: Scope, permit: Option<Permit>) -> Result<(String, bool), CmdError> {
     let a = &call.args;
     // Untrimmed, so errors name the same lines the caller wrote.
     let script = a
@@ -962,8 +1011,8 @@ fn run_script(s: &mut Session, call: &ToolCall, tokens: usize, scope: Scope, per
             let (out, withheld) = public_projection(out);
             Ok((finish_with_losses(s, out, losses, tokens, withheld, true), pending))
         }
-        Err(e) => {
-            let e = public_error(&e);
+        Err(failure) => {
+            let e = public_error(&failure);
             // Nothing was kept, so no line ran and no layer was added.
             // The notice of the failure is the error redacted: compared as such, it isn't repeated.
             let told = rustgis_engine::data::diagnostics::redact(&e);
@@ -971,9 +1020,35 @@ fn run_script(s: &mut Session, call: &ToolCall, tokens: usize, scope: Scope, per
             let out = json!({"success": false, "result": null, "lines": 0, "layersAdded": [], "notices": kept,
                 "error": clip(&e, 8000), "duration_s": secs});
             let (out, withheld) = public_projection(out);
-            Err(finish_with_losses(s, out, losses, tokens, withheld, true))
+            // Said once, so the answer can be sized twice below.
+            let out = with_withheld(s, out, withheld);
+            let details = failure.details();
+            // Room kept for them, so a long error gives way first. When they still don't fit, the
+            // answer goes without them at its whole budget, so its `truncated` isn't lost to them.
+            let room = serde_json::to_string(&details).map_or(0, |text| text.len().div_ceil(4));
+            let text = (!details.is_empty())
+                .then(|| {
+                    let tight = tokens.saturating_sub(room).max(1);
+                    let text = finish_with_losses(s, out.clone(), losses.clone(), tight, Withheld::default(), true);
+                    with_details(text, details, output_bytes(tokens))
+                })
+                .flatten()
+                .unwrap_or_else(|| finish_with_losses(s, out, losses, tokens, Withheld::default(), true));
+            Err(failure.map_message(|_| text))
         }
     }
+}
+
+/// `text`, a failed script's JSON, with `details` in it, or None when they don't fit in `max` bytes
+/// or `text` was cut until none of the answer's markers (`success`, `error`, `truncated`) remained.
+fn with_details(text: String, details: serde_json::Map<String, Value>, max: usize) -> Option<String> {
+    let Ok(Value::Object(mut out)) = serde_json::from_str(&text) else { return None };
+    if !["success", "error", "truncated"].iter().any(|key| out.contains_key(*key)) {
+        return None;
+    }
+    out.extend(details);
+    let full = Value::Object(out).to_string();
+    (full.len() <= max).then_some(full)
 }
 
 /// A run's result with what it said beside it (a notice that only the first tables of a GeoPackage
@@ -1246,14 +1321,13 @@ fn loss_summary(losses: &[Value]) -> Option<Value> {
     (!out.is_empty()).then(|| json!(out))
 }
 
-/// How well `words` match `hay` (all lower case): matched words, with whole-id hits counting more.
+/// How well `words` match `fields` (all lower case, most telling first: id, name, place, then
+/// description): each word counts for the first field it is in, more the earlier that field. So a
+/// word in the id or the name outranks one found only in a long description, which mentions
+/// many things in passing (`layer.addUrl`'s help mentions zooming; `layer.zoomTo` is the answer).
 fn score(words: &[String], fields: &[&str]) -> usize {
-    words
-        .iter()
-        .map(|w| {
-            fields.iter().enumerate().map(|(i, f)| if f.contains(w.as_str()) { if i == 0 { 3 } else { 2 } } else { 0 }).max().unwrap_or(0)
-        })
-        .sum()
+    const WEIGHTS: [usize; 4] = [4, 3, 2, 1];
+    words.iter().map(|w| fields.iter().zip(WEIGHTS).find_map(|(f, weight)| f.contains(w.as_str()).then_some(weight)).unwrap_or(0)).sum()
 }
 
 /// The query's words (plural `s` dropped), or an error when it has none.
@@ -1273,30 +1347,108 @@ fn words(a: &Value) -> Result<Vec<String>, String> {
     Ok(words)
 }
 
-/// Ranks command descriptions and reports project changes independently of undo snapshots.
+/// The most commands `search_commands` gives full help for in one call.
+const MAX_HELP_IDS: usize = 5;
+/// The longest compact signature (`keys`) a command search hit gives.
+const MAX_KEYS: usize = 160;
+
+/// The commands search offers: not internal plumbing the model has no use for, nor the commands of
+/// an extension the user turned off (#1752).
+pub(crate) fn searchable(s: &Session, c: &rustgis_engine::CommandSpec) -> bool {
+    !matches!(c.id, "gp.finish" | "info.commands") && s.extensions().blocks(c.id).is_none()
+}
+
+/// Finds commands by words (`query`), each as a compact hit: id, label, the keys its parameters
+/// name (optional ones end in `?`) and whether it changes the project. `ids` gives the full help of
+/// the commands named instead (`help`), up to [`MAX_HELP_IDS`]: the help is long, so a search
+/// gives it only when asked.
 fn search_commands(s: &Session, a: &Value) -> Result<Value, String> {
-    let words = words(a)?;
-    let limit = limit_arg(a, 12, 40);
-    let mut hits: Vec<(usize, Value)> = s
-        .registry
-        .commands
-        .iter()
-        // Internal plumbing the model has no use for.
-        .filter(|c| !matches!(c.id, "gp.finish" | "info.commands"))
-        // Commands of an extension the user turned off (#1752).
-        .filter(|c| s.extensions().blocks(c.id).is_none())
-        .filter_map(|c| {
-            let (id, label, loc, params) =
-                (c.id.to_lowercase(), c.label.to_lowercase(), c.location.to_lowercase(), c.params.to_lowercase());
-            let sc = score(&words, &[&id, &label, &loc, &params]);
-            (sc > 0).then(|| {
-                (sc, json!({"id": c.id, "label": c.label, "location": c.location, "params": s.command_help(c), "changesProject": c.changes_project()}))
+    let (ids, more) = help_ids(a)?;
+    let mut out = serde_json::Map::new();
+    if str_arg(a, "query").is_some_and(|q| !q.is_empty()) || ids.is_empty() {
+        let words = match words(a) {
+            Ok(words) => words,
+            // With ids to answer, a query of no usable word finds nothing rather than failing.
+            Err(_) if !ids.is_empty() => Vec::new(),
+            Err(e) => return Err(format!("{e}, or ids to read commands' full help")),
+        };
+        let limit = limit_arg(a, 8, 40);
+        let mut hits: Vec<(usize, &rustgis_engine::CommandSpec)> = s
+            .registry
+            .commands
+            .iter()
+            .filter(|c| searchable(s, c))
+            .filter_map(|c| {
+                let fields = [c.id, c.label, c.location, c.params].map(str::to_lowercase);
+                let sc = score(&words, &fields.each_ref().map(String::as_str));
+                (sc > 0).then_some((sc, c))
             })
-        })
-        .collect();
-    hits.sort_by_key(|h| std::cmp::Reverse(h.0));
-    let total = hits.len();
-    Ok(json!({"matches": total, "commands": hits.into_iter().take(limit).map(|h| h.1).collect::<Vec<_>>()}))
+            .collect();
+        // Equal scores: the shorter help first, where a word is less likely a passing mention.
+        hits.sort_by_key(|(sc, c)| (std::cmp::Reverse(*sc), c.params.len()));
+        out.insert("matches".into(), json!(hits.len()));
+        let hits = hits.into_iter().take(limit).map(|(_, c)| {
+            // Only keys: a description that names none (prose) gives none here, and `ids` gives it.
+            let keys = rustgis_engine::surface::keys(c);
+            json!({"id": c.id, "label": c.label, "keys": clip_signature(&keys, MAX_KEYS), "changesProject": c.changes_project()})
+        });
+        out.insert("commands".into(), Value::Array(hits.collect()));
+    }
+    if !ids.is_empty() {
+        let mut help = Vec::new();
+        let mut unknown = Vec::new();
+        for id in &ids {
+            match s.registry.commands.iter().find(|c| c.id == id.as_str() && searchable(s, c)) {
+                Some(c) => help.push(
+                    json!({"id": c.id, "label": c.label, "location": c.location, "params": s.command_help(c), "changesProject": c.changes_project()}),
+                ),
+                None => unknown.push(clip(id, 80)),
+            }
+        }
+        out.insert("help".into(), Value::Array(help));
+        if !unknown.is_empty() {
+            out.insert("unknown".into(), json!(unknown));
+        }
+        if more > 0 {
+            out.insert("note".into(), json!(format!("help is given for {MAX_HELP_IDS} commands a call; ask again for the other {more}")));
+        }
+    }
+    Ok(Value::Object(out))
+}
+
+/// `search_commands`' `ids`: the first [`MAX_HELP_IDS`] different command ids of a list (or one
+/// id as text), and how many more it names; none when not given.
+fn help_ids(a: &Value) -> Result<(Vec<String>, usize), String> {
+    let bad = || "ids must be a list of command ids, e.g. [\"layer.zoomTo\"]".to_string();
+    let given: Vec<&str> = match a.get("ids") {
+        None | Some(Value::Null) => return Ok((Vec::new(), 0)),
+        Some(Value::String(id)) => vec![id.as_str()],
+        Some(Value::Array(ids)) => ids.iter().map(|id| id.as_str().ok_or_else(bad)).collect::<Result<_, _>>()?,
+        Some(_) => return Err(bad()),
+    };
+    let (mut first, mut more) = (Vec::new(), 0usize);
+    let mut seen = std::collections::HashSet::new();
+    for id in given.into_iter().map(str::trim).filter(|id| !id.is_empty()) {
+        if !seen.insert(id) {
+            continue;
+        }
+        if first.len() < MAX_HELP_IDS {
+            first.push(id.to_string());
+        } else {
+            more += 1;
+        }
+    }
+    Ok((first, more))
+}
+
+/// `text` within `max` characters, cut at a space and ending in `…` when longer.
+fn clip_signature(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(max.saturating_sub(1)).collect();
+    let head = head.rsplit_once(' ').map_or(head.as_str(), |(h, _)| h);
+    format!("{head} …")
 }
 
 fn search_tools(a: &Value) -> Result<Value, String> {
@@ -1306,7 +1458,10 @@ fn search_tools(a: &Value) -> Result<Value, String> {
         .filter_map(|t| {
             let (id, name, tb, summary) = (t.id.to_lowercase(), t.name.to_lowercase(), t.toolbox.to_lowercase(), t.summary.to_lowercase());
             let sc = score(&words, &[&id, &name, &tb, &summary]);
-            (sc > 0).then(|| (sc, json!({"id": t.id, "name": t.name, "toolbox": t.toolbox, "summary": clip(t.summary, 200)})))
+            (sc > 0).then(|| {
+                let params = clip_signature(&tool_signature(t), MAX_TOOL_PARAMS);
+                (sc, json!({"id": t.id, "name": t.name, "toolbox": t.toolbox, "summary": clip(t.summary, 200), "params": params}))
+            })
         })
         .collect();
     hits.sort_by_key(|h| std::cmp::Reverse(h.0));
@@ -1314,11 +1469,55 @@ fn search_tools(a: &Value) -> Result<Value, String> {
     Ok(json!({"matches": total, "tools": hits.into_iter().take(limit).map(|h| h.1).collect::<Vec<_>>()}))
 }
 
+/// The longest compact parameter list (`params`) a tool search hit gives.
+const MAX_TOOL_PARAMS: usize = 240;
+
+/// A tool's parameters in brief, one `name:kind` each (`input:layer distance:number=100
+/// units?:Kilometers|Meters`): `?` when it may be left out, `=` its default. `describe_tool` gives
+/// each one's help.
+fn tool_signature(t: &analysis::ToolSpec) -> String {
+    use analysis::ParamKind as K;
+    let mut parts = Vec::with_capacity(t.params.len());
+    for p in t.params {
+        let kind = match p.kind {
+            K::Layer => "layer".to_string(),
+            K::PolygonLayer => "polygons".into(),
+            K::PointLayer => "points".into(),
+            K::LineLayer => "lines".into(),
+            K::VectorLayer => "vector".into(),
+            K::RasterLayer => "raster".into(),
+            K::RasterLayers => "rasters;…".into(),
+            K::VectorLayers => "vectors;…".into(),
+            K::Field | K::CoordinateField => "field".into(),
+            K::NumericField => "numberField".into(),
+            K::FieldNames | K::Fields { .. } => "fields".into(),
+            K::FieldStatistics { .. } => "[{field,statistic}]".into(),
+            K::Number => "number".into(),
+            K::Text => "text".into(),
+            K::Expression => "expression".into(),
+            K::Bool => "bool".into(),
+            K::Path => "path".into(),
+            K::SaveFile { ext } => format!("file.{ext}"),
+            K::Choice(choices) if choices.len() > 6 => format!("{}|…", choices.iter().take(6).copied().collect::<Vec<_>>().join("|")),
+            K::Choice(choices) => choices.join("|"),
+        };
+        let optional = if p.required { "" } else { "?" };
+        let default = p.default.trim().trim_matches('"');
+        let default = if default.is_empty() { String::new() } else { format!("={}", clip_signature(default, 24)) };
+        parts.push(format!("{}{optional}:{kind}{default}", p.name));
+    }
+    parts.join(" ")
+}
+
 fn describe_tool(a: &Value) -> Result<Value, String> {
     let id = str_arg(a, "tool").ok_or("tool is required")?;
-    let t = analysis::resolve_published(&id)
-        .map(|r| r.spec())
-        .ok_or_else(|| format!("no published tool '{id}'; open the tools or load the suite first"))?;
+    let t = analysis::resolve_published(&id).map(|r| r.spec()).ok_or_else(|| {
+        format!(
+            "no published tool '{}'{}; open the tools or load the suite first",
+            rustgis_engine::log_identifier(&id),
+            analysis::tool_suggestions(&id)
+        )
+    })?;
     let params: Vec<Value> = t
         .params
         .iter()
@@ -1397,7 +1596,7 @@ fn read_features(s: &Session, a: &Value) -> Result<Value, String> {
     } else {
         Box::new(0..ds.features.len())
     };
-    let filter = str_arg(a, "where").filter(|w| !w.is_empty()).map(|w| query::parse(&w, ds)).transpose()?;
+    let filter = str_arg(a, "where").filter(|w| !w.is_empty()).map(|w| query::parse_with_diagnostics(&w, ds)).transpose()?;
     let mut expressions = Vec::new();
     if let Some(v) = a.get("expressions").filter(|v| !v.is_null()) {
         let items = v.as_array().ok_or("expressions must be an array of named expressions")?;
@@ -1410,7 +1609,9 @@ fn read_features(s: &Session, a: &Value) -> Result<Value, String> {
                 return Err(format!("duplicate expression name '{alias}'"));
             }
             let text = item["expression"].as_str().ok_or_else(|| format!("expression '{alias}' must be a string"))?;
-            let expr = query::parse(text, ds).map_err(|error| format!("cannot parse expression '{alias}' ({error})"))?;
+            let expr = query::parse_with_diagnostics(text, ds).map_err(|error| {
+                rustgis_engine::data::error::ErrorCode::with_context(&error, format!("cannot parse expression '{alias}'"))
+            })?;
             expressions.push((alias, expr));
         }
     }
@@ -1467,7 +1668,7 @@ fn read_features(s: &Session, a: &Value) -> Result<Value, String> {
         if let Some((ref order, descending)) = ordering {
             let key = match order {
                 ReadOrder::Field(fi) => sort_key(ds.features.value(r, *fi)),
-                ReadOrder::Expression(alias, expr) => sort_key(&computed_value(alias, expr, ds, r, &env)?),
+                ReadOrder::Expression(alias, expr) => sort_key(computed_value(alias, expr, ds, r, &env)?.view()),
             };
             ranked.push((r, key));
             if ranked.len() == 2 * limit {
@@ -1481,7 +1682,8 @@ fn read_features(s: &Session, a: &Value) -> Result<Value, String> {
         trim_ranked(&mut ranked, descending, limit);
         rows.extend(ranked.into_iter().map(|(r, _)| r));
     }
-    let lonlat = ds.lonlat_conversion()?;
+    // A local engineering drawing has no place to give (#1971): its rows go without one.
+    let lonlat = if ds.coord_crs() == rustgis_engine::data::raster::Crs::Engineering { None } else { Some(ds.lonlat_conversion()?) };
     let out = rows
         .into_iter()
         .map(|r| {
@@ -1493,7 +1695,7 @@ fn read_features(s: &Session, a: &Value) -> Result<Value, String> {
             o.insert("_id".into(), json!(f.id()));
             // Where it is (its extent's centre, in longitude/latitude), for zooming or going to it.
             // Left out where it isn't a place (`point` gives only finite ones).
-            if let Some(c) = f.geometry().and_then(|g| lonlat.point(g.extent().center())) {
+            if let Some(c) = f.geometry().zip(lonlat.as_ref()).and_then(|(g, lonlat)| lonlat.point(g.extent().center())) {
                 o.insert("_lon".into(), json!((c.x * 1e5).round() / 1e5));
                 o.insert("_lat".into(), json!((c.y * 1e5).round() / 1e5));
             }
@@ -1517,7 +1719,7 @@ fn read_features(s: &Session, a: &Value) -> Result<Value, String> {
             if !expressions.is_empty() {
                 let computed = expressions
                     .iter()
-                    .map(|(alias, expr)| Ok(((*alias).to_string(), attr_json(&computed_value(alias, expr, ds, r, &env)?))))
+                    .map(|(alias, expr)| Ok(((*alias).to_string(), attr_json(computed_value(alias, expr, ds, r, &env)?.view()))))
                     .collect::<Result<serde_json::Map<_, _>, String>>()?;
                 o.insert("_computed".into(), Value::Object(computed));
             }
@@ -1558,10 +1760,10 @@ fn computed_value(
 
 type ReadSortKey = (u8, Attr, i64, String);
 
-fn sort_key(value: &Attr) -> ReadSortKey {
+fn sort_key(value: AttrRef<'_>) -> ReadSortKey {
     match value {
-        Attr::Null => (2, Attr::Int(0), 0, String::new()),
-        Attr::Int(i) => (0, Attr::Int(*i), 0, String::new()),
+        AttrRef::Null => (2, Attr::Int(0), 0, String::new()),
+        AttrRef::Int(i) => (0, Attr::Int(i), 0, String::new()),
         v => match (v.as_f64(), v.temporal_key()) {
             (Some(x), _) => (0, Attr::Float(x), 0, String::new()),
             (None, Some(k)) => (0, Attr::Int(0), k, String::new()),
@@ -1581,14 +1783,14 @@ fn trim_ranked(rows: &mut Vec<(usize, ReadSortKey)>, descending: bool, limit: us
     rows.truncate(limit);
 }
 
-fn attr_json(value: &Attr) -> Value {
+fn attr_json(value: AttrRef<'_>) -> Value {
     match value {
-        Attr::Null => Value::Null,
-        Attr::Int(i) => json!(i),
-        Attr::Float(x) => json!(x),
-        Attr::Bool(b) => json!(b),
-        Attr::Text(t) => json!(public_attribute_text(t)),
-        d @ (Attr::Date(_) | Attr::DateTime(_)) => json!(d.to_string()),
+        AttrRef::Null => Value::Null,
+        AttrRef::Int(i) => json!(i),
+        AttrRef::Float(x) => json!(x),
+        AttrRef::Bool(b) => json!(b),
+        AttrRef::Text(t) => json!(public_attribute_text(t)),
+        d @ (AttrRef::Date(_) | AttrRef::DateTime(_)) => json!(d.to_string()),
     }
 }
 
@@ -1622,18 +1824,27 @@ fn public_attribute_text(text: &str) -> String {
     }
 }
 
+/// Where the map is centred, as the model is told: longitude and latitude, or a local engineering
+/// drawing's own metres on its map, which shows no place on the globe (#1971).
+fn centre_text(m: &rustgis_engine::map::Map) -> String {
+    if m.projection == rustgis_engine::map::Projection::Engineering {
+        let c = m.camera.center;
+        return format!("{:.1}, {:.1} (local metres, no place on the globe)", c.x, c.y);
+    }
+    let c = m.center_lonlat();
+    format!("{:.4}, {:.4} (lon, lat)", c.x, c.y)
+}
+
 /// The map as the model sees it at the start of a request, including standalone tables.
 pub fn context(s: &Session) -> String {
     const LIST_LIMIT: usize = 60;
     let m = s.map();
-    let c = m.center_lonlat();
     let mut out = format!(
-        "Map \"{}\": basemap {}, projection {}, centre {:.4}, {:.4} (lon, lat), scale 1:{:.0}.",
+        "Map \"{}\": basemap {}, projection {}, centre {}, scale 1:{:.0}.",
         m.name,
         m.basemap.code(),
         m.projection.code(),
-        c.x,
-        c.y,
+        centre_text(m),
         m.scale()
     );
     if let Some(l) = s.active_layer.and_then(|id| m.layer(id)) {
@@ -1737,9 +1948,8 @@ mod tests {
     fn a_commands_path_help_is_listed_but_not_searched() {
         use rustgis_engine::cmd::given_paths::PATH_HELP;
         let mut s = Session::new(rustgis_engine::Project::default());
-        let found = search_commands(&s, &json!({"query": "layer.addData"})).unwrap();
-        let hit = found["commands"].as_array().unwrap().iter().find(|c| c["id"] == "layer.addData").unwrap();
-        assert!(hit["params"].as_str().unwrap().ends_with(PATH_HELP), "{hit}");
+        let found = search_commands(&s, &json!({"ids": ["layer.addData"]})).unwrap();
+        assert!(found["help"][0]["params"].as_str().unwrap().ends_with(PATH_HELP), "{found}");
         let all = s.run("info.commands", &Value::Null).unwrap();
         let listed = |id: &str| all.as_array().unwrap().iter().find(|c| c["id"] == id).unwrap()["params"].as_str().unwrap().to_string();
         assert!(listed("project.saveAs").ends_with(PATH_HELP));
@@ -1749,18 +1959,18 @@ mod tests {
         }
         let query = json!({"query": "home folder saved relative path", "limit": 40});
         let words = words(&query).unwrap();
-        let mut expected: Vec<(usize, &str)> = s
+        let mut expected: Vec<(usize, &str, usize)> = s
             .registry
             .commands
             .iter()
-            .filter(|c| !matches!(c.id, "gp.finish" | "info.commands") && s.extensions().blocks(c.id).is_none())
+            .filter(|c| searchable(&s, c))
             .map(|c| {
                 let fields = [c.id, c.label, c.location, c.params].map(str::to_lowercase);
-                (score(&words, &fields.each_ref().map(String::as_str)), c.id)
+                (score(&words, &fields.each_ref().map(String::as_str)), c.id, c.params.len())
             })
-            .filter(|(sc, _)| *sc > 0)
+            .filter(|(sc, _, _)| *sc > 0)
             .collect();
-        expected.sort_by_key(|h| std::cmp::Reverse(h.0));
+        expected.sort_by_key(|h| (std::cmp::Reverse(h.0), h.2));
         let found = search_commands(&s, &query).unwrap();
         let ids: Vec<&str> = found["commands"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap()).collect();
         assert_eq!(found["matches"], expected.len());
@@ -1940,7 +2150,7 @@ mod tests {
         let scope = Scope::assistant(152140, std::sync::Arc::new(Live::default()));
         for (script, success) in [("map.zoomIn {}", true), ("not.a.command {}", false)] {
             let call = ToolCall { id: "envelope".into(), name: "run".into(), args: json!({"script":script}) };
-            let text = run(&mut s, &call, scope.clone(), None).unwrap_or_else(|e| e);
+            let text = run(&mut s, &call, scope.clone(), None).unwrap_or_else(String::from);
             let out: Value = serde_json::from_str(&text).unwrap();
             assert_eq!(out.get("success"), Some(&json!(success)), "{text}");
             assert!(out.get("result").is_some() && out.get("notices").is_some() && out.get("duration_s").is_some());
@@ -2081,7 +2291,7 @@ mod tests {
         let command =
             ToolCall { id: "wide".into(), name: "run_command".into(), args: json!({"command": "script.run", "params": {"script": wide}}) };
         let error = run_with_budget(&mut s, &command, 200, scope.clone(), None).unwrap_err();
-        assert!(json!({"error": error}).to_string().len() <= output_bytes(200), "{error}");
+        assert!(json!({"error": error.message()}).to_string().len() <= output_bytes(200), "{error}");
         assert!(error.lines().last().unwrap_or_default().contains("dropped.legend"), "{error}");
         // With no room for even the codes, a line says they were left out.
         let error = run_with_budget(&mut s, &command, 9, scope.clone(), None).unwrap_err();

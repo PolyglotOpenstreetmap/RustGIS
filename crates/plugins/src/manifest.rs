@@ -209,6 +209,19 @@ pub struct CommandDecl {
     /// key, green while that sign-in is kept and red while it is missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login: Option<Login>,
+    /// For a dialog command with a `tabs` field: whether opening the dialog runs the command
+    /// immediately (default `true`, matching prior behaviour; set `false` to opt out so the
+    /// command waits until the user clicks a tab) (#2642).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub run_on_open: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
 }
 
 /// A sign-in RustGIS keeps for the user, which a plugin command can need (`commands[].login`).
@@ -234,7 +247,7 @@ fn no_params() -> String {
 pub struct ParamDecl {
     pub name: String,
     pub label: String,
-    /// `layer`, `vectorLayer`, `polygonLayer`, `pointLayer`, `field`, `numericField`, `number`,
+    /// `layer`, `vectorLayer`, `polygonLayer`, `pointLayer`, `lineLayer`, `field`, `numericField`, `number`,
     /// `text`, `choice`, `bool`, `file` or, for a process plugin, `folder` (the last two need the
     /// `files` permission). A command's dialog takes a `folder` and a `file` in `save` mode only.
     pub kind: String,
@@ -261,6 +274,22 @@ pub struct ParamDecl {
     /// versions ignore it and show the drop-down.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tabs: bool,
+    /// For a tool's layer parameter: the coordinate system its features are given in, as
+    /// `host.features` reads its `crs` (#1934): `"layer"` (the layer's own), `"map"` (the map's)
+    /// or an EPSG code (`"EPSG:32637"`). Unset, or WGS 84, gives longitude/latitude as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crs: Option<String>,
+}
+
+impl ParamDecl {
+    /// What its `crs` asks for ([`ParamDecl::crs`]); the default when it has none. The manifest
+    /// was checked when it was read, so a `crs` it can't read isn't there.
+    ///
+    /// Returns:
+    ///     What it asks for, or the `crs:` error for text that isn't a system.
+    pub fn asked_crs(&self) -> Result<rustgis_data::asked_crs::Asked, String> {
+        self.crs.as_deref().map_or(Ok(rustgis_data::asked_crs::Asked::Default), rustgis_data::asked_crs::Asked::parse_text)
+    }
 }
 
 /// A ribbon tab of the plugin's own, beside RustGIS's tabs.
@@ -324,8 +353,21 @@ pub enum Entry<'a> {
 }
 
 /// The parameter kinds a tool may use.
-pub const PARAM_KINDS: &[&str] =
-    &["layer", "vectorLayer", "polygonLayer", "pointLayer", "field", "numericField", "number", "text", "choice", "bool", "file", "folder"];
+pub const PARAM_KINDS: &[&str] = &[
+    "layer",
+    "vectorLayer",
+    "polygonLayer",
+    "pointLayer",
+    "lineLayer",
+    "field",
+    "numericField",
+    "number",
+    "text",
+    "choice",
+    "bool",
+    "file",
+    "folder",
+];
 
 /// The field kinds a command's dialog may use: a tool's, raster layers (a command reads layers
 /// itself, by name, so a dialog can offer rasters too) and tables (`table`: a standalone table, or
@@ -337,6 +379,7 @@ pub const FORM_KINDS: &[&str] = &[
     "vectorLayer",
     "polygonLayer",
     "pointLayer",
+    "lineLayer",
     "rasterLayer",
     "table",
     "field",
@@ -354,7 +397,7 @@ const MAX_EXTENSIONS: usize = 16;
 
 /// Whether a parameter kind names a layer (its features are passed to the tool).
 pub fn is_layer_kind(kind: &str) -> bool {
-    matches!(kind, "layer" | "vectorLayer" | "polygonLayer" | "pointLayer")
+    matches!(kind, "layer" | "vectorLayer" | "polygonLayer" | "pointLayer" | "lineLayer")
 }
 
 /// A geoprocessing tool the plugin adds (`plugin:<plugin>/<tool>`), listed in the
@@ -608,7 +651,7 @@ pub fn form_number_value(v: &serde_json::Value) -> Option<serde_json::Value> {
 /// Checks what a dialog's fields need beyond a tool parameter's, so that nothing is lost unseen:
 /// a default the field can show and send (a number, or a number written as text, for `number`;
 /// `true` or `false` for `bool`; one of its choices for `choice`; text for the other kinds), and
-/// a vector layer or table field (`vectorLayer`, `polygonLayer`, `pointLayer` or `table`) above
+/// a vector layer or table field (`vectorLayer`, `polygonLayer`, `pointLayer`, `lineLayer` or `table`) above
 /// each `field` or `numericField`, whose fields it lists, and required when the field is. A field
 /// drawn as tabs is a `choice`, and the only one of the form: each row of tabs would run the
 /// command. A `file` is one to write (`mode` `save`): a dialog hands a command a path, and has
@@ -649,14 +692,16 @@ fn check_form(owner: &str, form: &[ParamDecl]) -> Result<(), String> {
                     p.name
                 ));
             }
-            "layer" | "vectorLayer" | "polygonLayer" | "pointLayer" | "rasterLayer" | "table" => {
+            "layer" | "vectorLayer" | "polygonLayer" | "pointLayer" | "lineLayer" | "rasterLayer" | "table" => {
                 layer = Some((p.kind.as_str(), p.required))
             }
             // `layer` may pick a raster too, which has no fields.
-            "field" | "numericField" if !matches!(layer, Some(("vectorLayer" | "polygonLayer" | "pointLayer" | "table", _))) => {
+            "field" | "numericField"
+                if !matches!(layer, Some(("vectorLayer" | "polygonLayer" | "pointLayer" | "lineLayer" | "table", _))) =>
+            {
                 return Err(format!(
                     "plugin.json: {owner}: '{}' lists the fields of a layer or table, so it needs a vectorLayer, \
-                     polygonLayer, pointLayer or table field above it",
+                     polygonLayer, pointLayer, lineLayer or table field above it",
                     p.name
                 ));
             }
@@ -855,6 +900,14 @@ impl Manifest {
             check_text("parameter help", &p.help, false)?;
             if !kinds.contains(&p.kind.as_str()) {
                 return Err(format!("plugin.json: {owner}: unknown parameter kind '{}'", p.kind));
+            }
+            if let Some(crs) = &p.crs {
+                check_text("parameter crs", crs, false)?;
+                // A command reads its layers itself, by name, and `host.features` takes a `crs`.
+                if !is_layer_kind(&p.kind) || kinds != PARAM_KINDS {
+                    return Err(format!("plugin.json: {owner}: '{}' has a crs, which only a tool's layer parameter can have", p.name));
+                }
+                p.asked_crs().map_err(|e| format!("plugin.json: {owner}: '{}': {e}", p.name))?;
             }
             if p.kind == "choice" && (p.choices.is_empty() || p.choices.len() > MAX_CHOICES) {
                 return Err(format!("plugin.json: {owner}: '{}' needs 1 to {MAX_CHOICES} choices", p.name));

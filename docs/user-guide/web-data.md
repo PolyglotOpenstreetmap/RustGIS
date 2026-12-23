@@ -120,12 +120,83 @@ with progress by file and Cancel. Cancelling removes what that run had saved. Ea
 in a short code made from its address, so files from different places don't overwrite each other;
 a file already downloaded from the same address is kept and not fetched again, and a notice says
 how many. A very long name is cut short, and a notice says so. Items that fail are named in
-a notice and the others are saved. A file over 512 MB is not downloaded. An item on a private
-network that has no address of its own can't be ticked.
-The files are saved, not added to the map: add them with **Add Data**.
+a notice and the others are saved. A file over 16 GiB is not downloaded. Each file is written to
+disk as it arrives, so a large one doesn't fill memory, and Cancel is looked at between its chunks.
+A file may take 30 minutes at most, so a very large one needs a fast link (16 GiB in that time is
+about 9 MB a second). On macOS and Linux, each file is created readable by you alone (on Windows it
+inherits the folder's access rules). If the app is closed in the middle of one, its unfinished file
+stays in the folder under a name that starts with a dot and ends in `.tmp`: delete it. An item on a
+private network that has no address of its own can't be ticked. The files are saved, not added to
+the map: add them with **Add Data**. When a saved connection is picked for the API, its login is
+sent for the items and files at the connection's own address, and for no other address.
 
 From the command line or Python it is `stac.download`, with `items` (as `stac.search` returns
-them, or `{"url": …}`), an optional `asset` key and a `folder`.
+them, or `{"url": …}`), an optional `asset` key and a `folder`. Add `"list": "mosaic.json"` and it
+also saves a STAC ItemCollection beside the files, one item for each file it saved, which the next
+section reads; `"list": "points.vpc"` saves it as a virtual point cloud instead (see
+[Adding downloaded point clouds as one layer](#adding-downloaded-point-clouds-as-one-layer)). A file of that name that isn't a list is never replaced. `connection` is a saved
+connection's id: its login is sent to the items and files at that connection's address and to no
+other, and none is sent when it is left out. It can't be given with `anonymous`, and a connection
+whose login isn't open and can't be read is refused before anything is fetched.
+
+### Adding downloaded tiles as one mosaic
+
+In the STAC Search pane, **Download as mosaic** next to **Download selected** does the same
+download, saves a `mosaic.json` list in the folder (`mosaic-2.json` and so on if that name is
+taken, so an earlier mosaic keeps its list) and, when the files have landed, adds them to the map as
+one raster layer named after the list. A download that fails or is cancelled adds nothing.
+
+`stac.addMosaic` (Command Search: **Add Raster Mosaic**) adds the GeoTIFF tiles of a STAC
+ItemCollection, such as the list above, as **one raster layer**. The list is small and the tiles
+aren't copied: the layer is made from each tile's own file, at the detail one screen of the whole
+needs, and the first tile listed wins where two overlap.
+
+```
+rustgis-cli run --cmd 'stac.download={"items":[…],"folder":"tiles","list":"mosaic.json"}' --cmd 'stac.addMosaic={"path":"tiles/mosaic.json"}'
+```
+
+- The tiles must be files on this computer, in one coordinate system, with the same bands,
+  colours, no-data value and cell type; each
+  item gives its `data` asset (or, with no `data` asset, its first GeoTIFF), or the asset named by
+  `asset`. A tile that can't be read, or an item with no usable file, is named in a notice and the
+  rest are shown. Where tiles overlap with different values, a notice says how many.
+- When the tiles hold more cells than a screen needs, the layer is an **overview**: a notice says
+  its size and the full size, and zooming in doesn't read the tiles again at full detail.
+  Statistics and built-in tools see the overview. GeoLibre suite tools refuse the mosaic because
+  its source path is the tile list rather than a raster file. For full detail, join the downloaded
+  tile GeoTIFFs in **Analyze › Workflows › Mosaic Rasters** (`raster.mosaic`) and use the joined
+  layer, or run the tool on one tile. To write every band of a joined non-colour layer, run
+  `share.exportRaster` on it with `"band": "all"`; the Mosaic Rasters `path` writes only its
+  first band. **Data › Export Raster** writes the overview when the original mosaic is held as one.
+- A saved project keeps the list's path and reads the tiles again when it is opened, so the list and
+  the tiles have to stay where they are.
+- It runs off the window, with progress by tile and Cancel. It isn't in the web app, which can't
+  read files on this computer. Undo removes the layer.
+
+### Adding downloaded point clouds as one layer
+
+For LiDAR collections (LAS, LAZ or COPC files), **Download as point cloud** next to **Download as
+mosaic** does the same download, saves a `points.vpc` list in the folder (`points-2.vpc` and so on
+if that name is taken) and, when the files have landed, adds them to the map as **one point cloud
+layer** named after the list, as Add Data adds a [virtual point cloud](data-formats.md). A download
+that fails or is cancelled adds nothing.
+
+The list is a virtual point cloud as PDAL writes it: each item names its file as its `data` asset,
+with the item's point count (`pc:count`) when the catalog gives one, so other programs that read
+`.vpc` files open it too.
+
+```
+rustgis-cli run --cmd 'stac.download={"items":[…],"folder":"lidar","list":"points.vpc"}' --cmd 'layer.addData={"path":"lidar/points.vpc"}'
+```
+
+- The tiles share the 2 million point sample of a single LAS file, by their point counts; a LAZ or
+  COPC tile is decompressed up to its last sampled point, so many large tiles take a while to add.
+- All tiles must be in one coordinate system; `crs` on `layer.addData` gives one to all of them. An
+  item whose file isn't a LAS, LAZ or COPC file is named in a notice and the rest are shown.
+- A saved project keeps the list's path and reads the tiles again when it is opened, so the list and
+  the tiles have to stay where they are.
+- The download and the reading run off the window, with progress and Cancel. It isn't in the web
+  app, which can't read files on this computer. Undo removes the layer.
 
 ### Searching by shape
 

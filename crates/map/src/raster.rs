@@ -38,10 +38,17 @@ pub struct RasterLayer {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub scaled: bool,
     /// `path` is a file on this computer read in place this session, as a web address's is: a
-    /// tiled GeoTIFF too large to hold whole (#2761), found so each time it is read (see
-    /// [`set_tiled_probe`]). Never saved: a project keeps it as the file it is.
+    /// tiled GeoTIFF too large to hold whole (#2761), found so each time a read of it is waited
+    /// for (see [`set_tiled_probe`]); a read not waited for keeps what was found. Never saved: a
+    /// project keeps it as the file it is.
     #[serde(skip)]
     pub tiled: bool,
+    /// Set once a tiled file's in-place read that isn't waited for has failed and the file is being
+    /// read whole off the window instead ([`RasterLayer::begin_in_place_read_or_whole`]): a wait
+    /// for it then waits as for any whole read, not the in-place read's two minutes. Shared by
+    /// the layer's copies, as the read is.
+    #[serde(skip)]
+    whole_fallback: Option<Arc<AtomicBool>>,
     /// For a raster read from a file, read in place ([`RasterLayer::tiled`]) or held whole, the
     /// open guard of the run that added it, which each later read of the file runs under: an
     /// agent's admitted run's, none for the user's own (#4005). Never saved: a project opened is
@@ -79,10 +86,25 @@ pub struct RasterLayer {
     /// was laid over when added, so it is laid there again when the project opens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<[f64; 4]>,
+    /// The scan was laid out with its JPEG orientation applied. Older projects placed
+    /// the stored pixels, even when a mirror or square turn left the size unchanged.
+    /// An extent placement embeds the turned pixels and keeps their file grid here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_exif: Option<rustgis_data::raster::ScanExif>,
+    /// For a scan fitted to control points and kept adjustable: the fit (the `raster.georeference`
+    /// parameters that make it: points, transform, systems, resampling). The layer's file or bytes
+    /// stay the scan; its warped pixels are not saved, they are made again from the file as the
+    /// project opens (see [`set_georef_applier`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub georef: Option<serde_json::Value>,
     /// For the rows of a box read from a GRIB record (#3055): the record's address, range and box,
     /// saved with the box's cells the layer holds, so a project reopened says which window it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rows: Option<RowsOf>,
+    /// For a GrADS descriptor read from its path: its cells equal to `UNDEF` are kept as values,
+    /// with no no-data value (`"undef": false`, #3888), so a read of it again keeps them too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undef_kept: bool,
     pub style: RasterStyle,
     /// The pixels; `None` when the source couldn't be read.
     #[serde(skip)]
@@ -90,6 +112,9 @@ pub struct RasterLayer {
     /// The last reload failure; transient, like the decoded pixels.
     #[serde(skip)]
     pub error: Option<String>,
+    /// `true` when landed pixels were refused as the other kind than their map's (#1971).
+    #[serde(skip)]
+    pub kind_refused: bool,
     /// Statistics of the pixels the style's mask leaves, worked out on the first draw.
     #[serde(skip)]
     masked: MaskedStats,
@@ -130,6 +155,20 @@ pub struct RasterLayer {
     /// Why it couldn't be read in place has been said (see [`RasterLayer::error_unsaid`]).
     #[serde(skip)]
     error_said: bool,
+    /// Its last read was started without waiting ([`RasterLayer::begin_reload`]) and lands later:
+    /// its failure is said as one read in place is ([`RasterLayer::error_unsaid`]). Cleared as
+    /// another read starts.
+    #[serde(skip)]
+    background: bool,
+    /// The files its read off the window is reading, as the session log lists them: filled by the
+    /// reader's thread, and only when the read began while the command that began it was
+    /// captured ([`rustgis_data::provenance::active`]).
+    #[serde(skip)]
+    read_inputs: Option<ReadInputs>,
+    /// What that read observed once it landed (with its unique read id), or why it didn't, until
+    /// the engine takes it ([`RasterLayer::take_landed_inputs`]).
+    #[serde(skip)]
+    landed_inputs: Option<(u64, Result<Vec<rustgis_data::provenance::Fingerprint>, String>)>,
     /// When reading its overview in place failed, for the read to be made again once its wait is
     /// over (see [`RasterLayer::read_failure`]).
     #[serde(skip)]
@@ -218,9 +257,28 @@ pub fn read_together(layers: &mut [&mut RasterLayer], wait: bool) -> Vec<(usize,
 }
 
 /// Waits (natively; at most two minutes for all) for the overviews of `layers` being read in
-/// place (see [`read_together`]), installing them. Returns each failure, by its place in
-/// `layers`. In the browser, where nothing may wait, they land as the map draws.
+/// place (see [`read_together`]), and for the files read whole off the window as their project
+/// opened until they land, installing them. Each wait ends at a Cancel or the project replaced.
+/// Returns each failure, by its place in `layers`. In the browser, where nothing may wait, they
+/// land as the map draws.
 pub fn wait_for_reads(layers: &mut [&mut RasterLayer]) -> Vec<(usize, String)> {
+    wait_for_reads_ending(layers).into_iter().map(|u| (u.index, u.why)).collect()
+}
+
+/// A raster waited for ([`wait_for_reads_ending`]) that has no pixels: its place in the layers
+/// waited for, and why.
+#[derive(Debug, Clone)]
+pub struct Unread {
+    pub index: usize,
+    pub why: String,
+    /// Whether its read ended without them (failed, or cancelled from the status row), rather
+    /// than the wait (a Cancel of the waiter, two minutes gone): the layer is then one whose read
+    /// failed, as one that failed before the wait is.
+    pub read_failed: bool,
+}
+
+/// [`wait_for_reads`], saying which reads ended without their pixels.
+pub fn wait_for_reads_ending(layers: &mut [&mut RasterLayer]) -> Vec<Unread> {
     #[cfg(target_arch = "wasm32")]
     {
         let _ = layers;
@@ -230,12 +288,12 @@ pub fn wait_for_reads(layers: &mut [&mut RasterLayer]) -> Vec<(usize, String)> {
     {
         let deadline = Instant::now() + rustgis_data::raster::IN_PLACE_WAIT;
         let mut failed = Vec::new();
-        for (i, l) in layers.iter_mut().enumerate() {
-            if l.reads_in_place()
+        for (index, l) in layers.iter_mut().enumerate() {
+            if l.reads_off_window()
                 && l.opening.is_some()
-                && let Err(e) = l.wait_for_read(deadline)
+                && let Err((why, read_failed)) = l.wait_for_read_ending(deadline)
             {
-                failed.push((i, e));
+                failed.push(Unread { index, why, read_failed });
             }
         }
         failed
@@ -254,6 +312,27 @@ pub fn set_in_place_reader(f: impl Fn(&str, InPlaceRead) + Send + Sync + 'static
     *in_place_reader().lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
 }
 
+type GeorefApplier = Arc<dyn Fn(Raster, &serde_json::Value) -> Result<Raster, String> + Send + Sync>;
+
+fn georef_applier() -> &'static Mutex<Option<GeorefApplier>> {
+    static A: std::sync::OnceLock<Mutex<Option<GeorefApplier>>> = std::sync::OnceLock::new();
+    A.get_or_init(Mutex::default)
+}
+
+/// Sets how a scan is warped onto its control points ([`RasterLayer::georef`]): the engine's, as
+/// the warp lives in a crate this one can't depend on. It runs where the scan is read, off the window.
+pub fn set_georef_applier(f: impl Fn(Raster, &serde_json::Value) -> Result<Raster, String> + Send + Sync + 'static) {
+    *georef_applier().lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
+}
+
+fn apply_georef(raster: Raster, fit: &serde_json::Value) -> Result<Raster, String> {
+    let apply = georef_applier().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    match apply {
+        Some(apply) => apply(raster, fit),
+        None => Err("this program can't fit a scan to its control points".to_string()),
+    }
+}
+
 type TiledProbe = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 fn tiled_probe() -> &'static Mutex<Option<TiledProbe>> {
@@ -266,6 +345,18 @@ fn tiled_probe() -> &'static Mutex<Option<TiledProbe>> {
 /// file is read whole.
 pub fn set_tiled_probe(f: impl Fn(&str) -> bool + Send + Sync + 'static) {
     *tiled_probe().lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
+}
+
+/// Whether `rl` is read in place from its file on this computer: a large tiled GeoTIFF, by the
+/// installed probe (which reads the file's header). A scan laid by hand, a page, or a coordinate
+/// system given is read whole, as those apply to it.
+pub fn reads_in_place_here(rl: &RasterLayer) -> bool {
+    !rl.in_place
+        && rl.embedded.is_none()
+        && rl.subdataset.is_none()
+        && rl.crs.is_none()
+        && rl.placement.is_none()
+        && rl.path.as_deref().is_some_and(probed_tiled)
 }
 
 /// Whether the file at `path` is read in place, by the installed probe.
@@ -318,6 +409,26 @@ struct MaskedStats(Arc<Mutex<Option<(RasterMask, Vec<usize>, Weak<Raster>, Arc<V
 type OpenedRaster = (Arc<Raster>, bool);
 type OverviewSlot = Mutex<Option<Result<OpenedRaster, String>>>;
 type RasterRead = Arc<OverviewSlot>;
+
+/// Next unique id for a captured background read ([`ReadInputs::id`]).
+#[cfg(not(target_arch = "wasm32"))]
+static NEXT_READ_INPUTS_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The files a read off the window observed, with a unique id for that read so copies of the layer
+/// (a duplicated map, a clipboard copy pasted into another project) are told apart and each read is
+/// counted once ([`RasterLayer::take_landed_inputs`]).
+#[derive(Clone)]
+struct ReadInputs {
+    id: u64,
+    files: Arc<Mutex<Vec<rustgis_data::provenance::Fingerprint>>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ReadInputs {
+    fn new() -> Self {
+        Self { id: NEXT_READ_INPUTS_ID.fetch_add(1, Ordering::Relaxed), files: Arc::new(Mutex::new(Vec::new())) }
+    }
+}
 
 #[derive(Clone)]
 enum OverviewDisplay {
@@ -379,6 +490,44 @@ impl RasterLayer {
         self.in_place || self.tiled
     }
 
+    /// The files its read off the window observed (with its unique read id), or why it didn't land,
+    /// once, for the session log of the command that began it; `None` while it is under way, for a
+    /// read begun without capture, and after it was taken.
+    pub fn take_landed_inputs(&mut self) -> Option<(u64, Result<Vec<rustgis_data::provenance::Fingerprint>, String>)> {
+        self.landed_inputs.take()
+    }
+
+    /// Whether a read under way hands the files it reads to the session log when it lands
+    /// ([`RasterLayer::take_landed_inputs`]).
+    pub fn records_read_inputs(&self) -> bool {
+        self.read_inputs.is_some()
+    }
+
+    /// The unique id of the captured read currently under way, if any.
+    pub fn read_inputs_id(&self) -> Option<u64> {
+        self.read_inputs.as_ref().map(|r| r.id)
+    }
+
+    /// Lets go of what a read still under way would hand to the session log (its project is being
+    /// replaced), returning its unique read id if there was one.
+    pub fn abandon_read_inputs(&mut self) -> Option<u64> {
+        self.read_inputs.take().map(|r| r.id)
+    }
+
+    /// Whether its pixels come from a read that lands later, off the window: one in place
+    /// ([`RasterLayer::reads_in_place`]), or a file read whole as its project opened
+    /// ([`RasterLayer::begin_reload`]). An export waits for either ([`wait_for_reads`]).
+    pub fn reads_off_window(&self) -> bool {
+        self.reads_in_place() || self.background
+    }
+
+    /// Whether its pixels come from a file on this computer read whole off the window, as its
+    /// project opened ([`read_whole_off_frame`]): not read in place.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn reads_whole_off_window(&self) -> bool {
+        self.background && (!self.reads_in_place() || self.whole_fallback.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)))
+    }
+
     /// Geometry and band metadata for drawing. While a linked layer has no overview,
     /// the screen draws its source tiles. Value readers use `data` or wait for the hold.
     pub fn drawing_grid(&self) -> Option<&Arc<Raster>> {
@@ -388,10 +537,18 @@ impl RasterLayer {
         })
     }
 
-    /// Whether the overview of a layer read in place, a local preview's or a web address's, is
-    /// still being read: value readers wait for it or say so, rather than finding no pixels.
+    /// Whether its pixels are still being read: the overview of a layer read in place (a local
+    /// preview's or a web address's), or a file read whole off the window as its project opened
+    /// ([`RasterLayer::begin_reload`]). Value readers wait for it or say so, rather than finding no
+    /// pixels.
     pub fn overview_reading(&self) -> bool {
-        self.is_reading() && self.reads_in_place()
+        self.is_reading()
+    }
+
+    /// Whether its pixels are on their way: being read, or read in place and not failed. What the
+    /// panes show for a layer with no pixels yet, rather than that they couldn't be read.
+    pub fn loading(&self) -> bool {
+        self.error.is_none() && (self.reads_in_place() || self.is_reading())
     }
 
     /// Whether a verified local grid is on the map while its complete overview loads.
@@ -406,9 +563,13 @@ impl RasterLayer {
         self.data.clone().ok_or_else(|| self.error.clone().unwrap_or_else(|| "the raster's data couldn't be read".into()))
     }
 
-    /// Checks a preview's background hold even while its map isn't being drawn.
+    /// Installs a read that has landed even while its map isn't being drawn (each frame, see the
+    /// engine's `notice_landed_rasters`): a local file's read off the window with Cancel (a
+    /// preview's background hold, or a file read whole as its project opened), so a project's
+    /// rasters land on maps not shown too, and the status row ends. A web address's overview, and
+    /// a download, land as their map draws.
     pub fn poll_preview_hold(&mut self) {
-        if self.has_pending_preview() {
+        if self.is_reading() && self.background && !self.in_place {
             self.poll_reload();
         }
     }
@@ -487,6 +648,12 @@ impl RasterLayer {
         self.opening.is_some()
     }
 
+    /// Which read its pixels are from: another each time they are read again, so it tells them apart
+    /// where their address, which can be used again, doesn't.
+    pub fn read_generation(&self) -> u64 {
+        self.read_generation
+    }
+
     /// Whether its style is a placeholder until its pixels land: how it draws, by classes or not,
     /// isn't known yet.
     pub fn awaits_style(&self) -> bool {
@@ -508,6 +675,10 @@ impl RasterLayer {
         self.look = None;
         self.pixels_said = false;
         self.error_said = false;
+        self.background = false;
+        self.whole_fallback = None;
+        self.read_inputs = None;
+        self.landed_inputs = None;
         self.failed_at = None;
         self.failures = 0;
         self.lost_said = false;
@@ -551,7 +722,7 @@ impl RasterLayer {
             None => {
                 // Not read whole for a read asked to stop (a Cancel, a project replaced).
                 rustgis_data::source::remote::check_still(&rustgis_data::source::remote::current_still())?;
-                let mut whole = self.read_placed(path, sub, false).map_err(|e| format!("{path}: {e}"))?;
+                let mut whole = self.read_placed(path, sub, false).map_err(|e| e.with_context(path))?;
                 physical_units(&mut whole, self.scaled);
                 whole
             }
@@ -570,6 +741,7 @@ impl RasterLayer {
             // In the units the layer had, read whole or in place.
             scaled: self.scaled,
             tiled,
+            whole_fallback: None,
             open_guard: rustgis_data::open_guard::Kept::now(),
             file_name: None,
             embedded: None,
@@ -579,10 +751,19 @@ impl RasterLayer {
             crs: self.crs.clone().filter(|_| !elevation && !set_aside),
             time_zarr: None,
             placement: self.placement,
+            scan_exif: self.placement.and(self.scan_exif),
+            // Its read applied the fit, so the layer keeps it.
+            georef: self.georef.clone(),
             rows: None,
+            // Kept for a GrADS descriptor whose read kept its UNDEF cells: another file has no
+            // UNDEF, and one with none to keep (a NaN UNDEF, no cell equal to it) has no choice.
+            undef_kept: self.undef_kept
+                && rustgis_data::raster::grads::is_descriptor_name(path)
+                && rustgis_data::raster::grads::undef_kept_in(&r),
             style,
             data: Some(Arc::new(r)),
             error: None,
+            kind_refused: false,
             masked: MaskedStats::default(),
             cast: CastLight::default(),
             header_grid: HeaderGrid::default(),
@@ -595,6 +776,9 @@ impl RasterLayer {
             look: None,
             pixels_said: false,
             error_said: false,
+            background: false,
+            read_inputs: None,
+            landed_inputs: None,
             failed_at: None,
             failures: 0,
             lost_said: false,
@@ -639,6 +823,7 @@ impl RasterLayer {
             in_place: false,
             scaled: false,
             tiled: false,
+            whole_fallback: None,
             open_guard: rustgis_data::open_guard::Kept::now(),
             file_name: None,
             embedded: None,
@@ -648,10 +833,14 @@ impl RasterLayer {
             crs: None,
             time_zarr: None,
             placement: None,
+            scan_exif: None,
+            georef: None,
             rows: None,
+            undef_kept: false,
             style,
             data: Some(Arc::new(raster)),
             error: None,
+            kind_refused: false,
             masked: MaskedStats::default(),
             cast: CastLight::default(),
             header_grid: HeaderGrid::default(),
@@ -664,6 +853,9 @@ impl RasterLayer {
             look: None,
             pixels_said: false,
             error_said: false,
+            background: false,
+            read_inputs: None,
+            landed_inputs: None,
             failed_at: None,
             failures: 0,
             lost_said: false,
@@ -687,7 +879,9 @@ impl RasterLayer {
     /// band), kept in the project: [`RasterLayer::written_file`] gives that file back while neither
     /// changes.
     pub fn from_written(raster: Raster, file_name: impl Into<String>, bytes: Vec<u8>) -> RasterLayer {
+        let mapping = raster.scan_mapping();
         let mut layer = Self::from_bytes(raster, file_name, bytes);
+        layer.scan_exif = mapping;
         layer.written = layer.data.as_ref().map(Arc::downgrade).zip(layer.embedded.as_ref().map(Arc::downgrade));
         layer
     }
@@ -708,6 +902,7 @@ impl RasterLayer {
             in_place: false,
             scaled: false,
             tiled: false,
+            whole_fallback: None,
             open_guard: Default::default(),
             file_name: Some(file_name.into()),
             embedded: Some(bytes),
@@ -717,10 +912,14 @@ impl RasterLayer {
             crs: None,
             time_zarr: None,
             placement: None,
+            scan_exif: None,
+            georef: None,
             rows: None,
+            undef_kept: false,
             style,
             data: Some(Arc::new(raster)),
             error: None,
+            kind_refused: false,
             masked: MaskedStats::default(),
             cast: CastLight::default(),
             header_grid: HeaderGrid::default(),
@@ -733,6 +932,9 @@ impl RasterLayer {
             look: None,
             pixels_said: false,
             error_said: false,
+            background: false,
+            read_inputs: None,
+            landed_inputs: None,
             failed_at: None,
             failures: 0,
             lost_said: false,
@@ -784,6 +986,7 @@ impl RasterLayer {
             in_place: true,
             scaled: false,
             tiled: false,
+            whole_fallback: None,
             open_guard: Default::default(),
             file_name: None,
             embedded: None,
@@ -793,10 +996,14 @@ impl RasterLayer {
             crs: None,
             time_zarr: None,
             placement: None,
+            scan_exif: None,
+            georef: None,
             rows: None,
+            undef_kept: false,
             style: RasterStyle::placeholder(),
             data: None,
             error: None,
+            kind_refused: false,
             masked: MaskedStats::default(),
             cast: CastLight::default(),
             header_grid: HeaderGrid::default(),
@@ -809,6 +1016,9 @@ impl RasterLayer {
             look: None,
             pixels_said: false,
             error_said: false,
+            background: false,
+            read_inputs: None,
+            landed_inputs: None,
             failed_at: None,
             failures: 0,
             lost_said: false,
@@ -870,7 +1080,11 @@ impl RasterLayer {
     /// connection its address needs), for [`RasterLayer::error_unsaid`] to say.
     pub fn fail(&mut self, why: impl Into<String>) {
         self.keep_preview_tiles();
-        self.error = Some(why.into());
+        let why = why.into();
+        if let Some(inputs) = self.read_inputs.take() {
+            self.landed_inputs.get_or_insert((inputs.id, Err(why.clone())));
+        }
+        self.error = Some(why);
         self.error_said = false;
         self.failed_at = None;
     }
@@ -880,6 +1094,15 @@ impl RasterLayer {
     /// [`RasterLayer::reload`] natively). What it can't start (no address, an address that isn't a
     /// tile layer's, no reader here) is the caller's to say.
     fn begin_in_place_read(&mut self) -> Result<(), String> {
+        self.begin_in_place_read_or_whole(false)
+    }
+
+    /// [`RasterLayer::begin_in_place_read`]; with `whole`, a large tiled GeoTIFF on this computer
+    /// whose in-place read fails on its own (not a read asked to stop) is read whole instead, off
+    /// the window ([`read_whole_off_frame`]), as a waited read falls back to reading it whole
+    /// ([`RasterLayer::reload`]): so a project the desktop opens needn't wait for such a file to
+    /// have it (#4383). It lands as fallen back ([`RasterLayer::land_read`]), no longer tiled.
+    fn begin_in_place_read_or_whole(&mut self, whole: bool) -> Result<(), String> {
         use rustgis_data::source::remote;
         let still = remote::current_still();
         remote::check_still(&still)?;
@@ -894,6 +1117,37 @@ impl RasterLayer {
             return Err(format!("{address}: can't be read in place here"));
         };
         let fetch = self.fetch_address().map_or(address, std::borrow::Cow::into_owned);
+        #[cfg(not(target_arch = "wasm32"))]
+        if whole && self.tiled && self.embedded.is_none() {
+            let (path, scaled, undef_kept) = (fetch.clone(), self.scaled, self.undef_kept);
+            let fell_back = Arc::new(AtomicBool::new(false));
+            let falling = fell_back.clone();
+            self.start_overview(
+                |done| {
+                    // Taken here, under the read's own Cancel ([`RasterLayer::start_overview`]): the
+                    // reader answers on a thread of its own.
+                    let context = WholeContext::current();
+                    reader(
+                        &fetch,
+                        Box::new(move |result| match result {
+                            Err(_) if WholeRead::stopped(&(context.probe.clone(), context.still.clone())).is_none() => {
+                                // A file found tiled has no subdataset, coordinate system or
+                                // placement of its own ([`reads_in_place_here`]).
+                                falling.store(true, Ordering::Relaxed);
+                                let whole: OverviewRead = Box::new(move |read| done(read.map(|(r, _)| (r, true))));
+                                queue_whole_read(context, path, None, None, None, None, undef_kept, scaled, None, whole);
+                            }
+                            other => done(other.map(|raster| (raster, false))),
+                        }),
+                    )
+                },
+                None,
+            );
+            self.whole_fallback = Some(fell_back);
+            return Ok(());
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = whole;
         self.start_overview(|done| reader(&fetch, Box::new(|result| done(result.map(|raster| (raster, false))))), None);
         Ok(())
     }
@@ -908,8 +1162,11 @@ impl RasterLayer {
         self.read_still = still.clone();
         self.overview_display = grid.map(|grid| OverviewDisplay::Opening(Arc::new(grid)));
         self.header_grid = HeaderGrid::default();
+        self.background = true;
+        self.whole_fallback = None;
         // Every overview read here offers Cancel, a preview's and one Reload Data or a project
-        // opened started (a web address's, or a file's read in place without a preview).
+        // opened started (a web address's, a file's read in place without a preview, or a file
+        // read whole off the window).
         #[cfg(not(target_arch = "wasm32"))]
         let _probe = {
             let progress =
@@ -983,6 +1240,65 @@ impl RasterLayer {
         self.reload_in(true)
     }
 
+    /// Whether its pixels are read from a GeoPackage, whose coverage's scale and offset are
+    /// always applied: [`RasterLayer::scaled`] changes nothing there.
+    pub fn reads_geopackage(&self) -> bool {
+        use rustgis_data::{login_address, s3_address};
+        let name = if self.embedded.is_some() {
+            self.file_name.as_deref()
+        } else {
+            // A local file's name may hold the `?` and `#` that end an address's.
+            self.path.as_deref().map(|path| {
+                let inner = login_address::inner(s3_address::inner(path));
+                if inner.contains("://") { inner.split(['?', '#']).next().unwrap_or(inner) } else { inner }
+            })
+        };
+        name.is_some_and(rustgis_data::raster::is_gpkg_name)
+    }
+
+    /// The other units its values can be read again in ([`RasterLayer::read_scaled`], `true`:
+    /// physical), `None` when there is nothing to switch: unread, no scale or offset that can be
+    /// applied, or a GeoPackage's (#3954). `None` too in the browser for a file read from its
+    /// address as the map draws, whose new read couldn't be checked before it replaced this one.
+    pub fn other_units(&self) -> Option<bool> {
+        let data = self.data.as_ref().filter(|_| !self.reads_geopackage())?;
+        if cfg!(target_arch = "wasm32") && self.reads_later_in_browser() {
+            return None;
+        }
+        if data.in_physical_units { Some(false) } else { data.applicable_scales().iter().any(Option::is_some).then_some(true) }
+    }
+
+    /// The layer read again from its source with its bands' scales and offsets applied or not
+    /// ([`RasterLayer::scaled`], #3954), this one left as it was. Waited for natively, a download
+    /// too; in the browser one read by its address has no pixels yet, and lands as the map draws.
+    pub fn read_scaled(&self, scaled: bool) -> Result<RasterLayer, String> {
+        let mut layer = self.clone().with_scaled(scaled);
+        layer.reset_replacement_read();
+        self.open_guard.with(|| {
+            layer.reload()?;
+            #[cfg(not(target_arch = "wasm32"))]
+            layer.wait_for_read(Instant::now() + rustgis_data::raster::IN_PLACE_WAIT)?;
+            Ok::<(), String>(())
+        })?;
+        Ok(layer)
+    }
+
+    /// Whether [`RasterLayer::reload`] downloads the file through a sign-in or from S3.
+    fn downloads_through_wrapper(&self) -> bool {
+        self.embedded.is_none()
+            && self.path.as_deref().is_some_and(|p| {
+                rustgis_data::login_address::is_wrapper(p)
+                    || rustgis_data::s3_address::is_wrapper(p)
+                    || p.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("s3://"))
+            })
+    }
+
+    /// Whether the browser's [`RasterLayer::reload`] is still reading as it returns: a file read in
+    /// place, or one downloaded through a sign-in or from S3.
+    pub fn reads_later_in_browser(&self) -> bool {
+        self.time_zarr.is_none() && (self.reads_in_place() || self.downloads_through_wrapper())
+    }
+
     /// [`RasterLayer::reload`] without waiting for a layer read in place: its overview lands as
     /// the map draws ([`RasterLayer::poll_reload`]), natively as in the browser, so a command on
     /// the desktop's own thread isn't held by a slow host. The error is a read that can't start.
@@ -1003,26 +1319,30 @@ impl RasterLayer {
         self.overview_display = None;
         self.overview_progress = None;
         self.error = None;
+        self.kind_refused = false;
         self.failed_at = None;
         self.failures = 0;
+        self.background = false;
+        // A reload that discards an in-flight captured read reports why to the open's log entry,
+        // without clobbering an already-landed outcome waiting to be collected.
+        if let Some(inputs) = self.read_inputs.take() {
+            self.landed_inputs.get_or_insert((inputs.id, Err("reloaded before it landed".to_string())));
+        }
         // A large tiled GeoTIFF on this computer is read in place, as a web address's is (#2761):
         // asked each time it is read where the read is waited for (the probe reads the file's
         // header), as the file may have been written again since; a read that isn't waited for
-        // keeps what was found. A scan laid by hand, a page, or a coordinate system given is read
-        // whole, as those apply to it.
+        // keeps what was found (a window's open finds it as the project is read, `defers_at_open`
+        // in the engine). A waited read falls back to a whole read below when the in-place read
+        // fails; one not waited for, off the window ([`RasterLayer::begin_in_place_read_or_whole`]).
         if wait {
-            self.tiled = !self.in_place
-                && self.embedded.is_none()
-                && self.subdataset.is_none()
-                && self.crs.is_none()
-                && self.placement.is_none()
-                && self.path.as_deref().is_some_and(probed_tiled);
+            self.tiled = reads_in_place_here(self);
         }
         // Read in place: its overview, by the reader the app installed; waited for natively when
         // asked to (as a file is read), else landing later, as always in the browser. A local
         // file whose overview can't be read so after all is read whole, as it was added.
         if self.reads_in_place() {
-            let read = self.begin_in_place_read();
+            // Not waited for, a tiled file whose in-place read fails is read whole off the window.
+            let read = self.begin_in_place_read_or_whole(!wait);
             #[cfg(not(target_arch = "wasm32"))]
             let read = match read {
                 Ok(()) if wait => self.wait_for_read(Instant::now() + rustgis_data::raster::IN_PLACE_WAIT),
@@ -1035,8 +1355,11 @@ impl RasterLayer {
                 // project replaced), which the whole read below wouldn't stop for.
                 Err(_) if self.tiled && rustgis_data::source::remote::check_still(&self.read_still).is_ok() => {
                     self.tiled = false;
+                    // The whole read below is waited for: it says its own failure, not a notice.
+                    self.background = !wait;
                     self.opening = None;
                     self.error = None;
+                    self.kind_refused = false;
                     self.failed_at = None;
                     self.failures = 0;
                 }
@@ -1048,12 +1371,8 @@ impl RasterLayer {
                 Ok(()) => return Ok(()),
             }
         }
-        if self.embedded.is_none()
-            && let Some(path) = self.path.as_deref().filter(|p| {
-                rustgis_data::login_address::is_wrapper(p)
-                    || rustgis_data::s3_address::is_wrapper(p)
-                    || p.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("s3://"))
-            })
+        if self.downloads_through_wrapper()
+            && let Some(path) = self.path.as_deref()
         {
             let name = rustgis_data::login_address::inner(rustgis_data::s3_address::inner(path))
                 .split(['?', '#'])
@@ -1061,7 +1380,7 @@ impl RasterLayer {
                 .unwrap_or("raster.tif")
                 .to_string();
             let fetch_path = self.fetch_address().unwrap_or(std::borrow::Cow::Borrowed(path)).into_owned();
-            let placement = self.placement;
+            let placement = self.scan_placement();
             let scaled = self.scaled;
             // A PDF's page, read again from the download.
             let page = self.subdataset.clone();
@@ -1077,6 +1396,7 @@ impl RasterLayer {
                     let result = remote::check_still(&still)
                         .and(result.map_err(|e| match e {
                             rustgis_data::source::remote::Failed::Other(message) => message,
+                            rustgis_data::source::remote::Failed::Network(cause, message) => cause.code().message(message),
                             _ => "The raster could not be downloaded.".to_string(),
                         }))
                         .and_then(|bytes| {
@@ -1092,7 +1412,7 @@ impl RasterLayer {
                                 physical_units(&mut r, scaled);
                                 Arc::new(r)
                             })
-                            .map_err(|e| e.to_string())
+                            .map_err(|e| read_error(&e, Some(&name)))
                         });
                     *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(result.map(|raster| (raster, false)));
                     crate::source::wake();
@@ -1100,20 +1420,55 @@ impl RasterLayer {
             );
             return Ok(());
         }
+        // Not waited for (a project the desktop opens, #4383): the file is read whole off the window
+        // ([`read_whole_off_frame`]) and lands as the window draws its frames
+        // ([`RasterLayer::poll_preview_hold`]), with the status row's Cancel. Most reads answer it
+        // as they go; a few run to their end ([`ReadTurn`]).
+        #[cfg(not(target_arch = "wasm32"))]
+        if !wait
+            && self.embedded.is_none()
+            && let Some(path) = self.path.clone()
+        {
+            let (subdataset, crs, placement, undef_kept) =
+                (self.subdataset.clone(), self.crs.clone(), self.scan_placement(), self.undef_kept);
+            // Read with them, which says they are ignored; forgotten once the read lands
+            // ([`RasterLayer::land`]), so one that fails keeps them, as a waited read does.
+            let scaled = self.scaled;
+            // The files it reads are kept for the session log when the command that starts it is
+            // captured: the reader's thread isn't, so it keeps its own and the landing hands them on.
+            let inputs = rustgis_data::provenance::active().then(ReadInputs::new);
+            let sink = inputs.as_ref().map(|r| r.files.clone());
+            self.start_overview(|done| read_whole_off_frame(path, None, subdataset, crs, placement, undef_kept, scaled, sink, done), None);
+            self.read_inputs = inputs;
+            return Ok(());
+        }
+        // A raster the project holds, not waited for (#4383): decoded off the window as a file is,
+        // with the same Cancel; it reads no file, so nothing is kept for the session log.
+        #[cfg(not(target_arch = "wasm32"))]
+        if !wait && let Some(bytes) = self.embedded.clone() {
+            let held = HeldFile { bytes, exif: self.scan_exif, named: self.file_name.is_some() };
+            let name = self.file_name.clone().unwrap_or_else(|| "raster.tif".to_string());
+            let (subdataset, crs, placement, scaled) = (self.subdataset.clone(), self.crs.clone(), self.scan_placement(), self.scaled);
+            self.start_overview(|done| read_whole_off_frame(name, Some(held), subdataset, crs, placement, false, scaled, None, done), None);
+            return Ok(());
+        }
         // A scan goes back where it was laid (a GeoTIFF opened `as` a scan is one again).
         let r = if let Some(bytes) = &self.embedded {
-            rustgis_data::raster::read_shared_page_with_crs(
+            read_held(
                 self.file_name.as_deref().unwrap_or("raster.tif"),
                 bytes.clone(),
                 self.subdataset.as_deref(),
-                self.placement.is_none(),
                 self.crs.as_deref(),
+                self.scan_placement(),
+                self.scan_exif,
             )
-            .and_then(|r| placed(r, self.placement))
         } else if let Some(p) = &self.path {
             self.read_placed(p, self.subdataset.as_deref(), true)
         } else {
-            return Err("the raster has no source".into());
+            // Kept like any failed read, so the layer is shown as unread.
+            let error = "the raster has no source".to_string();
+            self.error = Some(error.clone());
+            return Err(error);
         };
         match r {
             Ok(mut r) => {
@@ -1127,9 +1482,11 @@ impl RasterLayer {
                 Ok(())
             }
             Err(e) => {
-                self.error = Some(e.to_string());
+                let name = if self.embedded.is_some() { self.file_name.as_deref() } else { self.path.as_deref() };
+                let e = read_error(&e, name);
+                self.error = Some(e.clone());
                 self.data = None;
-                Err(e.to_string())
+                Err(e)
             }
         }
     }
@@ -1137,25 +1494,44 @@ impl RasterLayer {
     /// Waits (natively, until `deadline`) for a read under way, then installs it.
     #[cfg(not(target_arch = "wasm32"))]
     fn wait_for_read(&mut self, deadline: Instant) -> Result<(), String> {
+        self.wait_for_read_ending(deadline).map_err(|(e, _)| e)
+    }
+
+    /// [`RasterLayer::wait_for_read`], saying with an error whether the read ended without its
+    /// pixels ([`Unread::read_failed`]) rather than the wait.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wait_for_read_ending(&mut self, deadline: Instant) -> Result<(), (String, bool)> {
         let Some(slot) = self.opening.clone() else { return Ok(()) };
+        let _waiting = WaitingForRead::new(self.path.as_deref().unwrap_or_default());
         loop {
-            rustgis_data::progress::check().map_err(|e| e.to_string())?;
+            rustgis_data::progress::check().map_err(|e| (e.to_string(), false))?;
             if let Err(e) = rustgis_data::source::remote::check_still(&self.read_still) {
                 self.opening = None;
                 self.fail(e.clone());
-                return Err(e);
+                return Err((e, false));
             }
             if let Some(result) = slot.lock().unwrap_or_else(|e| e.into_inner()).clone() {
                 self.opening = None;
+                // A project replaced since the look above ends the wait, not the read: its read
+                // answers so, and is no failure of the file's to draw the map without.
+                if result.is_err()
+                    && let Err(e) = rustgis_data::source::remote::check_still(&self.read_still)
+                {
+                    self.fail(e.clone());
+                    return Err((e, false));
+                }
                 self.land_read(result);
-                return self.error.clone().map_or(Ok(()), Err);
+                return self.error.clone().map_or(Ok(()), |e| Err((e, true)));
             }
-            if Instant::now() >= deadline {
+            // A file on this computer read whole off the window may wait its turn behind others,
+            // or take long on a large file: waited for until it lands, a Cancel or the project
+            // replaced, not for a server's answer.
+            if Instant::now() >= deadline && !self.reads_whole_off_window() {
                 let address = self.path.clone().unwrap_or_default();
                 let e = format!("{address}: no answer in two minutes");
                 self.opening = None;
                 self.land_read(Err(e.clone()));
-                return Err(e);
+                return Err((e, false));
             }
             std::thread::sleep(web_time::Duration::from_millis(10));
         }
@@ -1263,10 +1639,11 @@ impl RasterLayer {
         }
     }
 
-    /// Why a layer read in place couldn't be read, the first time it is asked for after the read
-    /// failed, so it is said once (a project, an import or the browser read it after adding it).
+    /// Why a layer read in place, or one whose read was started without waiting, couldn't be read,
+    /// the first time it is asked for after the read failed or was cancelled, so it is said once (a
+    /// project, an import or the browser read it after adding it). A read waited for says its own.
     pub fn error_unsaid(&mut self) -> Option<String> {
-        if !self.reads_in_place() || self.error_said {
+        if !(self.reads_in_place() || self.background) || self.error_said {
             return None;
         }
         let e = self.error.clone()?;
@@ -1293,7 +1670,15 @@ impl RasterLayer {
 
     fn land_read(&mut self, result: Result<OpenedRaster, String>) {
         if self.overview_progress.take().is_some_and(|p| p.cancelled.load(Ordering::Relaxed)) {
-            let recovery = if self.in_place { "Add the remote address again" } else { "Use Reload Data" };
+            // A raster the project holds has no file for Reload Data to read: the project has it,
+            // and opening the project again decodes it (#4383).
+            let recovery = if self.in_place {
+                "Add the remote address again"
+            } else if self.embedded.is_some() {
+                "Open the project again"
+            } else {
+                "Use Reload Data"
+            };
             self.fail(format!("Reading the raster overview was cancelled. {recovery} to read it again."));
             return;
         }
@@ -1318,11 +1703,21 @@ impl RasterLayer {
     /// Installs pixels read (or why they couldn't be): in the file's own look for a layer added
     /// before they arrived, else in its style, repaired for them.
     fn land(&mut self, result: Result<Arc<Raster>, String>) {
+        if let Some(inputs) = self.read_inputs.take() {
+            // Copied, not taken: a render copy of this layer lands the same read too.
+            self.landed_inputs = Some((
+                inputs.id,
+                match &result {
+                    Ok(_) => Ok(inputs.files.lock().unwrap_or_else(|e| e.into_inner()).clone()),
+                    Err(e) => Err(e.clone()),
+                },
+            ));
+        }
         match result {
             Ok(raster) => {
                 self.pixels_said = false;
                 self.lost_said = false;
-                self.forget_set_aside_crs(&raster);
+                self.forget_ignored_options(&raster);
                 let look = self.look.take();
                 if let Some(look) = &look {
                     self.look_lost = RasterStyle::look_lost(&raster, look);
@@ -1351,6 +1746,7 @@ impl RasterLayer {
                     self.overview_display = Some(OverviewDisplay::Opened);
                 }
                 self.error = None;
+                self.kind_refused = false;
                 self.failed_at = None;
                 self.failures = 0;
             }
@@ -1402,6 +1798,8 @@ impl RasterLayer {
             scaled: _,
             // Read in place too.
             tiled,
+            // How a read under way goes on, not how it draws.
+            whole_fallback: _,
             // Who may read its file, not how it draws.
             open_guard: _,
             // Read into `data`, compared itself.
@@ -1413,12 +1811,18 @@ impl RasterLayer {
             crs,
             time_zarr,
             placement,
+            scan_exif: _, // Applied to the pixels in data.
+            // Made again from the file as the layer is read, not what draws.
+            georef: _,
             // Where its cells came from, not how they draw.
             rows: _,
+            // How its pixels were read, which `data` holds.
+            undef_kept: _,
             style,
             data,
             // What it says, not what it draws.
             error: _,
+            kind_refused: _,
             // Worked out from the pixels and the style.
             masked: _,
             cast: _,
@@ -1426,12 +1830,17 @@ impl RasterLayer {
             overview_display: _,
             header_grid: _,
             overview_progress: _,
-            read_still,
+            // What may stop its read, kept after the read: `opening` says one is under way. Every
+            // read keeps one, so a file read off the window would otherwise never be kept drawn.
+            read_still: _,
             read_generation: _,
             restyle,
             look,
             pixels_said: _,
             error_said: _,
+            background: _,
+            read_inputs: _,
+            landed_inputs: _,
             failed_at: _,
             failures: _,
             lost_said: _,
@@ -1443,7 +1852,7 @@ impl RasterLayer {
             written: _,
             anonymous: _,
         } = self;
-        if *in_place || *tiled || opening.is_some() || read_still.is_some() || self.casts_shadows() {
+        if *in_place || *tiled || opening.is_some() || self.casts_shadows() {
             return None;
         }
         Some(RasterLook {
@@ -1457,6 +1866,47 @@ impl RasterLayer {
             look: look.clone(),
             data: Arc::downgrade(data.as_ref()?),
         })
+    }
+
+    /// Whether it is a scan laid over the view that is read from a file on this computer or held bytes:
+    /// what a fit kept on the layer (`keepSource`) is made again from.
+    pub fn is_keepable_scan(&self) -> bool {
+        // One read at reduced size is not the file's pixels: kept for a fit only when read whole.
+        self.placement.is_some()
+            && self.data.as_ref().is_none_or(|d| d.overview.is_none() && !d.in_physical_units)
+            && (self.embedded.is_some() || self.path.as_deref().is_some_and(crate::paths::is_local))
+    }
+
+    /// The scan as its file reads, laid as it was when added and not yet fitted ([`RasterLayer::georef`]
+    /// left out): the pixels its control points are in. Waited for, so for a thread of its own; one read
+    /// of the whole file, with no Cancel look inside it (the caller looks before). For a file on this computer
+    /// or held bytes: the caller refuses a web address (see [`RasterLayer::is_keepable_scan`]).
+    pub fn read_source(&self) -> Result<Raster, String> {
+        // Its own file is read again under the open guard it kept, as `relinked` does.
+        self.open_guard.with(|| self.read_source_here())
+    }
+
+    fn read_source_here(&self) -> Result<Raster, String> {
+        let mut source = self.clone();
+        source.georef = None;
+        let read = if let Some(bytes) = &source.embedded {
+            read_held(
+                source.file_name.as_deref().unwrap_or("raster.tif"),
+                bytes.clone(),
+                source.subdataset.as_deref(),
+                source.crs.as_deref(),
+                source.scan_placement(),
+                source.scan_exif,
+            )
+        } else if let Some(p) = &source.path {
+            source.read_placed(p, source.subdataset.as_deref(), true)
+        } else {
+            return Err("the raster has no source".to_string());
+        };
+        let name = if source.embedded.is_some() { source.file_name.as_deref() } else { source.path.as_deref() };
+        let mut r = read.map_err(|e| read_error(&e, name))?;
+        physical_units(&mut r, source.scaled);
+        Ok(r)
     }
 
     /// Whether it is drawn with cast shadows, sky visibility or texture (Shaded Relief with a
@@ -2128,17 +2578,7 @@ impl RasterLayer {
     ///   placed it gone) still opens, and says so, rather than being drawn at its stand-in near
     ///   0°, 0° without a word. (A source repaired to another file says nothing of the first.)
     fn read_placed(&self, path: &str, subdataset: Option<&str>, reopening: bool) -> rustgis_data::Result<Raster> {
-        use rustgis_data::raster::{read_path_unplaced, read_path_with};
-        let p = std::path::Path::new(path);
-        let crs = self.crs.as_deref();
-        if self.placement.is_some() {
-            return placed(read_path_unplaced(p, subdataset, crs)?, self.placement);
-        }
-        let mut r = read_path_with(p, subdataset, crs)?;
-        if reopening && !r.georeferenced {
-            r.lost.push("it has no coordinates now, though it had them when added: it is drawn at a stand-in place");
-        }
-        Ok(r)
+        read_placed(path, subdataset, self.crs.as_deref(), self.scan_placement(), reopening, self.undef_kept)
     }
 
     /// Drops the subdataset and coordinate system of an SRTM tile or DTED file read from its path
@@ -2149,6 +2589,15 @@ impl RasterLayer {
         if self.embedded.is_none() && self.path.as_deref().is_some_and(rustgis_data::raster::is_elevation_name) {
             self.subdataset = None;
             self.crs = None;
+        }
+        // Only a GrADS descriptor has an UNDEF to keep, and only a read that kept its cells keeps
+        // the choice (a NaN UNDEF, or no cell equal to it now, has none); a read that failed
+        // doesn't come here, so the layer keeps it.
+        if self.undef_kept
+            && (!self.path.as_deref().is_some_and(rustgis_data::raster::grads::is_descriptor_name)
+                || !rustgis_data::raster::grads::undef_kept_in(read))
+        {
+            self.undef_kept = false;
         }
         self.forget_set_aside_crs(read);
     }
@@ -2162,6 +2611,543 @@ impl RasterLayer {
             self.crs = None;
         }
     }
+}
+
+/// A failed read of a layer's file as the layer keeps it: one with a code (a missing file, access
+/// refused) named by its file and led by its code, as a vector layer's read says it, for the
+/// interface to say its plain cause; any other as the reader said it.
+fn read_error(e: &rustgis_data::DataError, file: Option<&str>) -> String {
+    match file {
+        Some(file) if e.code().is_some() => e.with_context(file),
+        _ => e.to_string(),
+    }
+}
+
+/// The box and pixel order used when a scan was added, also for a background read.
+#[derive(Clone)]
+struct ScanPlacement {
+    bbox: [f64; 4],
+    exif: Option<rustgis_data::raster::ScanExif>,
+    /// The fit the scan is warped by once placed ([`RasterLayer::georef`]).
+    georef: Option<Arc<serde_json::Value>>,
+    /// Its values are read in physical units (their file's scale and offset applied after the read).
+    scaled: bool,
+}
+
+impl RasterLayer {
+    fn scan_placement(&self) -> Option<ScanPlacement> {
+        self.placement.map(|bbox| ScanPlacement {
+            bbox,
+            exif: self.scan_exif,
+            georef: self.georef.clone().map(Arc::new),
+            scaled: self.scaled,
+        })
+    }
+}
+
+/// [`RasterLayer::read_placed`] of a layer whose coordinate system is `crs` and placement
+/// `placement`, which needs no layer: for a read on a thread of its own too. A GrADS descriptor's
+/// cells equal to `UNDEF` are kept as values when `undef_kept` ([`RasterLayer::undef_kept`]).
+fn read_placed(
+    path: &str,
+    subdataset: Option<&str>,
+    crs: Option<&str>,
+    placement: Option<ScanPlacement>,
+    reopening: bool,
+    undef_kept: bool,
+) -> rustgis_data::Result<Raster> {
+    use rustgis_data::raster::{grads, read_path_unplaced, read_path_with};
+    let p = std::path::Path::new(path);
+    let keep = |mut r: Raster| {
+        if undef_kept && grads::is_descriptor_name(path) {
+            // One whose UNDEF is no longer finite has none to take: read as it says.
+            let _ = grads::keep_undef(&mut r);
+        }
+        r
+    };
+    if placement.is_some() {
+        return placed(keep(read_path_unplaced(p, subdataset, crs)?), placement);
+    }
+    let mut r = keep(read_path_with(p, subdataset, crs)?);
+    if reopening && !r.georeferenced {
+        r.lost.push("it has no coordinates now, though it had them when added: it is drawn at a stand-in place");
+    }
+    Ok(r)
+}
+
+/// A raster the project holds, `bytes` of a file named `name`, decoded as [`RasterLayer::reload`]
+/// decodes it: waited for, or off the window as its project opens ([`read_whole_off_frame`]). A
+/// scan goes back where it was laid, or in the pixel order its `exif` gives.
+fn read_held(
+    name: &str,
+    bytes: Arc<Vec<u8>>,
+    subdataset: Option<&str>,
+    crs: Option<&str>,
+    placement: Option<ScanPlacement>,
+    exif: Option<rustgis_data::raster::ScanExif>,
+) -> rustgis_data::Result<Raster> {
+    rustgis_data::raster::read_shared_page_with_crs(name, bytes, subdataset, placement.is_none(), crs).and_then(|r| {
+        match (placement, exif) {
+            (None, Some(mapping)) => r.with_scan_mapping(mapping),
+            (placement, _) => placed(r, placement),
+        }
+    })
+}
+
+/// Reads a layer's file whole, as [`RasterLayer::reload`] reads it, off the window
+/// ([`RasterLayer::begin_reload`]), answering `done` there: under the caller's progress (its
+/// Cancel) and open guard (#4005). Queued for one of at most [`WHOLE_READERS`] threads, however
+/// many files a project has. A read asked to stop as it waits (Cancel, its project replaced) is
+/// answered so when a reader next looks at the queue, without being read. A thread the system
+/// refuses, with none left to read the queue, or a read that panics, answers with an error.
+/// `held` is a raster the project holds (#4383): its bytes decoded as [`read_held`] decodes them,
+/// named by `path` (its file's own name), and no file read for the session log.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_whole_off_frame(
+    path: String,
+    held: Option<HeldFile>,
+    subdataset: Option<String>,
+    crs: Option<String>,
+    placement: Option<ScanPlacement>,
+    undef_kept: bool,
+    scaled: bool,
+    inputs: Option<Arc<Mutex<Vec<rustgis_data::provenance::Fingerprint>>>>,
+    done: OverviewRead,
+) {
+    let context = WholeContext::current();
+    queue_whole_read(context, path, held, subdataset, crs, placement, undef_kept, scaled, inputs, done);
+}
+
+/// What a whole read off the window runs under: the caller's progress (its Cancel), whether its
+/// project is still the one open, and its open guard. Taken where the read is asked for, so a read
+/// asked for later from another thread (a tiled file's in-place read that failed, #4383) runs
+/// under the same.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+struct WholeContext {
+    probe: Option<Arc<dyn rustgis_data::progress::Probe>>,
+    still: Option<rustgis_data::source::remote::Still>,
+    guard: Option<rustgis_data::open_guard::Guard>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WholeContext {
+    /// This thread's.
+    fn current() -> Self {
+        Self {
+            probe: rustgis_data::progress::current(),
+            still: rustgis_data::source::remote::current_still(),
+            guard: rustgis_data::open_guard::current(),
+        }
+    }
+}
+
+/// A raster the project holds, to be decoded off the window ([`read_whole_off_frame`]).
+#[cfg(not(target_arch = "wasm32"))]
+struct HeldFile {
+    bytes: Arc<Vec<u8>>,
+    /// [`RasterLayer::scan_exif`].
+    exif: Option<rustgis_data::raster::ScanExif>,
+    /// Whether the layer keeps its file's own name ([`RasterLayer::file_name`]), which names a
+    /// failed read as a waited read names it.
+    named: bool,
+}
+
+/// [`read_whole_off_frame`] under `context`.
+#[cfg(not(target_arch = "wasm32"))]
+fn queue_whole_read(
+    context: WholeContext,
+    path: String,
+    held: Option<HeldFile>,
+    subdataset: Option<String>,
+    crs: Option<String>,
+    placement: Option<ScanPlacement>,
+    undef_kept: bool,
+    scaled: bool,
+    inputs: Option<Arc<Mutex<Vec<rustgis_data::provenance::Fingerprint>>>>,
+    done: OverviewRead,
+) {
+    let WholeContext { probe, still, guard } = context;
+    // The read's Cancel, as its decoder and the turn's holder ask it, is also its project replaced:
+    // a read whose project went stops and gives its turn up as a cancelled one does.
+    let probe = match still.clone() {
+        Some(still) => Some(Arc::new(StillStop { probe, still }) as Arc<dyn rustgis_data::progress::Probe>),
+        None => probe,
+    };
+    let start = {
+        let mut reads = WholeReads::lock();
+        reads.given += 1;
+        let id = reads.given;
+        reads.queue.push_back(WholeRead {
+            id,
+            path,
+            held,
+            subdataset,
+            crs,
+            placement,
+            undef_kept,
+            scaled,
+            inputs,
+            probe,
+            still,
+            guard,
+            done: Some(done),
+        });
+        let start = reads.readers < WHOLE_READERS;
+        if start {
+            reads.readers += 1;
+        }
+        start
+    };
+    if !start {
+        return;
+    }
+    let started = std::thread::Builder::new().name("Raster read".into()).spawn(WholeReads::read);
+    if let Err(error) = started {
+        // Answered here when no other thread is left to read them.
+        let refused = {
+            let mut reads = WholeReads::lock();
+            reads.readers = reads.readers.saturating_sub(1);
+            if reads.readers == 0 { std::mem::take(&mut reads.queue) } else { std::collections::VecDeque::new() }
+        };
+        for mut read in refused {
+            read.answer(Err(format!("could not start reading the raster: {error}")));
+        }
+    }
+}
+
+/// How many threads read files whole off the window at most ([`read_whole_off_frame`]). One file
+/// is read at a time ([`ReadTurn`]), save that a read asked to stop frees the turn at once, and a
+/// few readers run to their end even so. The second thread starts the next file then, and answers
+/// the reads asked to stop as they wait while the other reads. A third would help only while both
+/// are inside reads that run to their end, which is rare and short. A thread each would wait by the
+/// hundred for a project of many tiles.
+#[cfg(not(target_arch = "wasm32"))]
+const WHOLE_READERS: usize = 2;
+
+/// A whole read's Cancel ([`read_whole_off_frame`]): its own, or its project replaced (`still`).
+/// Counting goes to its own.
+#[cfg(not(target_arch = "wasm32"))]
+struct StillStop {
+    probe: Option<Arc<dyn rustgis_data::progress::Probe>>,
+    still: rustgis_data::source::remote::Still,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl rustgis_data::progress::Probe for StillStop {
+    fn cancelled(&self) -> bool {
+        self.probe.as_ref().is_some_and(|p| p.cancelled()) || !(self.still)()
+    }
+
+    fn begin(&self, total: u64) {
+        if let Some(p) = &self.probe {
+            p.begin(total);
+        }
+    }
+
+    fn advance(&self, n: u64) {
+        if let Some(p) = &self.probe {
+            p.advance(n);
+        }
+    }
+}
+
+/// A file waiting to be read whole off the window ([`read_whole_off_frame`]).
+#[cfg(not(target_arch = "wasm32"))]
+struct WholeRead {
+    id: u64,
+    path: String,
+    /// The bytes of a raster the project holds, read rather than `path` ([`read_held`]).
+    held: Option<HeldFile>,
+    subdataset: Option<String>,
+    crs: Option<String>,
+    placement: Option<ScanPlacement>,
+    /// [`RasterLayer::undef_kept`].
+    undef_kept: bool,
+    /// Put in physical units as it is read ([`physical_units`]), inside its turn: the scaling
+    /// spreads over the user's thread setting too, so it isn't left to run beside the next read.
+    scaled: bool,
+    /// Where the files it reads are noted, for the session log, when its project's open was captured.
+    inputs: Option<Arc<Mutex<Vec<rustgis_data::provenance::Fingerprint>>>>,
+    probe: Option<Arc<dyn rustgis_data::progress::Probe>>,
+    still: Option<rustgis_data::source::remote::Still>,
+    guard: Option<rustgis_data::open_guard::Guard>,
+    done: Option<OverviewRead>,
+}
+
+/// What a waiting read is asked by: its Cancel, and whether its project is still the one open.
+#[cfg(not(target_arch = "wasm32"))]
+type Look = (Option<Arc<dyn rustgis_data::progress::Probe>>, Option<rustgis_data::source::remote::Still>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WholeRead {
+    fn look(&self) -> Look {
+        (self.probe.clone(), self.still.clone())
+    }
+
+    /// Why it isn't to be read: a Cancel, its project replaced.
+    fn stopped((probe, still): &Look) -> Option<String> {
+        if probe.as_ref().is_some_and(|p| p.cancelled()) {
+            return Some(rustgis_data::DataError::Cancelled.to_string());
+        }
+        rustgis_data::source::remote::check_still(still).err()
+    }
+
+    /// Answers it, once. An answer that panics (what lands the read) ends there, not its reader.
+    fn answer(&mut self, answer: Result<(Raster, bool), String>) {
+        if let Some(done) = self.done.take() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| done(answer)));
+        }
+    }
+
+    /// Reads it holding `turn`, and answers, under its Cancel and open guard: what lands it looks
+    /// at the Cancel that came as it read.
+    fn read(mut self, turn: ReadTurn) {
+        let guard = self.guard.take();
+        let probe = self.probe.clone();
+        rustgis_data::open_guard::with_guard(guard, || {
+            let _probe = rustgis_data::progress::install(probe);
+            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _turn = turn;
+                rustgis_data::progress::check().map_err(|e| e.to_string())?;
+                // Observed on this thread, which the command that began the read doesn't capture:
+                // kept whether the read succeeds or not, as what it opened is true either way.
+                let capture = self.inputs.is_some().then(rustgis_data::provenance::Capture::start);
+                let read = match &self.held {
+                    Some(held) => read_held(
+                        &self.path,
+                        held.bytes.clone(),
+                        self.subdataset.as_deref(),
+                        self.crs.as_deref(),
+                        self.placement.clone(),
+                        held.exif,
+                    ),
+                    None => read_placed(
+                        &self.path,
+                        self.subdataset.as_deref(),
+                        self.crs.as_deref(),
+                        self.placement.clone(),
+                        true,
+                        self.undef_kept,
+                    ),
+                };
+                if let (Some(capture), Some(sink)) = (&capture, &self.inputs) {
+                    *sink.lock().unwrap_or_else(|e| e.into_inner()) = capture.inputs();
+                }
+                let named = self.held.as_ref().is_none_or(|held| held.named);
+                let mut r = read.map_err(|e| read_error(&e, named.then_some(self.path.as_str())))?;
+                // Scaled holding the turn; once is all it takes, so landing it doesn't scale it again.
+                physical_units(&mut r, self.scaled);
+                Ok((r, false))
+            }))
+            .unwrap_or_else(|_| Err(format!("{}: reading the raster panicked", self.path)));
+            self.answer(answer);
+        });
+    }
+}
+
+/// Answered even when dropped unread (its reader's thread ended), so nothing waits for it forever.
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for WholeRead {
+    fn drop(&mut self) {
+        self.answer(Err(format!("{}: the raster's read ended before it was read", self.path)));
+    }
+}
+
+/// The files waiting to be read whole off the window, and how many threads read them.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct WholeReads {
+    queue: std::collections::VecDeque<WholeRead>,
+    readers: usize,
+    given: u64,
+}
+
+/// What a reader does next ([`WholeReads::next`]).
+#[cfg(not(target_arch = "wasm32"))]
+enum Next {
+    Read(Box<WholeRead>, ReadTurn),
+    Wait,
+    End,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WholeReads {
+    fn lock() -> std::sync::MutexGuard<'static, WholeReads> {
+        static Q: std::sync::OnceLock<Mutex<WholeReads>> = std::sync::OnceLock::new();
+        Q.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A reader's thread: reads the queue in turn until it is empty.
+    fn read() {
+        loop {
+            let (stopped, next) = Self::next();
+            for (mut read, why) in stopped {
+                read.answer(Err(why));
+            }
+            match next {
+                Next::Read(read, turn) => (*read).read(turn),
+                Next::Wait => ReadTurn::wait(),
+                Next::End => return,
+            }
+        }
+    }
+
+    /// The reads asked to stop as they waited, to answer so, and what to do next: read the first
+    /// still to read when the turn is free, else wait for it, or end with none left. Their Cancel
+    /// is asked with the queue let go, as a probe may take its time.
+    fn next() -> (Vec<(WholeRead, String)>, Next) {
+        let looks: Vec<(u64, Look)> = Self::lock().queue.iter().map(|r| (r.id, r.look())).collect();
+        let stopping: Vec<(u64, String)> = looks.iter().filter_map(|(id, look)| WholeRead::stopped(look).map(|why| (*id, why))).collect();
+        let first = looks.into_iter().find(|(id, _)| !stopping.iter().any(|(s, _)| s == id));
+        let turn = first.and_then(|(id, (probe, _))| ReadTurn::try_take(probe).map(|turn| (id, turn)));
+        let mut reads = Self::lock();
+        let mut stopped = Vec::new();
+        for (id, why) in stopping {
+            if let Some(read) = reads.queue.iter().position(|r| r.id == id).and_then(|i| reads.queue.remove(i)) {
+                stopped.push((read, why));
+            }
+        }
+        // A read another reader answered meanwhile gives its turn back, as `turn` drops.
+        let read =
+            turn.and_then(|(id, turn)| reads.queue.iter().position(|r| r.id == id).and_then(|i| reads.queue.remove(i)).map(|r| (r, turn)));
+        let next = match read {
+            Some((read, turn)) => Next::Read(Box::new(read), turn),
+            None if reads.queue.is_empty() => {
+                reads.readers = reads.readers.saturating_sub(1);
+                Next::End
+            }
+            None => Next::Wait,
+        };
+        (stopped, next)
+    }
+}
+
+/// The turn to read a file whole off the window ([`read_whole_off_frame`]): one file at a time,
+/// as a project's files were read one after another before #4383. A large GeoTIFF's read spreads
+/// over the user's thread setting itself (`rustgis_data::threads`), so reading two at once could
+/// use more threads than the setting allows. A read waiting its turn answers Cancel. A read asked
+/// to stop (Cancel, its project replaced) gives its turn up at once, though it may still run to
+/// its end: a few readers don't answer Cancel (HGT, DTED, a GeoTIFF under a million pixels or of
+/// one strip, a PNG or JPEG image decoded whole).
+#[cfg(not(target_arch = "wasm32"))]
+struct ReadTurn(u64);
+
+/// Who holds the turn: its number, and its read's Cancel. How many reads wait for it.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct Turns {
+    given: u64,
+    holder: Option<(u64, Option<Arc<dyn rustgis_data::progress::Probe>>)>,
+    waiting: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ReadTurn {
+    fn gate() -> &'static (Mutex<Turns>, std::sync::Condvar) {
+        static G: std::sync::OnceLock<(Mutex<Turns>, std::sync::Condvar)> = std::sync::OnceLock::new();
+        G.get_or_init(Default::default)
+    }
+
+    fn turns() -> std::sync::MutexGuard<'static, Turns> {
+        Self::gate().0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Takes the turn for the read whose Cancel is this thread's progress, once it is free or its
+    /// holder was asked to stop. A read asked to stop isn't given it, free or not.
+    fn take() -> Result<ReadTurn, String> {
+        let mine = rustgis_data::progress::current();
+        loop {
+            // Asked before each look at the turn: one given back as this read was cancelled
+            // waiting isn't taken, to read its file for nothing.
+            rustgis_data::progress::check().map_err(|e| e.to_string())?;
+            if let Some(turn) = Self::try_take(mine.clone()) {
+                return Ok(turn);
+            }
+            Self::wait();
+        }
+    }
+
+    /// The turn for the read whose Cancel is `mine`, if it is free or its holder was asked to
+    /// stop: one look, without waiting.
+    fn try_take(mine: Option<Arc<dyn rustgis_data::progress::Probe>>) -> Option<ReadTurn> {
+        // The holder's Cancel is asked with the gate let go: a probe may take its time.
+        let holder = Self::turns().holder.clone();
+        let free = holder.as_ref().is_none_or(|(_, probe)| probe.as_ref().is_some_and(|p| p.cancelled()));
+        let mut turns = Self::turns();
+        if !free || turns.holder.as_ref().map(|(n, _)| *n) != holder.map(|(n, _)| n) {
+            return None;
+        }
+        turns.given += 1;
+        let n = turns.given;
+        turns.holder = Some((n, mine));
+        Some(ReadTurn(n))
+    }
+
+    /// Waits for the turn to be given back, or a while (its holder may be asked to stop, or a
+    /// waiting read): counted among those waiting meanwhile.
+    fn wait() {
+        let mut turns = Self::turns();
+        turns.waiting += 1;
+        let (mut turns, _) = Self::gate().1.wait_timeout(turns, web_time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner());
+        turns.waiting = turns.waiting.saturating_sub(1);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ReadTurn {
+    fn drop(&mut self) {
+        let mut turns = Self::turns();
+        // A turn given up and taken since is the new holder's.
+        if turns.holder.as_ref().is_some_and(|(n, _)| *n == self.0) {
+            turns.holder = None;
+        }
+        Self::gate().1.notify_all();
+    }
+}
+
+/// The files whose reads are waited for ([`RasterLayer::wait_for_read`]), one entry a wait.
+#[cfg(not(target_arch = "wasm32"))]
+static WAITING_FOR_READS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// A wait for the read of one file in [`WAITING_FOR_READS`], until it is dropped.
+#[cfg(not(target_arch = "wasm32"))]
+struct WaitingForRead(String);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WaitingForRead {
+    fn new(path: &str) -> WaitingForRead {
+        WAITING_FOR_READS.lock().unwrap_or_else(|e| e.into_inner()).push(path.to_string());
+        WaitingForRead(path.to_string())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for WaitingForRead {
+    fn drop(&mut self) {
+        let mut waits = WAITING_FOR_READS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = waits.iter().position(|p| *p == self.0) {
+            waits.swap_remove(i);
+        }
+    }
+}
+
+/// Whether something waits for the read of the file at `path` (an export's wait, a command's):
+/// for tests that let a held read go once its own wait is under way, whatever the computer's
+/// speed and whatever other tests wait for meanwhile.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub fn read_waited_for(path: &str) -> bool {
+    WAITING_FOR_READS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p == path)
+}
+
+/// Holds every file read whole off the window before it reads, until the guard is dropped: for
+/// tests of what is drawn, and said, while a project's rasters are still being read.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub fn hold_whole_reads() -> impl Drop + Send {
+    let _uncancelled = rustgis_data::progress::install(None);
+    ReadTurn::take().unwrap_or(ReadTurn(0))
 }
 
 /// Puts `raster`'s values in physical units when `scaled` ([`Raster::to_physical`]), saying what
@@ -2178,14 +3164,22 @@ pub fn physical_units(raster: &mut Raster, scaled: bool) -> rustgis_data::raster
 }
 
 /// Reapplies a scan's placement to pixels read again, without copying their bands.
-fn placed(mut raster: Raster, placement: Option<[f64; 4]>) -> rustgis_data::Result<Raster> {
-    if let Some(bbox) = placement {
-        if raster.georeferenced {
-            raster = raster.into_scan()?;
+fn placed(raster: Raster, placement: Option<ScanPlacement>) -> rustgis_data::Result<Raster> {
+    match placement {
+        Some(ScanPlacement { bbox, exif, georef, scaled }) => {
+            let laid = raster.into_saved_scan(bbox, exif)?;
+            match georef {
+                // Its file's scale and offset come after the read, so the fit would be made on stored values: not
+                // what the Apply (which refuses such a file) warped.
+                Some(_) if scaled && laid.has_applicable_scale() => Err(rustgis_data::DataError::of_conversion(
+                    "this file gives a scale and offset: a scan fitted to control points is not read in physical units".to_string(),
+                )),
+                Some(fit) => apply_georef(laid, &fit).map_err(rustgis_data::DataError::of_conversion),
+                None => Ok(laid),
+            }
         }
-        raster.place(bbox)?;
+        None => Ok(raster),
     }
-    Ok(raster)
 }
 
 /// The most steps a Zarr layer following the time slider lists (as the slider itself does).
@@ -2832,7 +3826,110 @@ pub enum RasterRenderer {
         /// see [`crate::adapt`]); 0, the default, lights everything from `azimuth`.
         #[serde(default, skip_serializing_if = "is_no_light")]
         adapt: f64,
+        /// A Z factor that grows with the scale (#4000, see [`ZAdjust`]): the sun's and the fill
+        /// light's Z is `z_factor` plus a term worked out from the ground size of a drawn pixel, so
+        /// the relief doesn't flatten as the map zooms out. Cast shadows and the sky keep
+        /// `z_factor`: their grids are traced once over the whole raster. None, the default, draws
+        /// with `z_factor` at every scale.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        z_adjust: Option<ZAdjust>,
+        /// The tones of a grey relief (#3997, see [`ReliefTones`]): its shadow, flat ground and
+        /// highlight colours, read only without a `ramp`. None, the default, draws the relief from
+        /// white as before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tones: Option<ReliefTones>,
     },
+}
+
+/// Shaded Relief's Z factor adjusted to the scale (#4000), as ArcGIS Pro's Hillshade "Adjusted"
+/// scaling works it out: `Z = z_factor + pixel^power × factor`, with `pixel` the ground size of a
+/// drawn pixel in metres.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ZAdjust {
+    pub power: f64,
+    pub factor: f64,
+}
+
+impl ZAdjust {
+    /// ArcGIS Pro's defaults.
+    pub const DEFAULT: ZAdjust = ZAdjust { power: 0.664, factor: 0.024 };
+    /// The widest settings taken: a power or factor past them only overflows or is a typo.
+    pub const MAX_POWER: f64 = 2.0;
+    pub const MAX_FACTOR: f64 = 1000.0;
+
+    /// The Z factor to light with where a drawn pixel covers `pixel_m` metres of ground: never
+    /// below `base`'s own (the term is not negative), and `base` where the pixel size isn't a
+    /// positive number.
+    pub fn z_factor(&self, base: f64, pixel_m: f64) -> f64 {
+        let term = pixel_m.powf(self.power) * self.factor;
+        if pixel_m.is_finite() && pixel_m > 0.0 && term.is_finite() { base + term.max(0.0) } else { base }
+    }
+}
+
+/// The tones of a grey Shaded Relief (#3997): the colour of its shadows, of flat ground and of its
+/// brightest slopes. A cell's light runs the colour from `flat` toward `shadow` as it falls below
+/// flat ground's light and toward `highlight` as it rises above it, mixed in linear RGB, so a pair
+/// of hues (a blue shadow, a cream highlight) has no grey middle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReliefTones {
+    /// The darkest ground: where the light is 0. None: `flat` at a quarter of its brightness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow: Option<Rgba>,
+    /// Flat ground, drawn exactly whatever the sun's altitude. None: white.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flat: Option<Rgba>,
+    /// The brightest ground the light can give. None: white.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlight: Option<Rgba>,
+}
+
+impl ReliefTones {
+    /// The share of `flat`'s brightness a shadow that is not given has.
+    pub const SHADOW_SHARE: f64 = 0.25;
+
+    /// The colour for a cell lit by `light`, where flat ground's light is `flat_light` and the
+    /// brightest light is `max_light` (the light is first brought within 0 and `max_light`).
+    /// Flat ground's own colour is returned as it was given (a light a hair away from it mixes in
+    /// too little to change a byte). Where the shadow segment has no width
+    /// (flat ground has no light) or the highlight segment has none (flat ground is as bright as
+    /// the light gets), the cells it would colour are flat ground's colour.
+    pub fn colour(&self, light: f64, flat_light: f64, max_light: f64) -> [u8; 3] {
+        let flat = self.flat.map_or([255, 255, 255], |c| [c.0[0], c.0[1], c.0[2]]);
+        if !light.is_finite() || !flat_light.is_finite() || !max_light.is_finite() {
+            return flat;
+        }
+        let light = light.clamp(0.0, max_light.max(0.0));
+        let (toward, t) = if light < flat_light && flat_light > 0.0 {
+            let shadow = match self.shadow {
+                Some(c) => linear([c.0[0], c.0[1], c.0[2]]),
+                None => linear(flat).map(|v| v * Self::SHADOW_SHARE),
+            };
+            (shadow, (flat_light - light) / flat_light)
+        } else if light > flat_light && max_light > flat_light {
+            let highlight = self.highlight.map_or([1.0; 3], |c| linear([c.0[0], c.0[1], c.0[2]]));
+            (highlight, (light - flat_light) / (max_light - flat_light))
+        } else {
+            return flat;
+        };
+        let (from, t) = (linear(flat), t.clamp(0.0, 1.0));
+        let mixed = [0, 1, 2].map(|i| from[i] + (toward[i] - from[i]) * t);
+        mixed.map(srgb_byte)
+    }
+}
+
+/// A colour's channels as linear light, from 0 to 1.
+fn linear(c: [u8; 3]) -> [f64; 3] {
+    c.map(|v| {
+        let s = f64::from(v) / 255.0;
+        if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+    })
+}
+
+/// A channel of linear light (0 to 1) as an sRGB byte.
+fn srgb_byte(v: f64) -> u8 {
+    let v = v.clamp(0.0, 1.0);
+    let s = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
 /// A light's colour as the factor of each channel (red, green, blue), scaled to unit luminance
@@ -3278,7 +4375,7 @@ impl RasterStyle {
     /// Whether the style holds values of the raster's own (fixed bounds, classes, a mask), or
     /// lights them as heights: what draws otherwise when the values are the other way round. A
     /// stretch worked out from the pixels draws the same ([`Normalizer::drawn`]).
-    fn names_values(&self) -> bool {
+    pub fn names_values(&self) -> bool {
         !matches!(self.renderer, RasterRenderer::Stretch { .. } | RasterRenderer::Rgb { .. })
             || matches!(self.stretch, Stretch::Custom { .. })
             || self.mask != RasterMask::default()
@@ -3455,7 +4552,11 @@ impl RasterStyle {
                 *r = ramp;
                 class_colors.clear();
             }
-            RasterRenderer::ShadedRelief { ramp: r, .. } => *r = Some(ramp),
+            // A ramp colours the relief, which tones would too: they go (#3997).
+            RasterRenderer::ShadedRelief { ramp: r, tones, .. } => {
+                *r = Some(ramp);
+                *tones = None;
+            }
             RasterRenderer::UniqueValues { ramp: r, values, .. } => {
                 let n = values.len();
                 for (i, (_, c)) in values.iter_mut().enumerate() {
@@ -3895,7 +4996,7 @@ impl<'a> Colorizer<'a> {
                 let base = *self.palette.get(idx)?;
                 if class_colors.is_empty() { base } else { self.style.renderer.colormap_color(idx, Rgba(base)).0 }
             }
-            RasterRenderer::ShadedRelief { ramp, rock: steep, altitude, ambient: setting, balanced, aerial, .. } => {
+            RasterRenderer::ShadedRelief { ramp, rock: steep, azimuth, altitude, ambient: setting, balanced, aerial, tones, .. } => {
                 let h = hillshade.unwrap_or(180) as f64 / 255.0;
                 let base = if let Some(ramp) = ramp { self.ramp_color(ramp, v0)? } else { [255, 255, 255, 255] };
                 // Steep ground first takes on the rock colour; the light then shades either.
@@ -3924,6 +5025,37 @@ impl<'a> Colorizer<'a> {
                 // Aerial perspective (#3141): low ground's light is pulled toward flat ground's,
                 // which lowers its contrast, and its colour mixed toward a light haze.
                 let k = aerial_share(*aerial, f64::from(self.byte(0, v0)) / 255.0);
+                // Tones (#3997): a grey relief's colour comes from where its light falls between
+                // flat ground's and the brightest light the relief gives, not from multiplying
+                // white by it. Flat ground's light is that of an open sky (no cell's own sky, no
+                // fill light), so flat ground in the open is exactly the flat tone.
+                if let (Some(tones), None) = (tones, ramp) {
+                    // Flat ground's shade is the hillshade's own (cos of the zenith), which can
+                    // round a step from `flat` (sin of the altitude) at 30°: that shade is lit as
+                    // `flat` is, so flat ground is exactly the flat tone at any altitude.
+                    let flat_shade = hillshade_of_flat_ground(*azimuth, *altitude);
+                    let lit = if hillshade == Some(flat_shade) { light(flat / 255.0) } else { lit };
+                    let lit = if k > 0.0 && pull { lit + (light(flat / 255.0) - lit) * AERIAL_LIGHT * k } else { lit };
+                    let flat_light = if *balanced && flat > 0.0 {
+                        (share + (1.0 - share) * 1.0).min(BALANCED_MAX)
+                    } else {
+                        share + (1.0 - share) * (flat / 255.0)
+                    };
+                    // The brightest light an open sky and a full hillshade give, which is less
+                    // than the balanced light's cap when the sun is high.
+                    let max_light = if *balanced && flat > 0.0 { (share + (1.0 - share) * 255.0 / flat).min(BALANCED_MAX) } else { 1.0 };
+                    let c = tones.colour(lit + f, flat_light, max_light);
+                    // Steep ground takes on the rock colour by its share, as it does the ramp's.
+                    let c = match (steep, rock) {
+                        (Some(steep), Some(share)) if share > 0 => {
+                            Rgba([c[0], c[1], c[2], 255]).lerp(steep.color.with_alpha(255), f64::from(share) / 255.0).0
+                        }
+                        _ => [c[0], c[1], c[2], 255],
+                    };
+                    let haze = if k > 0.0 { AERIAL_MIX * k } else { 0.0 };
+                    let m = |v: u8| (f64::from(v) + (AERIAL_HAZE - f64::from(v)) * haze).round().clamp(0.0, 255.0) as u8;
+                    return Some(self.enhance([m(c[0]), m(c[1]), m(c[2]), 255]));
+                }
                 // Coloured light (#3772): the direct light (all of the light above the ambient,
                 // after the balanced light's cap and the aerial pull) tinted by the sun, the ambient
                 // and fill light by the sky. White light takes the plain arithmetic below.
@@ -4084,6 +5216,11 @@ fn horn(z: &[f64; 9], cell_x: f64, cell_y: f64) -> (f64, f64) {
     let dzdx = ((c + 2.0 * f + i) - (a + 2.0 * d + g)) / (8.0 * cell_x.max(1e-9));
     let dzdy = ((g + 2.0 * h + i) - (a + 2.0 * b + c)) / (8.0 * cell_y.max(1e-9));
     (dzdx, dzdy)
+}
+
+/// The hillshade of flat ground for a sun at `azimuth` and `altitude`, as `hillshade` rounds it.
+fn hillshade_of_flat_ground(azimuth: f64, altitude: f64) -> u8 {
+    hillshade(&[0.0; 9], 1.0, 1.0, azimuth, altitude, 1.0)
 }
 
 /// Hillshade (0–255) from a 3×3 window of elevations (row by row), Horn's method.
@@ -4560,10 +5697,14 @@ impl RasterLayer {
             crs: _,
             time_zarr,
             placement: _,
+            scan_exif: _,
+            georef: _,
             rows,
+            undef_kept: _,
             style: _,
             data: _,
             error: _,
+            kind_refused: _,
             masked: _,
             cast: _,
             opening: _,
@@ -4575,10 +5716,14 @@ impl RasterLayer {
             in_place: _,
             scaled: _,
             tiled: _,
+            whole_fallback: _,
             restyle: _,
             look: _,
             pixels_said: _,
             error_said: _,
+            background: _,
+            read_inputs: _,
+            landed_inputs: _,
             failed_at: _,
             failures: _,
             lost_said: _,
@@ -4631,6 +5776,553 @@ impl RasterLayer {
 mod tests {
     /// The tests that install their own in-place reader, which is global, one at a time.
     static READER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The tests that take the turn to read a file whole ([`ReadTurn`]), which is global, one at a time.
+    #[cfg(not(target_arch = "wasm32"))]
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(not(target_arch = "wasm32"))]
+    struct Stop(std::sync::atomic::AtomicBool);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl rustgis_data::progress::Probe for Stop {
+        fn cancelled(&self) -> bool {
+            self.0.load(Ordering::Relaxed)
+        }
+        fn begin(&self, _: u64) {}
+        fn advance(&self, _: u64) {}
+    }
+
+    /// Cancelled from a time on.
+    #[cfg(not(target_arch = "wasm32"))]
+    struct Until(Instant);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl rustgis_data::progress::Probe for Until {
+        fn cancelled(&self) -> bool {
+            Instant::now() >= self.0
+        }
+        fn begin(&self, _: u64) {}
+        fn advance(&self, _: u64) {}
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stop(now: bool) -> Arc<Stop> {
+        Arc::new(Stop(std::sync::atomic::AtomicBool::new(now)))
+    }
+
+    /// Files are read whole off the window one at a time: another waits its turn, let go by
+    /// Cancel as it waits. A read asked to stop gives its turn up, and its end leaves the turn
+    /// taken since to the read that took it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn files_read_whole_off_the_window_take_turns() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let take_under = |probe: Arc<dyn rustgis_data::progress::Probe>| {
+            let _probe = rustgis_data::progress::install(Some(probe));
+            ReadTurn::take()
+        };
+        // Cancelled once it has waited a while: not at once, which a free turn refuses too.
+        let soon = || Arc::new(Until(Instant::now() + web_time::Duration::from_secs(1)));
+        let first_stops = stop(false);
+        let first = take_under(first_stops.clone()).unwrap();
+        assert!(take_under(soon()).is_err(), "the turn is taken");
+        first_stops.0.store(true, Ordering::Relaxed);
+        // Given up after a while rather than waited for without end, should the turn stay taken.
+        let second = take_under(Arc::new(Until(Instant::now() + web_time::Duration::from_secs(10))))
+            .unwrap_or_else(|e| panic!("a read asked to stop kept its turn: {e}"));
+        drop(first);
+        assert!(take_under(soon()).is_err(), "the second read holds the turn still");
+        drop(second);
+        assert!(take_under(soon()).is_ok(), "a turn given back is free again, without waiting");
+    }
+
+    /// A read cancelled before or as it waits its turn isn't given it, even when it is free by
+    /// then: it would read its file for nothing, as not every reader answers Cancel.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_cancelled_read_is_not_given_the_turn() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        fn take_under(probe: Arc<dyn rustgis_data::progress::Probe>) -> Result<ReadTurn, String> {
+            let _probe = rustgis_data::progress::install(Some(probe));
+            ReadTurn::take()
+        }
+        assert!(take_under(stop(true)).is_err(), "a cancelled read took a free turn");
+        // Cancelled as the turn is given back, while it waits: from the moment the turn is free.
+        struct CancelledOnceFree;
+        impl rustgis_data::progress::Probe for CancelledOnceFree {
+            fn cancelled(&self) -> bool {
+                ReadTurn::turns().holder.is_none()
+            }
+            fn begin(&self, _: u64) {}
+            fn advance(&self, _: u64) {}
+        }
+        let first = take_under(stop(false)).unwrap();
+        let waiter = std::thread::Builder::new().spawn(|| take_under(Arc::new(CancelledOnceFree)).map(drop)).unwrap();
+        let deadline = Instant::now() + web_time::Duration::from_secs(30);
+        while ReadTurn::turns().waiting == 0 {
+            assert!(Instant::now() < deadline, "the read never waited for its turn");
+            std::thread::sleep(web_time::Duration::from_millis(5)); // test-wait: the read reaching the turn
+        }
+        drop(first);
+        assert!(waiter.join().unwrap().is_err(), "a read cancelled as it waited took the turn given back");
+    }
+
+    /// A file read whole is answered under its read's Cancel, so what lands it (`start_overview`'s
+    /// own look at Cancel) sees a Cancel that came while a reader that doesn't answer it read.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_file_read_whole_is_answered_under_its_cancel() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        thread_local! { static ANSWERING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+        /// Cancelled only while the read is being answered.
+        struct WhileAnswering;
+        impl rustgis_data::progress::Probe for WhileAnswering {
+            fn cancelled(&self) -> bool {
+                ANSWERING.with(std::cell::Cell::get)
+            }
+            fn begin(&self, _: u64) {}
+            fn advance(&self, _: u64) {}
+        }
+        let path = small_tif("answered");
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let _probe = rustgis_data::progress::install(Some(Arc::new(WhileAnswering)));
+            let done: OverviewRead = Box::new(move |result| {
+                ANSWERING.with(|a| a.set(true));
+                let seen = rustgis_data::progress::check().is_err();
+                ANSWERING.with(|a| a.set(false));
+                let _ = tx.send((result.is_ok(), seen));
+            });
+            read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, None, false, false, None, done);
+        }
+        // test-wait: the read on its reader's thread
+        let answered = rx.recv_timeout(web_time::Duration::from_secs(30));
+        let _ = std::fs::remove_file(&path);
+        let (read, seen) = answered.unwrap();
+        assert!(read, "the file wasn't read");
+        assert!(seen, "the read was answered without its Cancel in place");
+    }
+
+    /// An answer that panics (what lands a read, run on a reader's thread) doesn't take its reader
+    /// with it: a file queued after two such answers is still read.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_panicking_answer_leaves_the_readers_reading() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let path = small_tif("panicking");
+        let (answered, panicked) = std::sync::mpsc::channel();
+        for _ in 0..2 {
+            let answered = answered.clone();
+            let done: OverviewRead = Box::new(move |_| {
+                let _ = answered.send(());
+                panic!("an answer that panics");
+            });
+            read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, None, false, false, None, done);
+        }
+        for _ in 0..2 {
+            // test-wait: each panicking answer given on its reader's thread
+            panicked.recv_timeout(web_time::Duration::from_secs(30)).unwrap();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let done: OverviewRead = Box::new(move |result| {
+            let _ = tx.send(result.is_ok());
+        });
+        read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, None, false, false, None, done);
+        // test-wait: the read queued after the panics, on a reader's thread
+        let read = rx.recv_timeout(web_time::Duration::from_secs(30));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(read, Ok(true), "a file queued after two answers panicked was never read");
+    }
+
+    /// While one reader is busy (here, landing its read), the other answers a read cancelled as it
+    /// waits: with a single reader it would wait for the busy one.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_busy_reader_leaves_a_cancelled_read_answered() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let path = small_tif("busy");
+        let (busy, is_busy) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let done: OverviewRead = Box::new(move |_| {
+            let _ = busy.send(());
+            // test-wait: the test lets this reader go once the cancelled read is answered.
+            let _ = released.recv_timeout(web_time::Duration::from_secs(30));
+        });
+        read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, None, false, false, None, done);
+        // test-wait: the first read reaching its answer on a reader's thread
+        is_busy.recv_timeout(web_time::Duration::from_secs(30)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let _probe = rustgis_data::progress::install(Some(stop(true)));
+            let done: OverviewRead = Box::new(move |result| {
+                let _ = tx.send(result.is_err());
+            });
+            read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, None, false, false, None, done);
+        }
+        // test-wait: the cancelled read answered by the other reader
+        let answered = rx.recv_timeout(web_time::Duration::from_secs(10));
+        let _ = release.send(());
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(answered, Ok(true), "a cancelled read waited for a busy reader");
+    }
+
+    /// A file read whole whose project was replaced gives its turn up and stops, as a cancelled one
+    /// does: its project going is part of the Cancel its decoder and the turn's holder ask, so the
+    /// next project's read doesn't wait for it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_read_whose_project_was_replaced_gives_its_turn_up_and_stops() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        /// Holds the read at its first look at Cancel inside the turn, until released.
+        struct HeldInTurn {
+            held: std::sync::atomic::AtomicBool,
+            inside: Mutex<std::sync::mpsc::Sender<()>>,
+            release: Mutex<std::sync::mpsc::Receiver<()>>,
+        }
+        impl rustgis_data::progress::Probe for HeldInTurn {
+            fn cancelled(&self) -> bool {
+                if ReadTurn::turns().holder.is_some() && !self.held.swap(true, Ordering::Relaxed) {
+                    let _ = self.inside.lock().unwrap_or_else(|e| e.into_inner()).send(());
+                    // test-wait: the test lets the read go once the next read is answered.
+                    let _ = self.release.lock().unwrap_or_else(|e| e.into_inner()).recv_timeout(web_time::Duration::from_secs(30));
+                }
+                false
+            }
+            fn begin(&self, _: u64) {}
+            fn advance(&self, _: u64) {}
+        }
+        let path = small_tif("replaced");
+        let (inside, is_inside) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let probe = Arc::new(HeldInTurn { held: Default::default(), inside: Mutex::new(inside), release: Mutex::new(released) });
+        let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let still: rustgis_data::source::remote::Still = {
+            let live = live.clone();
+            Arc::new(move || live.load(Ordering::Relaxed))
+        };
+        let (first, replaced) = std::sync::mpsc::channel();
+        {
+            let _probe = rustgis_data::progress::install(Some(probe));
+            let done: OverviewRead = Box::new(move |result| {
+                let _ = first.send(result.is_ok());
+            });
+            rustgis_data::source::remote::with_still(still, || {
+                read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, None, false, false, None, done);
+            });
+        }
+        // test-wait: the first read holding the turn, on a reader's thread
+        is_inside.recv_timeout(web_time::Duration::from_secs(30)).unwrap();
+        live.store(false, Ordering::Relaxed);
+        let (second, next) = std::sync::mpsc::channel();
+        let done: OverviewRead = Box::new(move |result| {
+            let _ = second.send(result.is_ok());
+        });
+        read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, None, false, false, None, done);
+        // test-wait: the next read, given the turn the replaced read gave up
+        let read_next = next.recv_timeout(web_time::Duration::from_secs(10));
+        let _ = release.send(());
+        // test-wait: the replaced read, let go, answering
+        let read_replaced = replaced.recv_timeout(web_time::Duration::from_secs(30));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(read_next, Ok(true), "the next read waited for one whose project was replaced");
+        assert_eq!(read_replaced, Ok(false), "a read whose project was replaced read its file to its end");
+    }
+
+    /// Waits for `layer`'s read off the window to land, for at most 30 seconds.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn landed(layer: &mut RasterLayer) {
+        let deadline = Instant::now() + web_time::Duration::from_secs(30);
+        while layer.is_reading() {
+            assert!(Instant::now() < deadline, "the read never landed");
+            layer.poll_preview_hold();
+            std::thread::sleep(web_time::Duration::from_millis(5)); // test-wait: the read landing
+        }
+    }
+
+    /// A file read whole off the window that fails keeps the coordinate system and subdataset it
+    /// was saved with, as a waited read does: they are forgotten only once a read lands, so saving
+    /// the project again doesn't drop them without a word (CodeRabbit on #4624).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_file_read_off_the_window_that_fails_keeps_what_it_was_saved_with() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 3.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let r = Raster::new("gone", 3, 1, vec![vec![1.0, 2.0, 3.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let path = std::env::temp_dir().join(format!("rustgis-read-gone-{}.hgt", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut layer = RasterLayer::from_path(r, path.to_string_lossy());
+        layer.data = None;
+        layer.crs = Some("EPSG:4326".into());
+        layer.subdataset = Some("elevation".into());
+        layer.begin_reload().unwrap();
+        landed(&mut layer);
+        assert!(layer.error.is_some(), "a file that isn't there was read");
+        assert_eq!(layer.crs.as_deref(), Some("EPSG:4326"), "a read that failed dropped the saved coordinate system");
+        assert_eq!(layer.subdataset.as_deref(), Some("elevation"), "a read that failed dropped the saved subdataset");
+    }
+
+    /// A read that isn't waited for doesn't ask the tiled probe, which reads the file's header: the
+    /// window starts such reads (a project's rasters as it shows, #4383), and only a waited read
+    /// falls back to reading the file whole should its in-place read fail. A waited read asks it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn only_a_read_waited_for_asks_the_tiled_probe() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let path = small_tif("unprobed");
+        let own = path.to_string_lossy().into_owned();
+        let asked = Arc::new(AtomicBool::new(false));
+        // The probe is the whole process's: it admits no file, and notes only this test's.
+        let seen = asked.clone();
+        let file = own.clone();
+        set_tiled_probe(move |p| {
+            if p == file {
+                seen.store(true, Ordering::Relaxed);
+            }
+            false
+        });
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 3.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let r = Raster::new("unprobed", 3, 1, vec![vec![1.0, 2.0, 3.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let mut rl = RasterLayer::from_path(r, own.clone());
+        rl.data = None;
+        rl.begin_reload().unwrap();
+        let unwaited = asked.load(Ordering::Relaxed);
+        landed(&mut rl);
+        let mut waited = RasterLayer::from_path(
+            Raster::new("unprobed", 1, 1, vec![vec![0.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap(),
+            own,
+        );
+        waited.data = None;
+        waited.reload().unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(!unwaited, "a read not waited for asked the tiled probe, reading the file's header");
+        assert!(asked.load(Ordering::Relaxed), "a waited read didn't ask the tiled probe");
+    }
+
+    /// A file read whole off the window is put in physical units holding its turn: the scaling
+    /// spreads over the user's thread setting as the decode does, so it isn't left to run beside
+    /// the next file's read (CodeRabbit on #4624). What lands is already scaled.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_file_read_whole_is_scaled_holding_its_turn() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let path = small_tif("scaled");
+        let sidecar = std::path::PathBuf::from(format!("{}.aux.xml", path.display()));
+        std::fs::write(&sidecar, r#"<PAMDataset><PAMRasterBand band="1"><Scale>0.5</Scale></PAMRasterBand></PAMDataset>"#).unwrap();
+        let (answer, answered) = std::sync::mpsc::channel();
+        let done: OverviewRead = Box::new(move |result| {
+            let _ = answer.send(result.map(|(r, _)| (r.pending_scales().iter().all(Option::is_none), r.bands[0].data[0])));
+        });
+        read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, None, false, true, None, done);
+        // test-wait: the read answering on a reader's thread
+        let read = answered.recv_timeout(web_time::Duration::from_secs(30));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&sidecar);
+        assert_eq!(read, Ok(Ok((true, 0.5))), "the read was answered before it was put in physical units");
+    }
+
+    /// A project replaced after a wait's look at it, as its read answers so, ends the wait rather
+    /// than counting as the file's own failure, which an export draws the map without (CodeRabbit
+    /// on #4624): the old project's export isn't written short of a raster without a word.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_project_replaced_as_a_wait_looks_ends_the_wait_not_the_read() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 3.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let r = Raster::new("replaced", 3, 1, vec![vec![1.0, 2.0, 3.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let mut layer = RasterLayer::from_path(r, "replaced-as-it-looks.tif");
+        layer.data = None;
+        // Current at the wait's first look, replaced from then on, as the read answers so.
+        let looks = Arc::new(AtomicU64::new(0));
+        let counted = looks.clone();
+        layer.read_still = Some(Arc::new(move || counted.fetch_add(1, Ordering::Relaxed) == 0));
+        layer.opening = Some(Arc::new(Mutex::new(Some(Err("the project was replaced".to_string())))));
+        let ended = layer.wait_for_read_ending(Instant::now() + web_time::Duration::from_secs(10));
+        assert!(matches!(ended, Err((_, false))), "a project replaced counted as the file's own failure: {ended:?}");
+    }
+
+    /// A small GeoTIFF of its own in the temporary folder, for a test named `name`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn small_tif(name: &str) -> std::path::PathBuf {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 3.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let r = Raster::new(name, 3, 1, vec![vec![1.0, 2.0, 3.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let path = std::env::temp_dir().join(format!("rustgis-read-{name}-{}.tif", std::process::id()));
+        std::fs::write(&path, rustgis_data::raster::geotiff::write(&r, 0).unwrap()).unwrap();
+        path
+    }
+
+    /// A file read whole off the window, begun while its command is captured, hands what its
+    /// thread observed to the layer when it lands, for the session log (#4729); one begun without
+    /// a capture gives nothing, and a cancelled one gives why.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_file_read_whole_hands_the_files_it_read_to_its_landing() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let path = small_tif("inputs");
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 3.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let r = Raster::new("inputs", 3, 1, vec![vec![1.0, 2.0, 3.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let landed = |capture: bool, cancel: bool| {
+            let mut layer = RasterLayer::from_path(r.clone(), path.to_string_lossy());
+            let _capture = capture.then(rustgis_data::provenance::Capture::start);
+            layer.begin_reload().unwrap();
+            if cancel {
+                layer.cancel_overview();
+            }
+            let deadline = Instant::now() + web_time::Duration::from_secs(30);
+            while layer.is_reading() {
+                assert!(Instant::now() < deadline, "the read never landed");
+                layer.poll_preview_hold();
+                std::thread::sleep(web_time::Duration::from_millis(5)); // test-wait: a frame of the window
+            }
+            layer.take_landed_inputs()
+        };
+        let read = landed(true, false);
+        let full = std::path::absolute(&path).unwrap().display().to_string();
+        assert!(
+            read.as_ref().is_some_and(|(_, r)| r.as_ref().is_ok_and(|p| p.iter().any(|i| i.path == full && i.size.is_some()))),
+            "{read:?}"
+        );
+        assert_eq!(landed(false, false), None);
+        assert!(landed(true, true).is_some_and(|(_, r)| r.is_err()));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Many files read whole off the window (a project of hundreds of tiles) wait for their turn
+    /// on at most two threads, not a thread each; one cancelled as it waits is answered at once,
+    /// though the turn is still held, and the others are all read once it is let go.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn files_read_whole_wait_on_a_few_threads() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 3.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let r = Raster::new("many", 3, 1, vec![vec![1.0, 2.0, 3.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let path = std::env::temp_dir().join(format!("rustgis-read-many-{}.tif", std::process::id()));
+        std::fs::write(&path, rustgis_data::raster::geotiff::write(&r, 0).unwrap()).unwrap();
+        let held = ReadTurn::take().unwrap();
+        let mut layers: Vec<RasterLayer> = (0..12).map(|_| RasterLayer::from_path(r.clone(), path.to_string_lossy())).collect();
+        for layer in &mut layers {
+            layer.begin_reload().unwrap();
+        }
+        // Long enough for a thread each to reach the turn, were there one each.
+        let settle = Instant::now() + web_time::Duration::from_millis(500);
+        let mut most = 0;
+        while Instant::now() < settle {
+            most = most.max(ReadTurn::turns().waiting);
+            std::thread::sleep(web_time::Duration::from_millis(2)); // test-wait: the reads reaching the turn
+        }
+        assert!(most <= 2, "{most} threads waited for the turn");
+        // Cancelled as it waits, behind others: answered without waiting for the turn.
+        let deadline = Instant::now() + web_time::Duration::from_secs(30);
+        let last = layers.len() - 1;
+        layers[last].cancel_overview();
+        while layers[last].is_reading() {
+            assert!(Instant::now() < deadline, "a read cancelled as it waited waited for the turn");
+            layers[last].poll_preview_hold();
+            std::thread::sleep(web_time::Duration::from_millis(5)); // test-wait: the cancelled read answering
+        }
+        assert!(layers[last].error.as_deref().is_some_and(|e| e.contains("cancelled")), "{:?}", layers[last].error);
+        drop(held);
+        for layer in &mut layers[..last] {
+            while layer.is_reading() {
+                assert!(Instant::now() < deadline, "a read never landed");
+                layer.poll_preview_hold();
+                std::thread::sleep(web_time::Duration::from_millis(5)); // test-wait: the reads landing in turn
+            }
+            assert!(layer.data.is_some(), "{:?}", layer.error);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A file read whole off the window is waited for without the two minutes a read in place is
+    /// given: one waiting its turn behind others, or reading a large file, isn't given up for being
+    /// slow.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_file_read_whole_is_waited_for_past_the_overview_deadline() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 3.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let r = Raster::new("late", 3, 1, vec![vec![1.0, 2.0, 3.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let path = std::env::temp_dir().join(format!("rustgis-read-late-{}.tif", std::process::id()));
+        std::fs::write(&path, rustgis_data::raster::geotiff::write(&r, 0).unwrap()).unwrap();
+        let mut layer = RasterLayer::from_path(r, path.to_string_lossy());
+        let held = ReadTurn::take().unwrap();
+        layer.begin_reload().unwrap();
+        // The turn is let go once the wait below is under way, its deadline long gone.
+        let finished = Arc::new(AtomicBool::new(false));
+        let letting_go = {
+            let finished = finished.clone();
+            let file = path.to_string_lossy().into_owned();
+            std::thread::Builder::new()
+                .spawn(move || {
+                    while !read_waited_for(&file) && !finished.load(Ordering::Relaxed) {
+                        std::thread::sleep(web_time::Duration::from_millis(1)); // test-wait: the wait getting under way
+                    }
+                    drop(held);
+                })
+                .unwrap()
+        };
+        // Given up after a while rather than waited for without end, should the read never land.
+        let bound = rustgis_data::progress::install(Some(Arc::new(Until(Instant::now() + web_time::Duration::from_secs(30)))));
+        let waited = layer.wait_for_read(Instant::now());
+        drop(bound);
+        finished.store(true, Ordering::Relaxed);
+        letting_go.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(waited.is_ok() && layer.data.is_some(), "{waited:?}");
+    }
+
+    /// A file read whole off the window isn't read while another read holds the turn.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_file_read_whole_off_the_window_waits_its_turn() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 3.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let r = Raster::new("turn", 3, 1, vec![vec![1.0, 2.0, 3.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let path = std::env::temp_dir().join(format!("rustgis-read-turn-{}.tif", std::process::id()));
+        std::fs::write(&path, rustgis_data::raster::geotiff::write(&r, 0).unwrap()).unwrap();
+        let mut layer = RasterLayer::from_path(r, path.to_string_lossy());
+        let held = ReadTurn::take().unwrap();
+        layer.begin_reload().unwrap();
+        let deadline = Instant::now() + web_time::Duration::from_secs(30);
+        while ReadTurn::turns().waiting == 0 {
+            layer.poll_preview_hold();
+            assert!(layer.is_reading() && layer.data.is_none(), "read while another read held the turn: {:?}", layer.error);
+            assert!(Instant::now() < deadline, "the read never waited for its turn");
+            std::thread::sleep(web_time::Duration::from_millis(5)); // test-wait: the read's thread reaching the turn
+        }
+        drop(held);
+        while layer.is_reading() {
+            assert!(Instant::now() < deadline, "the read never landed");
+            layer.poll_preview_hold();
+            std::thread::sleep(web_time::Duration::from_millis(5)); // test-wait: the read landing after its turn
+        }
+        let _ = std::fs::remove_file(&path);
+        assert!(layer.data.is_some(), "{:?}", layer.error);
+    }
+
+    /// A tiled file's in-place read not waited for (a project the desktop opens, #4383) that fails
+    /// on its own is read whole off the window, and a wait for it waits as for any whole read, not
+    /// only the in-place read's two minutes (CodeRabbit on #5226): here, a deadline already past.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_tiled_files_failed_in_place_read_not_waited_for_is_read_whole() {
+        let _reader = READER.lock().unwrap_or_else(|e| e.into_inner());
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let path = small_tif("tiled-fallback");
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 3.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let r = Raster::new("tiled", 3, 1, vec![vec![1.0, 2.0, 3.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let mut layer = RasterLayer::from_path(r, path.to_string_lossy());
+        layer.tiled = true;
+        let previous = in_place_reader().lock().unwrap().take();
+        set_in_place_reader(|_, done| done(Err("the in-place reader failed".to_string())));
+        let begun = layer.begin_reload();
+        *in_place_reader().lock().unwrap() = previous;
+        begun.unwrap();
+        assert!(layer.is_reading() && layer.reads_whole_off_window(), "a wait would give up as for an in-place read");
+        let waited = layer.wait_for_read(Instant::now());
+        assert!(waited.is_ok() && !layer.tiled, "{waited:?}");
+        assert_eq!(layer.data.as_ref().map(|d| (d.width, d.height)), Some((3, 1)));
+        let _ = std::fs::remove_file(&path);
+    }
 
     /// An overview read started without a preview (Reload Data, a project opened, a web address)
     /// offers Cancel; a cancelled one isn't read again by itself.
@@ -4873,6 +6565,8 @@ mod tests {
             sun_color: None,
             shadow_color: None,
             adapt: 0.0,
+            z_adjust: None,
+            tones: None,
         }
     }
 
@@ -5488,6 +7182,49 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
+    /// A layer whose file is missing keeps the read's code, named by its file once, for the
+    /// interface to say its plain cause; a file that isn't a raster keeps the reader's words.
+    #[test]
+    fn a_missing_raster_file_keeps_its_code() {
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TempDir(std::env::temp_dir().join(format!("rustgis-missing-raster-{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let missing = dir.0.join("dem.tif");
+        let mut rl = RasterLayer::from_path(dem(), missing.to_str().unwrap());
+        let e = rl.reload().unwrap_err();
+        assert!(e.starts_with(&format!("[error.file-not-found] {}: ", missing.display())), "{e}");
+        assert_eq!(e.matches("dem.tif").count(), 1, "{e}");
+        assert_eq!(rl.error.as_deref(), Some(e.as_str()));
+        let junk = dir.0.join("junk.tif");
+        std::fs::write(&junk, b"not a raster").unwrap();
+        let mut rl = RasterLayer::from_path(dem(), junk.to_str().unwrap());
+        let e = rl.reload().unwrap_err();
+        assert!(!e.starts_with('['), "{e}");
+
+        // `read_error` prefixes any coded error with its file, and leaves uncoded or unnamed ones unchanged.
+        for (err, expected_code) in [
+            (
+                rustgis_data::DataError::from(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied")),
+                "[error.permission-denied] ",
+            ),
+            (rustgis_data::DataError::Login("token needed".into()), "[error.source-access-denied] "),
+            (rustgis_data::DataError::MissingGeoreferencing("no transform".into()), "[error.missing-georeferencing] "),
+            (rustgis_data::DataError::NoReader("unknown".into()), "[error.unsupported-format] "),
+        ] {
+            let named = read_error(&err, Some("/data/dem.tif"));
+            assert!(named.starts_with(&format!("{expected_code}/data/dem.tif: ")), "{named}");
+            assert_eq!(named.matches("dem.tif").count(), 1, "{named}");
+            assert_eq!(read_error(&err, None), err.to_string());
+        }
+        let uncoded = rustgis_data::DataError::Format("not a GeoTIFF".into());
+        assert_eq!(read_error(&uncoded, Some("/data/dem.tif")), uncoded.to_string());
+    }
+
     /// A 1-bit grey picture opens black and white, including a warped scan with alpha;
     /// grey files of 2 or 4 bits with few values still open as classes.
     #[test]
@@ -5995,6 +7732,8 @@ mod tests {
             sun_color: None,
             shadow_color: None,
             adapt: 0.0,
+            z_adjust: None,
+            tones: None,
         };
         let (mut rocky, mut plain) = (RasterStyle::default_for(&r), RasterStyle::default_for(&r));
         (rocky.renderer, plain.renderer) = (relief(Some(rock)), relief(None));
@@ -6059,6 +7798,8 @@ mod tests {
             sun_color: None,
             shadow_color: None,
             adapt: 0.0,
+            z_adjust: None,
+            tones: None,
         };
         let relief = |altitude, ambient, balanced| tinted_relief(None, altitude, ambient, balanced);
         // Grey relief: white shaded, so a channel is 255 times the light.
@@ -6154,7 +7895,214 @@ mod tests {
             sun_color: None,
             shadow_color: None,
             adapt: 0.0,
+            z_adjust: None,
+            tones: None,
         }
+    }
+
+    /// Tones (#3997): the colour runs from flat ground's tone toward the shadow as the light falls
+    /// below flat ground's and toward the highlight as it rises, in linear light; flat ground is
+    /// its tone as it was given, a segment with no width gives flat ground's tone, and a light
+    /// past either end, or no number, is brought within.
+    #[test]
+    fn tones_run_from_flat_ground_to_the_shadow_and_the_highlight() {
+        let tones = ReliefTones {
+            shadow: Some(Rgba::rgb(0x5E, 0x5E, 0x5E)),
+            flat: Some(Rgba::rgb(0xE4, 0xE4, 0xE4)),
+            highlight: Some(Rgba::rgb(0xFF, 0xFF, 0xFF)),
+        };
+        let (flat, shadow, highlight) = ([0xE4; 3], [0x5E; 3], [0xFF; 3]);
+        assert_eq!(tones.colour(0.8, 0.8, 1.0), flat, "flat ground as given");
+        assert_eq!(tones.colour(0.8 + 1e-12, 0.8, 1.0), flat, "a hair above flat ground's light is its tone");
+        assert_eq!(tones.colour(0.8 - 1e-12, 0.8, 1.0), flat, "and a hair below");
+        assert_eq!(tones.colour(0.0, 0.8, 1.0), shadow);
+        assert_eq!(tones.colour(1.0, 0.8, 1.0), highlight);
+        // Past either end, or not a number.
+        assert_eq!(tones.colour(-3.0, 0.8, 1.0), shadow);
+        assert_eq!(tones.colour(9.0, 0.8, 1.0), highlight);
+        assert_eq!(tones.colour(f64::NAN, 0.8, 1.0), flat);
+        // Between: monotonic from the flat tone to each end.
+        let down: Vec<u8> = (0..=8).map(|i| tones.colour(0.8 - 0.1 * f64::from(i), 0.8, 1.0)[0]).collect();
+        assert!(down.windows(2).all(|w| w[0] >= w[1]) && down[0] == 0xE4 && down[8] == 0x5E, "{down:?}");
+        let up: Vec<u8> = (0..=4).map(|i| tones.colour(0.8 + 0.05 * f64::from(i), 0.8, 1.0)[0]).collect();
+        assert!(up.windows(2).all(|w| w[0] <= w[1]) && up[0] == 0xE4 && up[4] == 0xFF, "{up:?}");
+        // No width: the sun straight overhead without Balanced light (flat ground is as bright as
+        // the light gets) has no highlight segment, and a sun on the horizon with no ambient light
+        // (flat ground has no light) has no shadow segment.
+        assert_eq!(tones.colour(1.0, 1.0, 1.0), flat);
+        assert_eq!(tones.colour(0.0, 0.0, 1.0), flat);
+        assert_eq!(tones.colour(1.0, 0.0, 1.0), highlight, "all of it above flat ground's light");
+        // Defaults: flat ground white, the shadow a quarter of its brightness (in linear light),
+        // the highlight white.
+        let plain = ReliefTones::default();
+        assert_eq!(plain.colour(0.5, 0.5, 1.0), [255; 3]);
+        assert_eq!(plain.colour(1.0, 0.5, 1.0), [255; 3]);
+        let dark = plain.colour(0.0, 0.5, 1.0);
+        assert!(dark[0] == dark[1] && dark[1] == dark[2] && (135..=139).contains(&dark[0]), "{dark:?}");
+        // Mixed in linear light, not in the bytes: halfway from white to black is 188, not 128.
+        let to_black = ReliefTones { shadow: Some(Rgba::rgb(0, 0, 0)), ..ReliefTones::default() };
+        assert_eq!(to_black.colour(0.25, 0.5, 1.0), [188; 3]);
+        // Mixed in linear light: a blue shadow under white ground has no grey middle, so its blue
+        // stays above its red as it fades.
+        let blue = ReliefTones { shadow: Some(Rgba::rgb(0, 0, 0xC0)), ..ReliefTones::default() };
+        let mid = blue.colour(0.25, 0.5, 1.0);
+        assert!(mid[2] > mid[0] && mid[2] > mid[1], "{mid:?}");
+    }
+
+    /// A colour taken to linear light and back is itself, for every byte: flat ground's tone is
+    /// drawn as it was given, not a byte off.
+    #[test]
+    fn a_tone_goes_to_linear_light_and_back_unchanged() {
+        for v in 0..=255u8 {
+            assert_eq!(srgb_byte(linear([v, v, v])[0]), v, "{v}");
+        }
+    }
+
+    /// A grey relief with tones, lit as a Shaded Relief is.
+    fn toned_relief(altitude: f64, ambient: Option<f64>, balanced: bool, tones: ReliefTones) -> (Raster, RasterStyle) {
+        let mut renderer = lit_relief(None, altitude, ambient, balanced, None, 0.0);
+        if let RasterRenderer::ShadedRelief { tones: t, .. } = &mut renderer {
+            *t = Some(tones);
+        }
+        heights_relief(renderer)
+    }
+
+    /// Flat ground in the open is exactly the flat tone, whatever the sun's altitude, with or
+    /// without Balanced light and whatever ambient light.
+    #[test]
+    fn flat_ground_draws_the_flat_tone_at_any_sun_altitude() {
+        let tones = ReliefTones { flat: Some(Rgba::rgb(0xE4, 0xE4, 0xE4)), ..ReliefTones::default() };
+        for altitude in [20.0, 45.0, 70.0, 90.0] {
+            for balanced in [false, true] {
+                for ambient in [None, Some(0.0), Some(0.3)] {
+                    let (r, style) = toned_relief(altitude, ambient, balanced, tones);
+                    let colorizer = Colorizer::new(&style, &r, None);
+                    let flat_hillshade = (255.0 * f64::sin(altitude.to_radians())).round() as u8;
+                    let c = colorizer.color_lit(&[50.0], Some(flat_hillshade), Some(255), None, None).unwrap();
+                    assert_eq!(c, [0xE4, 0xE4, 0xE4, 255], "altitude {altitude}, balanced {balanced}, ambient {ambient:?}");
+                }
+            }
+        }
+    }
+
+    /// Flat ground is the flat tone at every whole altitude, as the hillshade itself rounds its
+    /// shade: at 30° that is a step from the sine's, which once drew it toward the highlight.
+    #[test]
+    fn flat_ground_is_the_flat_tone_at_every_whole_altitude() {
+        let tones = ReliefTones {
+            shadow: Some(Rgba::rgb(0x10, 0x10, 0x40)),
+            flat: Some(Rgba::rgb(0x20, 0x20, 0x20)),
+            highlight: Some(Rgba::rgb(0xFF, 0xFF, 0xFF)),
+        };
+        for altitude in 0..=90 {
+            for balanced in [false, true] {
+                let altitude = f64::from(altitude);
+                let (r, style) = toned_relief(altitude, None, balanced, tones);
+                let colorizer = Colorizer::new(&style, &r, None);
+                let shade = hillshade_of_flat_ground(315.0, altitude);
+                let c = colorizer.color_lit(&[50.0], Some(shade), Some(255), None, None).unwrap();
+                assert_eq!(c, [0x20, 0x20, 0x20, 255], "altitude {altitude}, balanced {balanced}");
+            }
+        }
+    }
+
+    /// The brightest slope draws the highlight tone in full, also when a high sun and Balanced
+    /// light give less than the balanced light's cap.
+    #[test]
+    fn the_brightest_slope_draws_the_whole_highlight_under_a_high_balanced_sun() {
+        let tones = ReliefTones {
+            shadow: Some(Rgba::rgb(0x10, 0x10, 0x40)),
+            flat: Some(Rgba::rgb(0x80, 0x80, 0x80)),
+            highlight: Some(Rgba::rgb(0xFF, 0xF0, 0xC0)),
+        };
+        let (r, style) = toned_relief(70.0, None, true, tones);
+        let colorizer = Colorizer::new(&style, &r, None);
+        let c = colorizer.color_lit(&[50.0], Some(255), Some(255), None, None).unwrap();
+        assert_eq!(c, [0xFF, 0xF0, 0xC0, 255]);
+    }
+
+    /// With no ambient light, a slope turned from the sun draws the shadow and the brightest slope
+    /// the highlight.
+    #[test]
+    fn a_slope_turned_from_the_sun_draws_the_shadow_and_the_brightest_the_highlight() {
+        let tones = ReliefTones {
+            shadow: Some(Rgba::rgb(0x37, 0x2B, 0x5A)),
+            flat: Some(Rgba::rgb(0xE4, 0xE4, 0xE4)),
+            highlight: Some(Rgba::rgb(0xFF, 0xF6, 0xDC)),
+        };
+        for balanced in [false, true] {
+            let (r, style) = toned_relief(45.0, Some(0.0), balanced, tones);
+            let colorizer = Colorizer::new(&style, &r, None);
+            let draw = |h: u8| colorizer.color_lit(&[50.0], Some(h), Some(255), None, None).unwrap();
+            assert_eq!(draw(0), [0x37, 0x2B, 0x5A, 255], "balanced {balanced}");
+            assert_eq!(draw(255), [0xFF, 0xF6, 0xDC, 255], "balanced {balanced}");
+        }
+    }
+
+    /// Less sky than the open draws flat ground darker than its tone, and fill light lifts a cell
+    /// (it is part of the cell's light).
+    #[test]
+    fn sky_and_fill_light_move_a_cell_between_the_tones() {
+        let tones = ReliefTones { flat: Some(Rgba::rgb(0xC8, 0xC8, 0xC8)), ..ReliefTones::default() };
+        let (r, style) = toned_relief(45.0, None, false, tones);
+        let colorizer = Colorizer::new(&style, &r, None);
+        let flat_hillshade = 180;
+        let open = colorizer.color_lit(&[50.0], Some(flat_hillshade), Some(255), None, None).unwrap();
+        let shut_in = colorizer.color_lit(&[50.0], Some(flat_hillshade), Some(100), None, None).unwrap();
+        assert_eq!(open, [0xC8, 0xC8, 0xC8, 255]);
+        assert!(shut_in[0] < open[0], "{shut_in:?} against {open:?}");
+        let dark = colorizer.color_lit(&[50.0], Some(0), Some(255), None, None).unwrap();
+        let lifted = colorizer.color_lit(&[50.0], Some(0), Some(255), Some(120), None).unwrap();
+        assert!(lifted[0] > dark[0], "{lifted:?} against {dark:?}");
+    }
+
+    /// Rock takes the toned colour toward its own by its share, and a ramp colours the relief in
+    /// place of tones.
+    #[test]
+    fn rock_blends_into_the_toned_colour_and_a_ramp_takes_over() {
+        let tones = ReliefTones { flat: Some(Rgba::rgb(0xE4, 0xE4, 0xE4)), ..ReliefTones::default() };
+        let rock = Rock { from: 25.0, to: 40.0, color: Rgba::rgb(0x40, 0x30, 0x20) };
+        let mut renderer = lit_relief(None, 45.0, None, false, Some(rock), 0.0);
+        if let RasterRenderer::ShadedRelief { tones: t, .. } = &mut renderer {
+            *t = Some(tones);
+        }
+        let (r, style) = heights_relief(renderer);
+        let colorizer = Colorizer::new(&style, &r, None);
+        assert_eq!(colorizer.color_lit(&[50.0], Some(180), Some(255), None, Some(255)).unwrap(), [0x40, 0x30, 0x20, 255], "all rock");
+        assert_eq!(colorizer.color_lit(&[50.0], Some(180), Some(255), None, Some(0)).unwrap(), [0xE4, 0xE4, 0xE4, 255], "no rock");
+        // With a ramp the relief is drawn as it is without tones.
+        let mut with_ramp = lit_relief(Some(Ramp::Terrain), 45.0, None, false, None, 0.0);
+        let mut without = with_ramp.clone();
+        if let RasterRenderer::ShadedRelief { tones: t, .. } = &mut with_ramp {
+            *t = Some(tones);
+        }
+        if let RasterRenderer::ShadedRelief { tones: t, .. } = &mut without {
+            *t = None;
+        }
+        let (r, a) = heights_relief(with_ramp);
+        let (_, b) = heights_relief(without);
+        let (a, b) = (Colorizer::new(&a, &r, None), Colorizer::new(&b, &r, None));
+        for (v, h) in [(10.0, 0u8), (50.0, 180), (90.0, 255)] {
+            assert_eq!(a.color_lit(&[v], Some(h), Some(255), None, None), b.color_lit(&[v], Some(h), Some(255), None, None));
+        }
+    }
+
+    /// Tones are saved only when set, and an absent one reads as none.
+    #[test]
+    fn tones_are_saved_only_when_set() {
+        let mut renderer = lit_relief(None, 45.0, None, false, None, 0.0);
+        let json = serde_json::to_string(&renderer).unwrap();
+        assert!(!json.contains("tones"), "{json}");
+        if let RasterRenderer::ShadedRelief { tones, .. } = &mut renderer {
+            *tones = Some(ReliefTones { flat: Some(Rgba::rgb(1, 2, 3)), ..ReliefTones::default() });
+        }
+        let json = serde_json::to_string(&renderer).unwrap();
+        assert!(json.contains("\"tones\":{\"flat\":[1,2,3,255]}"), "{json}");
+        let back: RasterRenderer = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, renderer);
+        let none: RasterRenderer =
+            serde_json::from_str(&serde_json::to_string(&lit_relief(None, 45.0, None, false, None, 0.0)).unwrap()).unwrap();
+        assert!(matches!(none, RasterRenderer::ShadedRelief { tones: None, .. }));
     }
 
     /// Coloured light (#3772): each colour is scaled to unit luminance; with none (or both null)
@@ -6426,6 +8374,37 @@ mod tests {
             assert_eq!(relief_hillshade(&wall, 50.0, 50.0, azimuth, 45.0, 2.0, terrain_type), want, "{terrain_type} {azimuth}");
         }
         assert!(hillshade(&wall, 50.0, 50.0, 270.0, 45.0, 2.0) > 0, "lit without a terrain type");
+    }
+
+    /// A Shaded Relief that adjusts its Z factor to the scale (#4000) keeps it through a round trip,
+    /// and one that doesn't saves without the key and reads from files that never had it.
+    #[test]
+    fn a_z_factor_adjusted_to_the_scale_is_saved_only_when_set() {
+        let old = r#"{"ShadedRelief":{"band":0,"ramp":null,"azimuth":315.0,"altitude":45.0,"z_factor":1.0}}"#;
+        let read: RasterRenderer = serde_json::from_str(old).unwrap();
+        assert!(matches!(read, RasterRenderer::ShadedRelief { z_adjust: None, .. }));
+        assert!(!serde_json::to_string(&read).unwrap().contains("z_adjust"), "an unset one is not written");
+        let set = r#"{"ShadedRelief":{"band":0,"ramp":null,"azimuth":315.0,"altitude":45.0,"z_factor":1.0,"z_adjust":{"power":0.664,"factor":0.024}}}"#;
+        let read: RasterRenderer = serde_json::from_str(set).unwrap();
+        assert!(matches!(read, RasterRenderer::ShadedRelief { z_adjust: Some(a), .. } if a == ZAdjust::DEFAULT));
+        let back: RasterRenderer = serde_json::from_str(&serde_json::to_string(&read).unwrap()).unwrap();
+        assert_eq!(back, read);
+    }
+
+    /// The adjusted Z factor: the set one plus the pixel's ground size to a power, times a factor;
+    /// the set one where the size is no positive number.
+    #[test]
+    fn the_adjusted_z_factor_grows_with_the_ground_a_pixel_covers() {
+        let a = ZAdjust::DEFAULT;
+        // About 0.23 at a 30 m pixel, 2.4 at 1 km and 11 at 10 km, as ArcGIS Pro's table reads.
+        for (m, term) in [(30.0, 0.23), (1000.0, 2.36), (10_000.0, 10.86)] {
+            assert!((a.z_factor(2.0, m) - 2.0 - term).abs() < 0.12, "{m}: {}", a.z_factor(2.0, m));
+        }
+        for m in [0.0, -5.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(a.z_factor(2.0, m), 2.0, "{m}");
+        }
+        // A power or factor that overflows leaves the set Z.
+        assert_eq!(ZAdjust { power: 2.0, factor: f64::MAX }.z_factor(1.0, 1e300), 1.0);
     }
 
     /// Flat ground's detail (#3143): a metre above the neighbourhood brightens by 40 at full

@@ -16,6 +16,7 @@ use rustgis_tiles::template::{self, TileId};
 mod outline;
 mod water;
 
+pub(crate) use outline::Around;
 pub use outline::Outline;
 pub(crate) use water::{Glint, SHORE_PX, Water, paint_shore};
 
@@ -200,7 +201,7 @@ impl Ground {
         if map.projection != rustgis_map::Projection::WebMercator {
             return None;
         }
-        let exaggeration = if t.exaggeration.is_finite() { t.exaggeration.clamp(0.0, rustgis_map::view::MAX_EXAGGERATION) } else { 1.0 };
+        let exaggeration = rustgis_map::view::drawn_exaggeration(t.exaggeration);
         let heights = match &t.source {
             TerrainSource::Layer(name) => {
                 let raster = map.layer_by_name(name)?.raster.as_ref()?.data.clone()?;

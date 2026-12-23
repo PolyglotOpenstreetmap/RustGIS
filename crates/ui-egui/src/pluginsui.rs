@@ -130,7 +130,7 @@ fn prepare_env(app: &mut RustGisApp, id: &str) {
         set(&mut |j| j.done = Some(r.clone().map(|p| p.display().to_string())));
     });
     if let Err(e) = spawned {
-        let why = crate::i18n::fmt("The system refused a thread to do this on ({error}); try again", &[("error", &e.to_string())]);
+        let why = crate::thread_refused_raw(&e);
         job.lock().unwrap_or_else(|e| e.into_inner()).done = Some(Err(why));
     }
 }
@@ -170,16 +170,26 @@ fn env_status(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens, id: &str) {
             ui.label(egui::RichText::new(tl!("Python environment ready")).size(11.5).color(t.green));
         }
         done => {
+            let failed = match done {
+                Some((_, Some(Err(e)))) => Some(e),
+                _ => None,
+            };
             ui.horizontal(|ui| {
-                let text = match done {
-                    Some((_, Some(Err(e)))) => crate::i18n::fmt("Python environment failed: {error}", &[("error", &e)]),
-                    _ => tl!("Python environment not prepared").to_string(),
+                let text = match &failed {
+                    Some(e) => {
+                        let cause = crate::diagnosticlog::plain_cause(e).unwrap_or_else(|| e.to_string());
+                        crate::i18n::fmt("Python environment failed: {error}", &[("error", &cause)])
+                    }
+                    None => tl!("Python environment not prepared").to_string(),
                 };
                 ui.label(egui::RichText::new(text).size(11.5).color(t.red));
                 if ui.small_button(tl!("Prepare")).clicked() {
                     prepare_env(app, id);
                 }
             });
+            if let Some(e) = failed.filter(|e| crate::diagnosticlog::plain_cause(e).is_some()) {
+                ui.push_id("env_failed", |ui| crate::diagnosticlog::message_details(ui, &e));
+            }
         }
     }
 }
@@ -248,7 +258,8 @@ pub(crate) fn fetch(app: &RustGisApp, url: &str, limit: usize, ctx: Option<egui:
     // The same rule on every platform: HTTPS, or plain HTTP to this computer.
     if !rp::registry::allowed_url(url) {
         if let Ok(mut s) = slot.lock() {
-            *s = Some(Err(crate::i18n::fmt(
+            // Kept in logical order: callers pass the error into `i18n::fmt` or `i18n::shaped`.
+            *s = Some(Err(crate::i18n::fmt_raw(
                 "{url}: only HTTPS addresses are allowed",
                 &[("url", &rustgis_engine::sources::address_in_message(url))],
             )));
@@ -262,7 +273,7 @@ pub(crate) fn fetch(app: &RustGisApp, url: &str, limit: usize, ctx: Option<egui:
     #[cfg(not(target_arch = "wasm32"))]
     {
         let (url, out) = (url.to_string(), slot.clone());
-        crate::work_off_frame("rustgis-plugin-registry", &slot, move || {
+        crate::work_off_frame_raw("rustgis-plugin-registry", &slot, move || {
             let r = rp::registry::fetch(&url, limit);
             if let Ok(mut s) = out.lock() {
                 *s = Some(r);
@@ -437,7 +448,10 @@ fn finish_restore(app: &mut RustGisApp, s: Saved, got: Result<Vec<u8>, String>, 
         }
         Err(reason) => {
             if retry {
-                app.plugins.message = Some((false, crate::i18n::fmt("{id} wasn't loaded: {error}", &[("id", &s.id), ("error", &reason)])));
+                let said = crate::diagnosticlog::lead_code(&reason, |reason| {
+                    crate::i18n::fmt_raw("{id} wasn't loaded: {error}", &[("id", &s.id), ("error", reason)])
+                });
+                app.plugins.message = Some((false, said));
             } else {
                 app.plugins.start_failures.push(s.id.clone());
             }
@@ -750,7 +764,7 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
             Job::Download { entry, slot } => match take(&slot) {
                 None => waiting.push(Job::Download { entry, slot }),
                 Some(Ok(bytes)) => received(app, bytes, Some(entry)),
-                Some(Err(e)) => app.plugins.message = Some((false, format!("{}: {e}", entry.name))),
+                Some(Err(e)) => app.plugins.message = Some((false, crate::i18n::shaped(&format!("{}: {e}", entry.name)))),
             },
             Job::Restore { saved, slot, retry } => match take(&slot) {
                 None => waiting.push(Job::Restore { saved, slot, retry }),
@@ -778,11 +792,15 @@ fn chip(ui: &mut egui::Ui, t: &Tokens, text: &str, color: egui::Color32) -> egui
         .response
 }
 
-/// This platform's name, as the Browse list shows it.
+/// This platform's name, kept in logical order so `i18n::fmt` shapes it once.
 fn here() -> String {
-    match rp::registry::this_platform() {
+    platform_label(rp::registry::this_platform())
+}
+
+fn platform_label(platform: Option<&str>) -> String {
+    match platform {
         Some(key) => rp::registry::platform_name(key).to_string(),
-        None => tl!("the web app").to_string(),
+        None => tl_raw!("the web app").to_string(),
     }
 }
 
@@ -998,7 +1016,12 @@ fn browse_tab(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) {
         None => return,
         Some(Err(e)) => {
             ui.add_space(6.0);
-            ui.label(egui::RichText::new(crate::i18n::fmt("Couldn't load the plugin registry: {error}", &[("error", e)])).color(t.red));
+            crate::diagnosticlog::error_sentence(
+                ui,
+                e,
+                |error| crate::i18n::fmt("Couldn't load the plugin registry: {error}", &[("error", error)]),
+                |text| text.color(t.red),
+            );
             return;
         }
         Some(Ok(list)) => list,
@@ -1154,6 +1177,18 @@ fn settings_tab(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) {
     registry_card(app, ui, t);
 }
 
+/// Loads an unpacked plugin from the folder picked.
+#[cfg(not(target_arch = "wasm32"))]
+fn add_plugin_folder(app: &mut RustGisApp, picked: Option<String>) -> Result<serde_json::Value, String> {
+    let Some(dir) = picked else { return Ok(serde_json::Value::Null) };
+    let r = app.run("plugin.install", json!({"path": dir}));
+    app.plugins.message = Some(match r {
+        Ok(v) => (true, crate::i18n::fmt("Loaded {name} from its folder.", &[("name", v["name"].as_str().unwrap_or_default())])),
+        Err(e) => (false, e),
+    });
+    Ok(serde_json::Value::Null)
+}
+
 /// Installing from a file, and on the desktop from a plugin folder.
 fn install_card(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) {
     card(ui, t, |ui| {
@@ -1173,15 +1208,8 @@ fn install_card(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) {
                 .button(tl!("Add Plugin Folder…"))
                 .on_hover_text(tl!("Load an unpacked plugin from its folder while you develop it."))
                 .clicked()
-                && let Some(dir) = crate::filedialog::FileDialog::new().set_title(tl!("Plugin folder")).pick_folder()
             {
-                let r = app.run("plugin.install", json!({"path": dir.display().to_string()}));
-                app.plugins.message = Some(match r {
-                    Ok(v) => {
-                        (true, crate::i18n::fmt("Loaded {name} from its folder.", &[("name", v["name"].as_str().unwrap_or_default())]))
-                    }
-                    Err(e) => (false, e),
-                });
+                let _ = app.ask_folder(Some(tl!("Plugin folder")), add_plugin_folder);
             }
         });
     });
@@ -1354,7 +1382,11 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
             });
             ui.separator();
             if let Some((ok, text)) = app.plugins.message.clone() {
-                ui.label(egui::RichText::new(text).size(12.0).color(if ok { t.green } else { t.red }));
+                if ok {
+                    ui.label(egui::RichText::new(text).size(12.0).color(t.green));
+                } else {
+                    ui.push_id("plugin_message", |ui| crate::diagnosticlog::error_line(ui, &text, |text| text.size(12.0).color(t.red)));
+                }
                 ui.add_space(4.0);
             }
             match app.plugins.tab {
@@ -1603,6 +1635,46 @@ mod tests {
         start_restore(&mut app, Saved { url: None, data: None, ..record("bare", "0") }, None, false);
         let reason = app.plugins.unloaded.first().map(|u| u.reason.clone());
         assert_eq!(reason.as_deref(), Some(tl_raw!("the browser kept neither a copy of it nor where to download it")));
+    }
+
+    /// Values interpolated into `i18n::fmt` (platform label, HTTP refusal, thread-spawn refusal)
+    /// stay in logical order so RTL languages shape the final message only once.
+    #[test]
+    fn plugin_messages_interpolated_into_fmt_stay_in_logical_order_in_rtl() {
+        // Build the sample app before switching the thread-local language (`with_sample` resets it).
+        let app = RustGisApp::with_sample();
+        struct ResetLang(crate::i18n::Lang);
+        impl Drop for ResetLang {
+            fn drop(&mut self) {
+                crate::i18n::set_current(self.0);
+            }
+        }
+        let _reset = ResetLang(crate::i18n::current());
+        let fa = crate::i18n::Lang::from_code("fa").expect("Persian catalog");
+        crate::i18n::set_current(fa);
+
+        // `platform_label(None)` feeds `i18n::fmt("Not available for {platform}", ...)` and
+        // `why_not_here`: it returns logical Persian text, not pre-shaped display text.
+        assert_eq!(platform_label(None), "برنامهٔ وب");
+
+        // `fetch` refusal for plain HTTP feeds `i18n::fmt` in Registry/Blocklist/Restore paths.
+        // Its logical string must not be pre-shaped by `i18n::fmt`.
+        let slot = fetch(&app, "http://example.com/registry.json", 1024, None);
+        let err = slot.lock().unwrap().take().unwrap().unwrap_err();
+        assert_eq!(err, "نشانی http://example.com/registry.json: فقط نشانی\u{200c}های HTTPS مجازند");
+        assert_ne!(err, crate::i18n::fmt("{url}: only HTTPS addresses are allowed", &[("url", "http://example.com/registry.json")]));
+
+        // `thread_refused_raw` feeds `i18n::fmt("Python environment failed: {error}", ...)` and
+        // `fetch`'s error slot. The Persian template starts with RTL text and embeds a Latin
+        // `{error}`, so logical order keeps the Persian prefix before `({error})` instead of
+        // BiDi-reordering it as `i18n::fmt` does.
+        let io_err = std::io::Error::other("no threads left");
+        let why = crate::thread_refused_raw(&io_err);
+        assert_eq!(why, "سیستم از دادن یک رشته پردازشی برای انجام این کار خودداری کرد (no threads left)؛ دوباره تلاش کنید");
+        assert_ne!(
+            why,
+            crate::i18n::fmt("The system refused a thread to do this on ({error}); try again", &[("error", "no threads left")])
+        );
     }
 
     /// Removing an unloaded plugin erases what it kept, and when that fails it stays listed (#1261).

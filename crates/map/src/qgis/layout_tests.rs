@@ -627,6 +627,14 @@ fn pages_past_the_layouts_an_import_makes_are_said() {
     assert_eq!(p.layouts.len(), layout::MAX_LAYOUTS);
     assert!(said(&report, "pages past the 200 layouts an import makes (a page a layout) (25)"), "{:?}", report.notes);
     assert!(said(&report, "its print layouts past the 200 layouts an import makes (a page a layout) (1)"), "{:?}", report.notes);
+    // Both are coded losses past a limit (#4599).
+    let codes: Vec<_> = report.notes.iter().filter(|n| n.text.contains("layouts an import makes")).map(|n| n.loss).collect();
+    assert_eq!(
+        codes,
+        [Some(rustgis_data::loss::LossCode::DroppedOverLimit), Some(rustgis_data::loss::LossCode::DroppedOverLimit)],
+        "{:?}",
+        report.notes
+    );
 }
 
 /// The project's title written out on pages without a map stops at what an import writes out of
@@ -747,6 +755,23 @@ fn a_layout_lines_arrow_is_said() {
             .find_map(|e| if let ElementKind::Line { dash, .. } = &e.kind { Some(dash.is_some()) } else { None });
         assert_eq!(dash, Some(dashed_top), "{layers}");
     }
+}
+
+/// A layout symbol is read with its tally's report, which never looks up marker pictures. It says
+/// that plainly without claiming an image limit was reached or reporting a coded picture loss.
+#[test]
+fn a_layout_symbol_picture_that_is_not_read_is_a_plain_note() {
+    let marker = r#"<layer class="MarkerLine" enabled="1"><Option type="Map"><Option name="interval" value="3"/></Option>
+        <symbol type="marker" name="@0@0" alpha="1"><layer class="RasterMarker" enabled="1"><Option type="Map"><Option name="imageFile" value="marker.png"/></Option></layer></symbol></layer>"#;
+    let qgs = format!(
+        r#"<qgis><Layouts><Layout name="A"><LayoutItem type="65645" position="1,1,mm" size="10,1,mm"><nodes><node x="0" y="0"/><node x="10" y="0"/></nodes>
+        <symbol type="line" name="" alpha="1">{marker}</symbol></LayoutItem></Layout></Layouts></qgis>"#
+    );
+    let mut report = Report::default();
+    read(&qgs, &mut report);
+    let picture = report.notes.iter().find(|n| n.text.contains("marker.png") || n.text.contains("isn't read for a layout's symbol"));
+    assert!(picture.is_some_and(|n| n.text.contains("isn't read for a layout's symbol") && n.loss.is_none()), "{:?}", report.notes);
+    assert!(!report.notes.iter().any(|n| n.text.contains("past the images an import reads")), "{:?}", report.notes);
 }
 
 /// An item narrower than an element can be is widened to it, and said; one of a usual size isn't.

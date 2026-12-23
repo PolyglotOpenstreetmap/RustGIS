@@ -154,6 +154,12 @@ impl ReadWork {
         self
     }
 
+    /// The key the command takes this read by.
+    #[cfg(test)]
+    pub(crate) fn key(&self) -> &str {
+        &self.key
+    }
+
     /// Makes a second read on the same thread after this one (Add Data's style beside its file),
     /// for the command to take with [`take_beside`]; its own read is taken as before. A Cancel
     /// reaches `beside` as it reaches the first read, through the read's progress checks (Add
@@ -169,6 +175,26 @@ impl ReadWork {
         });
         ReadWork { name, key, work: Work::Blocking(work) }
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ReadWork {
+    /// Runs the read on this thread, already a read's (an ArcGIS package's datasets, read once it
+    /// is unpacked), for the command to take with [`placing`] as it would have taken it itself.
+    pub(crate) fn run_here(self) -> Result<Ready, String> {
+        let ReadWork { key, work, .. } = self;
+        Ok(Ready { key, value: work.run()? })
+    }
+}
+
+/// Runs `run` with `ready` placed for it ([`ReadWork::run_here`]), and the command's own read
+/// back in place after it, on every return and unwind.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn placing(s: &mut Session, ready: Option<Ready>, run: impl FnOnce(&mut Session) -> CmdResult) -> CmdResult {
+    let previous = std::mem::replace(&mut s.read_ahead, ready);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(s)));
+    s.read_ahead = previous;
+    result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 /// A read made beside a command's own ([`ReadWork::with_beside`]).
@@ -265,8 +291,7 @@ impl ReadAhead {
             return Ok(());
         }
         let table = s.named_table(spec, params);
-        let layer =
-            if spec.id == "edit.addPoint" { super::edit::point_target(s, params)? } else { s.layer_id(params).ok().or(s.active_layer) };
+        let layer = s.edit_preflight_target(spec, params, s.layer_id(params).ok(), s.active_layer, table)?;
         let pending = s.room_pending();
         let Some(room) = s.room_for_edit(spec.id, spec.mutates, spec.label, layer, table, params)? else { return Ok(()) };
         if pending && room.count > 0 {

@@ -62,6 +62,12 @@ fn request(s: &mut Session, p: &Value) -> CmdResult {
         q["url"] = json!(crate::render::rustgis_tiles::logins::inner(&group.url));
         q["type"] = json!(group.kind);
         q["name"] = json!(group.name);
+    } else {
+        // A new group's, refused before anything is read or downloaded.
+        if p.get("name").is_some_and(|v| !v.is_null() && !v.is_string()) {
+            return Err("name must be text".into());
+        }
+        crate::cmd::name_given(p, "a service group's name", 200)?;
     }
     if anonymous {
         q["anonymous"] = json!(true);
@@ -321,7 +327,8 @@ fn import(s: &mut Session, p: &Value) -> CmdResult {
         }
         children.push(child);
     }
-    let name = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or("My OGC Layer").chars().take(200).collect();
+    // Its length was checked first, by `request`.
+    let name = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or("My OGC Layer").to_string();
     let req = listing.get("request").ok_or("missing service request")?;
     let group = ServiceGroup {
         id: 0,
@@ -340,6 +347,117 @@ fn import(s: &mut Session, p: &Value) -> CmdResult {
         s.zoom_to(&extent);
     }
     Ok(json!({"group":id,"layers":ids}))
+}
+
+/// Per-layer label losses after a layer's fields are replaced by a reload or service refresh.
+#[derive(Default)]
+pub(crate) struct LabelReloadLosses {
+    /// Label `by` expressions (text, size, color, angle) that no longer parse on the new fields.
+    pub(crate) lost_by: usize,
+    /// Enabled label classes whose priority no longer parses, gives dates, or gives no number.
+    pub(crate) priorities: usize,
+    /// Enabled label classes whose priority gave no number in the rows checked on a large layer.
+    pub(crate) priorities_unchecked: usize,
+    /// Enabled label classes whose priority still weighs (or wasn't value-checked on a partial
+    /// reload) but reads a column that changed from numeric in `old_fields` to text now.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) priorities_turned_text: usize,
+    /// Enabled label classes whose callout line fields are missing or no longer numeric.
+    pub(crate) callout_lines: usize,
+}
+
+/// Checks a layer's labels against its current dataset after a reload or service refresh.
+/// When `partial` is true, rows omitted by a cut or limited answer are not judged for values
+/// (missing or date-typed priority fields are still caught).
+/// When `old_fields` is supplied (desktop builds), also counts enabled classes whose still-weighing
+/// priority reads a column that changed from numeric in `old_fields` to text now in the same pass.
+pub(crate) fn reloaded_label_losses(
+    layer: &rustgis_map::Layer,
+    old_fields: Option<&[rustgis_data::Field]>,
+    partial: bool,
+) -> LabelReloadLosses {
+    let reads = |t: &Option<String>| t.as_deref().is_some_and(|t| rustgis_data::query::parse_fields(t, &layer.dataset).is_ok());
+    let lost_by: usize = layer
+        .labels
+        .in_order()
+        .map(|c| [&c.by.text, &c.by.size, &c.by.color, &c.by.angle].into_iter().filter(|t| t.is_some() && !reads(t)).count())
+        .sum();
+    let mut losses = LabelReloadLosses { lost_by, ..LabelReloadLosses::default() };
+    // (Labels that are off draw nothing, so there is no line or priority to lose.)
+    if !layer.labels.enabled {
+        return losses;
+    }
+    if layer.labels.in_order().any(|c| c.priority.is_some()) {
+        // (As the heat map's weight above, but a field left with no values isn't judged: it is
+        // taken as not filled in yet, as when a priority is set.)
+        use crate::cmd::effects::Weighing;
+        #[cfg(target_arch = "wasm32")]
+        let _ = old_fields;
+        #[cfg(not(target_arch = "wasm32"))]
+        let texts: Vec<usize> = old_fields
+            .map(|old| {
+                layer
+                    .dataset
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, f)| {
+                        (f.ty == rustgis_data::FieldType::Text
+                            && old.iter().find(|b| b.name.eq_ignore_ascii_case(&f.name)).is_some_and(|b| b.ty.is_numeric()))
+                        .then_some(i)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Values an answer cut short leaves out aren't judged; a field it leaves out is gone.
+        let ranks = |by: &str| match rustgis_data::query::parse_fields(by, &layer.dataset) {
+            Ok(e) => {
+                // A bare temporal field can never yield a number, even when all loaded rows are null.
+                if let rustgis_data::query::Expr::Field(i) = e
+                    && layer.dataset.fields.get(i).is_some_and(|f| f.ty.is_temporal())
+                {
+                    return (Weighing::Nothing(String::new()), false);
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                let turned_text = !texts.is_empty() && texts.iter().any(|&i| rustgis_data::query::reads_field(&e, i));
+                #[cfg(target_arch = "wasm32")]
+                let turned_text = false;
+                let weighing = if partial { Weighing::Weighs } else { crate::cmd::effects::weighs_nothing(by, &e, &layer.dataset) };
+                (weighing, turned_text)
+            }
+            Err(_) => (Weighing::Nothing(String::new()), false),
+        };
+        // Only fall back to the synthetic-row type check when rows cannot be judged (partial or
+        // empty read); on a complete non-empty read, let `weighs_nothing` judge the actual rows so
+        // conditional priorities like `if(flag = 1, when_col, score)` still rank when real rows
+        // take the numeric branch.
+        let unread_by_type: Vec<bool> =
+            if partial || layer.dataset.features.is_empty() { layer.labels.priority_unread(&layer.dataset).collect() } else { Vec::new() };
+        // (Once for each expression: a look at the values can read the whole layer.)
+        let mut judged = std::collections::HashMap::new();
+        for (idx, c) in layer.labels.in_order().enumerate() {
+            let Some(by) = c.priority.as_deref() else { continue };
+            if unread_by_type.get(idx).copied().unwrap_or(false) {
+                losses.priorities += 1;
+                continue;
+            }
+            let (weighing, turned_text) = judged.entry(by).or_insert_with(|| ranks(by));
+            match weighing {
+                Weighing::Weighs => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if *turned_text {
+                        losses.priorities_turned_text += 1;
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    let _ = turned_text;
+                }
+                Weighing::Nothing(_) => losses.priorities += 1,
+                Weighing::Unchecked(..) => losses.priorities_unchecked += 1,
+            }
+        }
+    }
+    losses.callout_lines = layer.labels.callout_lines_unread(&layer.dataset).len();
+    losses
 }
 
 fn refresh(s: &mut Session, p: &Value) -> CmdResult {
@@ -375,6 +493,8 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
     // Label expressions a refresh left unreadable, said once each layer is read; and the layers
     // whose classes no longer read, drawn with a single symbol.
     let mut notes = Vec::new();
+    let mut dropped_queries: Vec<(String, String)> = Vec::new();
+    let mut dropped_filters: Vec<(String, usize, String)> = Vec::new();
     let mut singled = Vec::new();
     let mut size_cleared = Vec::new();
     let mut heat_cleared = Vec::new();
@@ -383,6 +503,9 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
     // Label classes moved off a field the service dropped, by layer (#4382).
     let mut relabelled: Vec<(String, String, String)> = Vec::new();
     let mut line_classes = 0usize;
+    // And those whose priority ranks nothing on what the service gives now (#4826).
+    let mut priorities = 0usize;
+    let mut priorities_unchecked = 0usize;
     let mut moved = 0;
     for ((mut child, mut dataset, anonymous, partial), existing) in reads.into_iter().zip(matches) {
         let existing = existing.and_then(|id| s.map_mut().layer_mut(id));
@@ -459,36 +582,41 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
                     layer.labels.enabled = false;
                 }
             }
-            // Expressions that no longer read against the service's fields are kept (a field may
-            // come back), but draw as if unset: said once for the refresh.
-            let lost: usize = layer
-                .labels
-                .in_order()
-                .map(|c| {
-                    [&c.by.text, &c.by.size, &c.by.color, &c.by.angle]
-                        .into_iter()
-                        .filter(|t| t.is_some() && !reads(t, &layer.dataset))
-                        .count()
-                })
-                .sum();
-            if lost > 0 {
-                notes.push((layer.name.clone(), lost));
-            }
             let moved_classes = layer.labels.repoint_missing_fields(&layer.dataset);
-            // Kept, as the expressions above are: a field may come back, and with it the lines.
-            let name = crate::clip(&layer.name, 60);
-            // (Labels that are off draw nothing, so there is no line to lose.)
-            if layer.labels.enabled {
-                line_classes += layer.labels.callout_lines_unread(&layer.dataset).len();
+            // Expressions, priorities and callout lines that no longer read against the service's
+            // fields are kept (a field may come back), but draw as if unset: said once for the
+            // refresh.
+            let label_losses = reloaded_label_losses(layer, None, partial);
+            if label_losses.lost_by > 0 {
+                notes.push((layer.name.clone(), label_losses.lost_by));
             }
+            priorities += label_losses.priorities;
+            priorities_unchecked += label_losses.priorities_unchecked;
+            line_classes += label_losses.callout_lines;
+            let name = crate::clip(&layer.name, 60);
             if !moved_classes.is_empty() {
                 // Named with its layer, for one notice for the refresh.
                 relabelled.extend(moved_classes.into_iter().map(|(class, named, now)| (format!("{name} \u{203a} {class}"), named, now)));
             }
-            if layer.definition_query.as_deref().is_some_and(|q| rustgis_data::query::parse_fields(q, &layer.dataset).is_err()) {
+            if let Some(e) = layer.definition_query.as_deref().and_then(|q| rustgis_data::query::parse_fields(q, &layer.dataset).err()) {
+                dropped_queries.push((name.clone(), e));
                 layer.definition_query = None;
             }
-            layer.display_filters.retain(|f| rustgis_data::query::parse_fields(&f.where_, &layer.dataset).is_ok());
+            let mut bad_filters = 0usize;
+            let mut first_filter_err = None;
+            layer.display_filters.retain(|f| match rustgis_data::query::parse_fields(&f.where_, &layer.dataset) {
+                Ok(_) => true,
+                Err(e) => {
+                    bad_filters += 1;
+                    if first_filter_err.is_none() {
+                        first_filter_err = Some(e);
+                    }
+                    false
+                }
+            });
+            if let Some(e) = first_filter_err {
+                dropped_filters.push((name.clone(), bad_filters, e));
+            }
             area_notes.push(layer.id);
             layer.touch_geometry();
             child.layer = layer.id;
@@ -513,6 +641,63 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
     if moved > 0 {
         s.notify(format!("{moved} saved label move(s) reset in refreshed service layers"), false);
     }
+    match dropped_queries.as_slice() {
+        [] => {}
+        [(layer, e)] => {
+            let text = crate::notice_text::NoticeText::format(
+                "{layer}: its definition query can't be read on the reloaded fields, so it was removed: {error}",
+                [("layer", layer.clone().into()), ("error", e.clone().into())],
+            );
+            s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, text);
+        }
+        several => {
+            let items = several
+                .iter()
+                .map(|(layer, e)| {
+                    crate::notice_text::NoticeText::format(
+                        "{layer}: {error}",
+                        [("layer", layer.clone().into()), ("error", e.clone().into())],
+                    )
+                })
+                .collect();
+            let text = crate::notice_text::NoticeText::format(
+                "{count} refreshed service layers had definition queries that can't be read on the reloaded fields, so they were removed: {layers}",
+                [("count", several.len().to_string().into()), ("layers", crate::notice_text::NoticeText::list_capped(items))],
+            );
+            s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, text);
+        }
+    }
+    match dropped_filters.as_slice() {
+        [] => {}
+        [(layer, count, e)] => {
+            let text = crate::notice_text::NoticeText::format(
+                "{layer}: {count} display filter(s) can't be read on the reloaded fields, so they were removed: {error}",
+                [("layer", layer.clone().into()), ("count", count.to_string().into()), ("error", e.clone().into())],
+            );
+            s.notify_loss(rustgis_data::loss::LossCode::DroppedDisplayFilter, text);
+        }
+        several => {
+            let total: usize = several.iter().map(|(_, n, _)| *n).sum();
+            let items = several
+                .iter()
+                .map(|(layer, count, e)| {
+                    crate::notice_text::NoticeText::format(
+                        "{layer} ({count}): {error}",
+                        [("layer", layer.clone().into()), ("count", count.to_string().into()), ("error", e.clone().into())],
+                    )
+                })
+                .collect();
+            let text = crate::notice_text::NoticeText::format(
+                "{total} display filter(s) across {layers_count} refreshed service layers can't be read on the reloaded fields, so they were removed: {layers}",
+                [
+                    ("total", total.to_string().into()),
+                    ("layers_count", several.len().to_string().into()),
+                    ("layers", crate::notice_text::NoticeText::list_capped(items)),
+                ],
+            );
+            s.notify_loss(rustgis_data::loss::LossCode::DroppedDisplayFilter, text);
+        }
+    }
     if let Some(note) = crate::cmd::design::display_area_messages(area_notes.into_iter().filter_map(|id| s.map().layer(id))) {
         s.notify(note, false);
     }
@@ -526,6 +711,20 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
             [("n", line_classes.to_string().into())],
         );
         s.notify_loss(rustgis_data::loss::LossCode::DroppedCalloutLine, text);
+    }
+    if priorities > 0 {
+        let text = crate::notice_text::NoticeText::format(
+            "the priority of {n} label class(es) in the refreshed service layers doesn't read on the fields the service gives now, or gives no number, so their labels are placed as without one until it does",
+            [("n", priorities.to_string().into())],
+        );
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedLabelPriority, text);
+    }
+    if priorities_unchecked > 0 {
+        let text = crate::notice_text::NoticeText::format(
+            "the priority of {n} label class(es) in the refreshed service layers gives no number for the features read to check it, so it may rank none; a layer this large isn't read whole for this",
+            [("n", priorities_unchecked.to_string().into())],
+        );
+        s.notify_text(text, false);
     }
     if !notes.is_empty() {
         let lost: usize = notes.iter().map(|(_, n)| n).sum();
@@ -618,6 +817,8 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
 
 fn set_group(s: &mut Session, p: &Value) -> CmdResult {
     let (group, _) = target(s, p)?.ok_or("group is required")?;
+    // Read first: a name refused changes nothing.
+    let name = crate::cmd::group::name_of(p)?;
     if p.get("remove").and_then(Value::as_bool) == Some(true) {
         let ids: Vec<u32> = group.children.iter().map(|c| c.layer).collect();
         crate::cmd::layer::drop_layers(s, &ids);
@@ -632,11 +833,7 @@ fn set_group(s: &mut Session, p: &Value) -> CmdResult {
         }
     }
     let g = s.map_mut().service_groups.iter_mut().find(|g| g.id == group.id).ok_or("no such service group")?;
-    if let Some(name) = ps(p, "name") {
-        let name: String = name.trim().chars().take(200).collect();
-        if name.is_empty() {
-            return Err("name is required".into());
-        }
+    if let Some(name) = name {
         g.name = name;
     }
     if let Some(expanded) = p.get("expanded").and_then(Value::as_bool) {
@@ -723,6 +920,34 @@ mod tests {
         q["responses"] = answers(&mut s, &q, &features());
         s.run("service.refresh", &q).unwrap();
         assert_eq!(s.map().layer(old).unwrap().connection, connection);
+    }
+
+    /// A name over 200 characters is refused with its length before the service is read, by the
+    /// import and by the plan the window starts with; one of 200 is kept whole (#2139).
+    #[test]
+    fn a_long_group_name_is_refused_before_the_service_is_read() {
+        let mut s = Session::new(crate::Project::default());
+        let url = "https://group-none757.example.org/collections";
+        let long = "x".repeat(201);
+        // The listing isn't one: reading it first would give another error.
+        for (command, p) in [
+            ("service.import", json!({"url": url, "name": long, "text": "not a listing"})),
+            ("service.groupPlan", json!({"url": url, "name": long, "sourceOnly": true})),
+        ] {
+            let e = s.run(command, &p).unwrap_err().to_string();
+            assert!(e.contains("201 characters") && e.contains("at most 200"), "{command}: {e}");
+            let mut p = p;
+            p["name"] = json!(5);
+            let e = s.run(command, &p).unwrap_err().to_string();
+            assert!(e.contains("name must be text"), "{command}: {e}");
+        }
+        assert!(s.map().layers.is_empty() && s.map().service_groups.is_empty());
+
+        let name = "é".repeat(200);
+        let mut p = json!({"url": url, "type": "ogcapi", "name": format!(" {name} "), "text": document(&["old"]).to_string()});
+        p["responses"] = answers(&mut s, &p, &features());
+        s.run("service.import", &p).unwrap();
+        assert_eq!(s.map().service_groups[0].name, name);
     }
 
     #[test]

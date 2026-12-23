@@ -62,9 +62,12 @@ fn bare(layer: &Layer) -> Layer {
         raster_mask,
         shadow,
         glow,
+        tone,
         display_filters,
         aggregation,
         extrusion,
+        merged,
+        inverted,
         line_strokes,
         fill_layers,
         no_fill,
@@ -88,6 +91,7 @@ fn bare(layer: &Layer) -> Layer {
         connection,
         anonymous,
         credit,
+        exclusions: _,
         instance_id,
         replacement_rev,
         // Caches, emptied below.
@@ -104,18 +108,24 @@ fn bare(layer: &Layer) -> Layer {
         projected_shapes: _,
         projected_for,
         projected_crs,
+        merged_shapes: _,
         lonlat,
         unplaced: _,
         flat_unplaced: _,
         extent_cache: _,
         areas_cache: _,
         row_boxes: _,
+        hit_index: _,
         drawn: _,
         view_memory: _,
         geometry_kinds: _,
+        query_mask: _,
+        legend_classes: _,
         geometry_rev,
+        cache_gen: _,
         levels_unread: _,
         stroke_reads: _,
+        postgis_server_id: _,
     } = layer;
     let crate::design::Design { domains, subtypes, rules, contingent, archive, templates } = design;
     let mut kept = Layer {
@@ -145,9 +155,12 @@ fn bare(layer: &Layer) -> Layer {
         raster_mask: raster_mask.clone(),
         shadow: *shadow,
         glow: *glow,
+        tone: *tone,
         display_filters: display_filters.clone(),
         aggregation: aggregation.clone(),
         extrusion: extrusion.clone(),
+        merged: *merged,
+        inverted: *inverted,
         line_strokes: line_strokes.clone(),
         fill_layers: fill_layers.clone(),
         no_fill: *no_fill,
@@ -177,6 +190,8 @@ fn bare(layer: &Layer) -> Layer {
         connection: connection.clone(),
         anonymous: *anonymous,
         credit: credit.clone(),
+        // Not drawn, so not compared.
+        exclusions: Default::default(),
         instance_id: *instance_id,
         replacement_rev: *replacement_rev,
         projected: projected.clone(),
@@ -192,18 +207,24 @@ fn bare(layer: &Layer) -> Layer {
         projected_shapes: Default::default(),
         projected_for: projected_for.clone(),
         projected_crs: *projected_crs,
+        merged_shapes: Default::default(),
         lonlat: lonlat.clone(),
         unplaced: Default::default(),
         flat_unplaced: Default::default(),
         extent_cache: Default::default(),
         areas_cache: Default::default(),
         row_boxes: Default::default(),
+        hit_index: Default::default(),
         drawn: Default::default(),
         view_memory: Default::default(),
         geometry_kinds: Default::default(),
+        query_mask: Default::default(),
+        legend_classes: Default::default(),
         geometry_rev: *geometry_rev,
+        cache_gen: 0,
         levels_unread: crate::LevelsUnread::default(),
         stroke_reads: Default::default(),
+        postgis_server_id: None,
     };
     kept.dataset.features = Default::default();
     kept.clear_cache();
@@ -259,9 +280,12 @@ impl LayerLook {
             raster_mask,
             shadow,
             glow,
+            tone,
             display_filters,
             aggregation,
             extrusion,
+            merged,
+            inverted,
             line_strokes,
             fill_layers,
             no_fill,
@@ -286,6 +310,8 @@ impl LayerLook {
             anonymous: _,
             // Shown in the map's credit line, drawn over the layers, not in the layer's picture.
             credit: _,
+            // Which features need attention: not drawn.
+            exclusions: _,
             instance_id,
             replacement_rev,
             // Caches worked out from the rows, which are compared themselves.
@@ -302,6 +328,7 @@ impl LayerLook {
             projected_shapes: _,
             projected_for: _,
             projected_crs: _,
+            merged_shapes: _,
             lonlat: _,
             // What the last drawing counted and whether it drew the layer; neither is the look.
             unplaced: _,
@@ -309,12 +336,17 @@ impl LayerLook {
             extent_cache: _,
             areas_cache: _,
             row_boxes: _,
+            hit_index: _,
             drawn: _,
             view_memory: _,
             geometry_kinds: _,
+            query_mask: _,
+            legend_classes: _,
             geometry_rev,
+            cache_gen: _,
             levels_unread: _,
             stroke_reads: _,
+            postgis_server_id: _,
         } = &self.layer;
         let drawn = *id == layer.id
             && *name == layer.name
@@ -334,9 +366,12 @@ impl LayerLook {
             && *raster_mask == layer.raster_mask
             && *shadow == layer.shadow
             && *glow == layer.glow
+            && *tone == layer.tone
             && *display_filters == layer.display_filters
             && *aggregation == layer.aggregation
             && *extrusion == layer.extrusion
+            && *merged == layer.merged
+            && *inverted == layer.inverted
             && *line_strokes == layer.line_strokes
             && *fill_layers == layer.fill_layers
             && *no_fill == layer.no_fill
@@ -396,7 +431,11 @@ fn same_dataset(a: &Dataset, b: &Dataset) -> bool {
         zm_dropped,
         windowed,
         held_in,
+        // Recorded, not applied: nothing drawn depends on it.
+        crs_block: _,
         shown_in,
+        // Read by the tools and the measures, not by drawing: the map draws the ring as it is.
+        polygon_on_left: _,
     } = a;
     *name == b.name
         && *geometry_type == b.geometry_type
@@ -412,9 +451,9 @@ fn same_dataset(a: &Dataset, b: &Dataset) -> bool {
 }
 
 /// Whether two layer groups apply alike to their layers: whether the Layers pane shows a group
-/// open doesn't change the map.
+/// open or where an empty group sits in the outline doesn't change the map.
 fn same_group(a: &crate::LayerGroup, b: &crate::LayerGroup) -> bool {
-    let crate::LayerGroup { id, name, visible, expanded: _, transparency, min_scale, max_scale, children, parent } = a;
+    let crate::LayerGroup { id, name, visible, expanded: _, transparency, min_scale, max_scale, children, parent, before: _ } = a;
     *id == b.id
         && *name == b.name
         && *visible == b.visible
@@ -467,6 +506,7 @@ impl MapLook {
             body,
             next_layer_id,
             instance_id,
+            reads_left: _,
         } = map;
         MapLook {
             map: Map {
@@ -499,6 +539,7 @@ impl MapLook {
                 body: body.clone(),
                 next_layer_id: *next_layer_id,
                 instance_id: *instance_id,
+                reads_left: false,
             },
         }
     }
@@ -540,6 +581,7 @@ impl MapLook {
             body,
             next_layer_id: _,
             instance_id,
+            reads_left: _,
         } = &self.map;
         *name == map.name
             && groups.len() == map.groups.len()
@@ -734,12 +776,17 @@ mod tests {
             max_scale: None,
             children: Vec::new(),
             parent: None,
+            before: None,
         });
         let grouped = MapLook::of(&map);
         if let Some(g) = map.groups.first_mut() {
             g.expanded = false;
         }
         assert!(grouped.same(&MapLook::of(&map)), "a group shown closed in the Layers pane draws the same");
+        if let Some(g) = map.groups.first_mut() {
+            g.before = Some(99);
+        }
+        assert!(grouped.same(&MapLook::of(&map)), "an empty group's outline anchor draws the same");
         if let Some(g) = map.groups.first_mut() {
             g.visible = false;
         }

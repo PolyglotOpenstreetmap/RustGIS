@@ -291,16 +291,44 @@ fn fetch_within(
     use crate::render::rustgis_tiles::cache;
     let fetched = cache::download_blocking_with_origin_within(url, cache::MAX_DOWNLOAD, cache::BLOCKING_TIMEOUT, &[], ceiling)
         .map_err(cache::large_file_hint);
-    fetched.map(|f| (f.bytes, f.origin.reach())).map_err(|e| {
-        // A refusal's text holds what the server said: its words are no timeout, its status is read as one.
-        let status = cache::http_status(&e);
-        if status.is_none() && (e.contains("timeout") || e.contains("timed out")) {
-            "the server didn't answer within a minute (it may be busy): try again later, or a smaller area".to_string()
-        } else if matches!(status, Some(504 | 429)) || (status.is_none() && (e.contains("504") || e.contains("429"))) {
-            format!("{e}: the server is busy, try again in a minute")
-        } else {
-            e
-        }
+    fetched.map(|f| (f.bytes, f.origin.reach())).map_err(fetch_failed)
+}
+
+/// What a portal's fetch that failed says: a timeout or a busy server plainly, the transport's
+/// code, if any, kept first. A coded failure is a timeout only by its code; uncoded text (the
+/// browser's) by its words.
+#[cfg(not(target_arch = "wasm32"))]
+fn fetch_failed(e: String) -> String {
+    use crate::render::rustgis_tiles::cache;
+    use rustgis_data::error::ErrorCode;
+    // A refusal's text holds what the server said: its words are no timeout, its status is read as one.
+    let status = cache::http_status(&e);
+    let code = ErrorCode::from_message(&e);
+    let timed_out = match code {
+        Some(code) => code == ErrorCode::NetworkTimeout,
+        None => status.is_none() && (e.contains("timeout") || e.contains("timed out")),
+    };
+    if timed_out {
+        let said = "the server didn't answer within a minute (it may be busy): try again later, or a smaller area";
+        code.map_or_else(|| said.to_string(), |code| code.message(said))
+    } else if matches!(status, Some(504 | 429))
+        || (code.is_none() && status.is_none() && (says_number(&e, "504") || says_number(&e, "429")))
+    {
+        format!("{e}: the server is busy, try again in a minute")
+    } else {
+        e
+    }
+}
+
+/// Whether `text` holds `number` as a whole number, not inside a longer one (port 4290) or right
+/// after `:` or `/` (a port `:504` or path segment `/429`).
+#[cfg(not(target_arch = "wasm32"))]
+fn says_number(text: &str, number: &str) -> bool {
+    let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+    text.match_indices(number).any(|(at, _)| {
+        let before = text.get(..at).and_then(|t| t.chars().next_back());
+        let after = text.get(at + number.len()..).and_then(|t| t.chars().next());
+        !digit(before) && !matches!(before, Some(':' | '/')) && !digit(after)
     })
 }
 
@@ -331,6 +359,39 @@ mod tests {
             json!({"portal": "arcgis-portal", "dataset": "a b"}),
         ] {
             assert!(files_query(&bad).is_err(), "{bad}");
+        }
+    }
+
+    /// A portal fetch that timed out says so plainly and keeps the transport's code first (#4972);
+    /// one without a code stays uncoded, and another failure passes as it came.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_timed_out_portal_fetch_keeps_its_network_code_first() {
+        let said = "the server didn't answer within a minute (it may be busy): try again later, or a smaller area";
+        let coded = "[error.network-timeout] https://portal.example.invalid/api: timeout: global";
+        assert_eq!(fetch_failed(coded.into()), format!("[error.network-timeout] {said}"));
+        assert_eq!(fetch_failed("timeout: global".into()), said);
+        let unreachable = "[error.network-unreachable] https://portal.example.invalid/api: io: Connection refused (os error 111)";
+        assert_eq!(fetch_failed(unreachable.into()), unreachable);
+        // Another network failure whose words hold "timeout" isn't said as one.
+        let named = "[error.network-unreachable] https://timeout.example.invalid/api: io: Connection refused (os error 111)";
+        assert_eq!(fetch_failed(named.into()), named);
+        // A coded failure whose address holds 429 or 504 isn't read as a busy HTTP status.
+        let port = "[error.network-unreachable] http://127.0.0.1:4290/a.json: io: Connection refused (os error 111)";
+        assert_eq!(fetch_failed(port.into()), port);
+        // Nor does an uncoded one whose numbers only hold those digits, or puts 504/429 in a port
+        // or path segment; a whole 504 or 429 is busy.
+        for uncoded in [
+            "http://127.0.0.1:4290/a.json: io: Connection reset",
+            "http://host:504/a.json: io: Connection reset",
+            "https://host/429/a.json: io: Connection reset",
+            "item 15041: io: Connection reset",
+            "error 4291",
+        ] {
+            assert_eq!(fetch_failed(uncoded.into()), uncoded);
+        }
+        for busy in ["Gateway 504", "error 429: slow down", "(504)"] {
+            assert_eq!(fetch_failed(busy.into()), format!("{busy}: the server is busy, try again in a minute"));
         }
     }
 }

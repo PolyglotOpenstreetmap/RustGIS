@@ -95,6 +95,22 @@ pub struct RemoteItem {
     pub layer_id: Option<u32>,
 }
 
+/// Error returned when the project already holds `MAX_ITEMS` shared items and all are remote.
+fn shared_room_error() -> String {
+    format!(
+        "the project already lists {MAX_ITEMS} shared items, all of them published to a server; the key of each is what its next publish updates by, so none is removed for this one: take one out with share.removeItem"
+    )
+}
+
+/// Checks whether a new shared item can be recorded (without removing anything yet).
+#[cfg(not(target_arch = "wasm32"))]
+fn check_shared_room(s: &Session) -> Result<(), String> {
+    if s.project.shared.len() >= MAX_ITEMS && s.project.shared.iter().all(|i| i.remote.is_some()) {
+        return Err(shared_room_error());
+    }
+    Ok(())
+}
+
 /// Makes room in the project's shared items for one more: at [`MAX_ITEMS`] the oldest item that
 /// isn't on a server goes, and that is said. An item on a server holds the key its next publish
 /// updates by, so when every item is one, the new share is refused instead.
@@ -103,11 +119,7 @@ pub(crate) fn make_room(s: &mut Session) -> Result<(), String> {
     if shared.len() < MAX_ITEMS {
         return Ok(());
     }
-    let oldest = shared.iter().position(|i| i.remote.is_none()).ok_or_else(|| {
-        format!(
-            "the project already lists {MAX_ITEMS} shared items, all of them published to a server; the key of each is what its next publish updates by, so none is removed for this one: take one out with share.removeItem"
-        )
-    })?;
+    let oldest = shared.iter().position(|i| i.remote.is_none()).ok_or_else(shared_room_error)?;
     let gone = shared.remove(oldest);
     s.notify(
         format!(
@@ -195,9 +207,14 @@ fn web_link_chart(s: &mut Session, p: &Value) -> CmdResult {
 const MANAGE: &str = r#"{"item"?: id|name (default: the last of its kind), "map"?: re-share from another map}"#;
 
 /// Publish shared items and import models, checking file compatibility before creating a model.
+///
+/// `share.webStyle` and `share.webTool` stay on the UI thread because they only serialize one
+/// layer's style JSON or one model's step list, with no loop over features or file chunks.
+/// All data-growing Share As, Manage re-share, and Upload commands run off the desktop window
+/// thread through `.export(...)` with progress and Cancel (#2922).
 pub fn commands() -> Vec<C> {
     let share_as = |id: &'static str, label: &'static str, run: fn(&mut Session, &Value) -> CmdResult, params: &'static str| {
-        C::new(id, label, "Publish › Share As", run)
+        let cmd = C::new(id, label, "Publish › Share As", run)
             .inputs(match id {
                 "share.webMap" => web_map_inputs,
                 "share.webScene" => web_scene_inputs,
@@ -210,8 +227,64 @@ pub fn commands() -> Vec<C> {
             })
             .roles(&[])
             .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
-            .params(params)
+            .params(params);
+        #[cfg(not(target_arch = "wasm32"))]
+        let cmd = match id {
+            "share.webMap" => cmd.export("Share Web Map", web_map_work),
+            "share.webLayer" => cmd.export("Share Web Layer", web_layer_work),
+            "share.locator" => cmd.export("Share Locator", locator_work),
+            "share.geodataService" => cmd.export("Share Geodata Service", geodata_work),
+            "share.webScene" => cmd.export("Share Web Scene", web_scene_work),
+            "share.linkChart" => cmd.export("Share Web Link Chart", link_chart_work),
+            _ => cmd,
+        };
+        cmd
     };
+    let save_web_map = C::new("share.saveWebMap", "Save Web Map", "Publish › Manage", |s, p| update_item(s, p, "webMap", ps(p, "map")))
+        .inputs(update_web_map_inputs)
+        .roles(&[])
+        .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+        .when(need_items)
+        .params(MANAGE);
+    #[cfg(not(target_arch = "wasm32"))]
+    let save_web_map = save_web_map.export("Save Web Map", save_web_map_work);
+    let replace_web_layer = C::new("share.replaceWebLayer", "Replace Web Layer", "Publish › Manage", |s, p| {
+        let layer = super::given_layer_name(s.map(), p, "layer")?.map(str::to_string);
+        update_item(s, p, "webLayer", layer.as_deref())
+    })
+    .inputs(update_layer_inputs)
+    .roles(&[])
+    .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+    .when(need_items)
+    .params(r#"{"item"?: id|name (default: the last web layer), "layer"?: name|id of the layer replacing it (default: the one it was made from)}"#);
+    #[cfg(not(target_arch = "wasm32"))]
+    let replace_web_layer = replace_web_layer.export("Replace Web Layer", replace_web_layer_work);
+    let upload_cmd = C::new("share.upload", "Upload File", "Publish › Manage", upload)
+        .inputs(upload_inputs)
+        .roles(&[])
+        .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+        .params(r#"{"path": file, "store"?: name (default: the first data store)}"#);
+    #[cfg(not(target_arch = "wasm32"))]
+    let upload_cmd = upload_cmd.export("Upload File", upload_work);
+    let save_web_scene =
+        C::new("share.saveWebScene", "Save Web Scene", "Publish › Manage", |s, p| update_item(s, p, "webScene", ps(p, "map")))
+            .inputs(update_web_scene_inputs)
+            .roles(&[])
+            .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+            .when(need_items)
+            .params(MANAGE);
+    #[cfg(not(target_arch = "wasm32"))]
+    let save_web_scene = save_web_scene.export("Save Web Scene", save_web_scene_work);
+    let save_web_link_chart = C::new("share.saveWebLinkChart", "Save Web Link Chart", "Publish › Manage", |s, p| {
+        update_item(s, p, "linkChart", ps(p, "relationship"))
+    })
+    .inputs(update_links_inputs)
+    .roles(&[])
+    .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+    .when(need_items)
+    .params(r#"{"item"?: id|name (default: the last link chart), "relationship"?: re-share another relationship}"#);
+    #[cfg(not(target_arch = "wasm32"))]
+    let save_web_link_chart = save_web_link_chart.export("Save Web Link Chart", save_web_link_chart_work);
     vec![
         share_as("share.webMap", "Web Map", web_map, r#"{"map"?: name (default: the active map), "path"?: "*.html" (default: the first data store)}"#),
         share_as("share.webLayer", "Web Layer", web_layer, r#"{"layer"?: name, "path"?: "*.zip" (an OGC API Features collection with its style and a viewer)}"#),
@@ -226,24 +299,17 @@ pub fn commands() -> Vec<C> {
             Ok(json!({"items": items, "stores": s.project.data_stores}))
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .view(),
-        C::new("share.saveWebMap", "Save Web Map", "Publish › Manage", |s, p| update_item(s, p, "webMap", ps(p, "map"))).inputs(update_web_map_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).when(need_items).params(MANAGE),
-        C::new("share.replaceWebLayer", "Replace Web Layer", "Publish › Manage", |s, p| {
-            let layer = super::given_layer_name(s.map(), p, "layer")?.map(str::to_string);
-            update_item(s, p, "webLayer", layer.as_deref())
-        }).inputs(update_layer_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
-            .when(need_items)
-            .params(r#"{"item"?: id|name (default: the last web layer), "layer"?: name|id of the layer replacing it (default: the one it was made from)}"#),
+        save_web_map,
+        replace_web_layer,
         C::new("share.removeItem", "Remove Shared Item", "Publish › Manage", remove_item)
             .roles(&[])
             .effects(crate::policy::Effects::NONE)
             .when(need_items)
             .params(r#"{"item": id} → takes the item out of the project's list. Its file, or its dataset on a server, stays; a layer published to GeoLens again makes a new dataset"#),
         C::new("share.dataStore", "Data Stores", "Publish › Manage", data_store).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(r#"{"name"?, "path"?: folder, "remove"?: name (no parameters: list them)}"#),
-        C::new("share.upload", "Upload File", "Publish › Manage", upload).inputs(upload_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(r#"{"path": file, "store"?: name (default: the first data store)}"#),
-        C::new("share.saveWebScene", "Save Web Scene", "Publish › Manage", |s, p| update_item(s, p, "webScene", ps(p, "map"))).inputs(update_web_scene_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).when(need_items).params(MANAGE),
-        C::new("share.saveWebLinkChart", "Save Web Link Chart", "Publish › Manage", |s, p| update_item(s, p, "linkChart", ps(p, "relationship"))).inputs(update_links_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
-            .when(need_items)
-            .params(r#"{"item"?: id|name (default: the last link chart), "relationship"?: re-share another relationship}"#),
+        upload_cmd,
+        save_web_scene,
+        save_web_link_chart,
         C::new("locator.find", "Find Place", "Home › Inspect", find).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(r#"{"locator"?: shared item name or *.rgisloc path (default: the last locator), "text": search text, "limit"?: 1..100, "zoom"?: bool (go to the best match)}"#),
         C::new("model.import", "Import Model", "Analyze › Geoprocessing", |s, p| {
             let text = super::items::read_text(p)?;
@@ -427,6 +493,7 @@ fn share_bytes_inner(
             let name = m.name.clone();
             let mut renames = rustgis_data::io::FieldRenames::default();
             for ds in layers {
+                rustgis_data::progress::check().map_err(|e| e.to_string())?;
                 renames.add_geojson(ds);
             }
             unplaced.say(s, "The geodata service");
@@ -542,6 +609,8 @@ fn share(s: &mut Session, p: &Value, kind: &str) -> CmdResult {
         if kind == "linkChart" { link_chart_item(s, p, Output::UNLIMITED)? } else { (share_bytes(s, kind, p)?, None) };
     let ext = KINDS.iter().find(|k| k.0 == kind).map_or("bin", |k| k.1);
     let path = target(s, p, &name, ext)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    reject_if_upload_active_sync(&path)?;
     // A share of another kind (or an uploaded file) at that path isn't replaced.
     if let Some(other) = s.project.shared.iter().find(|i| i.path == path && i.kind != kind) {
         return Err(format!("{path} already holds the shared {} '{}'; choose another name or path", other.kind, other.name));
@@ -550,7 +619,7 @@ fn share(s: &mut Session, p: &Value, kind: &str) -> CmdResult {
     if !s.project.shared.iter().any(|i| i.path == path) {
         make_room(s)?;
     }
-    rustgis_data::io::write_atomic(Path::new(&path), &bytes).map_err(|e| format!("{path}: {e}"))?;
+    rustgis_data::io::write_atomic(Path::new(&path), &bytes).map_err(|e| super::exports::io_error(&e, &path))?;
     s.retain_written_notices(written);
     let t = now();
     let shared = &mut s.project.shared;
@@ -618,6 +687,673 @@ fn update_item(s: &mut Session, p: &Value, kind: &str, new_source: Option<&str>)
     share(s, &q, kind)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn share_edit(s: &mut Session, label: &'static str, change: impl FnOnce(&mut Session) -> CmdResult) -> CmdResult {
+    if s.restorable > 0 { change(s) } else { s.guarded(label, true, change) }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn share_name(s: &Session, p: &Value, kind: &str) -> Result<String, String> {
+    match kind {
+        "webMap" | "geodataService" | "webScene" => Ok(shared_map(s, p)?.name.clone()),
+        "webLayer" | "locator" => Ok(layer_of(s, p)?.name),
+        "linkChart" => {
+            let rel = ps(p, "relationship").map(str::to_string);
+            let _ = link_relationships(s, rel.as_deref())?;
+            Ok(rel.unwrap_or_else(|| "Relationships".into()))
+        }
+        k => Err(format!("unknown share '{k}'")),
+    }
+}
+
+/// Resolves the registered data store selected by `p` (named `store` or first store) when no
+/// explicit `path` is given, returning `(store_name, store_path)` so background landings can
+/// revalidate registration before committing (#5016).
+#[cfg(not(target_arch = "wasm32"))]
+fn selected_store(s: &Session, p: &Value) -> Option<(String, String)> {
+    if ps(p, "path").is_some() {
+        return None;
+    }
+    let store = match ps(p, "store") {
+        Some(n) => s.project.data_stores.iter().find(|d| d.name.eq_ignore_ascii_case(n))?,
+        None => s.project.data_stores.first()?,
+    };
+    Some((store.name.clone(), store.path.clone()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn revalidate_store(s: &Session, expected: Option<&(String, String)>) -> Result<(), String> {
+    let Some((name, path)) = expected else {
+        return Ok(());
+    };
+    if s.project.data_stores.iter().any(|d| d.this_session && d.name.eq_ignore_ascii_case(name) && d.path == *path) {
+        Ok(())
+    } else {
+        Err(format!("data store '{name}' was removed or changed before the operation finished"))
+    }
+}
+
+/// Process-wide set of normalized destination paths (lexical and, when known, canonical parent)
+/// with an active `share.upload`, guarded so concurrent uploads and shares to the same destination
+/// (including `..` and symlinked folder aliases) are refused without blocking filesystem
+/// resolution on the desktop window thread.
+#[cfg(not(target_arch = "wasm32"))]
+static ACTIVE_UPLOADS: std::sync::Mutex<Option<std::collections::HashSet<PathBuf>>> = std::sync::Mutex::new(None);
+
+/// Canonical folder paths cached when `share.dataStore` registers a store, so background upload
+/// preparation can reserve the canonical destination without probing the filesystem on the
+/// desktop window thread.
+#[cfg(not(target_arch = "wasm32"))]
+static STORE_CANONICAL: std::sync::Mutex<Option<HashMap<String, PathBuf>>> = std::sync::Mutex::new(None);
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cache_store_canonical(store_path: &str) {
+    if let Ok(canon) = std::fs::canonicalize(store_path) {
+        let mut guard = STORE_CANONICAL.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(HashMap::new);
+        if map.len() >= MAX_ITEMS && !map.contains_key(store_path) {
+            map.clear();
+        }
+        map.insert(store_path.to_string(), canon);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cached_store_canonical_key(store_path: &str, dest: &Path) -> Option<PathBuf> {
+    let name = dest.file_name()?;
+    let guard = STORE_CANONICAL.lock().unwrap_or_else(|e| e.into_inner());
+    let canon = guard.as_ref()?.get(store_path)?;
+    Some(upload_lock_key(&canon.join(name)))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn canonical_parent_key(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let canon = std::fs::canonicalize(parent).ok()?;
+    Some(upload_lock_key(&canon.join(name)))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn upload_lock_key(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut out = PathBuf::new();
+    let mut has_root = false;
+    let mut normal_depth = 0usize;
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => {
+                #[cfg(windows)]
+                out.push(p.as_os_str().to_string_lossy().to_lowercase());
+                #[cfg(not(windows))]
+                out.push(p.as_os_str());
+            }
+            Component::RootDir => {
+                out.push(comp.as_os_str());
+                has_root = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normal_depth > 0 {
+                    out.pop();
+                    normal_depth -= 1;
+                } else if !has_root {
+                    out.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(c) => {
+                #[cfg(windows)]
+                out.push(c.to_string_lossy().to_lowercase());
+                #[cfg(not(windows))]
+                out.push(c);
+                normal_depth += 1;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn has_active_uploads() -> bool {
+    ACTIVE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|set| !set.is_empty())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn reject_if_upload_active_sync(path: &str) -> Result<(), String> {
+    if !has_active_uploads() {
+        return Ok(());
+    }
+    reject_if_upload_active(path, canonical_parent_key(Path::new(path)))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn reject_if_upload_active(path: &str, extra_key: Option<PathBuf>) -> Result<(), String> {
+    let key = upload_lock_key(Path::new(path));
+    let active = ACTIVE_UPLOADS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|set| set.contains(&key) || extra_key.as_ref().is_some_and(|k| set.contains(k)));
+    if active {
+        return Err(format!("{path} has an upload in progress; wait for it, or cancel it, before sharing there"));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct UploadReservation(Vec<PathBuf>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl UploadReservation {
+    fn reserve(path: &Path, extra_key: Option<PathBuf>, store: &str, file: &str) -> Result<Self, String> {
+        let mut keys = vec![upload_lock_key(path)];
+        if let Some(extra) = extra_key
+            && !keys.contains(&extra)
+        {
+            keys.push(extra);
+        }
+        let mut guard = ACTIVE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        let set = guard.get_or_insert_with(std::collections::HashSet::new);
+        if keys.iter().any(|k| set.contains(k)) {
+            return Err(format!("{store} already has an upload in progress for {file}"));
+        }
+        for k in &keys {
+            set.insert(k.clone());
+        }
+        Ok(Self(keys))
+    }
+
+    fn add_key(&mut self, key: PathBuf, store: &str, file: &str) -> Result<(), String> {
+        if self.0.contains(&key) {
+            return Ok(());
+        }
+        let mut guard = ACTIVE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        let set = guard.get_or_insert_with(std::collections::HashSet::new);
+        if !set.insert(key.clone()) {
+            return Err(format!("{store} already has an upload in progress for {file}"));
+        }
+        self.0.push(key);
+        Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for UploadReservation {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            let mut guard = ACTIVE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(set) = guard.as_mut() {
+                for key in self.0.drain(..) {
+                    set.remove(&key);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn share_work(
+    s: &Session,
+    p: &Value,
+    kind: &'static str,
+    label: &'static str,
+    expected_item: Option<(u32, f64)>,
+) -> Result<super::exports::Work, String> {
+    if s.downloads_files() {
+        return Err("the browser downloads shares directly instead of running a background export".into());
+    }
+    let name_hint = share_name(s, p, kind)?;
+    let ext = KINDS.iter().find(|k| k.0 == kind).map_or("bin", |k| k.1);
+    let path = target(s, p, &name_hint, ext)?;
+    let store_snapshot = selected_store(s, p);
+    let cached_canon = store_snapshot.as_ref().and_then(|(_, sp)| cached_store_canonical_key(sp, Path::new(&path)));
+    reject_if_upload_active(&path, cached_canon)?;
+    if let Some(other) = s.project.shared.iter().find(|i| i.path == path && i.kind != kind) {
+        return Err(format!("{path} already holds the shared {} '{}'; choose another name or path", other.kind, other.name));
+    }
+    if !s.project.shared.iter().any(|i| i.path == path) {
+        check_shared_room(s)?;
+    }
+    let project = s.project.clone();
+    let constructions = s.constructions.clone();
+    let active_layer = s.active_layer;
+    let view = s.view_size;
+    let p = p.clone();
+    Ok(Box::new(move || {
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        let mut copy = Session::new(project);
+        copy.notices.clear();
+        copy.undo_memory.memory = None;
+        copy.active_layer = active_layer;
+        copy.view_size = view;
+        let construction_notes = match kind {
+            "webMap" | "geodataService" | "webScene" if constructions.len > 0 => {
+                let m = map_of(&copy, &p)?;
+                constructions.output_notes(m.layers.iter().filter(|l| shared_layer(kind, l)).map(|l| (m.instance_id(), l)))?
+            }
+            "webLayer" | "locator" => {
+                let l = layer_of(&copy, &p)?;
+                constructions.export_notes(copy.map().instance_id(), &l)?
+            }
+            _ => Vec::new(),
+        };
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        let ((name, bytes, source), chart_note) = if kind == "linkChart" {
+            link_chart_item(&copy, &p, Output::UNLIMITED)?
+        } else {
+            let (name, bytes, source) = super::share::saying_shadows(
+                &mut copy,
+                match kind {
+                    "webMap" => "The web map",
+                    "webLayer" => "The web layer",
+                    _ => "The shared item",
+                },
+                |s| share_bytes_inner(s, kind, &p, Output::UNLIMITED, MAX_FEATURES),
+            )?;
+            ((name, bytes, source), None)
+        };
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        let canonical_key = canonical_parent_key(Path::new(&path));
+        reject_if_upload_active(&path, canonical_key.clone())?;
+        let byte_len = bytes.len();
+        let file = rustgis_data::io::stage_atomic(Path::new(&path), &bytes).map_err(|e| super::exports::io_error(&e, &path))?;
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        let (errors, other): (Vec<_>, Vec<_>) = copy.notices.drain(..).partition(|n| n.error);
+        let diagnostics = errors.into_iter().map(|n| (n.severity, n.text)).collect();
+        // Compute post-write export and label-class notices from the exported snapshot (`copy`)
+        // so map/layer edits made while the background export runs cannot skew what is reported.
+        note_label_classes(&mut copy, kind, &p);
+        note_export(&mut copy, kind, &p, &path);
+        let post_notes: Vec<_> = copy
+            .notices
+            .into_iter()
+            .map(|n| (n.severity, rustgis_data::loss::Note { loss: n.loss(), text: n.text, tally: None }))
+            .collect();
+        let control = rustgis_analysis::control::current();
+        let then: super::exports::Then = Box::new(move |s, answer| {
+            if let Some((expected_id, expected_created)) = expected_item
+                && !s
+                    .project
+                    .shared
+                    .iter()
+                    .any(|i| i.id == expected_id && i.created.to_bits() == expected_created.to_bits() && i.kind == kind && i.path == path)
+            {
+                return Err(format!("shared item {expected_id} was removed or replaced before the update finished"));
+            }
+            revalidate_store(s, store_snapshot.as_ref())?;
+            reject_if_upload_active(&path, canonical_key)?;
+            if let Some(other_item) = s.project.shared.iter().find(|i| i.path == path && i.kind != kind) {
+                return Err(format!(
+                    "{path} already holds the shared {} '{}'; choose another name or path",
+                    other_item.kind, other_item.name
+                ));
+            }
+            if !s.project.shared.iter().any(|i| i.path == path) {
+                check_shared_room(s)?;
+            }
+            {
+                let _probe = rustgis_analysis::control::install_progress(control);
+                file.commit().map_err(|e| super::exports::io_error(&e, &path))?;
+            }
+            let written_before = s.notice_mark();
+            super::exports::say_coded(
+                s,
+                other.into_iter().map(|n| (n.severity, rustgis_data::loss::Note { loss: n.loss(), text: n.text, tally: None })).collect(),
+            );
+            for note in construction_notes {
+                s.say(note);
+            }
+            s.retain_written_notices(written_before);
+            let t = now();
+            let mut recorded_id = 0u32;
+            let name_for_edit = name.clone();
+            let path_for_edit = path.clone();
+            share_edit(s, label, |s| {
+                if !s.project.shared.iter().any(|i| i.path == path_for_edit) {
+                    make_room(s)?;
+                }
+                let shared = &mut s.project.shared;
+                recorded_id = match shared.iter_mut().find(|i| i.path == path_for_edit) {
+                    Some(i) => {
+                        (i.kind, i.name, i.source, i.updated, i.bytes, i.this_session) =
+                            (kind.to_string(), name_for_edit, source, t, byte_len, true);
+                        i.id
+                    }
+                    None => {
+                        let id = shared.iter().map(|i| i.id).max().unwrap_or(0).saturating_add(1);
+                        shared.push(SharedItem {
+                            id,
+                            kind: kind.to_string(),
+                            name: name_for_edit,
+                            source,
+                            path: path_for_edit,
+                            created: t,
+                            updated: t,
+                            bytes: byte_len,
+                            this_session: true,
+                            remote: None,
+                        });
+                        id
+                    }
+                };
+                Ok(Value::Null)
+            })?;
+            let written = s.notice_mark();
+            s.notify_written(format!("Shared {name} to {path}"));
+            super::exports::say_coded(s, post_notes);
+            if let Some(note) = chart_note {
+                s.notify(note, false);
+            }
+            s.retain_written_notices(written);
+            *answer = json!({"item": recorded_id, "path": path, "bytes": byte_len});
+            Ok(())
+        });
+        Ok(super::exports::Wrote {
+            answer: Value::Null,
+            notes: Default::default(),
+            then: Some(then),
+            written_path: None,
+            download: None,
+            diagnostics,
+            refused_notes: Vec::new(),
+            owner: None,
+            crs_used: Vec::new(),
+            crs_converted: Vec::new(),
+        })
+    }))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn web_map_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
+    share_work(s, p, "webMap", "Web Map", None)
+}
+#[cfg(not(target_arch = "wasm32"))]
+fn web_layer_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
+    share_work(s, p, "webLayer", "Web Layer", None)
+}
+#[cfg(not(target_arch = "wasm32"))]
+fn locator_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
+    share_work(s, p, "locator", "Locator", None)
+}
+#[cfg(not(target_arch = "wasm32"))]
+fn geodata_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
+    share_work(s, p, "geodataService", "Geodata Service", None)
+}
+#[cfg(not(target_arch = "wasm32"))]
+fn web_scene_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
+    share_work(s, p, "webScene", "Web Scene", None)
+}
+#[cfg(not(target_arch = "wasm32"))]
+fn link_chart_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
+    share_work(s, p, "linkChart", "Web Link Chart", None)
+}
+#[cfg(not(target_arch = "wasm32"))]
+fn save_web_map_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
+    refuse_update(s, "webMap")?;
+    let (item_id, q) = update_item_params(s, p, "webMap", ps(p, "map"))?;
+    share_work(s, &q, "webMap", "Save Web Map", Some(item_id))
+}
+#[cfg(not(target_arch = "wasm32"))]
+fn replace_web_layer_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
+    refuse_update(s, "webLayer")?;
+    let layer = super::given_layer_name(s.map(), p, "layer")?.map(str::to_string);
+    let (item_id, q) = update_item_params(s, p, "webLayer", layer.as_deref())?;
+    share_work(s, &q, "webLayer", "Replace Web Layer", Some(item_id))
+}
+#[cfg(not(target_arch = "wasm32"))]
+fn save_web_scene_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
+    refuse_update(s, "webScene")?;
+    let (item_id, q) = update_item_params(s, p, "webScene", ps(p, "map"))?;
+    share_work(s, &q, "webScene", "Save Web Scene", Some(item_id))
+}
+#[cfg(not(target_arch = "wasm32"))]
+fn save_web_link_chart_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
+    refuse_update(s, "linkChart")?;
+    let (item_id, q) = update_item_params(s, p, "linkChart", ps(p, "relationship"))?;
+    share_work(s, &q, "linkChart", "Save Web Link Chart", Some(item_id))
+}
+
+/// File created atomically with `create_new(true)` on the worker thread for `share.upload`:
+/// works on every filesystem (including FAT/exFAT/SMB/FUSE mounts without hard-link support),
+/// never overwrites an existing file or symbolic link, removes itself on drop if the worker fails,
+/// is cancelled, or landing fails/refuses, and disarms with zero disk I/O on the window thread
+/// once the `SharedItem` is recorded.
+///
+/// Ownership verification on drop:
+/// - On Unix, records both the created file's `(dev, ino)` and its resolved parent directory's
+///   `(dev, ino)`, and verifies ancestor safety (`open_guard::check`), parent `(dev, ino)`,
+///   regular-file type, and file `(dev, ino)` before unlinking (skipping removal if metadata
+///   cannot be read).
+/// - On Windows, opens the staged file with `FILE_SHARE_READ` (allowing readers while blocking
+///   external writes, deletes, and rename-overs) and retains the open handle across worker
+///   completion and landing; on drop, releases the handle and verifies ancestor safety,
+///   regular-file type, and post-sync `(file_size, creation_time, last_write_time)` before
+///   unlinking (skipping removal if post-sync metadata could not be read so a foreign file is
+///   never removed without ownership proof).
+#[cfg(not(target_arch = "wasm32"))]
+struct StagedUpload {
+    path: Option<PathBuf>,
+    #[cfg(unix)]
+    id: Option<(u64, u64)>,
+    #[cfg(unix)]
+    parent_id: Option<(u64, u64)>,
+    #[cfg(windows)]
+    handle: Option<std::fs::File>,
+    #[cfg(windows)]
+    fingerprint: Option<(u64, u64, u64)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl StagedUpload {
+    fn create(dest: &Path, store: &str, file: &str) -> Result<(Self, std::fs::File), String> {
+        rustgis_data::open_guard::check(dest).map_err(|e| super::exports::io_error(&e, dest.display()))?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 0x1;
+            // Allow concurrent reads while preventing external writes, deletes, or rename-overs.
+            opts.share_mode(FILE_SHARE_READ);
+        }
+        match opts.open(dest) {
+            Ok(f) => {
+                #[cfg(unix)]
+                let (id, parent_id) = {
+                    use std::os::unix::fs::MetadataExt;
+                    let id = f.metadata().ok().map(|m| (m.dev(), m.ino()));
+                    // Follow store-folder symlinks (`share.dataStore` accepts symlinked folders).
+                    let parent_id = dest.parent().and_then(|p| std::fs::metadata(p).ok()).map(|m| (m.dev(), m.ino()));
+                    (id, parent_id)
+                };
+                Ok((
+                    Self {
+                        path: Some(dest.to_path_buf()),
+                        #[cfg(unix)]
+                        id,
+                        #[cfg(unix)]
+                        parent_id,
+                        #[cfg(windows)]
+                        handle: None,
+                        #[cfg(windows)]
+                        fingerprint: None,
+                    },
+                    f,
+                ))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!("{store} already has a file named {file}")),
+            Err(e) => Err(super::exports::io_error(&e, dest.display())),
+        }
+    }
+
+    /// Captures final post-write metadata and retains the `FILE_SHARE_READ` handle on Windows
+    /// (blocking external writes, deletes, and rename-overs) until [`Self::disarm`] or [`Drop`].
+    fn seal(&mut self, file: std::fs::File) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            self.fingerprint = file.metadata().ok().map(|m| (m.file_size(), m.creation_time(), m.last_write_time()));
+            self.handle = Some(file);
+        }
+        #[cfg(not(windows))]
+        drop(file);
+    }
+
+    /// Keeps the uploaded file once delivery succeeds, with zero disk I/O on the UI thread.
+    fn disarm(mut self) {
+        self.path = None;
+        #[cfg(windows)]
+        drop(self.handle.take());
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for StagedUpload {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            #[cfg(windows)]
+            drop(self.handle.take());
+            if rustgis_data::open_guard::check(&path).is_err() {
+                return;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let (Some(expected), Some(expected_parent)) = (self.id, self.parent_id) else {
+                    return;
+                };
+                if !path
+                    .parent()
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .is_some_and(|m| m.is_dir() && (m.dev(), m.ino()) == expected_parent)
+                {
+                    return;
+                }
+                if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file() && (m.dev(), m.ino()) == expected) {
+                    return;
+                }
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                let Some(expected) = self.fingerprint else {
+                    return;
+                };
+                if !std::fs::symlink_metadata(&path)
+                    .is_ok_and(|m| m.file_type().is_file() && (m.file_size(), m.creation_time(), m.last_write_time()) == expected)
+                {
+                    return;
+                }
+            }
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn upload_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
+    let UploadTarget { dest, store, store_path } = upload_target(&s.input_context(), p)?;
+    let cached_canon = cached_store_canonical_key(&store_path, &dest);
+    let store_snapshot = (store.clone(), store_path);
+    let src = ps(p, "path").ok_or("path is required")?.to_string();
+    let file = dest.file_name().ok_or("path must name a file")?.to_string_lossy().into_owned();
+    check_shared_room(s)?;
+    let mut reservation = UploadReservation::reserve(&dest, cached_canon, &store, &file)?;
+    Ok(Box::new(move || {
+        use std::io::{Read, Write};
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        if let Some(canon_key) = canonical_parent_key(&dest) {
+            reservation.add_key(canon_key, &store, &file)?;
+        }
+        let from = rustgis_data::provenance::open(&src).map_err(|e| rustgis_data::DataError::Io(e).with_context(&src))?;
+        let len = from.metadata().map_err(|e| rustgis_data::DataError::Io(e).with_context(&src))?.len();
+        if len > MAX_UPLOAD {
+            return Err(format!("{src}: uploads are at most {} MB", MAX_UPLOAD >> 20));
+        }
+        rustgis_data::progress::begin(usize::try_from(len).unwrap_or(usize::MAX));
+        let mut from = Read::take(from, MAX_UPLOAD + 1);
+        let (mut staged, mut to) = StagedUpload::create(&dest, &store, &file)?;
+        let copied = (|| -> Result<u64, String> {
+            let mut buf = [0u8; 64 * 1024];
+            let mut bytes = 0u64;
+            loop {
+                rustgis_data::progress::check().map_err(|e| e.to_string())?;
+                match from.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        bytes = bytes.saturating_add(n as u64);
+                        if bytes > MAX_UPLOAD {
+                            return Err(format!("{src}: uploads are at most {} MB", MAX_UPLOAD >> 20));
+                        }
+                        to.write_all(&buf[..n]).map_err(|e| {
+                            super::exports::data_error(&rustgis_data::DataError::Io(e), format!("copying {src} to {}", dest.display()))
+                        })?;
+                        rustgis_data::progress::step(n).map_err(|e| e.to_string())?;
+                    }
+                    Err(e) => {
+                        return Err(super::exports::data_error(
+                            &rustgis_data::DataError::Io(e),
+                            format!("copying {src} to {}", dest.display()),
+                        ));
+                    }
+                }
+            }
+            to.sync_all().map_err(|e| super::exports::io_error(&e, dest.display()))?;
+            Ok(bytes)
+        })();
+        staged.seal(to);
+        let bytes = copied?;
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        let path = dest.display().to_string();
+        let control = rustgis_analysis::control::current();
+        let then: super::exports::Then = Box::new(move |s, answer| {
+            let _reservation = reservation;
+            {
+                let _probe = rustgis_analysis::control::install_progress(control);
+                rustgis_data::progress::check().map_err(|e| e.to_string())?;
+            }
+            revalidate_store(s, Some(&store_snapshot))?;
+            let t = now();
+            let mut recorded_id = 0u32;
+            let path_for_edit = path.clone();
+            check_shared_room(s)?;
+            share_edit(s, "Upload File", |s| {
+                make_room(s)?;
+                recorded_id = s.project.shared.iter().map(|i| i.id).max().unwrap_or(0).saturating_add(1);
+                s.project.shared.push(SharedItem {
+                    id: recorded_id,
+                    kind: "file".into(),
+                    name: file,
+                    source: src,
+                    path: path_for_edit,
+                    created: t,
+                    updated: t,
+                    bytes: bytes as usize,
+                    this_session: true,
+                    remote: None,
+                });
+                Ok(Value::Null)
+            })?;
+            staged.disarm();
+            *answer = json!({"item": recorded_id, "path": path, "bytes": bytes});
+            Ok(())
+        });
+        Ok(super::exports::Wrote {
+            answer: Value::Null,
+            notes: Default::default(),
+            then: Some(then),
+            written_path: None,
+            download: None,
+            diagnostics: Vec::new(),
+            refused_notes: Vec::new(),
+            owner: None,
+            crs_used: Vec::new(),
+            crs_converted: Vec::new(),
+        })
+    }))
+}
+
 /// Refuses, where files are downloaded, updating a shared item of `kind`: its file stays where
 /// it was written, which the browser can't write to.
 fn refuse_update(s: &Session, kind: &str) -> Result<(), String> {
@@ -671,13 +1407,22 @@ fn data_store(s: &mut Session, p: &Value) -> CmdResult {
         if s.project.data_stores.len() >= MAX_ITEMS {
             return Err("too many data stores".into());
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        cache_store_canonical(path);
         s.project.data_stores.push(DataStore { name, path: path.to_string(), this_session: true });
     }
     Ok(json!({"stores": s.project.data_stores}))
 }
 
+struct UploadTarget {
+    dest: PathBuf,
+    store: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    store_path: String,
+}
+
 /// Resolves the same destination for approval and the upload itself.
-fn upload_target(input: &super::InputContext<'_>, p: &Value) -> Result<(PathBuf, String), String> {
+fn upload_target(input: &super::InputContext<'_>, p: &Value) -> Result<UploadTarget, String> {
     if input.downloads_files() {
         return Err("the web app can't copy files into a folder; upload files to a data store in the desktop app".into());
     }
@@ -690,11 +1435,16 @@ fn upload_target(input: &super::InputContext<'_>, p: &Value) -> Result<(PathBuf,
         None => input.project.data_stores.first().ok_or("register a data store first (Publish › Manage › Data Stores)")?,
     };
     usable(store)?;
-    Ok((Path::new(&store.path).join(file.to_string_lossy().as_ref()), store.name.clone()))
+    Ok(UploadTarget {
+        dest: Path::new(&store.path).join(file.to_string_lossy().as_ref()),
+        store: store.name.clone(),
+        #[cfg(not(target_arch = "wasm32"))]
+        store_path: store.path.clone(),
+    })
 }
 
 fn upload_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
-    let (dest, name) = upload_target(input, p)?;
+    let UploadTarget { dest, store: name, .. } = upload_target(input, p)?;
     let mut inputs = super::Inputs::layers(std::iter::empty());
     inputs.review_places.push(dest.display().to_string());
     inputs.state = json!({"path": dest, "store": name});
@@ -705,9 +1455,17 @@ fn upload_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::In
 
 /// `share.upload`: copies a file into a data store, never over a file there.
 fn upload(s: &mut Session, p: &Value) -> CmdResult {
-    let (dest, store) = upload_target(&s.input_context(), p)?;
+    let target = upload_target(&s.input_context(), p)?;
+    let (dest, store) = (target.dest, target.store);
     let src = ps(p, "path").ok_or("path is required")?;
     let file = dest.file_name().ok_or("path must name a file")?.to_string_lossy().into_owned();
+    #[cfg(not(target_arch = "wasm32"))]
+    let _reservation = {
+        let extra = cached_store_canonical_key(&target.store_path, &dest)
+            .or_else(|| has_active_uploads().then(|| canonical_parent_key(&dest)).flatten());
+        UploadReservation::reserve(&dest, extra, &store, &file)?
+    };
+    rustgis_data::open_guard::check(&dest).map_err(|e| super::exports::io_error(&e, dest.display()))?;
     // A file of that name in the store (another upload, or a share) is never overwritten.
     if dest.exists() {
         return Err(format!("{store} already has a file named {file}"));
@@ -716,18 +1474,24 @@ fn upload(s: &mut Session, p: &Value) -> CmdResult {
     // create_new is the real guard (the check above only gives a clearer message): the file is
     // created new, never through an existing file or link. A copy that fails part way is removed,
     // so a retry can write it.
-    let from = rustgis_data::provenance::open(src).map_err(|e| format!("{src}: {e}"))?;
+    let from = rustgis_data::provenance::open(src).map_err(|e| rustgis_data::DataError::Io(e).with_context(src))?;
     if !from.metadata().is_ok_and(|m| m.len() <= MAX_UPLOAD) {
         return Err(format!("{src}: uploads are at most {} MB", MAX_UPLOAD >> 20));
     }
-    let mut from = std::io::Read::take(from, MAX_UPLOAD);
-    let mut to = std::fs::OpenOptions::new().write(true).create_new(true).open(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    let mut from = std::io::Read::take(from, MAX_UPLOAD + 1);
+    let mut to =
+        std::fs::OpenOptions::new().write(true).create_new(true).open(&dest).map_err(|e| super::exports::io_error(&e, dest.display()))?;
     let bytes = match std::io::copy(&mut from, &mut to) {
-        Ok(n) => n,
+        Ok(n) if n <= MAX_UPLOAD => n,
+        Ok(_) => {
+            drop(to);
+            let _ = std::fs::remove_file(&dest);
+            return Err(format!("{src}: uploads are at most {} MB", MAX_UPLOAD >> 20));
+        }
         Err(e) => {
             drop(to);
             let _ = std::fs::remove_file(&dest);
-            return Err(format!("{src}: {e}"));
+            return Err(super::exports::data_error(&rustgis_data::DataError::Io(e), format!("copying {src} to {}", dest.display())));
         }
     };
     let t = now();
@@ -787,15 +1551,23 @@ fn styled_features(
     let rows = l.visible_rows();
     // Visible features with a geometry from `from` on: the ones the limit leaves out. Features past
     // the limit are never converted, so one that couldn't be placed is counted here too: it is left
-    // out of the page either way. One pass over the rows, reading no coordinates and without a
-    // Cancel check, like the rest of this command, which runs on the UI thread.
-    let left_out = |from: usize| {
-        l.dataset.features.rows().enumerate().skip(from).filter(|(i, ft)| rows.get(*i) == Some(&true) && ft.geometry().is_some()).count()
+    // out of the page either way. Looks at Cancel as it counts (#2922).
+    let left_out = |from: usize, already_stepped: bool| -> Result<usize, String> {
+        let mut count = 0usize;
+        for (i, ft) in l.dataset.features.rows().enumerate().skip(from) {
+            if !(already_stepped && i == from) {
+                rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
+            }
+            if rows.get(i) == Some(&true) && ft.geometry().is_some() {
+                count += 1;
+            }
+        }
+        Ok(count)
     };
     // A layer that can't be given in longitude/latitude fails the page, budget left or not.
     let to = l.dataset.lonlat_conversion().map_err(|e| format!("{}: {e}", l.name))?;
     if *budget == 0 {
-        *limited = limited.saturating_add(left_out(0));
+        *limited = limited.saturating_add(left_out(0, false)?);
         return Ok(());
     }
     let opacity = 1.0 - f64::from(l.transparency.clamp(0.0, 100.0)) / 100.0;
@@ -804,8 +1576,9 @@ fn styled_features(
     // Use the same property names as the web layer's GeoJSON and collection items.
     let names = rustgis_data::io::geojson_names(&l.dataset.fields);
     for (row, ft) in l.dataset.features.rows().enumerate() {
+        rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
         if *budget == 0 {
-            *limited = limited.saturating_add(left_out(row));
+            *limited = limited.saturating_add(left_out(row, true)?);
             break;
         }
         if rows.get(row) != Some(&true) {
@@ -859,8 +1632,11 @@ const L=["#,
         title = html_escape(title)
     )
     .map_err(failed)?;
+    let total_rows: usize = m.layers.iter().filter(|l| l.visible && !l.is_raster()).map(|l| l.dataset.features.len()).sum();
+    rustgis_data::progress::begin(total_rows);
     // Bottom-most first, as drawn.
     for l in m.layers.iter().rev().filter(|l| l.visible) {
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
         if l.is_raster() {
             let e = l.extent();
             if e.is_empty() {
@@ -1040,15 +1816,26 @@ pub(crate) fn note_label_classes(s: &mut Session, kind: &str, p: &Value) {
             format!("{}'s style labels every feature with its Default class; its label classes' SQL clauses aren't in it.", l.name)
         })
     };
-    // Its expressions have no MapLibre equivalent written for them.
-    let by = (l.labels.default.visible && !no_field && !l.labels.default.by.is_empty()).then(|| {
-        format!(
-            "{}'s style labels with the Default class's field and text symbol ({}); its label expressions aren't in it.",
-            l.name, l.labels.default.field
-        )
+    // Its expressions and its priority (#4826) have no MapLibre equivalent written for them. The
+    // priority of another class it draws is lost too.
+    let ranked = l.labels.in_order().any(|c| c.visible && c.priority.is_some());
+    let lost = match (l.labels.default.by.is_empty(), !ranked) {
+        (true, true) => None,
+        (false, true) => Some("its label expressions aren't in it"),
+        (true, false) => Some("its label priority isn't in it"),
+        (false, false) => Some("its label expressions and priority aren't in it"),
+    };
+    let by = lost.filter(|_| l.labels.default.visible && !no_field).map(|lost| {
+        format!("{}'s style labels with the Default class's field and text symbol ({}); {lost}.", l.name, l.labels.default.field)
     });
-    for text in text.into_iter().chain(by) {
-        s.notify(text, false);
+    // A priority lost has its code, in the notice that says it: with no labels in the style, the first.
+    let no_labels = !l.labels.default.visible || no_field;
+    for (text, says_it) in [(text, no_labels), (by, true)] {
+        match text {
+            Some(text) if ranked && says_it => s.notify_loss(rustgis_data::loss::LossCode::ApproximatedStyle, text.into()),
+            Some(text) => s.notify(text, false),
+            None => {}
+        }
     }
 }
 
@@ -1265,10 +2052,13 @@ fn zoom_range(l: &Layer) -> (Option<f32>, Option<f32>) {
 /// Static OGC API – Features collections (landing page, conformance, collections and their
 /// items), added to the archive's `parts`.
 fn ogc_entries(parts: &mut Parts<'_>, title: &str, layers: &[&Dataset], unplaced: &mut Unplaced) -> Result<(), String> {
+    let total_features: usize = layers.iter().map(|ds| ds.features.len()).sum();
+    rustgis_data::progress::begin(total_features);
     let mut cols = Vec::new();
     let mut used: HashMap<String, usize> = HashMap::new();
     let mut taken = std::collections::HashSet::new();
     for ds in layers {
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
         let base = safe(&ds.name).to_ascii_lowercase();
         // The first free id: "a", then "a_2", "a_3", … skipping ids another layer already took.
         let n = used.entry(base.clone()).or_insert(0);
@@ -1278,7 +2068,7 @@ fn ogc_entries(parts: &mut Parts<'_>, title: &str, layers: &[&Dataset], unplaced
             id = format!("{base}_{}", *n + 1);
         }
         taken.insert(id.clone());
-        let e = ds.lonlat_extent();
+        let e = ds.lonlat_extent_checked().map_err(|e| e.to_string())?;
         let mut col = json!({
             "id": id, "title": ds.name, "itemType": "feature",
             "links": [{"href": format!("collections/{id}/items.json"), "rel": "items", "type": "application/geo+json"}],
@@ -1320,9 +2110,12 @@ fn web_layer_zip(
     ogc_entries(&mut parts, &l.name, &[&l.dataset], unplaced)?;
     parts.make("style.json".into(), |w| serde_json::to_writer_pretty(w, &web_style(l)).map_err(|e| e.to_string()))?;
     let src = safe(&l.name);
-    // The same features as the collection's items, counted there.
+    // The same features as the collection's items, counted there (suppress progress counting so
+    // the second GeoJSON pass does not overcount progress, #5016).
     parts.make(format!("{src}.geojson"), |w| {
-        rustgis_data::io::write_geojson_in_lonlat(&l.dataset, w).map(drop).map_err(|e| e.to_string())
+        rustgis_data::progress::without_counting(|| {
+            rustgis_data::io::write_geojson_in_lonlat(&l.dataset, w).map(drop).map_err(|e| e.to_string())
+        })
     })?;
     let mut m = s.map().clone();
     m.layers = vec![l.clone()];
@@ -1401,34 +2194,37 @@ fn locator(
     // The entries' text so far, less than the file they make comes to.
     let mut held = 0usize;
     let mut taken = 0usize;
+    rustgis_data::progress::begin(ds.features.len());
     for (row, ft) in ds.features.rows().enumerate() {
+        rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
         if taken >= feature_limit {
             // A row without a place (`place`, as below) or a search term has no locator entry to
             // omit. Each row is looked at as the rows before the limit were, so the count is what
-            // the limit cut. Like the rest of share.locator, this pass runs on the UI thread
-            // and has no Cancel check.
+            // the limit cut, checking Cancel as it goes (#2922).
             let mut unconverted = 0;
-            *limited = ds
-                .features
-                .rows()
-                .enumerate()
-                .skip(row)
-                .filter(|(i, ft)| {
-                    ft.geometry().is_some_and(|g| match place(g) {
-                        Place::At(_) => true,
-                        // Counted as unplaced, as it is before the limit.
-                        Place::Unconverted => {
-                            unconverted += 1;
-                            false
-                        }
-                        Place::None => false,
-                    }) && fis.iter().any(|&fi| match ds.value(*i, fi) {
-                        rustgis_data::Value::Null => false,
-                        rustgis_data::Value::Text(text) => !text.trim().is_empty(),
-                        _ => true,
-                    })
-                })
-                .count();
+            let mut cut = 0usize;
+            for (i, ft) in ds.features.rows().enumerate().skip(row) {
+                if i > row {
+                    rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
+                }
+                let kept = ft.geometry().is_some_and(|g| match place(g) {
+                    Place::At(_) => true,
+                    // Counted as unplaced, as it is before the limit.
+                    Place::Unconverted => {
+                        unconverted += 1;
+                        false
+                    }
+                    Place::None => false,
+                }) && fis.iter().any(|&fi| match ds.value(i, fi) {
+                    rustgis_data::ValueRef::Null => false,
+                    rustgis_data::ValueRef::Text(text) => !text.trim().is_empty(),
+                    _ => true,
+                });
+                if kept {
+                    cut += 1;
+                }
+            }
+            *limited = cut;
             if unconverted > 0 {
                 unplaced.add(&l.name, unconverted);
             }
@@ -1446,7 +2242,7 @@ fn locator(
         taken += 1;
         for &fi in &fis {
             let t = match ds.value(row, fi) {
-                rustgis_data::Value::Null => continue,
+                rustgis_data::ValueRef::Null => continue,
                 v => v.to_string(),
             };
             if !t.trim().is_empty() {
@@ -1580,18 +2376,24 @@ fn gltf(m: &Map, view: (f64, f64), out: Output<'_>) -> Result<SceneBytes, String
     let most = MAX_SCENE_BYTES.min(out.most() / 4 * 3);
     let too_large =
         || if most < MAX_SCENE_BYTES { out.refusal() } else { "the scene would be too large; share fewer features".to_string() };
+    let engineering = m.projection == rustgis_map::Projection::Engineering;
+    let to_plane = if engineering { rustgis_geom::lonlat_to_merc_unclamped } else { rustgis_geom::lonlat_to_merc };
     let c = m.center_lonlat();
-    let origin = rustgis_geom::lonlat_to_merc(c);
-    let k = c.y.to_radians().cos().abs().max(0.01);
+    let origin = to_plane(c);
+    // A local engineering drawing's map is drawn in its own metres (#1971).
+    let k = if engineering { 1.0 } else { c.y.to_radians().cos().abs().max(0.01) };
     let xy = |p: Coord| {
-        let q = rustgis_geom::lonlat_to_merc(p);
+        let q = to_plane(p);
         (((q.x - origin.x) * k) as f32, (-(q.y - origin.y) * k) as f32)
     };
     let mut buffer: Vec<u8> = Vec::new();
     let (mut views, mut accessors, mut meshes, mut nodes, mut materials) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut budget = MAX_FEATURES;
     let mut scene = SceneBytes::default();
+    let total_rows: usize = m.layers.iter().filter(|l| l.visible && !l.is_raster()).map(|l| l.dataset.features.len()).sum();
+    rustgis_data::progress::begin(total_rows);
     for l in m.layers.iter().rev().filter(|l| l.visible && !l.is_raster()) {
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
         // Per colour, its positions and (for triangles) indices.
         // Ordered, so the same scene always writes the same file.
         let mut tri: std::collections::BTreeMap<[u8; 4], (Vec<[f32; 3]>, Vec<u32>)> = Default::default();
@@ -1610,9 +2412,11 @@ fn gltf(m: &Map, view: (f64, f64), out: Output<'_>) -> Result<SceneBytes, String
         let (mut built, mut last): (usize, Option<([u8; 4], usize)>) = (0, None);
         let mut held = 0usize;
         // The layer's conversion to longitude/latitude, made once (none: a system that can't be
-        // converted, whose features are all left out, and said).
-        let to_lonlat = l.dataset.lonlat_conversion().ok();
+        // converted, whose features are all left out, and said); a local engineering drawing's as
+        // its map draws it (#1971).
+        let to_lonlat = l.dataset.drawn_conversion().ok();
         for (row, ft) in l.dataset.features.rows().enumerate() {
+            rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
             if let Some((k, before)) = last.take() {
                 built += size(&tri, &lines, &k).saturating_sub(before);
             }
@@ -1945,19 +2749,29 @@ fn link_chart(s: &Session, rel: Option<&str>, page: &mut dyn std::io::Write) -> 
     // feature once, and each relation.
     let mut related: HashSet<(usize, u32, usize)> = HashSet::new();
     let mut relations = 0u64;
+    let total_rows: usize = rels
+        .iter()
+        .filter_map(|r| {
+            let ((_, o), (_, d)) = (find(&r.origin)?, find(&r.destination)?);
+            Some(o.dataset.features.len().saturating_add(d.dataset.features.len()))
+        })
+        .sum();
+    rustgis_data::progress::begin(total_rows);
     for (gi, r) in rels.iter().enumerate() {
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
         let (Some((om, o)), Some((dm, d))) = (find(&r.origin), find(&r.destination)) else { continue };
         let (Some(ok), Some(dk)) = (o.dataset.field_index(&r.origin_key), d.dataset.field_index(&r.destination_key)) else { continue };
         let mut by_key: HashMap<String, Vec<usize>> = HashMap::new();
         // Null or empty keys relate nothing.
         let key_of = |ds: &rustgis_data::Dataset, row: usize, f: usize| -> Option<String> {
             let v = ds.value(row, f);
-            if matches!(v, rustgis_data::Value::Null) {
+            if matches!(v, rustgis_data::ValueRef::Null) {
                 return None;
             }
             Some(v.to_string()).filter(|k| !k.is_empty())
         };
         for row in 0..d.dataset.features.len() {
+            rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
             if let Some(v) = key_of(&d.dataset, row, dk) {
                 by_key.entry(v).or_default().push(row);
             }
@@ -1969,6 +2783,7 @@ fn link_chart(s: &Session, rel: Option<&str>, page: &mut dyn std::io::Write) -> 
         // then looks at these only, not at every destination of every feature.
         let mut in_chart: HashMap<String, (usize, Vec<usize>)> = HashMap::new();
         for orow in 0..o.dataset.features.len() {
+            rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
             let Some(key) = key_of(&o.dataset, orow, ok) else { continue };
             let Some(drows) = by_key.get(&key) else { continue };
             related.insert((om, o.id, orow));
@@ -2129,8 +2944,13 @@ fn shared_map<'a>(input: &'a impl super::InputSource, p: &Value) -> Result<&'a M
         None => Ok(s.map()),
     }
 }
-/// Reconstructs a managed item's effective stored source and path exactly as re-sharing uses them.
-fn update_params(input: &impl super::InputSource, p: &Value, kind: &str, new_source: Option<&str>) -> Result<Value, String> {
+/// Reconstructs a managed item's `(id, created)` identity and effective stored source and path.
+fn update_item_params(
+    input: &impl super::InputSource,
+    p: &Value,
+    kind: &str,
+    new_source: Option<&str>,
+) -> Result<((u32, f64), Value), String> {
     let context = input.input_context();
     let s = &context;
     let item = match p.get("item") {
@@ -2147,11 +2967,17 @@ fn update_params(input: &impl super::InputSource, p: &Value, kind: &str, new_sou
         ));
     }
     let source = new_source.unwrap_or(&item.source).to_string();
-    Ok(match kind {
+    let q = match kind {
         "webLayer" => json!({"layer": source, "path": item.path}),
         "linkChart" => json!({"relationship": if source.is_empty() { Value::Null } else { json!(source) }, "path": item.path}),
         _ => json!({"map": source, "path": item.path}),
-    })
+    };
+    Ok(((item.id, item.created), q))
+}
+
+/// Reconstructs a managed item's effective stored source and path exactly as re-sharing uses them.
+fn update_params(input: &impl super::InputSource, p: &Value, kind: &str, new_source: Option<&str>) -> Result<Value, String> {
+    update_item_params(input, p, kind, new_source).map(|(_, q)| q)
 }
 
 /// Binds the managed web map's effective source and saved output path.
@@ -2330,5 +3156,253 @@ mod tests {
             let notices = s.notices_since(mark);
             assert_eq!(notices.iter().filter(|n| n.loss() == Some(LossCode::DroppedOverLimit) && n.text == name).count(), 1, "{notices:?}");
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn share_web_layer_uses_active_layer_in_background() {
+        let mut first = Dataset::new("First", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        first.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![Attr::Text("A".into())]);
+        let mut second = Dataset::new("Second", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        second.push(Some(Geometry::Point(Coord::new(1.0, 1.0))), vec![Attr::Text("B".into())]);
+        let mut s = Session::new(crate::Project::default());
+        let first_id = s.map_mut().add_dataset(first);
+        let second_id = s.map_mut().add_dataset(second);
+        assert_ne!(first_id, second_id);
+        s.active_layer = Some(second_id);
+        let dir = std::env::temp_dir().join(format!("rustgis-share-active-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("active.zip");
+        let params = json!({"path": out.to_string_lossy().as_ref()});
+        let run = crate::cmd::exports::export_start(&mut s, "share.webLayer", &params).unwrap();
+        let started = run.started();
+        let wrote = run.run(&rustgis_analysis::control::Control::stoppable());
+        let res = crate::cmd::exports::export_land(&mut s, started, wrote).unwrap();
+        assert!(res["item"].as_u64().is_some());
+        assert_eq!(s.project.shared.last().unwrap().name, "Second");
+        let loc_out = dir.join("active.rgisloc");
+        let loc_params = json!({"path": loc_out.to_string_lossy().as_ref()});
+        let run = crate::cmd::exports::export_start(&mut s, "share.locator", &loc_params).unwrap();
+        let started = run.started();
+        let wrote = run.run(&rustgis_analysis::control::Control::stoppable());
+        crate::cmd::exports::export_land(&mut s, started, wrote).unwrap();
+        assert_eq!(s.project.shared.last().unwrap().name, "Second");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn save_web_map_rejects_removed_item_before_committing() {
+        let mut ds = Dataset::new("Places", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![Attr::Text("A".into())]);
+        let mut s = Session::new(crate::Project::default());
+        s.map_mut().add_dataset(ds);
+        let dir = std::env::temp_dir().join(format!("rustgis-share-removed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("map.html");
+        let created = s.run("share.webMap", &json!({"path": out.to_string_lossy().as_ref()})).unwrap();
+        let id = created["item"].as_u64().unwrap();
+        std::fs::write(&out, b"original").unwrap();
+        let run = crate::cmd::exports::export_start(&mut s, "share.saveWebMap", &json!({"item": id})).unwrap();
+        let started = run.started();
+        let wrote = run.run(&rustgis_analysis::control::Control::stoppable());
+        s.run("share.removeItem", &json!({"item": id})).unwrap();
+        let err = crate::cmd::exports::export_land(&mut s, started, wrote).unwrap_err();
+        assert!(err.contains("removed or replaced"), "{err}");
+        assert!(s.project.shared.is_empty());
+        assert_eq!(std::fs::read(&out).unwrap(), b"original");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn upload_blocks_concurrent_sync_share_and_revalidates_store_before_commit() {
+        let mut ds = Dataset::new("Places", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![Attr::Text("A".into())]);
+        let mut s = Session::new(crate::Project::default());
+        s.map_mut().add_dataset(ds);
+        let dir = std::env::temp_dir().join(format!("rustgis-share-5016-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store_dir = dir.join("store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let src = dir.join("Places.json");
+        std::fs::write(&src, b"payload").unwrap();
+        s.run("share.dataStore", &json!({"name": "Local", "path": store_dir.to_string_lossy().as_ref()})).unwrap();
+
+        // Start a background upload targeting store_dir/Places.json.
+        let run =
+            crate::cmd::exports::export_start(&mut s, "share.upload", &json!({"path": src.to_string_lossy().as_ref(), "store": "Local"}))
+                .unwrap();
+        let started = run.started();
+        // While upload is active, synchronous share.webStyle to the same destination (directly or
+        // via a non-normalized equivalent path) and synchronous share.upload must be refused.
+        let dest = store_dir.join("Places.json");
+        let conflict = s.run("share.webStyle", &json!({"layer": "Places", "path": dest.to_string_lossy().as_ref()})).unwrap_err();
+        assert!(conflict.contains("upload in progress"), "{conflict}");
+        let sub = store_dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let equiv_dest = sub.join("..").join("Places.json");
+        let equiv_conflict =
+            s.run("share.webStyle", &json!({"layer": "Places", "path": equiv_dest.to_string_lossy().as_ref()})).unwrap_err();
+        assert!(equiv_conflict.contains("upload in progress"), "{equiv_conflict}");
+        let sync_upload_conflict = s.run("share.upload", &json!({"path": src.to_string_lossy().as_ref(), "store": "Local"})).unwrap_err();
+        assert!(sync_upload_conflict.contains("upload in progress"), "{sync_upload_conflict}");
+        let _ = std::fs::remove_dir(&sub);
+        #[cfg(unix)]
+        {
+            let alias = dir.join("store_alias");
+            std::os::unix::fs::symlink(&store_dir, &alias).unwrap();
+            let alias_dest = alias.join("Places.json");
+            let alias_conflict =
+                s.run("share.webStyle", &json!({"layer": "Places", "path": alias_dest.to_string_lossy().as_ref()})).unwrap_err();
+            assert!(alias_conflict.contains("upload in progress"), "{alias_conflict}");
+            let _ = std::fs::remove_file(&alias);
+        }
+
+        // Complete the worker, then unregister the data store before landing: commit must refuse
+        // and clean up the staged file.
+        let wrote = run.run(&rustgis_analysis::control::Control::stoppable());
+        s.run("share.dataStore", &json!({"remove": "Local"})).unwrap();
+        let err = crate::cmd::exports::export_land(&mut s, started, wrote).unwrap_err();
+        assert!(err.contains("was removed or changed"), "{err}");
+        assert!(!dest.exists(), "removed-store upload must not leave file behind");
+
+        // Re-register store and verify an unconfirmed (project-loaded) store is also refused on
+        // landing, even when its name and path match.
+        s.run("share.dataStore", &json!({"name": "Local", "path": store_dir.to_string_lossy().as_ref()})).unwrap();
+        let unconfirmed_run =
+            crate::cmd::exports::export_start(&mut s, "share.upload", &json!({"path": src.to_string_lossy().as_ref(), "store": "Local"}))
+                .unwrap();
+        let unconfirmed_started = unconfirmed_run.started();
+        let unconfirmed_wrote = unconfirmed_run.run(&rustgis_analysis::control::Control::stoppable());
+        s.project.data_stores[0].this_session = false;
+        let unconfirmed_err = crate::cmd::exports::export_land(&mut s, unconfirmed_started, unconfirmed_wrote).unwrap_err();
+        assert!(unconfirmed_err.contains("was removed or changed"), "{unconfirmed_err}");
+        assert!(!dest.exists(), "unconfirmed-store upload must not leave file behind");
+        s.project.data_stores[0].this_session = true;
+
+        // If another writer creates `dest` before the worker runs, the worker refuses without
+        // overwriting that file.
+        let race_run =
+            crate::cmd::exports::export_start(&mut s, "share.upload", &json!({"path": src.to_string_lossy().as_ref(), "store": "Local"}))
+                .unwrap();
+        let race_started = race_run.started();
+        std::fs::write(&dest, b"external-owner").unwrap();
+        let race_wrote = race_run.run(&rustgis_analysis::control::Control::stoppable());
+        let race_err = crate::cmd::exports::export_land(&mut s, race_started, race_wrote).unwrap_err();
+        assert!(race_err.contains("already has a file named"), "{race_err}");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"external-owner");
+        std::fs::remove_file(&dest).unwrap();
+
+        // On Unix, if another process replaces `dest` with a different inode before a refused
+        // landing drops `StagedUpload`, cleanup must leave the replacement file intact.
+        #[cfg(unix)]
+        {
+            let replace_run = crate::cmd::exports::export_start(
+                &mut s,
+                "share.upload",
+                &json!({"path": src.to_string_lossy().as_ref(), "store": "Local"}),
+            )
+            .unwrap();
+            let replace_started = replace_run.started();
+            let replace_wrote = replace_run.run(&rustgis_analysis::control::Control::stoppable());
+            let replacement = store_dir.join("replacement.tmp");
+            std::fs::write(&replacement, b"external-replacement").unwrap();
+            std::fs::rename(&replacement, &dest).unwrap();
+            s.project.data_stores[0].this_session = false;
+            let replace_err = crate::cmd::exports::export_land(&mut s, replace_started, replace_wrote).unwrap_err();
+            assert!(replace_err.contains("was removed or changed"), "{replace_err}");
+            assert_eq!(std::fs::read(&dest).unwrap(), b"external-replacement");
+            std::fs::remove_file(&dest).unwrap();
+            s.project.data_stores[0].this_session = true;
+
+            // A symlinked data store folder must still clean up its staged upload on refused landing.
+            let real_store = dir.join("real_store");
+            let link_store = dir.join("link_store");
+            std::fs::create_dir_all(&real_store).unwrap();
+            std::os::unix::fs::symlink(&real_store, &link_store).unwrap();
+            s.run("share.dataStore", &json!({"name": "Linked", "path": link_store.to_string_lossy().as_ref()})).unwrap();
+            let link_run = crate::cmd::exports::export_start(
+                &mut s,
+                "share.upload",
+                &json!({"path": src.to_string_lossy().as_ref(), "store": "Linked"}),
+            )
+            .unwrap();
+            let link_started = link_run.started();
+            let link_wrote = link_run.run(&rustgis_analysis::control::Control::stoppable());
+            let linked_dest = link_store.join("Places.json");
+            assert!(linked_dest.exists());
+            if let Some(ds) = s.project.data_stores.iter_mut().find(|d| d.name == "Linked") {
+                ds.this_session = false;
+            }
+            assert!(crate::cmd::exports::export_land(&mut s, link_started, link_wrote).is_err());
+            assert!(!linked_dest.exists(), "refused landing into a symlinked data store must remove staged file");
+            assert!(std::fs::read_dir(&real_store).unwrap().next().is_none());
+            s.project.data_stores.retain(|d| d.name != "Linked");
+        }
+        // On Windows, the staged file keeps a FILE_SHARE_READ handle until landing succeeds or
+        // drops, so another process cannot delete, overwrite, or rename over `dest` before landing.
+        #[cfg(windows)]
+        {
+            let lock_run = crate::cmd::exports::export_start(
+                &mut s,
+                "share.upload",
+                &json!({"path": src.to_string_lossy().as_ref(), "store": "Local"}),
+            )
+            .unwrap();
+            let lock_started = lock_run.started();
+            let lock_wrote = lock_run.run(&rustgis_analysis::control::Control::stoppable());
+            assert!(std::fs::OpenOptions::new().write(true).open(&dest).is_err(), "staged upload must block external writes");
+            assert!(std::fs::remove_file(&dest).is_err(), "staged upload must block external deletion");
+            s.project.data_stores[0].this_session = false;
+            let lock_err = crate::cmd::exports::export_land(&mut s, lock_started, lock_wrote).unwrap_err();
+            assert!(lock_err.contains("was removed or changed"), "{lock_err}");
+            assert!(!dest.exists(), "refused landing must remove the staged upload once the handle drops");
+            s.project.data_stores[0].this_session = true;
+        }
+
+        // If recording is refused at landing (all MAX_ITEMS slots held by remote items), the
+        // store directory stays empty.
+        let full_run =
+            crate::cmd::exports::export_start(&mut s, "share.upload", &json!({"path": src.to_string_lossy().as_ref(), "store": "Local"}))
+                .unwrap();
+        let full_started = full_run.started();
+        let full_wrote = full_run.run(&rustgis_analysis::control::Control::stoppable());
+        s.project.shared = (1..=MAX_ITEMS as u32)
+            .map(|id| SharedItem {
+                id,
+                kind: "webLayer".into(),
+                name: format!("Remote {id}"),
+                source: "Places".into(),
+                path: String::new(),
+                created: 0.0,
+                updated: 0.0,
+                bytes: 0,
+                this_session: true,
+                remote: Some(RemoteItem {
+                    server: "https://example.test".into(),
+                    connection: "c".into(),
+                    dataset_key: format!("rustgis-{id}"),
+                    dataset_id: None,
+                    project: String::new(),
+                    map: String::new(),
+                    layer_id: None,
+                }),
+            })
+            .collect();
+        let full_err = crate::cmd::exports::export_land(&mut s, full_started, full_wrote).unwrap_err();
+        assert!(full_err.contains("already lists"), "{full_err}");
+        assert!(std::fs::read_dir(&store_dir).unwrap().next().is_none(), "store dir must stay empty after refused record");
+        s.project.shared.clear();
+
+        // Verify store-selected background share.webMap also revalidates.
+        let map_run = crate::cmd::exports::export_start(&mut s, "share.webMap", &json!({"store": "Local"})).unwrap();
+        let map_started = map_run.started();
+        let map_wrote = map_run.run(&rustgis_analysis::control::Control::stoppable());
+        s.run("share.dataStore", &json!({"remove": "Local"})).unwrap();
+        let map_err = crate::cmd::exports::export_land(&mut s, map_started, map_wrote).unwrap_err();
+        assert!(map_err.contains("was removed or changed"), "{map_err}");
+        assert!(std::fs::read_dir(&store_dir).unwrap().next().is_none(), "store dir must stay empty after refused commit");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

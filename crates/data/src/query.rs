@@ -732,20 +732,26 @@ fn lex_first(s: &str, tolerant: bool, most: usize) -> Result<Lexed, String> {
 }
 
 enum ParseFailure {
-    Syntax(String),
+    Syntax {
+        detail: String,
+        summary: &'static str,
+    },
+    /// A field the layer doesn't have.
+    NoField(String),
     Other(String),
 }
 
 impl ParseFailure {
     fn plain(self) -> String {
         match self {
-            Self::Syntax(detail) | Self::Other(detail) => detail,
+            Self::Syntax { detail, .. } | Self::NoField(detail) | Self::Other(detail) => detail,
         }
     }
 
     fn diagnostic(self) -> String {
         match self {
-            Self::Syntax(detail) => crate::error::ErrorCode::InvalidExpression.message(detail),
+            Self::Syntax { detail, summary } => crate::error::ErrorCode::InvalidExpression.message(format!("{summary}\n\n{detail}")),
+            Self::NoField(detail) => crate::error::ErrorCode::FieldNotFound.message(detail),
             Self::Other(detail) => detail,
         }
     }
@@ -802,7 +808,12 @@ fn lex_first_detailed(s: &str, tolerant: bool, most: usize) -> Result<Lexed, Par
                             open = Some((if q == '"' { Open::Field(q) } else { Open::Text }, start));
                             break;
                         }
-                        None => return Err(ParseFailure::Syntax("unterminated quote".into())),
+                        None => {
+                            return Err(ParseFailure::Syntax {
+                                detail: "unterminated quote".into(),
+                                summary: "The expression is missing a closing quote.",
+                            });
+                        }
                         Some(&ch) if ch == q => {
                             if cs.get(i + 1) == Some(&q) {
                                 v.push(q);
@@ -830,7 +841,10 @@ fn lex_first_detailed(s: &str, tolerant: bool, most: usize) -> Result<Lexed, Par
                         open = Some((Open::Field('!'), start));
                         break;
                     }
-                    return Err(ParseFailure::Syntax("unexpected '!'".into()));
+                    return Err(ParseFailure::Syntax {
+                        detail: "unexpected '!'".into(),
+                        summary: "The expression contains an unexpected character.",
+                    });
                 };
                 out.push(Tok::QuotedIdent(cs.get(st..st + end).map(|s| s.iter().collect()).unwrap_or_default()));
                 i = st + end + 1;
@@ -884,12 +898,20 @@ fn lex_first_detailed(s: &str, tolerant: bool, most: usize) -> Result<Lexed, Par
                 let name = word(&mut i);
                 // A sigil alone is a variable's name being typed.
                 if name.is_empty() && !(tolerant && i == cs.len()) {
-                    return Err(ParseFailure::Syntax(format!("unexpected '{c}'")));
+                    return Err(ParseFailure::Syntax {
+                        detail: format!("unexpected '{c}'"),
+                        summary: "The expression contains an unexpected character.",
+                    });
                 }
                 out.push(Tok::Var(format!("{c}{name}")));
             }
             c if c.is_alphanumeric() || c == '_' => out.push(Tok::Ident(word(&mut i))),
-            other => return Err(ParseFailure::Syntax(format!("unexpected '{other}'"))),
+            other => {
+                return Err(ParseFailure::Syntax {
+                    detail: format!("unexpected '{other}'"),
+                    summary: "The expression contains an unexpected character.",
+                });
+            }
         }
         if out.len() > before {
             spans.push(start..i);
@@ -905,7 +927,7 @@ fn lex_first_detailed(s: &str, tolerant: bool, most: usize) -> Result<Lexed, Par
 /// `2.99999999999999999`); its fraction digits round as any do. One that merely has no exact
 /// binary form (`0.1`) or many fraction digits (`0.12345678901234567891`) is read as the nearest
 /// decimal, as every number written in decimal is.
-fn number_token(t: &str) -> Result<Tok, String> {
+fn number_token(t: &str) -> Result<Tok, ParseFailure> {
     if t.bytes().all(|b| b.is_ascii_digit()) {
         if let Ok(i) = t.parse::<i64>() {
             return Ok(Tok::Int(i));
@@ -913,16 +935,21 @@ fn number_token(t: &str) -> Result<Tok, String> {
         // Past `i64::MAX`, a whole number is a decimal when one holds it exactly (2^63 does), and
         // refused when it would be rounded.
         if Value::Text(t.to_string()).rounds_as_double() {
-            return Err(format!("the whole number {t} has more digits than a number holds exactly, so it would be rounded"));
+            return Err(format!("the whole number {t} has more digits than a number holds exactly, so it would be rounded").into());
         }
-        return t.parse().map(Tok::Num).map_err(|_| format!("bad number '{t}'"));
+        return t.parse().map(Tok::Num).map_err(|_| ParseFailure::Other(format!("bad number '{t}'")));
     }
-    let n: f64 = t.parse().map_err(|_| format!("bad number '{t}'"))?;
+    let n: f64 = t.parse().map_err(|_| ParseFailure::Syntax {
+        detail: format!("bad number '{t}'"),
+        summary: "A number in the expression is not written correctly. Use digits with at most one decimal point.",
+    })?;
     // Refused when the decimal read has other whole-number digits than written: a decimal can't
     // hold them, or the fraction rounds up into them (`2.99999999999999999` reads as 3). Its
     // fraction digits read as the nearest decimal, as any fraction does.
     if n.is_finite() && whole_digits_round(t) {
-        return Err(format!("the number {t} has more whole-number digits than a decimal number holds exactly, so it would be rounded"));
+        return Err(
+            format!("the number {t} has more whole-number digits than a decimal number holds exactly, so it would be rounded").into()
+        );
     }
     Ok(Tok::Num(n))
 }
@@ -1143,22 +1170,26 @@ impl Parser<'_> {
         self.pos += 1;
         t
     }
-    fn deeper(&mut self) -> Result<(), String> {
+    fn deeper(&mut self) -> Result<(), ParseFailure> {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
-            return Err("the expression is nested too deeply".into());
+            return Err(ParseFailure::Other("the expression is nested too deeply".into()));
         }
         Ok(())
     }
-    fn expect(&mut self, t: Tok, what: &str) -> Result<(), String> {
-        if self.eat(&t) { Ok(()) } else { Err(format!("expected {what}, found {}", show(self.toks.get(self.pos)))) }
+    fn expect(&mut self, t: Tok, what: &str, summary: &'static str) -> Result<(), ParseFailure> {
+        if self.eat(&t) {
+            Ok(())
+        } else {
+            Err(ParseFailure::Syntax { detail: format!("expected {what}, found {}", show(self.toks.get(self.pos))), summary })
+        }
     }
-    fn or(&mut self) -> Result<Expr, String> {
+    fn or(&mut self) -> Result<Expr, ParseFailure> {
         self.deeper()?;
         let mut terms = vec![self.and()?];
         while self.eat_kw(Kw::Or) {
             if terms.len() >= MAX_TERMS {
-                return Err("the expression has too many terms".into());
+                return Err(ParseFailure::Other("the expression has too many terms".into()));
             }
             terms.push(self.and()?);
         }
@@ -1173,11 +1204,11 @@ impl Parser<'_> {
             },
         )
     }
-    fn and(&mut self) -> Result<Expr, String> {
+    fn and(&mut self) -> Result<Expr, ParseFailure> {
         let mut terms = vec![self.not()?];
         while self.eat_kw(Kw::And) {
             if terms.len() >= MAX_TERMS {
-                return Err("the expression has too many terms".into());
+                return Err(ParseFailure::Other("the expression has too many terms".into()));
             }
             terms.push(self.not()?);
         }
@@ -1191,7 +1222,7 @@ impl Parser<'_> {
             },
         )
     }
-    fn not(&mut self) -> Result<Expr, String> {
+    fn not(&mut self) -> Result<Expr, ParseFailure> {
         if self.eat_kw(Kw::Not) {
             self.deeper()?;
             let e = self.not()?;
@@ -1200,12 +1231,12 @@ impl Parser<'_> {
         }
         self.cmp()
     }
-    fn cmp(&mut self) -> Result<Expr, String> {
+    fn cmp(&mut self) -> Result<Expr, ParseFailure> {
         let l = self.concat()?;
         if self.eat_kw(Kw::Is) {
             let negate = self.eat_kw(Kw::Not);
             if !self.eat_kw(Kw::Null) {
-                return Err("expected NULL after IS".into());
+                return Err(ParseFailure::Syntax { detail: "expected NULL after IS".into(), summary: "Write NULL after IS or IS NOT." });
             }
             return Ok(match l {
                 Expr::Field(field) => Expr::IsNull { field, negate },
@@ -1224,7 +1255,7 @@ impl Parser<'_> {
             });
         }
         if self.eat_kw(Kw::In) {
-            self.expect(Tok::LParen, "'(' after IN")?;
+            self.expect(Tok::LParen, "'(' after IN", "Start the IN list with an opening parenthesis.")?;
             self.note_compared(&l);
             let mut list = vec![self.item()?];
             loop {
@@ -1235,7 +1266,12 @@ impl Parser<'_> {
                         list.push(self.item()?)
                     }
                     Some(Tok::RParen) => break,
-                    other => return Err(format!("expected ',' or ')', found {}", show(other.as_ref()))),
+                    other => {
+                        return Err(ParseFailure::Syntax {
+                            detail: format!("expected ',' or ')', found {}", show(other.as_ref())),
+                            summary: "Separate values with a comma or close the parentheses.",
+                        });
+                    }
                 }
             }
             for e in &list {
@@ -1253,7 +1289,10 @@ impl Parser<'_> {
             self.note_compared(&l);
             let lo = self.concat()?;
             if !self.eat_kw(Kw::And) {
-                return Err("expected AND after BETWEEN …".into());
+                return Err(ParseFailure::Syntax {
+                    detail: "expected AND after BETWEEN …".into(),
+                    summary: "Separate the BETWEEN bounds with AND.",
+                });
             }
             self.note_compared(&l);
             let hi = self.concat()?;
@@ -1262,7 +1301,10 @@ impl Parser<'_> {
             return Ok(Expr::Between { e: Box::new(l), lo: Box::new(lo), hi: Box::new(hi), negate });
         }
         if negate {
-            return Err("expected LIKE, IN or BETWEEN after NOT".into());
+            return Err(ParseFailure::Syntax {
+                detail: "expected LIKE, IN or BETWEEN after NOT".into(),
+                summary: "Write LIKE, IN or BETWEEN after NOT.",
+            });
         }
         self.note(self.pos, |p| p.symbols.extend(COMPARISONS));
         let op = match self.toks.get(self.pos) {
@@ -1273,7 +1315,7 @@ impl Parser<'_> {
                 "<=" => Op::Le,
                 ">" => Op::Gt,
                 ">=" => Op::Ge,
-                _ => return Err(format!("unknown operator '{o}'")),
+                _ => return Err(format!("unknown operator '{o}'").into()),
             },
             _ => return Ok(l),
         };
@@ -1289,7 +1331,7 @@ impl Parser<'_> {
     /// An item of an IN list. A single value (`-2`, `'x'`, `NULL`, a field) is at the clause's
     /// own depth, as the items were once only literals; anything else nests, so
     /// `1 IN (1 IN (…))` meets the limit.
-    fn item(&mut self) -> Result<Expr, String> {
+    fn item(&mut self) -> Result<Expr, ParseFailure> {
         let sign = usize::from(matches!(self.toks.get(self.pos), Some(Tok::Arith(Arith::Add | Arith::Sub))));
         let single = matches!(
             self.toks.get(self.pos + sign),
@@ -1300,11 +1342,11 @@ impl Parser<'_> {
         }
         self.or()
     }
-    fn concat(&mut self) -> Result<Expr, String> {
+    fn concat(&mut self) -> Result<Expr, ParseFailure> {
         let mut terms = vec![self.sum()?];
         while self.eat(&Tok::Concat) {
             if terms.len() >= MAX_TERMS {
-                return Err("the expression has too many terms".into());
+                return Err(ParseFailure::Other("the expression has too many terms".into()));
             }
             terms.push(self.sum()?);
         }
@@ -1319,7 +1361,7 @@ impl Parser<'_> {
         )
     }
     /// A chain of `ops` over `term`s, folded from the left.
-    fn chain(&mut self, ops: &[Arith], term: fn(&mut Self) -> Result<Expr, String>) -> Result<Expr, String> {
+    fn chain(&mut self, ops: &[Arith], term: fn(&mut Self) -> Result<Expr, ParseFailure>) -> Result<Expr, ParseFailure> {
         let first = term(self)?;
         let mut rest = Vec::new();
         let note = |p: &Self| p.note(p.pos, |probe| probe.symbols.extend(ops.iter().map(|a| arith_symbol(*a))));
@@ -1329,7 +1371,7 @@ impl Parser<'_> {
         {
             self.pos += 1;
             if rest.len() + 1 >= MAX_TERMS {
-                return Err("the expression has too many terms".into());
+                return Err(ParseFailure::Other("the expression has too many terms".into()));
             }
             rest.push((a, term(self)?));
             note(self);
@@ -1339,12 +1381,12 @@ impl Parser<'_> {
     /// `first op term …`, unless a term can be a date: date arithmetic (`issued + 30`,
     /// `coalesce(issued) + 1`) is an error until the language has it, rather than a column of
     /// nulls.
-    fn arithmetic(&self, first: Expr, rest: Vec<(Arith, Expr)>) -> Result<Expr, String> {
+    fn arithmetic(&self, first: Expr, rest: Vec<(Arith, Expr)>) -> Result<Expr, ParseFailure> {
         for e in std::iter::once(&first).chain(rest.iter().map(|(_, e)| e)) {
             if !self.probing()
                 && let Some(f) = self.date_field(e)
             {
-                return Err(format!("'{}' holds dates, and arithmetic on dates isn't supported yet", f.name));
+                return Err(format!("'{}' holds dates, and arithmetic on dates isn't supported yet", f.name).into());
             }
         }
         Ok(Expr::Chain(Box::new(first), rest))
@@ -1352,7 +1394,7 @@ impl Parser<'_> {
     /// An error when one side is a date and the other a number (`issued >= 20260101`,
     /// `issued > year`), which would compare the date's text with the number's digits and match
     /// the wrong rows.
-    fn date_against_number(&self, a: &Expr, b: &Expr) -> Result<(), String> {
+    fn date_against_number(&self, a: &Expr, b: &Expr) -> Result<(), ParseFailure> {
         if self.probing() {
             return Ok(());
         }
@@ -1360,7 +1402,9 @@ impl Parser<'_> {
         let date_against = |d: &Expr, other: &Expr| if self.text_or_date(other) { None } else { self.date_field(d) };
         let date = date_against(a, b).or_else(|| date_against(b, a));
         if let Some(f) = date {
-            return Err(format!("'{}' holds dates, so it compares with a date in quotes ('2026-01-01') or text, not a number", f.name));
+            return Err(
+                format!("'{}' holds dates, so it compares with a date in quotes ('2026-01-01') or text, not a number", f.name).into()
+            );
         }
         // A whole date written another way ('20260101', '2026/03/05', '2026-1-1', '05/03/2026')
         // is text that no date reads as, so it would compare with the date's text and match the
@@ -1376,8 +1420,9 @@ impl Parser<'_> {
             Some((f, t)) if t.contains(':') => Err(format!(
                 "'{}' holds dates: write the date-time as ISO 8601 ('2026-03-05T14:30:00+02:00', seconds to at most 6 decimals), not '{t}'",
                 f.name
-            )),
-            Some((f, t)) => Err(format!("'{}' holds dates: write the date as YYYY-MM-DD ('2026-01-01'), not '{t}'", f.name)),
+            )
+            .into()),
+            Some((f, t)) => Err(format!("'{}' holds dates: write the date as YYYY-MM-DD ('2026-01-01'), not '{t}'", f.name).into()),
             None => Ok(()),
         }
     }
@@ -1400,27 +1445,18 @@ impl Parser<'_> {
             _ => false,
         }
     }
-    /// The date field `e` can give a value of: the field itself, or one passed through `if`,
-    /// `coalesce`, `nullif` or `CASE`. Other functions give numbers or text.
+    /// The date field `e` can give a value of ([`given_field`]).
     fn date_field(&self, e: &Expr) -> Option<&crate::Field> {
-        match e {
-            Expr::Field(i) => self.ds.fields.get(*i).filter(|f| f.ty.is_temporal()),
-            Expr::Call(Func::If, args) => args.iter().skip(1).find_map(|a| self.date_field(a)),
-            Expr::Call(Func::Coalesce, args) => args.iter().find_map(|a| self.date_field(a)),
-            Expr::Call(Func::NullIf, args) => args.first().and_then(|a| self.date_field(a)),
-            Expr::Case { arms, otherwise, .. } => {
-                arms.iter().map(|(_, then)| then).chain(otherwise.as_deref()).find_map(|a| self.date_field(a))
-            }
-            _ => None,
-        }
+        let is_date = |i: usize| self.ds.fields.get(i).is_some_and(|f| f.ty.is_temporal());
+        given_field(e, &is_date).and_then(|i| self.ds.fields.get(i))
     }
-    fn sum(&mut self) -> Result<Expr, String> {
+    fn sum(&mut self) -> Result<Expr, ParseFailure> {
         self.chain(&[Arith::Add, Arith::Sub], Self::product)
     }
-    fn product(&mut self) -> Result<Expr, String> {
+    fn product(&mut self) -> Result<Expr, ParseFailure> {
         self.chain(&[Arith::Mul, Arith::Div, Arith::Mod], Self::unary)
     }
-    fn unary(&mut self) -> Result<Expr, String> {
+    fn unary(&mut self) -> Result<Expr, ParseFailure> {
         let sign = match self.toks.get(self.pos) {
             Some(Tok::Arith(Arith::Sub)) => -1,
             Some(Tok::Arith(Arith::Add)) => 1,
@@ -1444,7 +1480,7 @@ impl Parser<'_> {
             (_, e) => self.arithmetic(Expr::Lit(Value::Int(0)), vec![(Arith::Sub, e)])?,
         })
     }
-    fn power(&mut self) -> Result<Expr, String> {
+    fn power(&mut self) -> Result<Expr, ParseFailure> {
         let base = self.primary()?;
         if !self.eat(&Tok::Arith(Arith::Pow)) {
             return Ok(base);
@@ -1459,49 +1495,55 @@ impl Parser<'_> {
         matches!(self.toks.get(i), Some(Tok::Op(_)))
             || [Kw::Is, Kw::Like, Kw::Ilike, Kw::In, Kw::Not, Kw::Between].into_iter().any(|k| self.kw_at(i, k))
     }
-    fn field(&self, name: &str) -> Result<Expr, String> {
+    fn field(&self, name: &str) -> Result<Expr, ParseFailure> {
         match self.ds.field_index(name) {
             Some(i) => Ok(Expr::Field(i)),
             None if self.probing() => Ok(Expr::Lit(Value::Null)),
-            None => Err(format!("no field named '{name}'")),
+            None => Err(ParseFailure::NoField(format!("no field named '{name}'"))),
         }
     }
     /// `m` in units of `size`, on a layer of the kind it measures.
-    fn measure(&self, name: &str, m: Measure, size: f64) -> Result<Expr, String> {
+    fn measure(&self, name: &str, m: Measure, size: f64) -> Result<Expr, ParseFailure> {
         let want = m.geometry_type();
         if self.probing() {
             return Ok(Expr::Var(Var::Measure(m, size)));
         }
         if self.ds.geometry_type != want {
             let hint = if m == Measure::Length { " (use perimeter on polygons)" } else { "" };
-            return Err(format!("'{name}' measures {} layers{hint}", want.label().to_ascii_lowercase()));
+            return Err(format!("'{name}' measures {} layers{hint}", want.label().to_ascii_lowercase()).into());
         }
         if self.validate_areas
             && m == Measure::Area
             && let Some(message) =
                 self.area_check.get_or_init(|| self.ds.ambiguous_area_message(self.ds.features.rows().filter_map(|f| f.geometry())))
         {
-            return Err(format!("{}: {message}", self.ds.name));
+            return Err(format!("{}: {message}", self.ds.name).into());
         }
         Ok(Expr::Var(Var::Measure(m, size)))
     }
     /// A value: a literal, a field, a variable (a measure only on a layer it fits), a call, a
     /// `CASE` or a bracketed expression.
-    fn primary(&mut self) -> Result<Expr, String> {
+    fn primary(&mut self) -> Result<Expr, ParseFailure> {
         self.note(self.pos, |p| p.operand = true);
         match self.next() {
             Some(Tok::LParen) => {
                 self.note_compared_within(self.pos.saturating_sub(1));
                 let e = self.or()?;
                 self.note(self.pos, |p| p.symbols.push(")"));
-                if self.next() != Some(Tok::RParen) {
-                    return Err("missing ')'".into());
+                let next = self.next();
+                if next != Some(Tok::RParen) {
+                    let summary = if next.is_none() {
+                        "The expression is missing a closing parenthesis."
+                    } else {
+                        "A closing parenthesis ')' is needed before the unexpected value or symbol."
+                    };
+                    return Err(ParseFailure::Syntax { detail: "missing ')'".into(), summary });
                 }
                 Ok(e)
             }
             // A number too large to represent (`1e999`) would be infinity, which nothing reads.
             Some(Tok::Num(n)) if n.is_finite() => Ok(Expr::Lit(num(n))),
-            Some(Tok::Num(_)) => Err("the number is too large".into()),
+            Some(Tok::Num(_)) => Err(ParseFailure::Other("the number is too large".into())),
             Some(Tok::Int(i)) => Ok(Expr::Lit(Value::Int(i))),
             Some(Tok::Str(s)) => Ok(Expr::Lit(Value::Text(s))),
             Some(Tok::QuotedIdent(s)) => self.field(&s),
@@ -1509,7 +1551,7 @@ impl Parser<'_> {
                 Some(Var::Measure(m, size)) => self.measure(&v, m, size),
                 Some(var) => Ok(Expr::Var(var)),
                 None if self.probing() => Ok(Expr::Lit(Value::Null)),
-                None => Err(format!("unknown variable '{v}'")),
+                None => Err(format!("unknown variable '{v}'").into()),
             },
             Some(Tok::Ident(s)) => {
                 if self.toks.get(self.pos) == Some(&Tok::LParen) {
@@ -1529,15 +1571,29 @@ impl Parser<'_> {
                     None => self.field(&s),
                 }
             }
-            other => Err(format!("expected a value, found {}", show(other.as_ref()))),
+            other => Err(ParseFailure::Syntax {
+                detail: format!("expected a value, found {}", show(other.as_ref())),
+                summary: if other.is_none() {
+                    "A value is missing at the end of the expression."
+                } else {
+                    "The expression needs a value here."
+                },
+            }),
         }
     }
     /// A call of the function `name`, its arguments counted; a measure's call becomes the
     /// variable it reads, its unit (fixed text) checked here.
-    fn call(&mut self, name: &str) -> Result<Expr, String> {
+    fn call(&mut self, name: &str) -> Result<Expr, ParseFailure> {
         let spec = functions().find(|s| s.name.eq_ignore_ascii_case(name));
         if spec.is_none() && !self.probing() {
-            return Err(format!("unknown function '{name}'"));
+            // The closest functions, the first written as it is called: `round(x[, places])`.
+            let mut ids = crate::suggest::closest(name, functions().map(|s| (s.name, "")), crate::suggest::MAX);
+            if let Some(first) = ids.first_mut()
+                && let Some(spec) = functions().find(|s| s.name == *first)
+            {
+                *first = spec.signature;
+            }
+            return Err(format!("unknown function '{name}'{}", crate::suggest::did_you_mean(&ids, "")).into());
         }
         self.calls.push((spec.map(|s| s.func), 0, self.pos));
         self.pos += 1; // '('
@@ -1545,7 +1601,7 @@ impl Parser<'_> {
         if !self.eat(&Tok::RParen) {
             loop {
                 if args.len() >= MAX_ARGS {
-                    return Err(format!("{} has too many arguments", spec.map_or(name, |s| s.name)));
+                    return Err(format!("{} has too many arguments", spec.map_or(name, |s| s.name)).into());
                 }
                 if let Some(c) = self.calls.last_mut() {
                     c.1 = args.len();
@@ -1555,7 +1611,12 @@ impl Parser<'_> {
                 match self.next() {
                     Some(Tok::Comma) => {}
                     Some(Tok::RParen) => break,
-                    other => return Err(format!("expected ',' or ')', found {}", show(other.as_ref()))),
+                    other => {
+                        return Err(ParseFailure::Syntax {
+                            detail: format!("expected ',' or ')', found {}", show(other.as_ref())),
+                            summary: "Separate values with a comma or close the parentheses.",
+                        });
+                    }
                 }
             }
         }
@@ -1572,14 +1633,14 @@ impl Parser<'_> {
             } else {
                 format!("{min} to {max}")
             };
-            return Err(format!("{fname} takes {n} argument{}", if n == "1" { "" } else { "s" }));
+            return Err(format!("{fname} takes {n} argument{}", if n == "1" { "" } else { "s" }).into());
         }
         // A number's functions would give null for every date, so a date there is an error, as
         // date arithmetic is.
         if number_func(f)
             && let Some(d) = args.iter().find_map(|a| self.date_field(a))
         {
-            return Err(format!("'{}' holds dates, and {fname} on dates isn't supported yet", d.name));
+            return Err(format!("'{}' holds dates, and {fname} on dates isn't supported yet", d.name).into());
         }
         // `nullif(a, b)` compares its two arguments, as `a = b` would.
         if f == Func::NullIf
@@ -1603,18 +1664,20 @@ impl Parser<'_> {
             // QGIS's area($geometry) and the like land here.
             Some(_) => {
                 let example = if m == Measure::Area { "ha" } else { "km" };
-                return Err(format!("{fname} measures the feature's own geometry: its argument is a unit as text, such as '{example}'"));
+                return Err(
+                    format!("{fname} measures the feature's own geometry: its argument is a unit as text, such as '{example}'").into()
+                );
             }
         };
         self.measure(fname, m, size)
     }
-    fn case(&mut self) -> Result<Expr, String> {
+    fn case(&mut self) -> Result<Expr, ParseFailure> {
         self.deeper()?;
         let subject = if self.peek_kw(Kw::When) { None } else { Some(Box::new(self.or()?)) };
         let mut arms = Vec::new();
         while self.eat_kw(Kw::When) {
             if arms.len() >= MAX_TERMS {
-                return Err("the expression has too many terms".into());
+                return Err(ParseFailure::Other("the expression has too many terms".into()));
             }
             let when = self.or()?;
             // `CASE subject WHEN value` compares the two, as `subject = value` would.
@@ -1622,16 +1685,25 @@ impl Parser<'_> {
                 self.date_against_number(s, &when)?;
             }
             if !self.eat_kw(Kw::Then) {
-                return Err(format!("expected THEN, found {}", show(self.toks.get(self.pos))));
+                return Err(ParseFailure::Syntax {
+                    detail: format!("expected THEN, found {}", show(self.toks.get(self.pos))),
+                    summary: "The CASE expression is missing THEN.",
+                });
             }
             arms.push((when, self.or()?));
         }
         if arms.is_empty() {
-            return Err(format!("expected WHEN, found {}", show(self.toks.get(self.pos))));
+            return Err(ParseFailure::Syntax {
+                detail: format!("expected WHEN, found {}", show(self.toks.get(self.pos))),
+                summary: "The CASE expression is missing WHEN.",
+            });
         }
         let otherwise = if self.eat_kw(Kw::Else) { Some(Box::new(self.or()?)) } else { None };
         if !self.eat_kw(Kw::End) {
-            return Err(format!("expected END, found {}", show(self.toks.get(self.pos))));
+            return Err(ParseFailure::Syntax {
+                detail: format!("expected END, found {}", show(self.toks.get(self.pos))),
+                summary: "The CASE expression is missing END.",
+            });
         }
         self.depth -= 1;
         Ok(Expr::Case { subject, arms, otherwise })
@@ -1640,7 +1712,7 @@ impl Parser<'_> {
 
 fn show(t: Option<&Tok>) -> String {
     match t {
-        None => "the end".into(),
+        None => "the end of the expression".into(),
         Some(Tok::Ident(s)) => format!("'{s}'"),
         Some(Tok::QuotedIdent(s)) => format!("\"{s}\""),
         Some(Tok::Str(s)) => format!("'{s}'"),
@@ -1672,32 +1744,65 @@ pub fn parse(text: &str, ds: &Dataset) -> Result<Expr, String> {
 }
 
 /// Parse at an adopted diagnostic boundary, coding known syntax failures while leaving
-/// numeric, resource and geometry refusals in their own words. The plain APIs stay unchanged.
+/// numeric exactness, resource and geometry refusals in their own words. The plain APIs stay unchanged.
 pub fn parse_with_diagnostics(text: &str, ds: &Dataset) -> Result<Expr, String> {
     parse_expression(text, ds, true).map_err(ParseFailure::diagnostic)
 }
 
+/// Whether `hit` is true of `e` or of any expression in it.
+fn any_in(e: &Expr, hit: &dyn Fn(&Expr) -> bool) -> bool {
+    let of = |e: &Expr| any_in(e, hit);
+    let any = |es: &[Expr]| es.iter().any(of);
+    hit(e)
+        || match e {
+            Expr::Field(_) | Expr::Cmp { .. } | Expr::Like { .. } | Expr::IsNull { .. } | Expr::In { .. } | Expr::Lit(_) | Expr::Var(_) => {
+                false
+            }
+            Expr::And(es) | Expr::Or(es) | Expr::Concat(es) | Expr::Call(_, es) => any(es),
+            Expr::Not(e) | Expr::IsNullExpr { e, .. } => of(e),
+            Expr::Compare(_, a, b) | Expr::LikeExpr { e: a, pattern: b, .. } => of(a) || of(b),
+            Expr::InExpr { e, list, .. } => of(e) || any(list),
+            Expr::Between { e, lo, hi, .. } => of(e) || of(lo) || of(hi),
+            Expr::Chain(first, rest) => of(first) || rest.iter().any(|(_, e)| of(e)),
+            Expr::Case { subject, arms, otherwise } => {
+                subject.as_deref().is_some_and(of) || arms.iter().any(|(w, t)| of(w) || of(t)) || otherwise.as_deref().is_some_and(of)
+            }
+        }
+}
+
 /// Whether `e` reads field `field` (by its index in the dataset it was parsed against) anywhere.
 pub fn reads_field(e: &Expr, field: usize) -> bool {
-    let any = |es: &[Expr]| es.iter().any(|e| reads_field(e, field));
-    match e {
+    any_in(e, &|e| match e {
         Expr::Field(f)
         | Expr::Cmp { field: f, .. }
         | Expr::Like { field: f, .. }
         | Expr::IsNull { field: f, .. }
         | Expr::In { field: f, .. } => *f == field,
-        Expr::Lit(_) | Expr::Var(_) => false,
-        Expr::And(es) | Expr::Or(es) | Expr::Concat(es) | Expr::Call(_, es) => any(es),
-        Expr::Not(e) | Expr::IsNullExpr { e, .. } => reads_field(e, field),
-        Expr::Compare(_, a, b) | Expr::LikeExpr { e: a, pattern: b, .. } => reads_field(a, field) || reads_field(b, field),
-        Expr::InExpr { e, list, .. } => reads_field(e, field) || any(list),
-        Expr::Between { e, lo, hi, .. } => reads_field(e, field) || reads_field(lo, field) || reads_field(hi, field),
-        Expr::Chain(first, rest) => reads_field(first, field) || rest.iter().any(|(_, e)| reads_field(e, field)),
-        Expr::Case { subject, arms, otherwise } => {
-            subject.as_deref().is_some_and(|e| reads_field(e, field))
-                || arms.iter().any(|(w, t)| reads_field(w, field) || reads_field(t, field))
-                || otherwise.as_deref().is_some_and(|e| reads_field(e, field))
-        }
+        _ => false,
+    })
+}
+
+/// The conditions of `e` joined by AND that don't read `@row_number`: what every row it keeps must
+/// match, wherever the row is in the layer. `None` when all of them read it.
+pub fn without_row_number(e: &Expr) -> Option<Expr> {
+    if let Expr::And(terms) = e {
+        let kept: Vec<Expr> = terms.iter().filter_map(without_row_number).collect();
+        return (!kept.is_empty()).then_some(Expr::And(kept));
+    }
+    (!any_in(e, &|e| matches!(e, Expr::Var(Var::RowNumber)))).then(|| e.clone())
+}
+
+/// The first field `wanted` that `e` can give the value of as it is: the field itself, or one passed
+/// through `if`, `coalesce`, `nullif` or `CASE`. Other functions give numbers or text.
+pub fn given_field(e: &Expr, wanted: &dyn Fn(usize) -> bool) -> Option<usize> {
+    let of = |e: &Expr| given_field(e, wanted);
+    match e {
+        Expr::Field(i) => Some(*i).filter(|i| wanted(*i)),
+        Expr::Call(Func::If, args) => args.iter().skip(1).find_map(of),
+        Expr::Call(Func::Coalesce, args) => args.iter().find_map(of),
+        Expr::Call(Func::NullIf, args) => args.first().and_then(of),
+        Expr::Case { arms, otherwise, .. } => arms.iter().map(|(_, then)| then).chain(otherwise.as_deref()).find_map(of),
+        _ => None,
     }
 }
 
@@ -1708,15 +1813,24 @@ pub fn parse_fields(text: &str, ds: &Dataset) -> Result<Expr, String> {
     parse_expression(text, ds, false).map_err(ParseFailure::plain)
 }
 
+/// Parse a retained expression with syntax diagnostics, without checking current areas.
+/// Uses the same acceptance rules as [`parse_fields`].
+pub fn parse_fields_with_diagnostics(text: &str, ds: &Dataset) -> Result<Expr, String> {
+    parse_expression(text, ds, false).map_err(ParseFailure::diagnostic)
+}
+
 fn parse_expression(text: &str, ds: &Dataset, validate_areas: bool) -> Result<Expr, ParseFailure> {
     let toks = lex_first_detailed(text, false, usize::MAX)?.toks;
     if toks.is_empty() {
-        return Err(ParseFailure::Syntax("the expression is empty".into()));
+        return Err(ParseFailure::Syntax { detail: "the expression is empty".into(), summary: "The expression is empty." });
     }
     let mut p = Parser { toks, pos: 0, ds, depth: 0, area_check: OnceCell::new(), validate_areas, probe: None, calls: Vec::new() };
     let e = p.or()?;
     if p.pos < p.toks.len() {
-        return Err(ParseFailure::Other(format!("unexpected {}", show(p.toks.get(p.pos)))));
+        return Err(ParseFailure::Syntax {
+            detail: format!("unexpected {}", show(p.toks.get(p.pos))),
+            summary: "The expression has an unexpected extra value, word or symbol.",
+        });
     }
     Ok(e)
 }
@@ -2141,10 +2255,10 @@ impl<'a> Eval<'a> {
         Eval { ds, feature: None, row, row_offset: env.row_offset, env, like_steps: Cell::new(MAX_ROW_LIKE_STEPS), fault: Cell::new(None) }
     }
 
-    fn field_value(&self, i: usize) -> &'a Value {
+    fn field_value(&self, i: usize) -> Cow<'a, Value> {
         match self.feature {
-            Some(feature) => feature.attrs.get(i).unwrap_or(&Value::Null),
-            None => self.ds.value(self.row, i),
+            Some(feature) => Cow::Borrowed(feature.attrs.get(i).unwrap_or(&Value::Null)),
+            None => self.ds.features.row(self.row).and_then(|r| r.stored_value(i)).unwrap_or(Cow::Borrowed(&Value::Null)),
         }
     }
 
@@ -2239,7 +2353,7 @@ impl<'a> Eval<'a> {
                     return None;
                 }
                 let owned;
-                let text = match v {
+                let text = match &*v {
                     Value::Text(s) => s.as_str(),
                     other => {
                         owned = other.to_string();
@@ -2250,9 +2364,9 @@ impl<'a> Eval<'a> {
             }
             Expr::In { field, values, negate } => {
                 let v = self.field_value(*field);
-                (!v.is_null()).then(|| values.iter().any(|x| !x.is_null() && eq(v, x)) != *negate)
+                (!v.is_null()).then(|| values.iter().any(|x| !x.is_null() && eq(&v, x)) != *negate)
             }
-            Expr::Cmp { field, op, lit } => compare(self.field_value(*field), *op, lit),
+            Expr::Cmp { field, op, lit } => compare(&self.field_value(*field), *op, lit),
             Expr::Compare(op, l, r) => {
                 let (a, b) = (self.value(l), self.value(r));
                 compare(&a, *op, &b)
@@ -2327,7 +2441,7 @@ impl<'a> Eval<'a> {
     fn value_of(&self, e: &'a Expr) -> Cow<'a, Value> {
         match e {
             Expr::Lit(v) => Cow::Borrowed(v),
-            Expr::Field(i) => Cow::Borrowed(self.field_value(*i)),
+            Expr::Field(i) => self.field_value(*i),
             Expr::Var(v) => Cow::Owned(match v {
                 Var::MapScale => self.env.map_scale.map(real).unwrap_or(Value::Null),
                 Var::PageFeatureId => {
@@ -2335,11 +2449,14 @@ impl<'a> Eval<'a> {
                 }
                 Var::PageName => self.env.page.as_ref().map(|p| Value::Text(p.name.clone())).unwrap_or(Value::Null),
                 Var::PageNumber => self.env.page.as_ref().and_then(|p| i64::try_from(p.number).ok()).map(Value::Int).unwrap_or(Value::Null),
-                Var::RowNumber => i64::try_from(self.row.saturating_add(self.row_offset))
-                    .ok()
-                    .and_then(|r| r.checked_add(1))
-                    .map(Value::Int)
-                    .unwrap_or(Value::Null),
+                Var::RowNumber => match self.ds.features.row_numbers() {
+                    crate::RowNumbers::Rows => u64::try_from(self.row.saturating_add(self.row_offset)).ok(),
+                    crate::RowNumbers::IdsStartingAt(first) => self.ds.features.row(self.row).and_then(|r| r.id().checked_sub(first)),
+                    crate::RowNumbers::Unknown => None,
+                }
+                .and_then(|r| i64::try_from(r).ok()?.checked_add(1))
+                .map(Value::Int)
+                .unwrap_or(Value::Null),
                 Var::Id => self
                     .feature
                     .map(|f| f.id)

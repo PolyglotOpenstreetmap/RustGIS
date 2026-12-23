@@ -75,11 +75,17 @@ pub struct GeoJsonSource {
     /// Each feature's box in the file's own coordinates, rounded outward (NaN for a feature
     /// without geometry).
     boxes: Vec<[f32; 4]>,
+    /// Each feature's box in longitude/latitude, rounded outward, populated when the file declares
+    /// a projected coordinate system so a view that cannot be bounded in that system still skips
+    /// out-of-view features without re-parsing the whole file on every read.
+    lonlat_boxes: Vec<[f32; 4]>,
     /// The coordinate system the file declares (its `crs`), converting what's read to
     /// longitude/latitude.
     reproject: Reproject,
     /// Features left out when it was opened for geometry that couldn't be read.
     unreadable: usize,
+    /// Whether any feature skipped at open had a `GeometryCollection` geometry.
+    skipped_collection: bool,
     /// The features (by place) kept with a place that can't be given in longitude/latitude: in a
     /// whole read and a read of a box in its own system, but no read of a box in
     /// longitude/latitude, which they meet none of. Sorted.
@@ -98,6 +104,7 @@ struct Scan {
     /// Points, lines and polygons seen.
     kinds: [usize; 3],
     skipped: usize,
+    skipped_collection: bool,
     /// Features, as the file gives them, with a latitude past the poles.
     swapped: usize,
     /// The places of features whose heights reading drops.
@@ -151,6 +158,9 @@ impl Scan {
         }
         let Ok(geom) = geojson_geometry(f) else {
             self.skipped += 1;
+            if f.pointer("/geometry/type").and_then(Json::as_str) == Some("GeometryCollection") {
+                self.skipped_collection = true;
+            }
             return;
         };
         let Ok(len) = u32::try_from(len) else {
@@ -197,6 +207,29 @@ fn outward(e: &Extent) -> [f32; 4] {
         if f64::from(f) > v { f.next_down() } else { f }
     };
     let up = |v: f64| {
+        let f = v as f32;
+        if f64::from(f) < v { f.next_up() } else { f }
+    };
+    [down(e.min_x), down(e.min_y), up(e.max_x), up(e.max_y)]
+}
+
+/// Rounds a request extent outward to `f32`, keeping infinite bounds (such as
+/// [`Extent::whole_plane`]) as `f32` infinities instead of turning them into `NaN`.
+fn request_box(e: &Extent) -> [f32; 4] {
+    if e.is_empty() || [e.min_x, e.min_y, e.max_x, e.max_y].iter().any(|v| v.is_nan()) {
+        return [f32::NAN; 4];
+    }
+    let down = |v: f64| {
+        if !v.is_finite() {
+            return v as f32;
+        }
+        let f = v as f32;
+        if f64::from(f) > v { f.next_down() } else { f }
+    };
+    let up = |v: f64| {
+        if !v.is_finite() {
+            return v as f32;
+        }
         let f = v as f32;
         if f64::from(f) < v { f.next_up() } else { f }
     };
@@ -267,6 +300,7 @@ impl GeoJsonSource {
         // extent in longitude/latitude is that of the rest.
         let mut extent = scan.extent;
         let mut unplaced = Vec::new();
+        let mut lonlat_boxes = Vec::new();
         if let Some(t) = reproject.transformer() {
             let crs = reproject.crs();
             file.rewind()?;
@@ -275,6 +309,7 @@ impl GeoJsonSource {
             notes.extend(crate::io::kept_unplaced_note("features", pass.unplaced, pass.placed == 0, crs));
             notes.extend(crate::io::beyond_lonlat_note("features", pass.beyond, crs));
             unplaced = pass.unplaced_at;
+            lonlat_boxes = pass.lonlat_boxes;
         } else {
             // Only coordinates read as they are can be longitude/latitude with the two swapped;
             // a declared system's features were converted above, and those that don't fit left out.
@@ -306,6 +341,7 @@ impl GeoJsonSource {
             info.drop_zm(Some(zm));
         }
         let unreadable = scan.skipped;
+        let skipped_collection = scan.skipped_collection;
         version.check(&file)?;
         Ok(GeoJsonSource {
             guard: crate::open_guard::Kept::now(),
@@ -314,27 +350,42 @@ impl GeoJsonSource {
             version,
             places: scan.places,
             boxes: scan.boxes,
+            lonlat_boxes,
             reproject,
             unreadable,
+            skipped_collection,
             unplaced,
         })
     }
 
     /// The features a request matches, in file order: every one without an extent; otherwise
-    /// those whose boxes meet it (features without geometry never do). The extent is in the
-    /// file's own coordinates.
-    fn matches(&self, extent: Option<Extent>, lonlat_view: bool) -> impl Iterator<Item = u32> + '_ {
-        self.candidates(extent, lonlat_view).filter_map(|(i, matches)| matches.then_some(i))
+    /// those whose boxes meet it (features without geometry never do). `extent` is in the file's
+    /// own coordinates; when it is `None` while `lonlat_fallback` is `Some`, filters against the
+    /// cached longitude/latitude boxes so an unprojectable view still avoids re-parsing the whole
+    /// file.
+    fn matches(&self, extent: Option<Extent>, lonlat_fallback: Option<Extent>, lonlat_view: bool) -> impl Iterator<Item = u32> + '_ {
+        self.candidates(extent, lonlat_fallback, lonlat_view).filter_map(|(i, matches)| matches.then_some(i))
     }
 
     /// Walks every index entry, exposing rejected entries too so a full visit can count
     /// progress and check Cancel even across a long stretch outside the requested extent.
     /// A `lonlat_view` (a box given in longitude/latitude) leaves out the features kept with no
     /// place there before they are counted or sampled.
-    fn candidates(&self, extent: Option<Extent>, lonlat_view: bool) -> impl Iterator<Item = (u32, bool)> + '_ {
-        // Rounded to the nearest f32: never past a box rounded outward that meets the extent.
-        let e = extent.map(|e| (e.is_empty(), [e.min_x as f32, e.min_y as f32, e.max_x as f32, e.max_y as f32]));
-        self.boxes.iter().enumerate().map(move |(i, b)| {
+    fn candidates(
+        &self,
+        extent: Option<Extent>,
+        lonlat_fallback: Option<Extent>,
+        lonlat_view: bool,
+    ) -> impl Iterator<Item = (u32, bool)> + '_ {
+        let (boxes, active) = match (extent, lonlat_fallback) {
+            (Some(e), _) => (&self.boxes, Some(e)),
+            (None, Some(e)) if self.lonlat_boxes.len() == self.boxes.len() => (&self.lonlat_boxes, Some(e)),
+            _ => (&self.boxes, None),
+        };
+        // Rounded outward to f32: never past a box rounded outward that meets the extent, while
+        // preserving infinite request bounds such as `Extent::whole_plane()`.
+        let e = active.map(|e| (e.is_empty(), request_box(&e)));
+        boxes.iter().enumerate().map(move |(i, b)| {
             let in_box = match e {
                 None => true,
                 Some((true, _)) => false,
@@ -361,7 +412,7 @@ impl GeoJsonSource {
         let mut batch = Batch { complete: true, ..Batch::default() };
         let block = crate::memory::allocation_block;
         crate::progress::begin(self.places.len());
-        for (i, matches) in self.candidates(native, extent.is_some()) {
+        for (i, matches) in self.candidates(native, extent, extent.is_some()) {
             crate::progress::step(1)?;
             if !matches {
                 continue;
@@ -427,6 +478,36 @@ impl GeoJsonSource {
         self.version.check(f.get_ref())?;
         Ok(batch)
     }
+    /// Re-reads the verified opened file version through the bounded whole-file collection
+    /// importer when open-time indexing skipped a `GeometryCollection`, bounded by `budget`.
+    fn materialize_collections_within(&self, budget: usize) -> Result<Option<(crate::Dataset, crate::ReadReport)>> {
+        if !self.skipped_collection {
+            return Ok(None);
+        }
+        self.guard.check(&self.path)?;
+        let mut file = crate::provenance::open(&self.path)?;
+        self.version.check(&file)?;
+        let file_bytes = usize::try_from(self.version.len).ok().map(crate::memory::allocation_block);
+        let Some(remaining) = file_bytes.and_then(|bytes| budget.checked_sub(bytes)) else {
+            return Ok(None);
+        };
+        if self.version.len > crate::io::max_bytes() || remaining == 0 {
+            return Ok(None);
+        }
+        let mut text = String::new();
+        std::io::Read::by_ref(&mut file).take(self.version.len.saturating_add(1)).read_to_string(&mut text)?;
+        self.version.check(&file)?;
+        crate::provenance::buffer(&self.path, &file, text.as_bytes());
+        let remaining = budget.saturating_sub(crate::memory::allocation_block(text.capacity()));
+        if remaining == 0 {
+            return Ok(None);
+        }
+        match crate::io::read_geojson_collections_within(&text, &self.info.name, remaining) {
+            Err(DataError::Cancelled) => Err(DataError::Cancelled),
+            Ok((ds, report)) if report.skipped < self.unreadable => Ok(Some((ds, report))),
+            Ok(_) | Err(_) => Ok(None),
+        }
+    }
 }
 
 impl FeatureSource for GeoJsonSource {
@@ -453,6 +534,17 @@ impl FeatureSource for GeoJsonSource {
         self.unreadable
     }
 
+    /// Re-reads the verified opened file version through the bounded whole-file collection
+    /// importer when open-time indexing skipped a `GeometryCollection`.
+    fn materialize_collections(&self) -> Result<Option<(crate::Dataset, crate::ReadReport)>> {
+        if !self.skipped_collection {
+            return Ok(None);
+        }
+        let reserved = super::read_budget::reserve();
+        let budget = usize::try_from(reserved.bytes()).unwrap_or(usize::MAX);
+        self.materialize_collections_within(budget)
+    }
+
     /// Counted when it was opened, as a file read whole counts them.
     fn says_unplaced_at_open(&self) -> bool {
         true
@@ -475,7 +567,7 @@ impl FeatureSource for GeoJsonSource {
         check_workspace: &dyn Fn(usize) -> Result<()>,
         visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
     ) -> Option<Result<Batch>> {
-        Some(self.visit_rows(None, super::chunk_memory::ReadRows::Whole { check_workspace, visit }))
+        Some(self.visit_rows(None, super::chunk_memory::ReadRows::Whole { check_workspace, workspace_left: None, visit, split: None }))
     }
 
     /// Reads a bounded sample; when native bounds are refused, filters geometry before sampling,
@@ -505,7 +597,8 @@ impl GeoJsonSource {
         }
         // A box given in longitude/latitude: features with no place there don't meet it.
         let lonlat_view = req.extent.is_some() && self.reproject.own_box(req).is_none();
-        let matched = self.matches(extent, lonlat_view).count();
+        let lonlat_fallback = lonlat_view.then_some(req.extent).flatten();
+        let matched = self.matches(extent, lonlat_fallback, lonlat_view).count();
         // A refused native box needs geometry filtering before sampling, just as an unindexed source does.
         let late = req.extent.is_some() && extent.is_none();
         let step = if late { 1 } else { stride(matched as u64, limit).max(1) as usize };
@@ -521,7 +614,9 @@ impl GeoJsonSource {
         if counted {
             crate::progress::begin(if late { matched } else { matched.min(limit) });
         }
-        for (n, i) in self.matches(extent, lonlat_view).step_by(step).take(if late { usize::MAX } else { limit }).enumerate() {
+        for (n, i) in
+            self.matches(extent, lonlat_fallback, lonlat_view).step_by(step).take(if late { usize::MAX } else { limit }).enumerate()
+        {
             if counted {
                 crate::progress::step(1)?;
             } else if n.is_multiple_of(PACE) {
@@ -557,6 +652,7 @@ impl GeoJsonSource {
             null_text: Vec::new(),
             notes: Default::default(),
             not_utf8: Vec::new(),
+            every_row: None,
         })
     }
     /// Decodes one indexed record. A missing or malformed record is unreadable, while a
@@ -727,23 +823,35 @@ struct Pass {
     unplaced_at: Vec<u32>,
     /// The extent, in longitude/latitude, of every place that converts.
     extent: Extent,
+    /// Each feature's longitude/latitude box, rounded outward (NaN when empty or unplaced).
+    lonlat_boxes: Vec<[f32; 4]>,
 }
 
 /// A second pass over the file, made only for a declared coordinate system.
 fn convert_pass(file: &mut File, places: &[Place], t: &crate::raster::Transformer) -> Result<Pass> {
     let mut f = BufReader::with_capacity(BUFFER, file);
     let (mut pos, mut buf) = (0u64, Vec::new());
-    let mut pass = Pass { unplaced: 0, placed: 0, beyond: 0, unplaced_at: Vec::new(), extent: Extent::EMPTY };
+    let mut pass = Pass {
+        unplaced: 0,
+        placed: 0,
+        beyond: 0,
+        unplaced_at: Vec::new(),
+        extent: Extent::EMPTY,
+        lonlat_boxes: vec![[f32::NAN; 4]; places.len()],
+    };
     // Counted as a step of its own, a feature at a time every so many.
     crate::progress::begin(places.len());
+    let mut read_failed = false;
     for (i, place) in places.iter().enumerate() {
         if i.is_multiple_of(PACE) {
             crate::progress::step(if i == 0 { 0 } else { PACE })?;
         }
         // A feature that can't be read now is left to the reads, which skip it.
-        if let Some(json) = read_place(&mut f, &mut pos, &mut buf, place)
-            && let Ok(Some(g)) = geojson_geometry(&json)
-        {
+        let Some(json) = read_place(&mut f, &mut pos, &mut buf, place) else {
+            read_failed = true;
+            continue;
+        };
+        if let Ok(Some(g)) = geojson_geometry(&json) {
             // The extent as a layer read whole gives it ([`crate::Dataset::lonlat_extent`]):
             // every place that converts to a finite one, beyond longitude/latitude too; each
             // place converted once.
@@ -759,11 +867,19 @@ fn convert_pass(file: &mut File, places: &[Place], t: &crate::raster::Transforme
             if all {
                 pass.placed += 1;
                 pass.beyond += usize::from(e.beyond_lonlat());
+                if let Some(slot) = pass.lonlat_boxes.get_mut(i) {
+                    *slot = outward(&e);
+                }
             } else {
                 pass.unplaced += 1;
                 pass.unplaced_at.push(i as u32);
             }
         }
+    }
+    if read_failed {
+        // Do not cache partial longitude/latitude boxes when a transient read error occurred, so
+        // later lonlat-fallback reads still retry the record instead of skipping it from a NaN slot.
+        pass.lonlat_boxes.clear();
     }
     Ok(pass)
 }
@@ -1033,5 +1149,87 @@ mod tests {
         assert_eq!(source.read(&req).unwrap().features.len(), 1);
         let failed = source.read_sample(&req, |held| if held > 1 { Err(bad("sample attribute budget")) } else { Ok(()) });
         assert!(failed.is_err_and(|error| error.to_string().contains("sample attribute budget")));
+    }
+
+    #[test]
+    fn indexed_geojson_split_materialize_preserves_collections_and_checks_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.geojson");
+        let text = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"label":"one"},"geometry":{"type":"GeometryCollection","geometries":[{"type":"Point","coordinates":[1,2]},{"type":"LineString","coordinates":[[2,3],[3,4]]},{"type":"Polygon","coordinates":[[[4,4],[5,4],[5,5],[4,4]]]}]}}]}"#;
+        std::fs::write(&path, text).unwrap();
+
+        let source = GeoJsonSource::open_path(&path, "sites").unwrap();
+        assert_eq!(source.skipped_at_open(), 1);
+        assert!(source.skipped_collection);
+
+        // Whole materialization recovers the collection into 3 layers with shared ID and attributes.
+        let (ds, report) = super::super::split::materialize(&source).unwrap();
+        assert_eq!(report.split.len(), 2);
+        assert_eq!(report.skipped, 0);
+        assert!(report.messages.iter().all(|m| m.loss.is_none()), "{:?}", report.messages);
+        for layer in std::iter::once(&ds).chain(&report.split) {
+            let row = layer.features.row(0).unwrap();
+            assert_eq!(row.id(), 1);
+            assert_eq!(row.value(0), &crate::Value::Text("one".into()));
+        }
+
+        // A whole-read budget smaller than the decoded/split rows returns `None` so the ordinary
+        // bounded read path handles the file within its configured cap.
+        assert!(source.materialize_collections_within(text.len() + 64).unwrap().is_none());
+
+        // Below max_bytes, falls back cleanly to the indexed read with its DroppedFeature loss.
+        let (fallback_ds, fallback_report) =
+            crate::io::with_max_bytes(text.len() as u64 - 1, || super::super::split::materialize(&source)).unwrap();
+        assert!(fallback_report.split.is_empty());
+        assert_eq!(fallback_ds.features.len(), 0);
+        assert_eq!(
+            fallback_report.messages.iter().filter(|m| m.loss == Some(crate::loss::LossCode::DroppedFeature)).count(),
+            1,
+            "{:?}",
+            fallback_report.messages
+        );
+
+        // Replacing the file on disk (even with the same byte length) must be rejected rather than
+        // committing a dataset from a different file version.
+        let replacement = dir.path().join("replacement.geojson");
+        let alt = text.replace("\"one\"", "\"two\"");
+        assert_eq!(alt.len(), text.len());
+        std::fs::write(&replacement, &alt).unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        let err = super::super::split::materialize(&source).unwrap_err().to_string();
+        assert!(err.contains("changed on disk"), "{err}");
+
+        // A file whose only skipped feature is not a GeometryCollection skips the whole-file retry.
+        let bad_path = dir.path().join("bad.geojson");
+        std::fs::write(
+            &bad_path,
+            r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":["x",2]}}]}"#,
+        )
+        .unwrap();
+        let bad_source = GeoJsonSource::open_path(&bad_path, "bad").unwrap();
+        assert_eq!(bad_source.skipped_at_open(), 1);
+        assert!(!bad_source.skipped_collection);
+        assert!(bad_source.materialize_collections().unwrap().is_none());
+    }
+
+    #[test]
+    fn projected_geojson_caches_lonlat_boxes_for_unbounded_native_views() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("projected.geojson");
+        // EPSG:3857 points: one near (0, 0), one far east near (10 deg, 0).
+        let text = r#"{"type":"FeatureCollection","crs":{"type":"name","properties":{"name":"urn:ogc:def:crs:EPSG::3857"}},"features":[{"type":"Feature","properties":{"n":"origin"},"geometry":{"type":"Point","coordinates":[0,0]}},{"type":"Feature","properties":{"n":"east"},"geometry":{"type":"Point","coordinates":[1113194.9,0]}}]}"#;
+        std::fs::write(&path, text).unwrap();
+        let source = GeoJsonSource::open_path(&path, "projected").unwrap();
+        assert_eq!(source.lonlat_boxes.len(), 2);
+        // A view box near (0, 0) skips the eastern feature via cached lonlat_boxes even when native
+        // extent is None (unprojectable in native CRS).
+        let near_origin = Extent::new(-1.0, -1.0, 1.0, 1.0);
+        let kept: Vec<u32> = source.matches(None, Some(near_origin), true).collect();
+        assert_eq!(kept, vec![0]);
+        // An infinite native request keeps infinite bounds instead of turning them into NaN, so
+        // every finite feature matches.
+        let unbounded = Extent::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
+        let all: Vec<u32> = source.matches(Some(unbounded), None, false).collect();
+        assert_eq!(all, vec![0, 1]);
     }
 }

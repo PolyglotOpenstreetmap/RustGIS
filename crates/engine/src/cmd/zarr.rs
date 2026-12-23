@@ -138,7 +138,7 @@ fn fetch_items(root: &str, keys: &[(String, String)], anonymous: bool) -> Result
     // the hold never saw.
     let store = {
         use crate::render::rustgis_tiles::cache::ceiling_for;
-        ceiling_for(root).min(ceiling_for(&format!("{root}/")))
+        ceiling_for(root).narrow(ceiling_for(&format!("{root}/")))
     };
     let work = || {
         crate::render::rustgis_tiles::cache::with_optional_still(still.clone(), || {
@@ -508,7 +508,7 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
     #[cfg_attr(target_arch = "wasm32", expect(unused_mut, reason = "windowed reads are desktop only"))]
     let mut sel = selection(p);
     let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty());
-    let crs_parsed = crs.map(Crs::parse).transpose()?;
+    let crs_parsed = crs.map(Crs::parse_coded).transpose()?;
     let root = match &src {
         Source::Dir(d) | Source::Url(d) => d.clone(),
     };
@@ -524,7 +524,7 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
         let mut r = raster::read_bytes("zarr.tif", &tif).map_err(|e| e.to_string())?;
         r.source = Some(root.clone());
         let name = ps(p, "name").map(str::to_string).unwrap_or_else(|| layer_name(&root, &sel, &[]));
-        let mut layer = RasterLayer::from_bytes(r, format!("{}.tif", store_name(&root)), tif);
+        let mut layer = RasterLayer::from_shared(r, format!("{}.tif", store_name(&root)), tif);
         // The layer is its GeoTIFF's bytes (`from_bytes`: no path), so it's never read again from
         // the store and `subdataset` only names it: a slice by its variable and steps, a summary
         // (said by the app that worked it out) by nothing, so it isn't taken for a slice.
@@ -1301,8 +1301,11 @@ fn follow(s: &mut Session, wait: bool) {
         }
         for (e, names) in causes {
             let text = match names.as_slice() {
-                [one] => format!("{one}: {e}"),
-                [first, rest @ ..] => format!("{first} and {} more layer{}: {e}", rest.len(), if rest.len() == 1 { "" } else { "s" }),
+                [one] => rustgis_data::error::ErrorCode::with_context(&e, one),
+                [first, rest @ ..] => rustgis_data::error::ErrorCode::with_context(
+                    &e,
+                    format_args!("{first} and {} more layer{}", rest.len(), if rest.len() == 1 { "" } else { "s" }),
+                ),
                 [] => e,
             };
             s.notify(text, true);
@@ -1333,7 +1336,7 @@ fn add_following(s: &mut Session, p: &Value, asked: Option<Asked>) -> CmdResult 
         let mut sel = selection(p);
         let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
         if let Some(c) = &crs {
-            Crs::parse(c)?;
+            Crs::parse_coded(c)?;
         }
         let anonymous = s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true);
         let (root, store, chunks) = match src {
@@ -1557,6 +1560,7 @@ fn series_source(s: &Session, p: &Value) -> Result<SeriesSource, String> {
         Source::Dir(d) | Source::Url(d) => d,
     };
     let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
+    crs.as_deref().map(super::count_typed_crs).transpose()?;
     Ok(SeriesSource {
         root,
         sel: selection(p),
@@ -1809,10 +1813,12 @@ impl SeriesRun {
         };
         // Said only of the system the series reads in: a longitude/latitude grid declared in a
         // projected system reads in WGS 84, which the note above says.
-        if let Some((c, Some(note))) = given
+        if let Some((c, said)) = given
             && (!lonlat || c.is_geographic())
         {
-            notes.push(note.prefixed(&var));
+            for note in said {
+                notes.push(note.prefixed(&var));
+            }
         }
         let m = crs
             .transformer()?

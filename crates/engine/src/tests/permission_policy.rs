@@ -17,6 +17,22 @@ fn assistant(id: u64) -> (Scope, Arc<Live>) {
     let live = Arc::new(Live(AtomicBool::new(true)));
     (Scope::assistant(id, live.clone()), live)
 }
+/// A new folder of its own under the system's temporary folder, removed however the test ends.
+struct TempFolder(std::path::PathBuf);
+impl TempFolder {
+    fn new(name: &str) -> Self {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("rustgis-policy-{name}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+impl Drop for TempFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn outside_agent(level: AssistantAccess) -> Scope {
     Scope::agent(AgentAccess::Level(level), true, "outside", Some("outside".into()), Arc::new(Live(AtomicBool::new(true))))
 }
@@ -27,6 +43,61 @@ fn pending(s: &Session, scope: &Scope, call: &Call) -> Pending {
         Outcome::Refused(e) => panic!("refused instead of a review: {e}"),
         Outcome::Allowed => panic!("the external operation needs approval"),
     }
+}
+
+#[test]
+fn permission_policy_terminal_codes_distinguish_asking_from_denial() {
+    use rustgis_data::error::ErrorCode;
+    let mut s = world();
+    let path = std::env::temp_dir().join(format!("rustgis-policy-terminal-{}.rgis", std::process::id()));
+    assert!(!path.exists());
+    let call = Call::command("project.saveAs", json!({"path":path}));
+    let before = serde_json::to_value(&s.project).unwrap();
+    let depth = s.undo_depth();
+    let ask = Scope::agent(AgentAccess::Review, false, "terminal", None, Arc::new(Live(AtomicBool::new(true))));
+    let deny = Scope::agent(AgentAccess::Refuse, false, "terminal", None, Arc::new(Live(AtomicBool::new(true))));
+    // A review remains a successful approval-card flow, with no operation performed.
+    let approval = pending(&s, &ask, &call);
+    assert!(!approval.review().remember);
+    let script = Call::script(&format!("project.saveAs {}", json!({"path":path})));
+    let mut codes = Vec::new();
+    for call in [&call, &script] {
+        for (scope, detail) in
+            [(ask.clone(), "This call can't ask for your approval"), (deny.clone(), "these actions are reserved to the user")]
+        {
+            let error = s.run_scoped(scope, call).unwrap_err();
+            codes.push(ErrorCode::from_message(&error).map(|c| c.spec().id));
+            assert!(error.contains(detail), "{error}");
+            assert!(!error.contains(path.to_str().unwrap()), "the policy refusal must not expose the save path: {error}");
+            assert_eq!(serde_json::to_value(&s.project).unwrap(), before);
+            assert_eq!(s.undo_depth(), depth);
+            assert!(!path.exists());
+        }
+    }
+    let error = match s.review(&deny, &call) {
+        Outcome::Refused(error) => error,
+        _ => panic!("denied policy cannot offer approval"),
+    };
+    codes.push(ErrorCode::from_message(&error).map(|c| c.spec().id));
+    // Project edits still run for either principal, and Undo remains usable.
+    for scope in [ask, deny] {
+        s.run_scoped(scope.clone(), &Call::command("layer.rename", json!({"layer":"Cities","name":"Towns"}))).unwrap();
+        assert!(s.map().layers.iter().any(|l| l.name == "Towns"));
+        s.run_scoped(scope, &Call::command("edit.undo", json!({}))).unwrap();
+        assert!(s.map().layers.iter().any(|l| l.name == "Cities"));
+        assert!(!s.map().layers.iter().any(|l| l.name == "Towns"));
+        assert_eq!(s.undo_depth(), depth);
+    }
+    assert_eq!(
+        codes,
+        [
+            Some("error.approval-required"),
+            Some("error.operation-not-permitted"),
+            Some("error.approval-required"),
+            Some("error.operation-not-permitted"),
+            Some("error.operation-not-permitted"),
+        ]
+    );
 }
 
 /// A MapLibre style file on this computer (#2388) is a file read as well as the network reach
@@ -83,12 +154,15 @@ fn permission_policy_reload_requires_file_authority_in_every_ingress() {
     imported["imported"] = json!(true);
     s.run("task.new", &imported).unwrap();
     let full = Scope::agent(AgentAccess::Full, false, "reload-imported-full", None, Arc::new(Live(AtomicBool::new(true))));
-    assert!(s.run_scoped(full, &Call::command("task.run", json!({"task":"Imported reload"}))).is_err());
+    let error = s.run_scoped(full, &Call::command("task.run", json!({"task":"Imported reload"}))).unwrap_err();
+    assert_eq!(rustgis_data::error::ErrorCode::from_message(&error), Some(rustgis_data::error::ErrorCode::OperationNotPermitted));
+    assert!(error.contains("which a task from a file can't do") && error.contains("make a new task with that step"), "{error}");
 
     plugin("policy-reload-edit", &["edit"]);
     let source = s.map().layer(id).unwrap().source.clone().unwrap();
     let error = forward(&mut s, "policy-reload-edit", "layer.reloadData", params.clone()).unwrap_err();
     assert!(error.contains("'files' permission"), "{error}");
+    assert!(error.contains("[error.operation-not-permitted]"), "the guest retains the host refusal: {error}");
     assert!(s.map().layer(id).unwrap().source.as_ref().unwrap().same_opening(&source));
     plugin("policy-reload-files", &["edit", "files"]);
     forward(&mut s, "policy-reload-files", "layer.reloadData", params.clone()).unwrap();
@@ -285,13 +359,13 @@ fn permission_policy_consent_binds_raw_params_and_default_targets() {
     let (scope, _) = assistant(127);
     let nested = Call::command(
         "layer.addUrl",
-        json!({"url":"https://example.invalid/clean.csv", "token":"RGSYNTH_direct",
-        "note":format!("message {}", json!({"script":format!("layer.addUrl {}", json!({"password":"RGSYNTH_nested","url":"https://example.invalid/x?token=RGSYNTH_url"}))}))}),
+        json!({"url":"https://example.invalid/clean.csv?token=RGSYNTH_direct",
+        "name":format!("message {}", json!({"script":format!("layer.addUrl {}", json!({"password":"RGSYNTH_nested","url":"https://example.invalid/x?token=RGSYNTH_url"}))}))}),
     );
     let shown = pending(&s, &scope, &nested);
     assert!(shown.review().what.contains("clean.csv"));
     assert!(!shown.review().what.contains("RGSYNTH_"));
-    let long = Call::command("layer.addUrl", json!({"url":"https://example.invalid/clean.csv","note":"safe".repeat(1500)}));
+    let long = Call::command("layer.addUrl", json!({"url":"https://example.invalid/clean.csv","name":"safe".repeat(1500)}));
     assert!(matches!(s.review(&scope, &long), Outcome::Refused(e) if e.contains("too long")));
 
     // A single-layer owner falls back to the active layer for a non-scalar selector.
@@ -1200,7 +1274,9 @@ fn permission_policy_async_actor_and_streamed_preparation() {
     assert_eq!(s.undo_actor(), Some(Some("rightful")));
     assert_eq!(s.actor, None);
     let foreign = Scope::agent(AgentAccess::Allow, true, "foreign", Some("foreign".into()), Arc::new(Live(AtomicBool::new(true))));
-    assert!(s.run_scoped(foreign, &Call::command("edit.undo", Value::Null)).is_err());
+    let error = s.run_scoped(foreign, &Call::command("edit.undo", Value::Null)).unwrap_err();
+    assert_eq!(rustgis_data::error::ErrorCode::from_message(&error), Some(rustgis_data::error::ErrorCode::OperationNotPermitted));
+    assert!(error.contains("another agent's step") && error.contains("only its own top step"), "{error}");
     s.run_scoped(scope, &Call::command("edit.undo", Value::Null)).unwrap();
     assert_eq!(s.actor, None);
 }
@@ -1501,7 +1577,109 @@ fn permission_policy_effects_follow_saved_locator_streamed_and_time_sources() {
             dates: vec![0., 1.],
             ..Default::default()
         });
-    assert!(matches!(s.review(&scope, &Call::command("time.step", json!({"direction":"next"}))), Outcome::NeedsApproval(_)));
+    assert!(matches!(s.review(&scope, &Call::command("time.step", json!({"by":1}))), Outcome::NeedsApproval(_)));
+}
+
+/// An approval of a layout command is of that layout: one removed and replaced by another with the
+/// same name, place and element id is a different layout (#4611).
+#[test]
+fn permission_policy_a_layout_approval_is_refused_for_a_replacement_of_the_same_name() {
+    let mut s = world();
+    let made = |s: &mut Session| {
+        s.run("layout.new", &json!({"name":"Poster","template":"blank"})).unwrap();
+        let id = s.run("layout.addElement", &json!({"kind":"text","text":"x"})).unwrap()["element"].clone();
+        s.run("layout.update", &json!({"element":id,"name":"Logo"})).unwrap();
+        id
+    };
+    // Keeps the task's `layer.addUrl` off the network.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        s.leave_downloads = true;
+    }
+    let first = made(&mut s);
+    s.run(
+        "task.new",
+        &json!({"name":"Drop logo","steps":[
+            {"title":"Step","command":"layout.removeElement","params":{"element":"Logo"}},
+            {"title":"Step","command":"layer.addUrl","params":{"url":"https://example.invalid/no-send.csv"}}
+        ]}),
+    )
+    .unwrap();
+    let (scope, _) = assistant(125);
+    let call = Call::command("task.run", json!({"task":"Drop logo"}));
+    // Control: with the layout untouched, the approved plan runs.
+    let p = pending(&s, &scope, &call);
+    s.run_permitted(scope.clone(), p.allow(), &call).unwrap();
+    assert!(s.project.layouts[0].named("Logo").next().is_none());
+    s.run("layout.remove", &json!({"layout":"Poster"})).unwrap();
+    made(&mut s);
+    let p = pending(&s, &scope, &call);
+    s.run("layout.remove", &json!({"layout":"Poster"})).unwrap();
+    assert_eq!(made(&mut s), first, "the replacement has the same element id");
+    assert!(s.run_permitted(scope, p.allow(), &call).unwrap_err().contains("changed since you approved it"));
+    assert!(s.project.layouts[0].named("Logo").next().is_some(), "the new layout's Logo stays");
+}
+
+/// The layout states that returned early bind the layout too (#4611): turning a series off, closing
+/// and an element update each ask again once the layout is replaced.
+#[test]
+fn permission_policy_every_layout_state_binds_the_layout() {
+    for (command, params) in [
+        ("layout.series", json!({"layout":0,"off":true})),
+        ("layout.close", json!({})),
+        ("layout.update", json!({"layout":0,"element":1,"x":20})),
+    ] {
+        let mut s = world();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            s.leave_downloads = true;
+        }
+        s.run("layout.new", &json!({"name":"Poster","template":"blank"})).unwrap();
+        s.run("layout.addElement", &json!({"kind":"text","text":"x"})).unwrap();
+        s.run(
+            "task.new",
+            &json!({"name":"T","steps":[
+                {"title":"Step","command":command,"params":params},
+                {"title":"Step","command":"layer.addUrl","params":{"url":"https://example.invalid/no-send.csv"}}
+            ]}),
+        )
+        .unwrap();
+        let (scope, _) = assistant(126);
+        let call = Call::command("task.run", json!({"task":"T"}));
+        let p = pending(&s, &scope, &call);
+        s.run("layout.remove", &json!({"layout":"Poster"})).unwrap();
+        s.run("layout.new", &json!({"name":"Poster","template":"blank"})).unwrap();
+        s.run("layout.addElement", &json!({"kind":"text","text":"x"})).unwrap();
+        let refused = s.run_permitted(scope, p.allow(), &call).unwrap_err();
+        assert!(refused.contains("changed since you approved it"), "{command}: {refused}");
+    }
+}
+
+/// A task that renames a layout and then edits it by place runs as approved (#4611): the layout is the
+/// same one, so only a replacement, not a rename the task itself makes, asks again.
+#[test]
+fn permission_policy_a_task_renaming_a_layout_then_updating_it_runs_as_approved() {
+    let mut s = world();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        s.leave_downloads = true;
+    }
+    s.run("layout.new", &json!({"name":"Poster","template":"blank"})).unwrap();
+    s.run("layout.addElement", &json!({"kind":"text","text":"x"})).unwrap();
+    s.run(
+        "task.new",
+        &json!({"name":"T","steps":[
+            {"title":"Rename","command":"layout.rename","params":{"layout":0,"newName":"Sheet"}},
+            {"title":"Move","command":"layout.update","params":{"layout":0,"element":1,"x":20}},
+            {"title":"Fetch","command":"layer.addUrl","params":{"url":"https://example.invalid/no-send.csv"}}
+        ]}),
+    )
+    .unwrap();
+    let (scope, _) = assistant(127);
+    let call = Call::command("task.run", json!({"task":"T"}));
+    let p = pending(&s, &scope, &call);
+    s.run_permitted(scope, p.allow(), &call).unwrap();
+    assert_eq!(s.project.layouts[0].name, "Sheet");
 }
 
 /// Cross-map frames and detached clipboards bind their actual owners; managed shares bind saved paths.
@@ -2754,6 +2932,7 @@ fn permission_policy_assistant_full_access_asks_about_unbound_file_operations() 
     let mut s = world();
     s.registry.commands.push(
         crate::CommandSpec::new("test.fileLeaves", "File leaves", "Test", |_, _| Ok(Value::Null))
+            .params(r#"{"path"?: path, "title"?: text}"#)
             .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .view(),
     );
@@ -2907,23 +3086,26 @@ fn permission_policy_full_access_reviews_and_runs_local_rasters_and_saves_alike(
             assert!(matches!(s.review(&scope, &call), Outcome::Allowed), "{id}");
             s.run_scoped(scope.clone(), &call).unwrap();
         }
-        let style = Call::command("layer.addData", json!({"path": gpkg}));
-        let error = s.run_scoped(scope.clone(), &style).unwrap_err();
-        assert!(
-            error.starts_with("'layer.addData' was not run: a QGIS style (.qml) beside ")
-                && error.contains("sample.gpkg")
-                && error.contains("add it with \"qgisStyle\": false"),
-            "{error}"
-        );
+        // The QGIS style beside a file is one of the files listed, so an add that may read one
+        // runs too, as does a Shapefile with its parts.
+        let shp = dir.join("cities.shp");
+        if !shp.exists() {
+            s.run("share.exportLayer", &json!({"layer": "Cities", "path": shp})).unwrap();
+        }
+        for path in [&gpkg, &shp] {
+            let call = Call::command("layer.addData", json!({"path": path}));
+            assert!(matches!(s.review(&scope, &call), Outcome::Allowed), "{}", path.display());
+            s.run_scoped(scope.clone(), &call).unwrap();
+        }
         // A script's line that asks is named, with its reason.
-        let script = Call::script(&format!("layer.addData {}", json!({"path": gpkg})));
+        let tab = dir.join("roads.tab");
+        std::fs::write(&tab, b"").unwrap();
+        let script = Call::script(&format!("layer.addData {}", json!({"path": tab})));
         let error = s.run_scoped(scope.clone(), &script).unwrap_err();
-        assert!(error.starts_with("line 1: 'layer.addData' was not run: a QGIS style"), "{error}");
+        assert!(error.starts_with("[error.approval-required] line 1: 'layer.addData' was not run: RustGIS can't list"), "{error}");
         // A format whose files RustGIS can't list asks with or without a style: the refusal
         // doesn't suggest "qgisStyle": false, which wouldn't let it run.
-        let shp = dir.join("roads.shp");
-        std::fs::write(&shp, b"").unwrap();
-        for params in [json!({"path": shp}), json!({"path": shp, "qgisStyle": false})] {
+        for params in [json!({"path": tab}), json!({"path": tab, "qgisStyle": false})] {
             let error = s.run_scoped(scope.clone(), &Call::command("layer.addData", params)).unwrap_err();
             assert!(
                 error.contains("RustGIS can't list every file it would read or write before it runs") && !error.contains("qgisStyle"),
@@ -2975,7 +3157,7 @@ fn permission_policy_full_access_save_over_another_file_asks() {
         assert!(matches!(s.review(scope, &over), Outcome::NeedsApproval(_)));
         let error = s.run_scoped(scope.clone(), &over).unwrap_err();
         assert!(
-            error.starts_with("'project.saveAs' was not run: ")
+            error.starts_with("[error.approval-required] 'project.saveAs' was not run: ")
                 && error.contains("someone-else.rgis already exists and isn't the open project's file; ")
                 && error.ends_with(way_out),
             "{error}"
@@ -3003,6 +3185,7 @@ fn permission_policy_full_access_save_over_another_file_asks() {
         assert_eq!(there, s.run_scoped(scope.clone(), &missing_shp).unwrap_err());
         assert!(there.contains("was not run: a project saves to a .rgis file, not a .shp one.") && !there.contains("exists"), "{there}");
         assert!(!there.contains("asks you first"), "{there}");
+        assert_eq!(rustgis_data::error::ErrorCode::from_message(&there), None, "the save input refusal keeps its own cause: {there}");
     }
     assert_eq!(std::fs::read_to_string(&shp).unwrap(), "");
     assert!(!dir.join("missing.shp").exists());
@@ -3011,14 +3194,14 @@ fn permission_policy_full_access_save_over_another_file_asks() {
     let absent = Call::command("project.saveAs", json!({"path": dir.join("nobody")}));
     let below = |s: &mut Session, call: &Call| s.run_scoped(standalone_ask.clone(), call).unwrap_err();
     let (there, not_there) = (below(&mut s, &bare), below(&mut s, &absent));
-    assert_eq!(there.replace("someone-else", "nobody"), not_there);
+    assert_eq!(there.replace("someone-else", "nobody"), not_there.message());
     assert!(there.contains(below_full) && !there.contains("exists"), "{there}");
     // A caller that may not save at all is refused as such, with no setting that runs it, and
     // learns nothing about the file either.
     let refuse = Scope::agent(AgentAccess::Refuse, false, "stdio-refuse", None, Arc::new(Live(AtomicBool::new(true))));
     for scope in [Scope::peer(), refuse] {
         let (there, not_there) = (s.run_scoped(scope.clone(), &bare).unwrap_err(), s.run_scoped(scope, &absent).unwrap_err());
-        assert_eq!(there.replace("someone-else", "nobody"), not_there);
+        assert_eq!(there.replace("someone-else", "nobody"), not_there.message());
         assert!(!there.contains("exists") && !there.contains("asks you first") && !there.contains("Full access runs it"), "{there}");
     }
     // A save with nowhere to go gives the save's own reason, naming the command that has one, and
@@ -3026,6 +3209,11 @@ fn permission_policy_full_access_save_over_another_file_asks() {
     let unsaved = Call::command("project.save", json!({}));
     for scope in [&standalone, &standalone_ask] {
         let error = s.run_scoped(scope.clone(), &unsaved).unwrap_err();
+        assert_eq!(
+            rustgis_data::error::ErrorCode::from_message(&error),
+            Some(rustgis_data::error::ErrorCode::ProjectPathRequired),
+            "{error}"
+        );
         assert!(
             error.contains("was not run: this project hasn't been saved yet; use Save As (project.saveAs with a path).")
                 && !error.contains("already exists")
@@ -3120,7 +3308,7 @@ fn permission_policy_full_access_refusal_names_a_protected_file() {
     let error = s.run_scoped(outside_agent(AssistantAccess::Full), &Call::command("project.saveAs", json!({"path": path}))).unwrap_err();
     assert!(!path.exists());
     assert!(
-        error.starts_with("'project.saveAs' was not run: ")
+        error.starts_with("[error.approval-required] 'project.saveAs' was not run: ")
             && error.contains("project.rgis is in, or links into, RustGIS's own settings, data or plugin folders"),
         "{error}"
     );
@@ -3147,9 +3335,35 @@ fn permission_policy_full_access_refusal_names_a_protected_file() {
         s.run_scoped(outside_agent(AssistantAccess::Full), &call).unwrap_err()
     };
     let (found, missing) = (add(&mut s, "there.geojson"), add(&mut s, "absent.geojson"));
-    assert_eq!(found.replace("there", "absent"), missing);
+    assert_eq!(found.replace("there", "absent"), missing.message());
     assert!(found.contains("there.geojson is in, or links into, RustGIS's own settings"), "{found}");
     assert_eq!(std::fs::read_to_string(&there).unwrap(), "{}");
+    // A Shapefile's part, or the QGIS style beside a file, that links into one of them is refused
+    // as the file would be, each checked by itself.
+    #[cfg(unix)]
+    {
+        let folder = TempFolder::new("protected-parts");
+        let dir = &folder.0;
+        let shp = dir.join("cities.shp");
+        s.run("share.exportLayer", &json!({"layer": "Cities", "path": shp})).unwrap();
+        let dbf = protected.join("cities.dbf");
+        std::fs::copy(dir.join("cities.dbf"), &dbf).unwrap();
+        std::fs::remove_file(dir.join("cities.dbf")).unwrap();
+        std::os::unix::fs::symlink(&dbf, dir.join("cities.dbf")).unwrap();
+        let geojson = dir.join("sites.geojson");
+        std::fs::write(&geojson, r#"{"type":"FeatureCollection","features":[]}"#).unwrap();
+        let qml = protected.join("sites.qml");
+        std::fs::write(&qml, "<qgis/>").unwrap();
+        std::os::unix::fs::symlink(&qml, dir.join("sites.qml")).unwrap();
+        for (path, name) in [(&shp, "cities.shp"), (&geojson, "sites.geojson")] {
+            let error =
+                s.run_scoped(outside_agent(AssistantAccess::Full), &Call::command("layer.addData", json!({"path": path}))).unwrap_err();
+            assert!(error.contains(&format!("a file it reads or writes with {}", dir.join(name).display())), "{error}");
+        }
+        // Without the style, the file beside it runs.
+        let call = Call::command("layer.addData", json!({"path": geojson, "qgisStyle": false}));
+        s.run_scoped(outside_agent(AssistantAccess::Full), &call).unwrap();
+    }
 }
 
 #[cfg(unix)]
@@ -3262,13 +3476,12 @@ fn permission_policy_assistant_full_access_protects_plugin_files() {
 }
 
 /// A QGIS style that appears beside a file after the assistant's add is reviewed (#882 piece
-/// 15): at Full access and Project folder access an add that may read a style asks whether or
-/// not one is there yet, so no add is ever let through on a list of the data file's own files and
-/// then reads a style; the user's approval covers a style written after it. An add with
-/// `"qgisStyle": false` keeps its list, runs unasked, and leaves a style written later unread.
+/// 15): Add Data lists the `.qml` beside the file whether or not one is there, so at Full access
+/// and Project folder access the add runs unasked and reads a style written after its review, as
+/// one of the files it listed. An add with `"qgisStyle": false` leaves a style written later unread.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn permission_policy_assistant_add_data_asks_before_a_style_can_appear() {
+fn permission_policy_assistant_add_data_lists_a_style_before_it_appears() {
     let (mut s, root) = saved_in_a_folder("style-later");
     let data = root.join("project/data.csv");
     let (ask, _) = assistant(35691);
@@ -3277,27 +3490,21 @@ fn permission_policy_assistant_add_data_asks_before_a_style_can_appear() {
     let styled = Call::command("layer.addData", json!({"path": data}));
     let unstyled = Call::command("layer.addData", json!({"path": data, "qgisStyle": false}));
     let transparency = |s: &Session, r: &Value| s.map().layer(r["layer"].as_u64().unwrap() as u32).map(|l| l.transparency);
-    // No style yet: the add that may read one asks at both levels, and doesn't run unasked.
+    // No style yet: the add that may read one runs unasked at both levels.
     for level in [&full, &project] {
-        pending(&s, level, &styled);
-        assert!(s.run_scoped(level.clone(), &styled).is_err());
+        assert!(matches!(s.review(level, &styled), Outcome::Allowed));
     }
-    // Approved while no style was there, then run after one was written: the approval, given for
-    // an add whose files can't be listed, covers the style it reads.
-    let permit = pending(&s, &full, &styled).allow();
-    assert!(matches!(s.review(&full, &unstyled), Outcome::Allowed));
+    // Reviewed while no style was there, then run after one was written: it reads the style.
     std::fs::write(root.join("project/data.qml"), r#"<qgis version="3.40.0"><layerOpacity>0.4</layerOpacity></qgis>"#).unwrap();
-    let r = s.run_permitted(full.clone(), permit, &styled).unwrap();
+    let r = s.run_scoped(full.clone(), &styled).unwrap();
     assert!(r["qgisStyle"]["file"].as_str().is_some_and(|f| f.ends_with("data.qml")), "{r}");
     assert_eq!(transparency(&s, &r), Some(60.0));
-    // Reviewed with no style read before the style was written: it runs unasked and doesn't read it.
+    let r = s.run_scoped(project.clone(), &styled).unwrap();
+    assert_eq!(transparency(&s, &r), Some(60.0));
+    // With the style turned off it runs unasked and doesn't read it.
     let r = s.run_scoped(full.clone(), &unstyled).unwrap();
     assert!(r.get("qgisStyle").is_none(), "{r}");
     assert_eq!(transparency(&s, &r), Some(0.0), "an add with no style read leaves the style unread");
-    // With the style there, the add that would read it still asks at both levels.
-    for level in [&full, &project] {
-        pending(&s, level, &styled);
-    }
     // The assistant's commands run in the command, never through Add Data's read ahead (where the
     // style read is placed beside the file's): a scoped read refuses it.
     let refused = s.start_scoped_archive_read(full.clone(), &styled, None).err().unwrap();
@@ -3322,11 +3529,11 @@ fn saved_in_a_folder(name: &str) -> (Session, std::path::PathBuf) {
     std::fs::write(outside.join("out.csv"), csv).unwrap();
     std::fs::write(project.join("refs.vrt"), "<VRTDataset/>").unwrap();
     std::fs::write(project.join("overlays.kml"), "<kml/>").unwrap();
+    std::fs::write(project.join("grid.ctl"), "DSET ^../outside/grid.dat\n").unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
         symlink(outside.join("out.csv"), project.join("linked.csv")).unwrap();
-        std::fs::hard_link(outside.join("out.csv"), project.join("hardlink.csv")).unwrap();
         symlink(&outside, project.join("elsewhere")).unwrap();
         symlink(project.join("sub"), project.join("linked-inside")).unwrap();
         symlink(&project, root.join("project-alias")).unwrap();
@@ -3335,12 +3542,17 @@ fn saved_in_a_folder(name: &str) -> (Session, std::path::PathBuf) {
     }
     let mut s = world();
     s.run("project.saveAs", &json!({"path": project.join("atlas.rgis")})).unwrap();
+    // A Shapefile and a GeoTIFF with its world file, all parts plain files in the folder.
+    s.run("share.exportLayer", &json!({"layer": "Cities", "path": project.join("cities.shp")})).unwrap();
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../map/testdata/qgis/generated/data");
+    std::fs::copy(data.join("dem.tif"), project.join("dem.tif")).unwrap();
+    std::fs::write(project.join("dem.tfw"), "1\n0\n0\n-1\n0\n0\n").unwrap();
     (s, root)
 }
 
-/// Project folder access adds data from the saved project's folder (with no QGIS style beside it
-/// read, whose pictures may be anywhere) and exports to new files there without asking; the
-/// default still asks for each, and so does an unsaved project.
+/// Project folder access adds data from the saved project's folder (a Shapefile with its parts,
+/// a GeoTIFF with its world file, and a file with the QGIS style beside it) and exports to new
+/// files there without asking; the default still asks for each, and so does an unsaved project.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn permission_policy_assistant_project_folder_reads_and_creates_inside() {
@@ -3363,6 +3575,12 @@ fn permission_policy_assistant_project_folder_reads_and_creates_inside() {
         // A relative path is read from the project's folder, and checked there (#3390).
         Call::command("layer.addData", json!({"path": "sub/inner.csv", "qgisStyle": false})),
         Call::command("share.exportLayer", json!({"layer": "Cities", "path": "relative.geojson"})),
+        // The style beside it is one of the files listed, whether or not one is there.
+        Call::command("layer.addData", json!({"path": at("data.csv")})),
+        Call::command("layer.addData", json!({"path": at("cities.shp"), "name": "Folder cities"})),
+        Call::command("layer.addData", json!({"path": at("cities.shp"), "name": "Linked cities", "stream": true})),
+        Call::command("info.fileLayers", json!({"path": at("cities.shp")})),
+        Call::command("layer.addData", json!({"path": at("dem.tif"), "name": "Folder map"})),
     ];
     let agent = outside_agent(AssistantAccess::ProjectFolder);
     for call in &calls {
@@ -3374,10 +3592,11 @@ fn permission_policy_assistant_project_folder_reads_and_creates_inside() {
     for made in ["sub/new.geojson", "map.png", "observations.csv", "second.geojson", "relative.geojson"] {
         assert!(at(made).is_file(), "{made}");
     }
+    for added in ["Folder cities", "Linked cities", "Folder map"] {
+        assert!(s.map().layer_by_name(added).is_some(), "{added}");
+    }
     // What was just made is there now: writing it again is overwriting.
     pending(&s, &folder, &calls[3]);
-    // A style beside the file would be read too, so an add that may read one asks, style or not.
-    pending(&s, &folder, &Call::command("layer.addData", json!({"path": at("data.csv")})));
     // The same session with no file of its own has no folder.
     let mut unsaved = world();
     assert_eq!(unsaved.assistant_project_folder(), Err(crate::policy::NoProjectFolder::Unsaved));
@@ -3405,6 +3624,8 @@ fn permission_policy_assistant_project_folder_asks_about_the_rest() {
         read(at("sub/../data.csv")),
         read(at("../outside/out.csv")),
         read(root.join("outside/out.csv").display().to_string()),
+        // A GrADS descriptor names its data file in its text, which isn't read to check it.
+        read(at("grid.ctl")),
         read(at(".secret.csv")),
         read(at(".git/x.csv")),
         read(format!("{} ", at("data.csv"))),
@@ -3437,15 +3658,45 @@ fn permission_policy_assistant_project_folder_asks_about_the_rest() {
     #[cfg(unix)]
     calls.extend([
         read(at("linked.csv")),
-        read(at("hardlink.csv")),
         read(at("elsewhere/out.csv")),
         read(at("linked-inside/inner.csv")),
         read(root.join("project-alias/data.csv").display().to_string()),
         // Its .prj is a link out of the folder.
         read(at("parts.csv")),
+        // A Shapefile whose .dbf is a link out of the folder; a GeoTIFF whose world file is a
+        // link out of it.
+        read(at("linked-part.shp")),
+        Call::command("info.fileLayers", json!({"path": at("linked-part.shp")})),
+        read(at("linked-world.tif")),
         write(at("dangling.geojson")),
         write(at("elsewhere/new.geojson")),
     ]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        for (stem, part) in [("linked-part", "dbf"), ("linked-world", "tfw")] {
+            let ext = if part == "tfw" { "tif" } else { "shp" };
+            for from in std::fs::read_dir(&project).unwrap().map(|entry| entry.unwrap().path()) {
+                let name = from.file_name().unwrap().to_string_lossy().into_owned();
+                let original = if ext == "shp" { "cities." } else { "dem." };
+                if let Some(rest) = name.strip_prefix(original) {
+                    let to = project.join(format!("{stem}.{rest}"));
+                    if rest != part {
+                        std::fs::copy(&from, &to).unwrap();
+                    } else {
+                        let out = root.join("outside").join(format!("{stem}.{part}"));
+                        std::fs::copy(&from, &out).unwrap();
+                        symlink(&out, &to).unwrap();
+                    }
+                }
+            }
+        }
+        // A hidden Shapefile.
+        for part in ["shp", "shx", "dbf"] {
+            std::fs::copy(project.join(format!("cities.{part}")), project.join(format!(".hidden.{part}"))).unwrap();
+        }
+        calls.push(read(at(".hidden.shp")));
+    }
     #[cfg(windows)]
     {
         let hidden = project.join("hidden.csv");
@@ -3464,6 +3715,81 @@ fn permission_policy_assistant_project_folder_asks_about_the_rest() {
     assert_eq!(s.map().layers.len(), layers);
     assert!(!root.join("outside/new.geojson").exists());
     assert!(!project.join("copy.rgis").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Project folder access refuses hard-linked files (and Shapefiles with a hard-linked sibling)
+/// on both Unix and Windows (#5158), while allowing a plain single-link file in the same folder.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn permission_policy_assistant_project_folder_refuses_hard_links() {
+    let (mut s, root) = saved_in_a_folder("hard-links");
+    let (project, outside) = (root.join("project"), root.join("outside"));
+    std::fs::hard_link(outside.join("out.csv"), project.join("a.csv")).unwrap();
+    std::fs::write(project.join("b.csv"), "name,lon,lat\na,1,2\n").unwrap();
+    for from in std::fs::read_dir(&project).unwrap().map(|entry| entry.unwrap().path()) {
+        let name = from.file_name().unwrap().to_string_lossy().into_owned();
+        if let Some(rest) = name.strip_prefix("cities.") {
+            let to = project.join(format!("hard-part.{rest}"));
+            if rest != "dbf" {
+                std::fs::copy(&from, &to).unwrap();
+            } else {
+                let out = outside.join("hard-part.dbf");
+                std::fs::copy(&from, &out).unwrap();
+                std::fs::hard_link(&out, &to).unwrap();
+            }
+        }
+    }
+    let folder = assistant(51580).0.with_access(AssistantAccess::ProjectFolder);
+    let agent = outside_agent(AssistantAccess::ProjectFolder);
+    let read = |name: &str| Call::command("layer.addData", json!({"path": project.join(name), "qgisStyle": false}));
+
+    for name in ["a.csv", "hard-part.shp"] {
+        let call = read(name);
+        assert!(!matches!(s.review(&agent, &call), Outcome::Allowed), "outside agent {name} would run without asking");
+        assert!(!matches!(s.review(&folder, &call), Outcome::Allowed), "{name} would run without asking");
+        assert!(s.run_scoped(folder.clone(), &call).is_err(), "{name} ran");
+    }
+
+    let plain = read("b.csv");
+    assert!(matches!(s.review(&agent, &plain), Outcome::Allowed));
+    assert!(matches!(s.review(&folder, &plain), Outcome::Allowed));
+    s.run_scoped(folder, &plain).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A Shapefile Project folder access linked from its folder stays kept to it: a part swapped
+/// afterwards for a link out of the folder is refused as the layer reads it again, though the
+/// file it leads to is an ordinary one, and a hard link is too. Added by the user, it is read.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn permission_policy_assistant_project_folder_keeps_a_linked_shapefile_to_the_folder() {
+    let (mut s, root) = saved_in_a_folder("kept");
+    let (project, outside) = (root.join("project"), root.join("outside"));
+    let folder = assistant(35693).0.with_access(AssistantAccess::ProjectFolder);
+    let add = |name: &str| Call::command("layer.addData", json!({"path": project.join("cities.shp"), "name": name, "stream": true}));
+    let names: &[&str] = if cfg!(unix) { &["Linked", "Hard"] } else { &["Hard"] };
+    for name in names {
+        assert!(matches!(s.review(&folder, &add(name)), Outcome::Allowed));
+        s.run_scoped(folder.clone(), &add(name)).unwrap();
+        assert!(s.map().layer_by_name(name).is_some_and(rustgis_map::Layer::is_streamed), "{name}");
+    }
+    s.run("layer.addData", &json!({"path": project.join("cities.shp"), "name": "Own", "stream": true})).unwrap();
+    let dbf = project.join("cities.dbf");
+    std::fs::rename(&dbf, outside.join("cities.dbf")).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.join("cities.dbf"), &dbf).unwrap();
+        let error = s.run("layer.loadAll", &json!({"layer": "Linked"})).unwrap_err();
+        assert!(error.contains(&format!("{} is no longer a plain file in the project folder", dbf.display())), "{error}");
+        s.run("layer.loadAll", &json!({"layer": "Own"})).unwrap();
+        std::fs::remove_file(&dbf).unwrap();
+    }
+    std::fs::hard_link(outside.join("cities.dbf"), &dbf).unwrap();
+    let error = s.run("layer.loadAll", &json!({"layer": "Hard"})).unwrap_err();
+    assert!(error.contains("no longer a plain file in the project folder"), "{error}");
+    #[cfg(not(unix))]
+    s.run("layer.loadAll", &json!({"layer": "Own"})).unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -3570,7 +3896,7 @@ fn permission_policy_relative_paths_are_checked_beside_the_project() {
         standalone(AssistantAccess::Ask),
     ] {
         assert!(matches!(unsaved.review(&scope, &call), Outcome::Refused(ref e) if e == refusal));
-        assert_eq!(unsaved.run_scoped(scope, &call).unwrap_err(), refusal);
+        assert_eq!(unsaved.run_scoped(scope, &call).unwrap_err().message(), refusal);
     }
     // An import's `dir`, the folder its data is read from, is held to the same rule.
     let import = Call::command("project.importQgis", json!({"path": temp_path("never-read-3390.qgs"), "dir": "data"}));
@@ -3579,7 +3905,7 @@ fn permission_policy_relative_paths_are_checked_beside_the_project() {
     // Saving is how it gets a folder, so a relative save is told to give the full path.
     let save = Call::command("project.saveAs", json!({"path": "rel-3390.rgis"}));
     let error = unsaved.run_scoped(standalone(AssistantAccess::Full), &save).unwrap_err();
-    assert_eq!(error, "rel-3390.rgis is relative and the project isn't saved yet: give the full path to save it to.");
+    assert_eq!(error.message(), "rel-3390.rgis is relative and the project isn't saved yet: give the full path to save it to.");
     assert!(unsaved.path.is_none() && !std::path::Path::new("rel-3390.rgis").exists());
     // A task an agent runs is held to the agent, so its step's relative path is refused too.
     let step = json!({"title": "Step", "command": "share.exportLayer", "params": {"layer": "Cities", "path": "rel-3390.geojson"}});
@@ -3683,4 +4009,460 @@ fn scoped_shape_preview_conditions_keep_the_owner_default_for_arrays() {
         .err()
         .expect("the owner-default raster must be refused before preparing the read");
     assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::WrongLayerType), "{error}");
+}
+
+/// Changing the active PostGIS connection invalidates an approval for `pg.exportLayer`, without
+/// breaking unrelated approved PostGIS transitions such as `pg.disconnect` followed by `pg.status`.
+#[test]
+fn changing_the_postgis_connection_invalidates_an_approved_export() {
+    let mut s = world();
+    s.postgis = Some("postgresql://u:inline_secret@dev.invalid/gis?sslpassword=key_secret".into());
+    let (full, _) = full_and_ask(4886);
+    let call = Call::command("pg.exportLayer", json!({"layer": "Cities", "table": "cities_out", "replace": true}));
+    let approved = pending(&s, &full, &call);
+    assert!(!approved.review().remember);
+    let shown = serde_json::to_string(&approved.review().details).unwrap();
+    assert!(!shown.contains("inline_secret") && !shown.contains("key_secret"), "{shown}");
+    s.postgis = Some("postgresql://u@prod.invalid/gis".into());
+    let err = s.run_permitted(full.clone(), approved.allow(), &call).unwrap_err();
+    assert!(err.contains("changed since you approved it"), "{err}");
+
+    // A keyword connection whose application_name contains `://` still binds its host.
+    s.postgis = Some("host=dev.invalid dbname=gis application_name='https://app.invalid'".into());
+    let approved_kw = pending(&s, &full, &call);
+    s.postgis = Some("host=prod.invalid dbname=gis application_name='https://app.invalid'".into());
+    let err = s.run_permitted(full.clone(), approved_kw.allow(), &call).unwrap_err();
+    assert!(err.contains("changed since you approved it"), "{err}");
+
+    // An unidentifiable connection string is refused rather than bound to a constant fallback.
+    s.postgis = Some("postgresql://user@host.invalid/db@ambiguous".into());
+    assert!(matches!(s.review(&full, &call), Outcome::Refused(ref e) if e.contains("could not be identified")));
+
+    // Disconnecting PostGIS does not invalidate unrelated stages in an approved script.
+    s.postgis = Some("host=prod.invalid dbname=gis".into());
+    let script = Call::script("pg.disconnect {}\npg.status {}");
+    let approved_script = pending(&s, &full, &script);
+    let res = s.run_permitted(full.clone(), approved_script.allow(), &script).unwrap();
+    assert!(s.postgis.is_none(), "{res}");
+
+    // A single approved script running `pg.connect` followed by `pg.exportLayer` binds the
+    // planned connection (without leaking secrets) so the export stage verifies once connected.
+    let connect_export = Call::script(
+        "pg.connect {\"host\": \"dev.invalid\", \"database\": \"gis\", \"user\": \"u\", \"password\": \"s3cret\"}\n\
+         pg.exportLayer {\"layer\": \"Cities\", \"table\": \"cities_out\"}",
+    );
+    let planned_export_places = s.planned_child_places(&full, &connect_export, 1).unwrap();
+    let review = pending(&s, &full, &connect_export);
+    let review_json = serde_json::to_string(&review.review().details).unwrap();
+    assert!(review_json.contains("dev.invalid") && !review_json.contains("s3cret"), "{review_json}");
+    let export_params = json!({"layer": "Cities", "table": "cities_out"});
+    s.postgis = Some(
+        crate::cmd::pg::planned_connection(&json!({"host": "dev.invalid", "database": "gis", "user": "u", "password": "s3cret"})).unwrap(),
+    );
+    let runtime_places = s.command_places("pg.exportLayer", &export_params).unwrap();
+    assert_eq!(planned_export_places, runtime_places);
+    // Switching to another database after connect still invalidates the export stage.
+    s.postgis = Some("host=prod.invalid dbname=gis user=u".into());
+    let wrong_places = s.command_places("pg.exportLayer", &export_params).unwrap();
+    assert_ne!(planned_export_places, wrong_places);
+
+    // `pg.connect` -> `pg.disconnect` -> `pg.exportLayer` clears the planned PostGIS binding.
+    s.postgis = None;
+    let connect_disconnect_export = Call::script(
+        "pg.connect {\"host\": \"dev.invalid\", \"database\": \"gis\"}\n\
+         pg.disconnect {}\n\
+         pg.exportLayer {\"layer\": \"Cities\", \"table\": \"cities_out\"}",
+    );
+    let cleared_places = s.planned_child_places(&full, &connect_disconnect_export, 2).unwrap();
+    assert!(cleared_places.contains(&json!({"postgis": null})), "{cleared_places:?}");
+    assert!(!cleared_places.iter().any(|v| v.to_string().contains("dev.invalid")), "{cleared_places:?}");
+}
+
+/// A history's code written to a file (`path`) takes the file-write effect: at Ask an agent's call
+/// asks (a standalone server, which can't ask, refuses it), at Project folder a new .py in the
+/// project's folder runs and one elsewhere asks, and at Full access it runs anywhere. The file
+/// holds what the command answers; it is never a data or project file.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn permission_policy_history_code_written_to_a_file_follows_the_access_level() {
+    let (mut s, root) = saved_in_a_folder("history");
+    let project = root.join("project");
+    s.run("gp.run", &json!({"tool": "buffer", "params": {"input": "Cities", "distance": 100}})).unwrap();
+    let script = |path: &std::path::Path| Call::command("gp.historyScript", json!({ "path": path }));
+    let code = |path: &std::path::Path| Call::command("gp.historyCode", json!({"run": 0, "as": "cli", "path": path}));
+    // Without a path it reads only, at every level.
+    let ask = outside_agent(AssistantAccess::Ask);
+    assert!(matches!(s.review(&ask, &Call::command("gp.historyScript", json!({}))), Outcome::Allowed));
+    assert!(matches!(s.review(&ask, &Call::command("gp.historyScript", json!({"path": null}))), Outcome::Allowed));
+    // At Ask it asks; a standalone server, with no one to ask, refuses.
+    let inside = project.join("solution.py");
+    pending(&s, &ask, &script(&inside));
+    let standalone = Scope::agent(AgentAccess::Level(AssistantAccess::Ask), false, "stdio", None, Arc::new(Live(AtomicBool::new(true))));
+    assert!(s.run_scoped(standalone, &script(&inside)).is_err());
+    assert!(!inside.exists());
+    // Project folder: a new file in the folder runs, one outside it or already there asks.
+    let folder = outside_agent(AssistantAccess::ProjectFolder);
+    let outside = root.join("outside/solution.py");
+    let out = s.run_scoped(folder.clone(), &script(&inside)).unwrap();
+    let written = std::fs::read_to_string(&inside).unwrap();
+    assert_eq!(out["text"].as_str(), Some(written.as_str()));
+    assert_eq!(out["path"].as_str(), Some(inside.to_str().unwrap()));
+    assert!(written.contains("import rustgis") && written.contains("\"buffer\""), "{written}");
+    s.run_scoped(folder.clone(), &code(&project.join("run.sh"))).unwrap();
+    assert!(std::fs::read_to_string(project.join("run.sh")).unwrap().starts_with("rustgis-cli run --project "));
+    for call in [script(&inside), script(&outside), code(&outside)] {
+        pending(&s, &folder, &call);
+    }
+    // Full access writes anywhere.
+    let full = outside_agent(AssistantAccess::Full);
+    assert!(matches!(s.review(&full, &script(&outside)), Outcome::Allowed));
+    s.run_scoped(full.clone(), &script(&outside)).unwrap();
+    assert!(outside.is_file());
+    // Only code files: never over a project, data or a file with no extension, at any level.
+    for path in [project.join("atlas.rgis"), project.join("data.csv"), project.join("solution")] {
+        let before = std::fs::read(&path).ok();
+        for call in [script(&path), code(&path)] {
+            let e = s.run_scoped(full.clone(), &call).unwrap_err();
+            assert!(e.contains(".py, .sh or .txt"), "{e}");
+        }
+        assert_eq!(std::fs::read(&path).ok(), before, "{}", path.display());
+    }
+    // A .py that is a link to a project: the write would replace the project, so it is refused.
+    #[cfg(unix)]
+    {
+        let link = project.join("export.py");
+        std::os::unix::fs::symlink(project.join("atlas.rgis"), &link).unwrap();
+        let before = std::fs::read(project.join("atlas.rgis")).unwrap();
+        let e = s.run_scoped(full.clone(), &script(&link)).unwrap_err();
+        assert!(e.contains("atlas.rgis") && e.contains(".py, .sh or .txt"), "{e}");
+        assert_eq!(std::fs::read(project.join("atlas.rgis")).unwrap(), before);
+    }
+    for junk in [json!(""), json!(5), json!(["a.py"])] {
+        assert!(s.run("gp.historyScript", &json!({ "path": junk })).is_err(), "{junk}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// `ParamKind::LineLayer` binds existing layers and carries legacy `%1` model output wires in the
+/// policy planner (#2643).
+#[test]
+fn permission_policy_line_layer_binds_existing_layer_and_model_wires() {
+    let mut s = world();
+    let (scope, _) = assistant(901);
+    // Running a LineLayer tool on an existing line layer succeeds in approval planning (does not
+    // misclassify the existing layer as a missing MadeLayer).
+    let direct = Call::command("gp.run", json!({"tool": "splitLineAtVertices", "params": {"input": "Rivers", "output": "SplitRivers"}}));
+    assert!(matches!(s.review(&scope, &direct), Outcome::Allowed));
+    // A legacy model wiring step 1's output (%1) into splitLineAtVertices's LineLayer input
+    // passes planning rather than failing as a dynamic external target.
+    s.run(
+        "model.new",
+        &json!({
+            "name": "LinePipe",
+            "steps": [
+                {"tool": "splitLineAtVertices", "params": {"input": "Rivers", "output": "Step1"}},
+                {"tool": "unsplitLine", "params": {"input": "%1", "output": "Step2"}}
+            ]
+        }),
+    )
+    .unwrap();
+    let run_model = Call::command("model.run", json!({"name": "LinePipe"}));
+    let approval = pending(&s, &scope, &run_model);
+    assert!(
+        approval.review().details.iter().any(|d| d.targets.iter().any(|t| t.contains("Rivers"))),
+        "approval review must include bound LineLayer input Rivers: {:?}",
+        approval.review().details
+    );
+    s.run_permitted(scope, approval.allow(), &run_model).unwrap();
+    assert!(s.map().layer_by_name("Step2").is_some());
+}
+
+/// The QGIS style beside a file, read for an agent's call whose files were listed, reads only the
+/// pictures embedded in it: one it names by its file is noted as not read. The user's own add
+/// reads it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn permission_policy_full_access_reads_no_picture_file_a_style_beside_the_file_names() {
+    let generated = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../map/testdata/qgis/generated");
+    let folder = TempFolder::new("style-pictures");
+    let dir = &folder.0;
+    for sub in ["qml", "data"] {
+        std::fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    // The style names its picture as ../data/icon.svg.
+    std::fs::copy(generated.join("data/icon.svg"), dir.join("data/icon.svg")).unwrap();
+    std::fs::copy(generated.join("qml/symbol-svg-marker-no-params.qml"), dir.join("qml/sites.qml")).unwrap();
+    let sites = dir.join("qml/sites.geojson");
+    let point =
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#;
+    std::fs::write(&sites, point).unwrap();
+    let unread = "isn't read for a call by the Assistant, an agent or a plugin";
+    let mut s = world();
+    let call = Call::command("layer.addData", json!({"path": sites}));
+    let scope = outside_agent(AssistantAccess::Full);
+    assert!(matches!(s.review(&scope, &call), Outcome::Allowed));
+    let agents = s.run_scoped(scope, &call).unwrap().to_string();
+    assert!(agents.contains("sites.qml") && agents.contains(unread), "{agents}");
+    // The skip is a loss, under its code, in the answer and among the run's losses.
+    let code = rustgis_data::loss::LossCode::DroppedStylePicture;
+    assert!(agents.contains(code.spec().id), "{agents}");
+    assert!(s.losses_given().iter().any(|(given, _)| *given == code), "{:?}", s.losses_given());
+    let mut own = world();
+    let users = own.run("layer.addData", &json!({"path": sites})).unwrap().to_string();
+    assert!(users.contains("sites.qml") && !users.contains(unread) && !users.contains(code.spec().id), "{users}");
+    assert!(!own.losses_given().iter().any(|(given, _)| *given == code), "{:?}", own.losses_given());
+    // Approved at Ask, the add reads what was listed: the style is applied, its picture file isn't read.
+    let ask = assistant(35693).0;
+    let permit = pending(&s, &ask, &call).allow();
+    let approved = s.run_permitted(ask, permit, &call).unwrap().to_string();
+    assert!(approved.contains("sites.qml") && approved.contains(unread), "{approved}");
+}
+
+/// Import QGIS Style, approved for the Assistant, reads an embedded marker picture but not one
+/// named by file; the user's own import reads the file.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn permission_policy_assistant_import_qgis_style_reads_only_embedded_pictures() {
+    let generated = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../map/testdata/qgis/generated");
+    let named = generated.join("qml/symbol-svg-marker-no-params.qml");
+    let embedded = generated.join("qml/symbol-svg-marker-embedded.qml");
+    let code = rustgis_data::loss::LossCode::DroppedStylePicture;
+    let skipped = rustgis_map::qgis::IMAGE_NOT_LISTED;
+    let ask = assistant(35695).0;
+    let call = Call::command("style.importQgis", json!({"layer": "Cities", "path": named}));
+
+    let mut agent = world();
+    let permit = pending(&agent, &ask, &call).allow();
+    let answer = agent.run_permitted(ask, permit, &call).unwrap().to_string();
+    assert!(answer.contains(skipped) && answer.contains(code.spec().id), "{answer}");
+    assert!(agent.losses_given().iter().any(|(given, _)| *given == code), "{:?}", agent.losses_given());
+
+    // A raster does not take the vector style's symbols. Its skipped note says so, and the
+    // caller-specific picture refusal parsed for those unused symbols is withdrawn.
+    let mut raster_agent = world();
+    raster_agent
+        .run(
+            "layer.addDataText",
+            &json!({
+                "fileName": "grid.asc",
+                "text": "ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\nNODATA_value -9999\n1 2\n3 4\n",
+                "qgisStyle": false
+            }),
+        )
+        .unwrap();
+    let raster_call = Call::command("style.importQgis", json!({"layer": "grid", "path": named}));
+    let raster_scope = assistant(35697).0;
+    let permit = pending(&raster_agent, &raster_scope, &raster_call).allow();
+    let answer = raster_agent.run_permitted(raster_scope, permit, &raster_call).unwrap().to_string();
+    assert!(answer.contains("feature layer's symbols") && !answer.contains(skipped) && !answer.contains(code.spec().id), "{answer}");
+    assert!(!raster_agent.losses_given().iter().any(|(given, _)| *given == code), "{:?}", raster_agent.losses_given());
+
+    let embedded_call = Call::command("style.importQgis", json!({"layer": "Cities", "path": embedded}));
+    let embedded_scope = assistant(35696).0;
+    let mut embedded_agent = world();
+    let permit = pending(&embedded_agent, &embedded_scope, &embedded_call).allow();
+    let answer = embedded_agent.run_permitted(embedded_scope, permit, &embedded_call).unwrap().to_string();
+    assert!(!answer.contains(code.spec().id), "{answer}");
+    assert!(matches!(embedded_agent.map().layer_by_name("Cities").unwrap().symbol(0).marker, rustgis_map::Marker::Picture(_)));
+
+    let mut own = world();
+    let answer = own.run("style.importQgis", &json!({"layer": "Cities", "path": named})).unwrap().to_string();
+    assert!(!answer.contains(skipped) && !answer.contains(code.spec().id), "{answer}");
+    assert!(matches!(own.map().layer_by_name("Cities").unwrap().symbol(0).marker, rustgis_map::Marker::Picture(_)));
+    assert!(!own.losses_given().iter().any(|(given, _)| *given == code), "{:?}", own.losses_given());
+}
+
+/// A style supplied with a file's contents has no folder for every caller. An agent gets the same
+/// coded picture loss from Add Data Text and Add Data Bytes as the user, while an embedded picture
+/// is read without that loss.
+#[test]
+fn permission_policy_agent_add_data_text_and_bytes_report_unread_qgis_style_pictures() {
+    use base64::Engine;
+    let points =
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#;
+    let style = |picture: &str| {
+        format!(
+            r#"<qgis version="3.40.0"><renderer-v2 type="singleSymbol"><symbols><symbol type="marker" name="0"><layer class="SvgMarker"><Option type="Map"><Option name="name" value="{picture}"/></Option></layer></symbol></symbols></renderer-v2></qgis>"#
+        )
+    };
+    let code = rustgis_data::loss::LossCode::DroppedMarkerPicture;
+    let agent = || Scope::agent(AgentAccess::Full, false, "qgis-style-text", None, Arc::new(Live(AtomicBool::new(true))));
+
+    for call in [
+        Call::command("layer.addDataText", json!({"fileName": "sites.geojson", "text": points, "qgisStyleText": style("picture.svg")})),
+        Call::command(
+            "layer.addDataBytes",
+            json!({
+                "fileName": "sites.geojson",
+                "data": base64::engine::general_purpose::STANDARD.encode(points),
+                "qgisStyleText": style("picture.svg")
+            }),
+        ),
+    ] {
+        let mut session = world();
+        let scope = agent();
+        assert!(matches!(session.review(&scope, &call), Outcome::Allowed));
+        let answer = session.run_scoped(scope, &call).unwrap();
+        assert_eq!(answer["qgisStyle"]["notes"][0]["loss"], code.spec().id, "{answer}");
+        assert!(session.losses_given().iter().any(|(given, _)| *given == code), "{:?}", session.losses_given());
+    }
+
+    let svg = base64::engine::general_purpose::STANDARD
+        .encode(r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 4"><rect width="8" height="4" fill="#c81e1e"/></svg>"##);
+    let call = Call::command(
+        "layer.addDataText",
+        json!({"fileName": "sites.geojson", "text": points, "qgisStyleText": style(&format!("base64:{svg}"))}),
+    );
+    let mut session = world();
+    let answer = session.run_scoped(agent(), &call).unwrap();
+    let layer_id = answer["layer"].as_u64().unwrap() as u32;
+    assert!(matches!(session.map().layer(layer_id).unwrap().symbol(0).marker, rustgis_map::Marker::Picture(_)));
+    assert!(
+        answer["qgisStyle"]["notes"].as_array().is_some_and(|notes| notes.iter().all(|note| note["loss"] != code.spec().id)),
+        "{answer}"
+    );
+    assert!(!session.losses_given().iter().any(|(given, _)| *given == code), "{:?}", session.losses_given());
+}
+
+/// Import QGIS Project from a connected agent with an explicit full grant leaves marker pictures
+/// named by file unread and reports the coded loss in its answer and session; the user's own
+/// import reads them. Assistant-level imports are refused before approval because their generated
+/// file and network operations cannot be listed (`permission_policy_assistant_full_access_refuses_generated_imports`).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn permission_policy_agent_import_qgis_project_reads_only_embedded_style_pictures() {
+    let generated = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../map/testdata/qgis/generated");
+    let project = generated.join("qgs/svg-markers.qgs");
+    let call = Call::command("project.importQgis", json!({"path": project}));
+    let agent = Scope::agent(AgentAccess::Full, false, "qgis-project", None, Arc::new(Live(AtomicBool::new(true))));
+    let code = rustgis_data::loss::LossCode::DroppedStylePicture;
+    let skipped = rustgis_map::qgis::IMAGE_NOT_LISTED;
+
+    let mut called = world();
+    assert!(matches!(called.review(&agent, &call), Outcome::Allowed));
+    let answer = called.run_scoped(agent, &call).unwrap().to_string();
+    assert!(answer.contains(skipped) && answer.contains(code.spec().id), "{answer}");
+    assert!(called.losses_given().iter().any(|(given, _)| *given == code), "{:?}", called.losses_given());
+
+    let mut own = world();
+    let answer = own.run("project.importQgis", &json!({"path": project})).unwrap().to_string();
+    assert!(!answer.contains(skipped) && !answer.contains(code.spec().id), "{answer}");
+    assert!(!own.losses_given().iter().any(|(given, _)| *given == code), "{:?}", own.losses_given());
+}
+
+/// An add the user approved that runs with no open guard (its file is in RustGIS's own plugin
+/// folder, which only an approval runs) still reads only the pictures embedded in the style
+/// beside it: the rule follows the caller, not the guard.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn permission_policy_an_approved_unguarded_add_reads_no_picture_file_a_style_names() {
+    if isolate_process_test("tests::permission_policy::permission_policy_an_approved_unguarded_add_reads_no_picture_file_a_style_names") {
+        return;
+    }
+    // The session first, which sets the tests' own plugin folder; then one of this test's, removed
+    // however it ends, so nothing is written to a real one.
+    let mut s = world();
+    let store = TempFolder::new("unguarded-plugins");
+    rustgis_plugins::store::set_dir(Some(store.0.clone()));
+    let protected = rustgis_plugins::store::dir().unwrap();
+    let generated = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../map/testdata/qgis/generated");
+    let pictures = TempFolder::new("unguarded-pictures");
+    let icon = pictures.0.join("icon.svg");
+    std::fs::copy(generated.join("data/icon.svg"), &icon).unwrap();
+    // The style names its picture by its full path, outside the plugin folder.
+    let qml = std::fs::read_to_string(generated.join("qml/symbol-svg-marker-no-params.qml")).unwrap();
+    std::fs::write(protected.join("sites.qml"), qml.replace("../data/icon.svg", &icon.display().to_string())).unwrap();
+    let sites = protected.join("sites.geojson");
+    let point =
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#;
+    std::fs::write(&sites, point).unwrap();
+    let scope = assistant(35694).0.with_access(AssistantAccess::Full);
+    let call = Call::command("layer.addData", json!({"path": sites}));
+    let permit = pending(&s, &scope, &call).allow();
+    let approved = s.run_permitted(scope, permit, &call).unwrap().to_string();
+    assert!(approved.contains("sites.qml") && approved.contains("isn't read for a call by the Assistant"), "{approved}");
+    // The user's own add of the same file reads it.
+    let users = s.run("layer.addData", &json!({"path": sites})).unwrap().to_string();
+    assert!(users.contains("sites.qml") && !users.contains("isn't read for a call"), "{users}");
+}
+
+/// After a map rename, an exact plan refuses Identify WMS Layer only when it reads its tile
+/// layer's mask (#2530): a layer without one, or an answer given as text, is planned as before.
+#[test]
+fn identifying_a_wms_layer_after_a_map_rename_is_refused_only_when_it_reads_a_mask() {
+    let mut s = world();
+    let url = "https://maps.example.com/wms?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=roads&STYLES=&CRS=EPSG:3857&BBOX={bbox-epsg-3857}&WIDTH=256&HEIGHT=256&FORMAT=image/png";
+    s.map_mut().tiles.push(rustgis_map::tiles::TileLayer::new("Roads", rustgis_map::tiles::TileKind::Raster, url));
+    let (scope, _) = assistant(132);
+    let after_rename = |params: Value| Call::script(&format!("map.rename {}\nidentify.featureInfo {params}", json!({"name": "Renamed"})));
+    let at = json!({"layer": "Roads", "lon": 8.5, "lat": 47.4, "request": true});
+    let text = json!({"layer": "Roads", "text": "{}"});
+    assert!(!matches!(s.review(&scope, &after_rename(at.clone())), Outcome::Refused(_)), "no mask");
+    s.map_mut().tiles[0].mask = Some("Countries".into());
+    assert!(!matches!(s.review(&scope, &after_rename(text)), Outcome::Refused(_)), "an answer given");
+    let Outcome::Refused(why) = s.review(&scope, &after_rename(at.clone())) else { panic!("masked: not refused") };
+    let refusal = "a later map selector follows a rename whose namespace cannot be frozen; split the request or run it yourself";
+    assert_eq!(why, format!("line 2 (identify.featureInfo): {refusal}"));
+    // A mask naming no polygon layer reads none.
+    s.map_mut().tiles[0].mask = Some("Gone".into());
+    assert!(!matches!(s.review(&scope, &after_rename(at)), Outcome::Refused(_)), "no mask layer");
+}
+
+/// Unmasked Identify WMS Layer still freezes its `dataset` selector and default target in the plan,
+/// matching `service.add`, and adds the mask layer when masked (#2530).
+#[test]
+fn identifying_a_wms_layer_keeps_dataset_selector_and_default_target_in_plan() {
+    let mut s = world();
+    let url = "https://maps.example.com/wms?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=roads&STYLES=&CRS=EPSG:3857&BBOX={bbox-epsg-3857}&WIDTH=256&HEIGHT=256&FORMAT=image/png";
+    s.map_mut().tiles.push(rustgis_map::tiles::TileLayer::new("Roads", rustgis_map::tiles::TileKind::Raster, url));
+    s.map_mut().tiles.push(rustgis_map::tiles::TileLayer::new("Other", rustgis_map::tiles::TileKind::Raster, url));
+    let (scope, _) = assistant(133);
+    let roads = Call::command("identify.featureInfo", json!({"layer": "Roads", "lon": 8.5, "lat": 47.4, "request": true}));
+    let other = Call::command("identify.featureInfo", json!({"layer": "Other", "lon": 8.5, "lat": 47.4, "request": true}));
+    // An approval for Roads must not authorize Other (the dataset selector stays frozen).
+    let approval = pending(&s, &scope, &roads);
+    assert!(s.run_permitted(scope.clone(), approval.allow(), &other).unwrap_err().contains("changed"));
+    // Unmasked keeps the default target (the active layer), matching pre-PR and service.add.
+    let approval = pending(&s, &scope, &roads);
+    s.active_layer = s.map().layer_by_name("Cities").map(|l| l.id);
+    assert!(s.run_permitted(scope.clone(), approval.allow(), &roads).unwrap_err().contains("changed"));
+    // Unchanged state runs as approved.
+    let approval = pending(&s, &scope, &roads);
+    s.run_permitted(scope.clone(), approval.allow(), &roads).unwrap();
+    // Masked also binds the mask polygon layer in the plan.
+    s.map_mut().tiles[0].mask = Some("Countries".into());
+    let masked_script =
+        Call::script(&format!("identify.featureInfo {}", json!({"layer": "Roads", "lon": 8.5, "lat": 47.4, "request": true})));
+    let approval = pending(&s, &scope, &masked_script);
+    assert!(
+        approval.review().details.iter().any(|d| d.targets.iter().any(|t| t.contains("Countries"))),
+        "masked identify.featureInfo must bind mask layer Countries: {:?}",
+        approval.review().details
+    );
+}
+
+/// After a map rename, an exact plan refuses a later call that binds a layer by its name. Add Tile
+/// Layer and Add Service Layer bind one only through a mask (#2530): without one they are planned
+/// as before; with one they are refused, saying why.
+#[test]
+fn adding_tiles_after_a_map_rename_is_refused_only_with_a_mask() {
+    const WMS: &str = r#"<WMS_Capabilities version="1.3.0" xmlns="http://www.opengis.net/wms" xmlns:xlink="http://www.w3.org/1999/xlink"><Capability><Request><GetMap><Format>image/png</Format><DCPType><HTTP><Get><OnlineResource xlink:href="https://maps.example.com/wms?"/></Get></HTTP></DCPType></GetMap></Request><Layer><Title>Root</Title><CRS>EPSG:3857</CRS><Layer><Name>roads</Name><Title>Roads</Title></Layer></Layer></Capability></WMS_Capabilities>"#;
+    let s = world();
+    let (scope, _) = assistant(131);
+    let tiles =
+        |mask: Value| ("map.addTiles", json!({"url": "https://tiles.example.com/{z}/{x}/{y}.png", "name": "Drought", "mask": mask}));
+    let wms = |mask: Value| ("service.add", json!({"url": "https://maps.example.com/wms", "layer": "roads", "text": WMS, "mask": mask}));
+    let after_rename = |(id, params): (&str, Value)| Call::script(&format!("map.rename {}\n{id} {params}", json!({"name": "Renamed"})));
+    for none in [Value::Null, json!(" ")] {
+        for call in [tiles(none.clone()), wms(none.clone())] {
+            let id = call.0;
+            assert!(!matches!(s.review(&scope, &after_rename(call)), Outcome::Refused(_)), "{id} {none}");
+        }
+    }
+    for call in [tiles(json!("Countries")), wms(json!("Countries")), tiles(json!(true)), wms(json!(true))] {
+        let id = call.0;
+        let Outcome::Refused(why) = s.review(&scope, &after_rename(call)) else { panic!("{id}: not refused") };
+        let refusal = "a later map selector follows a rename whose namespace cannot be frozen; split the request or run it yourself";
+        assert_eq!(why, format!("line 2 ({id}): {refusal}"));
+    }
 }

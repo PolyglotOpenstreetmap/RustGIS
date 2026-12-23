@@ -10,8 +10,10 @@
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyDict};
+use rustgis_engine::data::cmd_error::CmdError;
 use rustgis_engine::data::loss::LossCode;
+use rustgis_engine::data::subject::Subject;
 use rustgis_engine::{Project, Session};
 use serde_json::Value;
 use std::io::Write;
@@ -140,6 +142,34 @@ impl Losses {
     }
 }
 
+/// The exception for a failure: its message, with `code`, `subject` and `outcome` where known.
+fn failure(py: Python<'_>, error: impl Into<CmdError>) -> PyErr {
+    let error = error.into();
+    let exception = RustGISError::new_err(error.message().to_string());
+    let value = exception.value(py);
+    let subject = error.subject().map(|subject| match subject {
+        Subject::Layer { id } => {
+            let subject = PyDict::new(py);
+            subject.set_item("kind", "layer").and_then(|()| subject.set_item("id", id)).map(|()| subject)
+        }
+        Subject::Feature { layer, fingerprint } => {
+            let subject = PyDict::new(py);
+            subject
+                .set_item("kind", "feature")
+                .and_then(|()| subject.set_item("layer", layer))
+                .and_then(|()| subject.set_item("fingerprint", fingerprint.to_string()))
+                .map(|()| subject)
+        }
+    });
+    // `RustGISError` is a fresh `PyException` subclass with an instance `__dict__`, so `setattr`
+    // can only fail under OOM or if user code replaced the class attributes with read-only
+    // descriptors; keeping the message and class-default `None` avoids masking the failure.
+    let _ = subject.transpose().and_then(|subject| value.setattr("subject", subject));
+    let _ = value.setattr("code", error.code().map(|code| code.spec().id));
+    let _ = value.setattr("outcome", error.outcome().id());
+    exception
+}
+
 #[pymethods]
 impl Engine {
     /// An empty session; `use_saved_secrets` reads the desktop app's saved connections, and
@@ -174,12 +204,12 @@ impl Engine {
         };
         let result = self.with_session(py, |session| {
             session
-                .run(id, &params)
+                .run_detailed(id, &params)
                 .map(|value| value.to_string())
-                .map_err(|e| rustgis_engine::data::error::ErrorCode::with_context(&e, id))
+                .map_err(|e| e.map_message(|e| rustgis_engine::data::error::ErrorCode::with_context(&e, id)))
         });
         self.flush(py);
-        result.map_err(RustGISError::new_err)
+        result.map_err(|e| failure(py, e))
     }
 
     /// Writes a startup setting, optionally conditioned on the generation of its last write.
@@ -218,7 +248,7 @@ impl Engine {
             rustgis_engine::cmd::share::map_png(session, width, height, dpi)
         });
         self.flush(py);
-        result.map(|png| PyBytes::new(py, &png)).map_err(RustGISError::new_err)
+        result.map(|png| PyBytes::new(py, &png)).map_err(|e| failure(py, e))
     }
 
     /// Layer `layer` of the active map as GeoJSON text: an id, or a name (a name that is a number
@@ -321,7 +351,7 @@ impl Engine {
                     }
                     None => None,
                 };
-                ds.push(g, r.values().cloned().collect());
+                ds.push(g, r.values().map(|v| v.to_value()).collect());
             }
             let text = rustgis_engine::data::io::to_geojson(&ds).to_string();
             // The selected rows lack what the layer's do: said of the layer, whose system and body
@@ -341,7 +371,7 @@ impl Engine {
             Ok::<String, String>(text)
         });
         self.flush(py);
-        result.map_err(RustGISError::new_err)
+        result.map_err(|e| failure(py, e))
     }
 
     /// The project as `.rgis` JSON text, as `project.saveAs` writes it (what `project.openText`
@@ -356,7 +386,7 @@ impl Engine {
             Ok::<_, String>(text)
         });
         self.flush(py);
-        result.map_err(RustGISError::new_err)
+        result.map_err(|e| failure(py, e))
     }
 
     /// Private bridge output: never remembered, and never includes keys in widget state.
@@ -368,7 +398,7 @@ impl Engine {
             Ok::<_, String>((text, addresses, notices))
         });
         self.flush(py);
-        result.map_err(RustGISError::new_err)
+        result.map_err(|e| failure(py, e))
     }
 
     /// Private bridge ingress bypasses the saved-text cache and creates no User authority.
@@ -381,7 +411,7 @@ impl Engine {
             Ok::<_, String>(())
         });
         self.flush(py);
-        result.map_err(RustGISError::new_err)
+        result.map_err(|e| failure(py, e))
     }
 
     /// The classified losses this thread's calls reported since it last asked, as
@@ -421,14 +451,29 @@ fn load_plugins(py: Python<'_>) -> Vec<String> {
     with_native(py, rustgis_engine::cmd::plugins::load_installed)
 }
 
+/// Private entry point for the `rustgis-mcp` package's console script (`rustgis._cli:mcp`). Runs
+/// `rustgis-cli` on `args` as the whole work of a standalone process (installing the panic hook
+/// and stopping session plugins on exit) and releases the GIL until it returns. Not part of the
+/// typed Python API (`_rustgis.pyi`) and not meant to be called alongside an active `Session`.
+#[pyfunction]
+fn _command_line(py: Python<'_>, args: Vec<String>) -> u8 {
+    py.detach(|| rustgis_cli::main_with(args))
+}
+
 #[pymodule]
 fn _rustgis(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Datum grids: RustGIS's own folder, then those PROJ uses on this computer (#2032 A4).
     rustgis_engine::data::raster::crs::use_grid_folders();
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
-    m.add("RustGISError", m.py().get_type::<RustGISError>())?;
+    let error = m.py().get_type::<RustGISError>();
+    // Every `RustGISError` has these, one raised in Python too.
+    for part in ["code", "subject", "outcome"] {
+        error.setattr(part, m.py().None())?;
+    }
+    m.add("RustGISError", error)?;
     m.add_class::<Engine>()?;
     m.add_function(wrap_pyfunction!(load_plugins, m)?)?;
+    m.add_function(wrap_pyfunction!(_command_line, m)?)?;
     #[cfg(feature = "test-stores")]
     test_support::register(m)?;
     Ok(())

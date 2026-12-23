@@ -8,11 +8,11 @@ use crate::points::Unit;
 use crate::widgets::Dragged;
 use egui::{Ui, vec2};
 use rustgis_engine::map::layout::{
-    Element, ElementKind, INK, LEGEND_LEVEL_SIZE, LEGEND_PATCH_HEIGHT_RANGE, LEGEND_PATCH_WIDTH_RANGE, LEGEND_WRAP_RANGE, Layout,
-    LegendFit, LegendLevel, LegendPatchShape, LegendSizes, MAX_LEGEND_COLUMNS,
+    Element, ElementKind, INK, LEGEND_LEVEL_SIZE, LEGEND_PATCH_HEIGHT_RANGE, LEGEND_PATCH_WIDTH_RANGE, LEGEND_WRAP_RANGE, LayerPatches,
+    Layout, LegendFit, LegendLevel, LegendPatch, LegendPatchShape, LegendSizes, MAX_LEGEND_COLUMNS,
 };
 use rustgis_engine::map::{Drawn, Rgba};
-use rustgis_engine::render::layout::{class_row_labels, legend_lists, legend_place, legend_wrap_room_mm};
+use rustgis_engine::render::layout::{class_row_labels, class_row_symbols, legend_lists, legend_place, legend_wrap_room_mm};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -42,6 +42,7 @@ pub(super) fn legend_property_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize,
         font_name,
         color,
         halo,
+        headings,
         ..
     } = &e.kind
     else {
@@ -59,6 +60,27 @@ pub(super) fn legend_property_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize,
         update(app, json!({"subtitle": text}));
     }
     ui.end_row();
+    // Its headings (#5196), each with what it names on hover; given by the commands, taken off here.
+    for (k, h) in headings.list.iter().enumerate() {
+        ui.label(if k == 0 { tl!("Headings") } else { Default::default() });
+        ui.horizontal(|ui| {
+            let shown = ui.label(egui::RichText::new(&h.text).strong());
+            if h.names() > 0 {
+                // Built only while hovered, not every frame.
+                shown.on_hover_ui(|ui| {
+                    let classes = h.classes.iter().map(|(layer, classes)| format!("{layer}: {}", classes.join(", ")));
+                    let named: Vec<String> = h.layers.iter().cloned().chain(classes).collect();
+                    ui.label(named.join("; "));
+                });
+            }
+            let remove = ui.button(tl!("Remove"));
+            if remove.on_hover_text(tl!("Take this heading off: what it names goes back before the first heading")).clicked() {
+                let rest: Vec<_> = headings.list.iter().enumerate().filter(|&(i, _)| i != k).map(|(_, h)| h).collect();
+                update(app, json!({"headings": rest}));
+            }
+        });
+        ui.end_row();
+    }
     // Off, the legend lists only what the frame draws (#207).
     let input_label = ui.label(tl!("All classes"));
     let mut all = *all_classes;
@@ -97,10 +119,12 @@ pub(super) fn legend_property_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize,
     ui.end_row();
     let input_label = ui.label(tl!("One row"));
     let mut one = *one_row;
+    // Headings (#5196) lay the legend's blocks in its columns, so the command refuses one row beside them.
     if ui
-        .checkbox(&mut one, "")
+        .add_enabled(headings.is_empty(), egui::Checkbox::new(&mut one, ""))
         .labelled_by(input_label.id)
         .on_hover_text(tl!("Every entry side by side in one row, the layers' names over their classes"))
+        .on_disabled_hover_text(tl!("Take the legend's headings off first: they lay out its columns"))
         .changed()
     {
         update(app, one_row_change((*columns, *fit), broken, one));
@@ -368,12 +392,11 @@ fn level_row(
             }
         });
         if let Some(color) = level.color {
-            let mut c = crate::theme::c32(color);
-            let r = crate::widgets::color_button(ui, &mut c);
+            let (r, picked) = crate::widgets::rgba_button(ui, color);
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), color_name));
-            if r.changed() {
+            if let Some(c) = picked {
                 crate::widgets::one_step_per_press(app, &r);
-                update(app, json!({color_key: crate::theme::rgba(c).hex()}));
+                update(app, json!({color_key: c.hex()}));
             }
         }
     });
@@ -441,7 +464,7 @@ pub(super) fn legend_layers(
     // The layers a legend lists: a checkbox for each vector layer of its frame's map, each raster
     // drawn by classes (#1679) and each WMS or WMTS layer with a legend, ticked when listed. Names
     // gone from the map drop out of the list as it's written back.
-    if let ElementKind::Legend { frame, exclude, layer_order, column_breaks, one_row, columns, fit, .. } = &e.kind {
+    if let ElementKind::Legend { frame, exclude, layer_order, column_breaks, one_row, columns, fit, headings, .. } = &e.kind {
         let frame_map = layout.element(*frame).and_then(|f| match &f.kind {
             ElementKind::MapFrame { map, .. } => Some(map),
             _ => None,
@@ -476,6 +499,8 @@ pub(super) fn legend_layers(
         // What a row or button asks for, sent once the map is no longer read, as a box's text is.
         let mut change = None;
         let mut texts = Vec::new();
+        // A patch's colour picked (#3735), with the button it was picked in, for one undo step a press.
+        let mut picked: Vec<(Value, egui::Response)> = Vec::new();
         // With none to list, still there to reset the legend's own order or the names left out.
         if !names.is_empty() || !layer_order.is_empty() || !kept.is_empty() {
             let left_out = |n: &str| exclude.iter().any(|x| x.eq_ignore_ascii_case(n));
@@ -497,7 +522,12 @@ pub(super) fn legend_layers(
                             on,
                             name: crate::i18n::fmt("{name} starts a column", &[("name", n.as_str())]),
                             hover: tl!("Starts a column"),
-                            disabled: break_mark(!left_out(n), first == Some(i), on, breaks_kept.len(), *one_row),
+                            // Headings (#5196) lay out the columns: the command refuses breaks beside them.
+                            disabled: if headings.is_empty() || on {
+                                break_mark(!left_out(n), first == Some(i), on, breaks_kept.len(), *one_row)
+                            } else {
+                                Some(tl!("Take the legend's headings off first: they lay out its columns").into())
+                            },
                         };
                         Row {
                             name: n.clone(),
@@ -545,6 +575,17 @@ pub(super) fn legend_layers(
                     ElementKind::Legend { hidden_classes, .. } => hidden_classes.of(n).into_iter().flatten().collect(),
                     _ => Vec::new(),
                 };
+                // Its own patches (#3735), and the first map layer of this name not drawn as a heat
+                // map, whose symbols they stand in for.
+                let patches = match &e.kind {
+                    ElementKind::Legend { patches, .. } => patches.of(n),
+                    _ => None,
+                };
+                let symbols = frame_map
+                    .and_then(|name| app.session.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(name)))
+                    // A heat map's colour bar takes no patch.
+                    .and_then(|m| m.layers.iter().find(|l| l.name.eq_ignore_ascii_case(n) && l.heat_map().is_none()))
+                    .map(PatchSymbols::of);
                 let mut entry = |ui: &mut Ui, class: Option<&str>, hint: &str, name: String| {
                     let field = Field::Label { layer: layer.clone(), class: class.map(Arc::from) };
                     let current = legend_text(&e.kind, n, class);
@@ -569,10 +610,22 @@ pub(super) fn legend_layers(
                                     texts.push(json!({"hiddenClasses": {&*layer: next}}));
                                 }
                             }
+                            // A patch of its own (#3735): a layer drawn in one symbol's, or a class's.
+                            if let Some(l) = symbols.as_ref().filter(|_| class.is_some() || classes.is_empty()) {
+                                // A class takes its layer's one patch, which its own change spreads.
+                                let own = patches.and_then(|p| match (p, class) {
+                                    (LayerPatches::Layer(patch), _) => Some(patch),
+                                    (LayerPatches::Classes(c), Some(class)) => c.get(class),
+                                    _ => None,
+                                });
+                                if let Some((pick, resp)) = patch_button(ui, l, class, own, n) {
+                                    picked.push((json!({"patches": patch_change(&layer, class, own, pick)}), resp));
+                                }
+                            }
                             ui.add(egui::Label::new(class.unwrap_or(tl!("Label"))).truncate());
                         });
                         if let Some(text) = label_box(app, ui, &key, &current, hint, &name) {
-                            texts.push(field_change(&key.2, &current, text));
+                            texts.push(field_change(&key.2, &current, text, None));
                         }
                     });
                 };
@@ -624,9 +677,119 @@ pub(super) fn legend_layers(
                 Pick::Reset => json!({"exclude": [], "layerOrder": []}),
             });
         }
+        for (change, resp) in picked {
+            crate::widgets::one_step_per_press(app, &resp);
+            update(app, change);
+        }
         for change in texts.into_iter().chain(change) {
             update(app, change);
         }
     }
     super::super::save_hidden_labels(app, li, id, &drawn);
+}
+
+/// What a legend patch's colour button picks (#3735).
+enum PatchPick {
+    /// This colour for the row's fill, or a line's colour.
+    Colour(&'static str, Rgba),
+    /// The row's symbol again.
+    Reset,
+}
+
+/// What a layer's patch colour buttons show without a patch (#3735), read before a button changes
+/// the app: whether it draws lines, its one symbol, and its classes' symbols by label.
+struct PatchSymbols {
+    line: bool,
+    one: rustgis_engine::map::Symbol,
+    classes: Vec<(String, rustgis_engine::map::Symbol)>,
+}
+
+impl PatchSymbols {
+    fn of(l: &rustgis_engine::map::Layer) -> PatchSymbols {
+        PatchSymbols {
+            line: l.geometry_type() == rustgis_engine::data::GeometryType::Polyline,
+            one: l.renderer.symbol_for(&l.dataset, 0),
+            classes: class_row_symbols(l),
+        }
+    }
+}
+
+/// A legend row's patch colour button (#3735), for the class `class` of a layer whose symbols are
+/// `l` (or the layer drawn in one symbol, without one), showing its `own` patch's colour, else its
+/// symbol's: a fill, or a line's colour. With a patch, a button beside it gives the row its symbol
+/// again. What was picked, and the button picked in.
+fn patch_button(
+    ui: &mut Ui,
+    l: &PatchSymbols,
+    class: Option<&str>,
+    own: Option<&LegendPatch>,
+    name: &str,
+) -> Option<(PatchPick, egui::Response)> {
+    // The colour its patch shows: a line's, unless drawn as a box, or a box's fill.
+    let line = match own.and_then(|p| p.shape) {
+        Some(rustgis_engine::map::layout::PatchForm::Line) => true,
+        Some(rustgis_engine::map::layout::PatchForm::Box) => false,
+        None => l.line,
+    };
+    let symbol = match class {
+        Some(class) => l.classes.iter().find(|(label, _)| label == class).map(|(_, s)| *s),
+        None => Some(l.one),
+    };
+    // A row the layer's classes don't hold (its "No data" row): its patch can only be reset here.
+    let Some(symbol) = symbol else { return own.and_then(|_| reset_button(ui, class, name)) };
+    let (key, shown) = if line {
+        ("outline", own.and_then(|p| p.outline).unwrap_or(symbol.stroke))
+    } else {
+        ("fill", own.and_then(|p| p.fill).unwrap_or(symbol.fill))
+    };
+    let named = match class {
+        Some(class) => crate::i18n::fmt("Patch colour of {class} in {name}", &[("class", class), ("name", name)]),
+        None => crate::i18n::fmt("Patch colour of {name}", &[("name", name)]),
+    };
+    let (resp, colour) = crate::widgets::rgba_button(ui, shown);
+    let resp = resp.on_hover_text(tl!("The colour of its patch in this legend; the map keeps its symbol"));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ColorWell, true, &named));
+    if let Some(c) = colour {
+        return Some((PatchPick::Colour(key, c), resp));
+    }
+    own.and_then(|_| reset_button(ui, class, name))
+}
+
+/// The button that gives the row of `class` (or the layer `name`) its symbol again (#3735).
+fn reset_button(ui: &mut Ui, class: Option<&str>, name: &str) -> Option<(PatchPick, egui::Response)> {
+    let reset = ui.small_button(tl!("Reset")).on_hover_text(tl!("Draw its patch with its symbol again"));
+    let named = crate::i18n::fmt("Reset the patch of {name}", &[("name", class.unwrap_or(name))]);
+    reset.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &named));
+    reset.clicked().then_some((PatchPick::Reset, reset))
+}
+
+/// The `patches` change for `pick` on the class `class` of `layer` (or the layer's own patch),
+/// whose `own` patch the picked colour joins.
+fn patch_change(layer: &str, class: Option<&str>, own: Option<&LegendPatch>, pick: PatchPick) -> Value {
+    let patch = match pick {
+        // A class's `{}`, as a class labelled like a patch's key (`fill`) takes it; a layer's `null`.
+        PatchPick::Reset if class.is_some() => json!({}),
+        PatchPick::Reset => Value::Null,
+        PatchPick::Colour(key, c) => {
+            let own = own.copied().unwrap_or_default();
+            let mut o = serde_json::Map::new();
+            for (k, v) in [("fill", own.fill), ("outline", own.outline)] {
+                if let Some(v) = v {
+                    o.insert(k.into(), json!(v.hex()));
+                }
+            }
+            if let Some(w) = own.width {
+                o.insert("width".into(), json!(w));
+            }
+            if let Some(f) = own.shape {
+                o.insert("shape".into(), json!(f.code()));
+            }
+            o.insert(key.into(), json!(c.hex()));
+            Value::Object(o)
+        }
+    };
+    match class {
+        Some(class) => json!({layer: {class: patch}}),
+        None => json!({layer: patch}),
+    }
 }

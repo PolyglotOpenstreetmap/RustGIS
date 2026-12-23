@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
+use rustgis_data::error::ErrorCode;
 use rustgis_map::Layer;
 use rustgis_map::layout::{PAGES, is_slide_page};
 use rustgis_map::report::{Block, Doc, MAX_GROUPS, MAX_ITEMS, Report, ReportChart, Section, Stat, StatKind};
@@ -300,7 +301,8 @@ fn field_of(input: &impl super::InputSource, p: &Value, key: &str) -> Result<(us
     let i = index_input(input, p)?;
     let name = ps(p, key).ok_or_else(|| format!("{key} is required"))?;
     let l = layer_of_input(input, i)?;
-    let fi = super::edit::kept_field(&l.dataset, name, "a report")?.ok_or_else(|| format!("'{}' has no field '{name}'", l.name))?;
+    let fi = super::edit::kept_field(&l.dataset, name, "a report")?
+        .ok_or_else(|| ErrorCode::FieldNotFound.message(format!("'{}' has no field '{name}'", l.name)))?;
     let field = l.dataset.fields.get(fi).map(|f| f.name.clone()).ok_or("no such field")?;
     Ok((i, field))
 }
@@ -335,7 +337,7 @@ fn own_field_of(input: &impl super::InputSource, p: &Value, key: &str, own: Own)
         // Still a field of the layer: only the twin refusal is skipped.
         let l = layer_of_input(input, i)?;
         if l.dataset.field_index(name).is_none() {
-            return Err(format!("'{}' has no field '{name}'", l.name));
+            return Err(ErrorCode::FieldNotFound.message(format!("'{}' has no field '{name}'", l.name)));
         }
         return Ok((i, name.to_string()));
     }
@@ -578,7 +580,9 @@ fn new_report(s: &mut Session, p: &Value) -> CmdResult {
             None => "New Report: the report's name is made from the layer's name and keeps its first 200 characters".to_string(),
         });
     }
-    let mut r = Report { name, layer: layer.name.clone(), ..Report::default() };
+    let mut r = Report::default();
+    r.name = name;
+    r.layer = layer.name.clone();
     // A title made from a long layer name keeps its first 500 characters, as a title given must.
     let title_cut = title.is_none() && layer.name.chars().count() > 500;
     r.title = title.unwrap_or_else(|| layer.name.chars().take(500).collect());
@@ -593,7 +597,8 @@ fn new_report(s: &mut Session, p: &Value) -> CmdResult {
         for v in given {
             let n = v.as_str().ok_or_else(|| format!("{key} are field names"))?;
             // As report.field takes one: a twin's name is refused (#1955).
-            let fi = super::edit::kept_field(ds, n, "a report")?.ok_or_else(|| format!("'{}' has no field '{n}'", layer.name))?;
+            let fi = super::edit::kept_field(ds, n, "a report")?
+                .ok_or_else(|| ErrorCode::FieldNotFound.message(format!("'{}' has no field '{n}'", layer.name)))?;
             out.extend(ds.fields.get(fi).map(|f| f.name.clone()));
         }
         Ok(out)
@@ -612,12 +617,13 @@ fn new_report(s: &mut Session, p: &Value) -> CmdResult {
     };
     r.groups = fields_of("groups", "a report groups by", MAX_GROUPS)?;
     if let Some(w) = ps(p, "where").map(str::trim).filter(|w| !w.is_empty()) {
-        rustgis_data::query::parse(w, ds)?;
+        rustgis_data::query::parse_with_diagnostics(w, ds)?;
         r.where_clause = w.to_string();
     }
     r.selected_only = b(p, "selectedOnly").unwrap_or(false);
     if let Some(sort) = ps(p, "sort") {
-        let fi = super::edit::kept_field(ds, sort, "a report")?.ok_or_else(|| format!("'{}' has no field '{sort}'", layer.name))?;
+        let fi = super::edit::kept_field(ds, sort, "a report")?
+            .ok_or_else(|| ErrorCode::FieldNotFound.message(format!("'{}' has no field '{sort}'", layer.name)))?;
         r.sort = ds.fields.get(fi).map(|f| f.name.clone());
     }
     r.descending = b(p, "descending").unwrap_or(false);
@@ -696,10 +702,8 @@ fn update(s: &mut Session, p: &Value) -> CmdResult {
     // A field named anew: a case twin's name is refused, as a report reads the first twin (#1955).
     let field = |n: &str| -> Result<String, String> {
         let ds = &l.ok_or("the report's layer isn't in the project")?.dataset;
-        super::edit::kept_field(ds, n, "a report")?
-            .and_then(|fi| ds.fields.get(fi))
-            .map(|f| f.name.clone())
-            .ok_or_else(|| format!("no field '{n}'"))
+        let fi = super::edit::kept_field(ds, n, "a report")?.ok_or_else(|| ErrorCode::FieldNotFound.message(format!("no field '{n}'")))?;
+        ds.fields.get(fi).map(|f| f.name.clone()).ok_or_else(|| format!("no field '{n}'"))
     };
     let mut cut = None;
     if let Some(n) = new_name {
@@ -712,7 +716,7 @@ fn update(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(w) = ps(p, "where") {
         let w = w.trim();
         if !w.is_empty() {
-            rustgis_data::query::parse(w, &l.ok_or("the report's layer isn't in the project")?.dataset)?;
+            rustgis_data::query::parse_with_diagnostics(w, &l.ok_or("the report's layer isn't in the project")?.dataset)?;
         }
         r.where_clause = w.to_string();
     }
@@ -728,7 +732,7 @@ fn update(s: &mut Session, p: &Value) -> CmdResult {
             if let Some(layer) = l
                 && layer.dataset.field_index(n).is_none()
             {
-                return Err(format!("no field '{n}'"));
+                return Err(ErrorCode::FieldNotFound.message(format!("no field '{n}'")));
             }
         }
         Some(Value::String(n)) => r.sort = Some(field(n)?),
@@ -772,7 +776,9 @@ fn subreport(s: &mut Session, p: &Value) -> CmdResult {
     let r = relationships(s).find(|r| r.name.eq_ignore_ascii_case(rel)).ok_or_else(|| format!("no relationship '{rel}'"))?;
     let other = opposite(r, &layer).ok_or_else(|| format!("the relationship '{}' doesn't involve '{layer}'", r.name))?.to_string();
     let name = r.name.clone();
-    let ds = &find_layer(s, &other).ok_or_else(|| format!("no layer named '{other}'"))?.dataset;
+    let ds = &find_layer(s, &other)
+        .ok_or_else(|| rustgis_data::error::ErrorCode::LayerNotFound.message(format!("no layer named '{other}'")))?
+        .dataset;
     let given = p.get("fields").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
     if given.len() > MAX_ITEMS {
         return Err(format!("fields has {} entries: a subreport lists at most {MAX_ITEMS}", given.len()));
@@ -780,7 +786,8 @@ fn subreport(s: &mut Session, p: &Value) -> CmdResult {
     let mut fields = Vec::new();
     for v in given {
         let n = v.as_str().ok_or("fields are field names")?;
-        let fi = super::edit::kept_field(ds, n, "a subreport")?.ok_or_else(|| format!("'{other}' has no field '{n}'"))?;
+        let fi = super::edit::kept_field(ds, n, "a subreport")?
+            .ok_or_else(|| ErrorCode::FieldNotFound.message(format!("'{other}' has no field '{n}'")))?;
         fields.extend(ds.fields.get(fi).map(|f| f.name.clone()));
     }
     add_section(s, &json!({"report": i}), Section::Subreport { relationship: name, fields })
@@ -844,7 +851,7 @@ fn open(s: &mut Session, p: &Value) -> CmdResult {
 /// A record's value as report text (nulls blank).
 fn cell(ds: &rustgis_data::Dataset, row: usize, fi: Option<usize>) -> String {
     match fi.map(|fi| ds.value(row, fi)) {
-        None | Some(rustgis_data::Value::Null) => String::new(),
+        None | Some(rustgis_data::ValueRef::Null) => String::new(),
         Some(v) => v.to_string(),
     }
 }
@@ -941,9 +948,9 @@ fn blocks(s: &Session, i: usize, out: &mut Vec<Block>, seen: &mut Vec<usize>, de
     }
     let key = |row: usize, fi: Option<usize>| -> Key {
         let v = fi.map(|fi| ds.value(row, fi));
-        match v.and_then(rustgis_data::Value::as_f64) {
+        match v.and_then(rustgis_data::ValueRef::as_f64) {
             Some(x) => Key::Num(x),
-            None => Key::Text(v.map(ToString::to_string).unwrap_or_default()),
+            None => Key::Text(v.map(|v| v.to_string()).unwrap_or_default()),
         }
     };
     let cmp = |a: &Key, b: &Key| match (a, b) {
@@ -1224,7 +1231,7 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
 fn detached(project: &crate::project::Project) -> crate::project::Project {
     let mut project = project.clone();
     for m in &mut project.maps {
-        m.detach_reads();
+        m.detach_output();
     }
     project
 }
@@ -1393,6 +1400,7 @@ fn report_pages_bytes(
             say_report_credits(s, &credits);
             say_report_clipped(s, &clipped);
             say_report_off_page(s, &drawn_layouts);
+            say_report_keys(s, &drawn_layouts);
             say_report_tables(s, tables);
             say_sections_not_drawn(s, pages, 1);
             say_report_pictures(s, pages, 1);
@@ -1436,6 +1444,7 @@ fn report_pages_bytes(
     say_report_credits(s, &credits);
     say_report_clipped(s, &clipped);
     say_report_off_page(s, &drawn_layouts);
+    say_report_keys(s, &drawn_layouts);
     super::layout::pictured_notices(s, &frames_pictured, &pages_pictured);
     say_report_tables(s, tables);
     say_sections_not_drawn(s, pages, n);
@@ -1613,6 +1622,22 @@ fn say_report_clipped(s: &mut Session, clipped: &ClippedTexts) {
         let Some(note) = rustgis_render::layout::clipped_text_notice(layout, &texts) else { continue };
         let name = crate::project::short_name(&layout.name);
         s.warn(format!("The report, layout \"{name}\": {note}"));
+    }
+}
+
+/// Says what the colorbars and bivariate keys of the layouts the report's pages draw leave out or
+/// draw as a placeholder (#5197), as a layout's export says it, each notice naming its layout.
+fn say_report_keys(s: &mut Session, drawn: &std::collections::BTreeSet<usize>) {
+    let mut said = Vec::new();
+    for layout in drawn.iter().filter_map(|li| s.project.layouts.get(*li)) {
+        let name = crate::project::short_name(&layout.name);
+        // An anchored one whose frame doesn't show its place isn't drawn (#3925).
+        let layout = rustgis_render::layout::anchored_page(layout, &s.project.maps);
+        let notes = rustgis_render::layout::colorbars_said(&layout, &s.project.maps);
+        said.extend(notes.into_iter().map(|(_, note)| note.prefixed(&format!("The report, layout \"{name}\""))));
+    }
+    for note in said {
+        s.say_warning(note);
     }
 }
 

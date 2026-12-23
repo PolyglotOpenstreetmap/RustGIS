@@ -15,6 +15,12 @@ use crate::{CmdResult, CommandSpec as C, OnACopy, Session};
 #[path = "select_info.rs"]
 mod info;
 
+/// Whether an Identify WMS Layer call reads a polygon layer, its tile layer's mask (#2530), so
+/// its inputs name a layer.
+pub(crate) fn feature_info_reads_mask(map: &rustgis_map::Map, p: &Value) -> bool {
+    info::mask_read(map, p).is_some()
+}
+
 pub fn commands() -> Vec<C> {
     let mut commands = vec![
         C::new("select.byAttributes", "Select By Attributes", "Home › Selection", by_attributes).roles(&[]).effects(crate::policy::Effects::NONE)
@@ -58,6 +64,7 @@ pub fn commands() -> Vec<C> {
             let id = s.layer_id(p)?;
             let n = s.map().layer(id).map(|l| l.dataset.features.len()).unwrap_or(0);
             set(s, id, (0..n).collect(), Mode::New);
+            say_streamed_covered(s, id, Covered::Selected);
             Ok(Value::Null)
         }).roles(&[]).effects(crate::policy::Effects::NONE).on_a_copy(OnACopy::UnlessItTouchesFiles).params(r#"{"layer"?: name|id (default: the active layer)}"#)
         .when(need_layer),
@@ -67,6 +74,7 @@ pub fn commands() -> Vec<C> {
             let selected = l.selection_mask();
             let rows: Vec<usize> = (0..l.dataset.features.len()).filter(|r| selected.get(*r) != Some(&true)).collect();
             set(s, id, rows, Mode::New);
+            say_streamed_covered(s, id, Covered::Switched);
             Ok(Value::Null)
         }).roles(&[]).effects(crate::policy::Effects::NONE).on_a_copy(OnACopy::UnlessItTouchesFiles).params(r#"{"layer"?: name|id (default: the active layer)}"#)
         .when(need_layer),
@@ -83,7 +91,7 @@ pub fn commands() -> Vec<C> {
             let id = s.layer_id(p)?;
             let l = s.map().layer(id).ok_or("no layer")?;
             if l.selection.is_empty() {
-                return Err("nothing is selected in this layer".into());
+                return Err(rustgis_data::error::ErrorCode::NothingSelected.message("nothing is selected in this layer"));
             }
             let mut ds = rustgis_data::Dataset::new(format!("{} selection", l.name), l.geometry_type(), l.dataset.fields.clone());
             // Its coordinates as they are, held in the layer's system, which it exports in.
@@ -91,9 +99,10 @@ pub fn commands() -> Vec<C> {
             ds.crs = l.dataset.crs;
             // What the import lost, Define Projection can't recover in the copy either.
             ds.crs_incomplete = l.dataset.crs_incomplete;
+            ds.crs_block = l.dataset.crs_block.clone();
             for r in &l.selection {
                 if let Some(f) = l.dataset.features.row(*r) {
-                    ds.push(f.geometry().cloned(), f.values().cloned().collect());
+                    ds.push(f.geometry().cloned(), f.values().map(|v| v.to_value()).collect());
                 }
             }
             let nid = super::layer::add_dataset(s, ds);
@@ -204,12 +213,24 @@ fn named_table(s: &Session, p: &Value) -> Result<Option<usize>, String> {
 }
 
 /// Selects rows of a standalone table by a where clause: the same engine and modes as a layer's,
-/// kept in memory with the table, and undone and redone with the project. A table has no
-/// definition query, time window or display filters, so every row is a candidate.
+/// kept in memory with the table, and undone and redone with the project. Only rows kept by the
+/// table's definition query are selected; hidden matches are reported, as for a layer.
 fn table_by_attributes(s: &mut Session, i: usize, p: &Value) -> CmdResult {
     let w = ps(p, "where").ok_or("where is required")?;
     let table = s.project.tables.get(i).ok_or("no such table")?;
-    let rows = rustgis_data::query::select_with_diagnostics(w, &table.dataset)?;
+    let resolved = table.resolve_rows(&table.dataset, rustgis_map::rows::Policy::Query);
+    let query_error = resolved.query_error;
+    let mut rows = rustgis_data::query::select_with_diagnostics(w, &table.dataset)?;
+    let mut hidden = Vec::new();
+    if let rustgis_map::rows::Rows::Subset(kept) = resolved.rows {
+        rows.retain(|r| {
+            let shown = kept.binary_search(r).is_ok();
+            if !shown {
+                hidden.push(*r);
+            }
+            shown
+        });
+    }
     let applied = rows.len();
     s.selection_intent = s.selection_intent.max(s.selection_epoch());
     let table = s.project.tables.get_mut(i).ok_or("no such table")?;
@@ -227,9 +248,28 @@ fn table_by_attributes(s: &mut Session, i: usize, p: &Value) -> CmdResult {
     table.selection.sort_unstable();
     table.selection.dedup();
     let selected = table.selection.len();
+    let unselected = hidden.iter().filter(|r| table.selection.binary_search(r).is_err()).count();
     let name = table.dataset.name.clone();
+    if let Some(error) = query_error {
+        s.notify_loss(
+            rustgis_data::loss::LossCode::AssumedNoQuery,
+            NoticeText::format(
+                "1 table with an unreadable definition query; selecting without that query: {name}: {error}",
+                [("name", name.clone().into()), ("error", error.into())],
+            ),
+        );
+    }
     // A template, so a translated interface says it in its language; the table's name stays literal.
     s.notify_text(NoticeText::format("{n} rows selected in {name}", [("n", selected.to_string().into()), ("name", name.into())]), false);
+    if unselected > 0 {
+        s.notify_text(
+            NoticeText::format(
+                "{n} more rows match but are hidden by the table's definition query, and aren't selected",
+                [("n", unselected.to_string().into())],
+            ),
+            false,
+        );
+    }
     Ok(json!({"selected": selected, "matched": applied}))
 }
 
@@ -369,6 +409,11 @@ fn by_polygon(s: &mut Session, p: &Value) -> CmdResult {
 /// The centre and radius of a radius selection, or why the request can't run: checked before any
 /// feature is looked at, so a refused request prepares no search.
 fn radius_request(s: &Session, p: &Value) -> Result<(Coord, f64), String> {
+    // Its centre and radius are a place and a distance on the globe, where a local engineering
+    // drawing has none (#1971).
+    if s.map().projection == rustgis_map::Projection::Engineering {
+        return Err("Select by Radius works on the globe, where a local engineering drawing has no place; use Select Layer By Location with a buffer instead".into());
+    }
     let lon = f(p, "lon").ok_or("lon is required")?;
     let lat = f(p, "lat").ok_or("lat is required")?;
     let radius = f(p, "radius").ok_or("radius is required in metres")?;
@@ -549,6 +594,144 @@ pub(crate) fn warn_bounded(s: &mut Session, bounded: &[(String, usize)]) {
     ));
 }
 
+/// What an area selection (rectangle, polygon or radius) searched of the layers read in place it
+/// could select from (#4630): only the features read for the view, so a few or none selected could
+/// mean the rest weren't looked at. Emits one notice naming the partly-read layers with the way to
+/// search them all, matching Select By Attributes' plain-text notice (#4498); layers read whole or
+/// fully, and layers held back by a group, say nothing.
+fn say_streamed_searched(s: &mut Session) {
+    let scale = s.scale();
+    let partly: Vec<(String, u64, Option<u64>)> = s.map_mut().selectable_layers(scale).filter_map(|l| partly_read(l)).collect();
+    let mut iter = partly.into_iter();
+    let Some(first) = iter.next() else { return };
+    let text = if iter.len() == 0 {
+        let (layer, read, total) = first;
+        match total {
+            Some(total) => NoticeText::format(
+                "{layer}: only {read} of its {total} features read for the view were searched: Load All Features (layer.loadAll) to search them all",
+                [("layer", layer.into()), ("read", read.to_string().into()), ("total", total.to_string().into())],
+            ),
+            None => NoticeText::format(
+                "{layer}: {read} features read for the view were searched; its total isn't known, so there may be more: Load All Features (layer.loadAll) to search them all",
+                [("layer", layer.into()), ("read", read.to_string().into())],
+            ),
+        }
+    } else {
+        let count = 1 + iter.len();
+        let entries = std::iter::once(first)
+            .chain(iter)
+            .map(|(layer, read, total)| match total {
+                Some(total) => NoticeText::format(
+                    "{layer} ({read} of {total})",
+                    [("layer", layer.into()), ("read", read.to_string().into()), ("total", total.to_string().into())],
+                ),
+                None => NoticeText::format("{layer} ({read}, total unknown)", [("layer", layer.into()), ("read", read.to_string().into())]),
+            })
+            .collect();
+        NoticeText::format(
+            "{count} streamed layers were searched only in the part read for the view ({layers}): Load All Features (layer.loadAll) to search them all",
+            [("count", count.to_string().into()), ("layers", crate::listed_text(entries))],
+        )
+    };
+    s.notify_text(text, false);
+}
+
+/// A layer read in place that holds only part of its features: its name, how many it holds and,
+/// when known, how many it has. `None` for a layer read whole or in full for the view.
+pub(super) fn partly_read(l: &rustgis_map::Layer) -> Option<(String, u64, Option<u64>)> {
+    let src = l.source.as_ref()?;
+    let read = l.dataset.features.len() as u64;
+    let total = src.exact_count();
+    let partial = match src.window() {
+        Some(w) if w.whole && w.kept == l.dataset.features.len() => false,
+        Some(_) => true,
+        None => total.is_none_or(|t| t > read),
+    };
+    partial.then(|| (l.name.clone(), read, total.filter(|t| *t > read)))
+}
+
+/// What a command did to the features of a layer read in place.
+#[derive(Clone, Copy)]
+enum Covered {
+    /// Select All.
+    Selected,
+    /// Switch Selection.
+    Switched,
+}
+
+/// Says that Select All or Switch Selection acted only on the features of layer `id` read for the
+/// view (#4919), as the other selecting commands say what they searched (#4498, #4630); nothing
+/// for a layer read whole or in full.
+fn say_streamed_covered(s: &mut Session, id: u32, what: Covered) {
+    let Some((layer, read, total)) = s.map().layer(id).and_then(partly_read) else { return };
+    let (layer, read) = (layer.into(), read.to_string().into());
+    let text = match (what, total) {
+        (Covered::Selected, Some(total)) => NoticeText::format(
+            "{layer}: only {read} of its {total} features read for the view were selected: Load All Features (layer.loadAll) to select them all",
+            [("layer", layer), ("read", read), ("total", total.to_string().into())],
+        ),
+        (Covered::Selected, None) => NoticeText::format(
+            "{layer}: {read} features read for the view were selected; its total isn't known, so there may be more: Load All Features (layer.loadAll) to select them all",
+            [("layer", layer), ("read", read)],
+        ),
+        (Covered::Switched, Some(total)) => NoticeText::format(
+            "{layer}: only {read} of its {total} features read for the view were switched: Load All Features (layer.loadAll) to switch them all",
+            [("layer", layer), ("read", read), ("total", total.to_string().into())],
+        ),
+        (Covered::Switched, None) => NoticeText::format(
+            "{layer}: {read} features read for the view were switched; its total isn't known, so there may be more: Load All Features (layer.loadAll) to switch them all",
+            [("layer", layer), ("read", read)],
+        ),
+    };
+    s.notify_text(text, false);
+}
+
+/// What looked at the features of a layer read in place ([`say_streamed_checked`]).
+#[derive(Clone, Copy)]
+pub(super) enum Checked {
+    /// A domain's count of the values outside it.
+    Domain,
+    /// Data Engineering, Exploratory Analysis without a definition query, or Find Similar
+    /// (whose ranking ignores the definition query; its selection still applies it).
+    Analysis,
+    /// Exploratory Analysis when a definition query filters the layer.
+    FilteredAnalysis,
+}
+
+/// Says that a check or an analysis of layer `id`'s values looked only at the features read for the
+/// view (#4940); nothing for a layer read whole or in full.
+pub(super) fn say_streamed_checked(s: &mut Session, id: u32, what: Checked) {
+    let Some((layer, read, total)) = s.map().layer(id).and_then(partly_read) else { return };
+    let (layer, read) = (layer.into(), read.to_string().into());
+    let text = match (what, total) {
+        (Checked::Domain, Some(total)) => NoticeText::format(
+            "{layer}: only {read} of its {total} features read for the view were checked: Load All Features (layer.loadAll) to check them all",
+            [("layer", layer), ("read", read), ("total", total.to_string().into())],
+        ),
+        (Checked::Domain, None) => NoticeText::format(
+            "{layer}: {read} features read for the view were checked; its total isn't known, so there may be more: Load All Features (layer.loadAll) to check them all",
+            [("layer", layer), ("read", read)],
+        ),
+        (Checked::Analysis, Some(total)) => NoticeText::format(
+            "{layer}: only {read} of its {total} features read for the view were analyzed: Load All Features (layer.loadAll) to analyze them all",
+            [("layer", layer), ("read", read), ("total", total.to_string().into())],
+        ),
+        (Checked::Analysis, None) => NoticeText::format(
+            "{layer}: {read} features read for the view were analyzed; its total isn't known, so there may be more: Load All Features (layer.loadAll) to analyze them all",
+            [("layer", layer), ("read", read)],
+        ),
+        (Checked::FilteredAnalysis, Some(total)) => NoticeText::format(
+            "{layer}: only {read} of its {total} features read for the view were considered: Load All Features (layer.loadAll) to analyze all features the definition query keeps",
+            [("layer", layer), ("read", read), ("total", total.to_string().into())],
+        ),
+        (Checked::FilteredAnalysis, None) => NoticeText::format(
+            "{layer}: {read} features read for the view were considered; its total isn't known, so there may be more: Load All Features (layer.loadAll) to analyze all features the definition query keeps",
+            [("layer", layer), ("read", read)],
+        ),
+    };
+    s.notify_text(text, false);
+}
+
 /// The hit count describes the query, regardless of whether its rows are added or removed.
 fn apply_hits(s: &mut Session, hits: Vec<(u32, Vec<usize>)>, m: Mode) -> CmdResult {
     if m == Mode::New {
@@ -559,6 +742,7 @@ fn apply_hits(s: &mut Session, hits: Vec<(u32, Vec<usize>)>, m: Mode) -> CmdResu
         total += rows.len();
         set(s, id, rows, if m == Mode::New { Mode::Add } else { m });
     }
+    say_streamed_searched(s);
     Ok(json!({"selected": total}))
 }
 
@@ -597,17 +781,31 @@ fn at_point(s: &mut Session, p: &Value) -> CmdResult {
 const MAX_IDENTIFIED: usize = 100;
 
 fn identify_inputs(s: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
-    if ps(p, "mode").and_then(PopupMode::from_code).unwrap_or(s.map().popup_mode) == PopupMode::None {
+    let mode = ps(p, "mode").and_then(PopupMode::from_code).unwrap_or(s.map().popup_mode);
+    if mode == PopupMode::None {
         return Ok(super::Inputs::layers(std::iter::empty()));
     }
     let point = Coord::new(f(p, "lon").ok_or("lon is required")?, f(p, "lat").ok_or("lat is required")?);
     let map = s.map();
-    Ok(super::Inputs::layers(
-        map.layers
+    let mut read: Vec<&rustgis_map::Layer> =
+        map.layers.iter().filter(|l| map.draws_at(l, s.scale()) && (!l.is_raster() || super::raster::covers_point(l, point))).collect();
+    // And the polygon layers masking the askable WMS tile layers, read for whether the point is
+    // inside their masks, so a WMS layer outside its mask isn't asked (#2530).
+    if mode != PopupMode::Selectable {
+        let picked = mode == PopupMode::SelectedInContents;
+        let masks = map
+            .tiles
             .iter()
-            .filter(|l| map.draws_at(l, s.scale()) && (!l.is_raster() || super::raster::covers_point(l, point)))
-            .map(|l| (map, l)),
-    ))
+            .filter(|t| info::askable(t, picked))
+            .filter_map(|t| map.mask_polygon_layer(t.mask.as_deref()?))
+            .filter_map(|i| map.layers.get(i));
+        for mask in masks {
+            if !read.iter().any(|l| l.id == mask.id) {
+                read.push(mask);
+            }
+        }
+    }
+    Ok(super::Inputs::layers(read.into_iter().map(|l| (map, l))))
 }
 
 fn identify(s: &mut Session, p: &Value) -> CmdResult {
@@ -688,6 +886,12 @@ fn identify_candidates(s: &mut Session, p: &Value) -> CmdResult {
         Some(pt) => s.map_mut().hits_at(pt, tol, scale, keep, first_layer, MAX_IDENTIFIED),
         None => Vec::new(),
     };
+    // A tile layer picked in the Layers pane is the one Selected in Layers asks (no map layer is
+    // active then, so none of theirs was found).
+    let picked = if mode == PopupMode::SelectedInContents { s.selected_tile() } else { None };
+    let web = matches!(mode, PopupMode::Topmost | PopupMode::Visible) || picked.is_some();
+    // A WMS layer whose mask leaves the point out draws nothing there: it isn't asked (#2530).
+    let outside = if web { info::outside_masks(s, lon, lat, picked) } else { Vec::new() };
     let map = s.map();
     // Features and the vector tile layers' features (tiles are never selectable), in the drawing
     // order of all the map's layers (#808), a higher depth priority on top as drawn: topmost takes
@@ -706,16 +910,14 @@ fn identify_candidates(s: &mut Session, p: &Value) -> CmdResult {
         let pixels = super::raster::pixels_at(s, lon, lat, keep, first_layer);
         ranked.extend(pixels.into_iter().map(|(i, v)| (place(rustgis_map::Drawn::Layer(i)), v)));
     }
-    // A tile layer picked in the Layers pane is the one Selected in Layers asks (no map layer is
-    // active then, so none of theirs was found).
-    let picked = if mode == PopupMode::SelectedInContents { s.selected_tile() } else { None };
-    let web = matches!(mode, PopupMode::Topmost | PopupMode::Visible) || picked.is_some();
+    let mut tile_notices = Vec::new();
     if web {
         // Topmost reads only those drawn over the feature found, up to the first with any.
         let found = ranked.iter().map(|(at, _)| *at).min().unwrap_or(usize::MAX);
         let keep = |i: usize| !first_layer || place(rustgis_map::Drawn::Tile(i)) < found;
-        let tiles = tile_features(s, lon, lat, tol_px, MAX_IDENTIFIED, first_layer, picked, keep);
+        let (tiles, notices) = tile_features(s, lon, lat, tol_px, MAX_IDENTIFIED, first_layer, picked, keep);
         ranked.extend(tiles.into_iter().map(|(i, v)| (place(rustgis_map::Drawn::Tile(i)), v)));
+        tile_notices = notices;
     }
     ranked.sort_by_key(|(at, _)| *at);
     let top = ranked.first().map(|(at, _)| *at);
@@ -729,13 +931,21 @@ fn identify_candidates(s: &mut Session, p: &Value) -> CmdResult {
     // all the map's layers, as all were before #808, isn't asked over what they found).
     let over_top =
         |i: usize| map.tiles.get(i).is_some_and(|t| t.over.is_some()) && top.is_some_and(|top| place(rustgis_map::Drawn::Tile(i)) < top);
-    let asks = if web && (!first_layer || results.is_empty() || info::topmost(s, lon, lat).is_some_and(over_top)) {
-        info::requests(s, lon, lat, first_layer, picked)
+    let asks = if web && (!first_layer || results.is_empty() || info::topmost(s, lon, lat, &outside).is_some_and(over_top)) {
+        info::requests(s, lon, lat, first_layer, picked, &outside)
     } else {
         Vec::new()
     };
     // Said whichever layer is reported: a WMS layer whose request reaches past it is never asked.
-    let refused = if web { info::refused(s, lon, lat, picked) } else { None };
+    let refused = if web { info::refused(s, lon, lat, picked, &outside) } else { None };
+    // Topmost tries the WMS layers drawn there from the top down to the one asked, each when it
+    // is drawn over what was found or nothing was: only those were left out by their masks.
+    let mut told = outside.clone();
+    if first_layer {
+        let asked = if asks.is_empty() { None } else { info::topmost(s, lon, lat, &outside) };
+        let under = asked.map_or(usize::MAX, |i| place(rustgis_map::Drawn::Tile(i)));
+        told.retain(|(i, ..)| (results.is_empty() || over_top(*i)) && place(rustgis_map::Drawn::Tile(*i)) < under);
+    }
     let mut raster_notices = if matches!(mode, PopupMode::Topmost | PopupMode::Visible) {
         super::raster::extent_unknown_notices(s, keep, |i| !first_layer || place(rustgis_map::Drawn::Layer(i)) < top.unwrap_or(usize::MAX))
     } else {
@@ -785,8 +995,17 @@ fn identify_candidates(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(notice) = refused {
         s.notify(notice, false);
     }
+    // Nor is one whose mask leaves the point out.
+    if let Some(notice) = info::outside_notice(&told) {
+        s.notify(notice, false);
+    }
     for notice in raster_notices {
         s.notify(notice, false);
+    }
+    // Identify is a read-only query; unreadable vector tiles use plain notices like WMS refusals
+    // and unknown-extent rasters above, and like map export's unreadable-tile notice (#4589).
+    for notice in tile_notices {
+        s.notify_text(notice, false);
     }
     out
 }
@@ -806,7 +1025,9 @@ fn lists_features(t: &rustgis_map::tiles::TileLayer, picked: bool) -> bool {
 /// The features of the vector tile layers drawn under a point, topmost layer first, each with
 /// its tile layer's index (only those `keep` takes; only the first layer with any when
 /// `first_layer`): those [`lists_features`] takes, or with `picked` (the tile layer picked in the
-/// Layers pane) only that one. The tiles looked at are those drawn there.
+/// Layers pane) only that one. The tiles looked at are those drawn there. Also returns one plain
+/// notice per eligible tile layer whose tiles near the point couldn't be read, even after `limit`
+/// features have been collected (without collecting more features).
 fn tile_features(
     s: &Session,
     lon: f64,
@@ -816,11 +1037,12 @@ fn tile_features(
     first_layer: bool,
     picked: Option<usize>,
     keep: impl Fn(usize) -> bool,
-) -> Vec<(usize, Value)> {
+) -> (Vec<(usize, Value)>, Vec<NoticeText>) {
     use rustgis_render::rustgis_tiles::{draw, mvt};
     let map = s.map();
-    let Some((at, m_per_px)) = info::merc_at(s, lon, lat).filter(|_| limit > 0) else { return Vec::new() };
+    let Some((at, m_per_px)) = info::merc_at(s, lon, lat).filter(|_| limit > 0) else { return (Vec::new(), Vec::new()) };
     let mut out = Vec::new();
+    let mut notices = Vec::new();
     // Top first as drawn (#2488): topmost reads the one drawn on top of those with any.
     for (i, t) in map.tiles_in_draw_order().into_iter().filter_map(|i| Some((i, map.tiles.get(i)?))) {
         let data = picked.is_none_or(|p| p == i) && lists_features(t, picked.is_some());
@@ -828,9 +1050,13 @@ fn tile_features(
             continue;
         }
         // Its tiles read under the open guard the layer kept, as when it is drawn (#4005).
-        let picked =
-            t.open_guard.with(|| draw::pick(&rustgis_render::tile_spec(t), at.x, at.y, m_per_px, tol_px as f32, limit - out.len()));
-        for p in &picked {
+        let picked = t
+            .open_guard
+            .with(|| draw::pick(&rustgis_render::tile_spec(t), at.x, at.y, m_per_px, tol_px as f32, limit.saturating_sub(out.len())));
+        if !picked.errors.is_empty() {
+            notices.push(tile_failure_notice(&t.name, &picked.errors));
+        }
+        for p in &picked.features {
             let attrs: serde_json::Map<String, Value> = p
                 .props
                 .iter()
@@ -846,11 +1072,31 @@ fn tile_features(
                 .collect();
             out.push((i, json!({"layer": format!("{} › {}", t.name, p.source_layer), "tileLayer": t.name, "sourceLayer": p.source_layer, "attributes": attrs})));
         }
-        if out.len() >= limit || (first_layer && !picked.is_empty()) {
+        if first_layer && !picked.features.is_empty() {
             break;
         }
     }
-    out
+    (out, notices)
+}
+
+/// Plain notice for a vector tile layer whose tiles couldn't be read during identify.
+fn tile_failure_notice(layer: &str, errors: &[rustgis_render::rustgis_tiles::draw::TileFailure]) -> NoticeText {
+    let reason = errors.iter().map(|e| e.reason.as_str()).collect::<Vec<_>>().join("; ");
+    let total: usize = errors.iter().map(|e| e.count).sum();
+    match total {
+        0 => NoticeText::format(
+            "{layer}: this layer's tiles couldn't be read ({reason}), so its features aren't listed",
+            [("layer", layer.to_string().into()), ("reason", reason.into())],
+        ),
+        1 => NoticeText::format(
+            "{layer}: 1 tile near the point couldn't be read ({reason}), so features there may be missing",
+            [("layer", layer.to_string().into()), ("reason", reason.into())],
+        ),
+        count => NoticeText::format(
+            "{layer}: {count} tiles near the point couldn't be read ({reason}), so features there may be missing",
+            [("layer", layer.to_string().into()), ("count", count.to_string().into()), ("reason", reason.into())],
+        ),
+    }
 }
 
 fn popup_mode(s: &mut Session, p: &Value) -> CmdResult {
@@ -1336,5 +1582,25 @@ mod tests {
         for kind in [TileKind::Raster, TileKind::Cog] {
             assert!(!lists_features(&tile(kind, "", false), true), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn tile_failure_notice_reports_counts_and_archive_level_failures() {
+        use rustgis_render::rustgis_tiles::draw::TileFailure;
+        let archive = tile_failure_notice("bad", &[TileFailure { count: 0, reason: "missing file".into() }]);
+        assert_eq!(archive.english(), "bad: this layer's tiles couldn't be read (missing file), so its features aren't listed");
+        assert!(matches!(archive, NoticeText::Format { .. }));
+
+        let single = tile_failure_notice("bad", &[TileFailure { count: 1, reason: "malformed field key".into() }]);
+        assert_eq!(single.english(), "bad: 1 tile near the point couldn't be read (malformed field key), so features there may be missing");
+
+        let multi = tile_failure_notice(
+            "bad",
+            &[TileFailure { count: 2, reason: "malformed field key".into() }, TileFailure { count: 1, reason: "http status: 500".into() }],
+        );
+        assert_eq!(
+            multi.english(),
+            "bad: 3 tiles near the point couldn't be read (malformed field key; http status: 500), so features there may be missing"
+        );
     }
 }

@@ -48,7 +48,7 @@ pub fn dataset(name: &str) -> Dataset {
 
 fn text<'a>(ds: &'a Dataset, row: usize, field: &str) -> Option<&'a str> {
     match ds.field_index(field).map(|fi| ds.value(row, fi)) {
-        Some(Value::Text(t)) => Some(t.as_str()),
+        Some(rustgis_data::ValueRef::Text(t)) => Some(t),
         _ => None,
     }
 }
@@ -573,6 +573,11 @@ pub fn scale_ratio(scale: f64) -> String {
 /// `v` rounded, its thousands apart with commas (`6,300,000`).
 pub fn thousands(v: f64) -> String {
     commas(&format!("{:.0}", v.clamp(0.0, 1e15)))
+}
+
+/// A count with its thousands apart with commas (`22,447`).
+pub fn count(n: usize) -> String {
+    commas(&n.to_string())
 }
 
 /// `digits`, a whole number written out, with its thousands apart with commas (`6300000` to

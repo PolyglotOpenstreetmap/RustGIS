@@ -10,6 +10,7 @@ documentation. RustGIS needs no model API key in this mode: the MCP client suppl
 rustgis-cli mcp --sample                # the World Atlas sample
 rustgis-cli mcp --data parcels.geojson  # your own data (--data more than once, or --project p.rgis)
 rustgis-cli mcp --access project        # use the saved project's folder
+rustgis-cli mcp --folder ~/maps         # Project folder access in ~/maps, without a saved project
 rustgis-cli mcp --access full           # Full access in a private session
 rustgis-cli mcp --yes                   # file, network and plugin calls within the original --yes grant
 rustgis-cli mcp --attach                # the desktop app that is already open (its MCP Relay)
@@ -72,14 +73,90 @@ VS Code (`.vscode/mcp.json`):
 ```
 
 If the agent can't find `rustgis-cli`, give its full path (see [Installation](installation.md)).
+
+### Without installing RustGIS
+
+The `rustgis-mcp` Python package gives the same server as a `rustgis-mcp` command, with the options
+of `rustgis-cli mcp`, so an agent can start it with [uv](https://docs.astral.sh/uv/) and nothing
+else installed. It runs the server built into the `rustgis` package of the same version, which it
+installs. `uvx` fetches both the first time and reuses them afterwards; `rustgis` has wheels for
+Linux, macOS and Windows on x86-64 and ARM64.
+
+```sh
+claude mcp add rustgis -- uvx rustgis-mcp --sample
+codex mcp add rustgis -- uvx rustgis-mcp --sample
+```
+
+In an `mcpServers` or `servers` configuration, the command is `uvx` and the arguments are
+`["rustgis-mcp", "--sample"]`. After `pip install rustgis-mcp`, `rustgis-mcp` runs without `uvx`.
+Its notes on standard error still begin `rustgis-cli:`.
+
+Claude Desktop and other clients that install MCP bundles can also add RustGIS without installing
+it first. Download the `.mcpb` file for your computer from the
+[latest release](https://github.com/opengeos/RustGIS/releases/latest)
+(`rustgis-mcp-<version>-macos-aarch64.mcpb` for a Mac with Apple silicon, `-windows-x86_64` for
+most Windows PCs) and open it in Claude Desktop. The bundle holds `rustgis-cli` and starts
+`rustgis-cli mcp --sample --folder <data folder>`: the agent works on the World Atlas sample, with
+Project folder access in the **Data folder** you choose during setup. It adds data from files there
+and exports to new files there, and can't overwrite a file, open a hidden one, or reach your other
+files or the internet through RustGIS. Like any `rustgis-cli mcp`, it offers the agent the
+[skills](user-guide/assistant.md#skills) you have turned on. For another access level, install
+RustGIS and configure `rustgis-cli mcp` as above.
+
 Then ask, for example:
 
 - "Which 5 countries have the largest GDP? Show them on the map."
 - "Buffer the cities by 200 km, colour the result by population and show me the map."
 - "Load ~/data/parcels.geojson, label the parcels with their owner and export the map to
-  parcels.png." (this reads and writes files, so it needs `--access full`, or `--access project`
-  for files in the saved project's folder; the agent adds the file with `"qgisStyle": false`, see
-  [What the agent may do](#what-the-agent-may-do))
+  parcels.png." (this reads and writes files, so it needs `--access full`, or `--folder` or
+  `--access project` for files in that folder; see [What the agent may do](#what-the-agent-may-do))
+
+### From the MCP Registry, in Docker
+
+From the release after 0.11.0, RustGIS is listed in the
+[MCP Registry](https://registry.modelcontextprotocol.io) as `io.github.opengeos/rustgis`, so
+clients that browse the registry can install it without `rustgis-cli` on your machine. The listing runs the
+[command line image](installation.md#the-command-line-in-docker) with
+[Docker](https://docs.docker.com/get-docker/), and the client asks for one setting:
+
+- **data_folder**: the folder of data RustGIS may use, as an absolute path without commas (Docker's
+  `--mount` reads a comma as the start of another setting). It is mounted at `/data` in the container,
+  so the agent opens `/data/parcels.geojson`, not the path on your machine. The container sees no
+  other folder of yours.
+
+The listing runs `rustgis-cli mcp --folder /data`, so the agent has
+[Project folder access](#project-folder-without-a-project) in `/data`: it adds data from files
+there and exports to new files there (on Linux, the container runs as user ID 1000, which needs
+permission on the folder), and can't overwrite a file or use the internet.
+
+The listing also names the release's [MCP bundles](#adding-it-to-an-agent), one per platform,
+and the [`rustgis-mcp` package](#without-installing-rustgis), which clients run with `uvx`
+`rustgis-mcp --sample --access <access_level>` (`ask` by default; `full` lets the agent read and
+write any file you can and use the internet), for clients that install those instead of running
+Docker.
+
+The agent can still load the World Atlas sample on request. Set up by hand with Full access, so
+the agent can also overwrite files in `/data` and use the internet, the server is:
+
+```json
+{
+  "mcpServers": {
+    "rustgis": {
+      "command": "docker",
+      "args": ["run", "-i", "--rm", "--mount", "type=bind,src=/absolute/path/to/data,dst=/data",
+               "ghcr.io/opengeos/rustgis-cli", "mcp", "--access", "full"]
+    }
+  }
+}
+```
+
+With `"--folder", "/data"` in place of `"--access", "full"`, it is the listing's server.
+
+The container can't reach the desktop app: `--attach` needs the app's relay on this computer's
+loopback address and its token file, and the container has neither. To work in the open app,
+register the native `rustgis-cli mcp --attach` (below), or point the client at the app itself
+with [MCP over HTTP](#mcp-over-http). The image also lacks the optional GDAL, DuckDB and
+GeoLibre programs.
 
 ## Managing the open desktop app
 
@@ -363,33 +440,62 @@ These behavioral tests in `crates/assistant/src/relay.rs` check the requirements
 | `list_layers` | The whole project in one call: path and unsaved changes, the view (centre, longitude/latitude extent, scale, projection), the active layer, layers in table-of-contents order (group, type, source, extent (rounded outwards to six decimals, so it still holds every coordinate), feature count (`extent` and the feature count are the whole table's; a layer with a definition query adds `shown`, the features it lets through, and `shownExtent`, their box (`null` when it lets none through), by the definition query alone (read with no map scale, time window or display filters), as Zoom to Layer frames; for a layer read in place `shown` counts the features loaded now and the entry adds `"shownOf": "loaded"`, and `shownExtent` is the source's whole extent), selection, definition query, renderer, labels, fields, visibility, transparency), web tile layers, basemap, tables and layouts with their page size in millimetres and their map frames. `name_filter` keeps the layers and tables whose name holds it; `include_fields: false` leaves fields out |
 | `view_map` | The map as a PNG image at the current view; `width` and `height` default to 1024 × 640, each clamped to 64–2048 pixels. A picture over 3.75 MiB (a satellite basemap near 2048 pixels) is drawn again smaller, and its caption gives the size drawn and the size asked. `layout` (a layout's name) draws its page instead, fitted to `width` (and `height` when given); `region` draws part of either at full detail: `[x, y, w, h]` in mm on a layout (up to 600 dpi), `[west, south, east, north]` in degrees on the map. What drawing it said (texts cut off, layers without their cast shadows) follows the caption |
 | `snapshot` | The map as a PNG with JSON metadata: `mode`, `width`, `height`, `extent` (longitude/latitude), `center`, `scale`, `projection`, `render_settled`, `saved` and `note`. `mode: "screen"` captures the RustGIS window through the relay, once the map has finished drawing or after `wait_s` seconds (default 5, clamped to 0–30); `overlays: false` leaves out the map's controls, scale bar, north arrow and sketches. `mode: "render"` draws offscreen at `max_width` (default 1024, clamped to 64–2048 pixels); height follows the view's shape, with each side capped at 2048. It works while the window is hidden. `mode: "auto"` (default) takes the screen when the map is on it. Unavailable screen captures fall back to render. `save_path` also writes the PNG to a file, which needs file access |
-| `search_commands` | Finds RustGIS commands by words: their ids, ribbon locations and parameters |
-| `run_command` | Runs a command by id with JSON parameters; each run that changes the project is one undo step. The result names the layers it added (`layersAdded`) and what the command said beside it (`notices`), including any parameters it ignored (`layer.moveDown ignores 'steps' (it reads layer)`). A notice that reports lost data with a [loss code](user-guide/loss-codes.md) is also in `losses`, as `{code, kind, text, action}`, so an agent can match the code: for an `assumed.*` code it can ask instead of guessing. A loss that has no code yet is only in `notices`. When the list doesn't fit the output budget beside the result, it is shortened (each entry's `code` and `kind`, then one entry per code with its `count`, then the codes alone) and `lossesTrimmed` is `true`; with the tightest budgets `losses` is left out and only `lossesTrimmed` says so. A failed command's error ends with a `losses:` line of JSON: one entry per code with its `kind`, `action` and `count`, then the counts alone, then the codes alone, or `lossesTrimmed: true` |
+| `search_commands` | Finds RustGIS commands by words (8 by default, `limit` up to 40) and says how many match. Each hit is brief: `id`, `label`, `keys` (the parameter keys, an optional one ending in `?`, cut at about 160 characters with `…`; empty when the help names none) and `changesProject`. A match in a command's id or label ranks above one only in its parameter help. `ids` (up to 5 command ids) gives those commands' full parameter help under `help`, with or instead of `query`; ids that name no command are listed under `unknown` |
+| `run_command` | Runs a command by id with JSON parameters; each run that changes the project is one undo step. The result names the layers it added (`layersAdded`) and what the command said beside it (`notices`). A call with a parameter the command doesn't read is refused and changes nothing: `layer.moveDown doesn't read 'steps', so nothing was run; its parameters: …` lists the parameters it takes, so the agent can correct the call. A notice that reports lost data with a [loss code](user-guide/loss-codes.md) is also in `losses`, as `{code, kind, text, action}`, so an agent can match the code: for an `assumed.*` code it can ask instead of guessing. A loss that has no code yet is only in `notices`. When the list doesn't fit the output budget beside the result, it is shortened (each entry's `code` and `kind`, then one entry per code with its `count`, then the codes alone) and `lossesTrimmed` is `true`; with the tightest budgets `losses` is left out and only `lossesTrimmed` says so. A failed command's error ends with a `losses:` line of JSON: one entry per code with its `kind`, `action` and `count`, then the counts alone, then the codes alone, or `lossesTrimmed: true` |
 | `run` | Runs several commands in one call, as one undo step (none when its lines only read the project, moved the view, exported, left a request, or ran a command that reports it changed nothing, such as a move to where the layers already are; a line that sets a value to the one it has still counts): a script in the `script.run` format (one `command-id {json}` per line, `#` comments). A failing line stops it, nothing it did to the project is kept, and the error names the line; files an earlier line wrote (an export) stay written. Answers `{success, result, lines, layersAdded, notices, losses, error, duration_s}`, where `result` is the last command's. Each line follows `run_command`'s rules, checked before any line runs |
-| `search_tools` | Finds geoprocessing tools by words |
-| `describe_tool` | A geoprocessing tool's parameters |
+| `search_tools` | Finds geoprocessing tools by words; each hit lists its parameters in brief (`params`: `input:layer distance:number=100 units?:Kilometers\|Meters…`, `?` when it may be left out, `=` its default) |
+| `describe_tool` | A geoprocessing tool's parameters in full, with each one's help |
 | `run_tool` | Runs a geoprocessing tool; its output is added to the map as a new layer (with `layersAdded`, `notices` and `losses` as for `run_command`), or to the project as a standalone table, which the result names (`table`) |
 | `read_features` | A vector layer's or a standalone table's attribute rows: `layer` (name or id) or `table` (a standalone table's name or id; a `layer` name that no layer has reads the table of that name), optional `where`, `fields`, `order_by`, `descending` and `selected` (layers only); `limit` defaults to 20, capped at 200. `expressions` (a list of `{name, expression}` in the [expression language](user-guide/expressions.md), such as `area('km2')`) computes values without changing the project; they come back under `_computed`, and `order_by` takes an expression's name as well as a field's (empty values sort last). Returns the matching count and rows with `_row`, and a layer's `_lon` and `_lat` |
-| `search_docs` | Searches this documentation and returns the best matching sections |
-| `read_doc` | Reads a documentation page or section as Markdown; `offset` (1-based line) and `limit` (default 2000 lines) page through long results using `next_offset` |
+| `search_docs` | Searches this documentation and the enabled skills and returns the best matching sections |
+| `read_doc` | Reads a documentation page or section as Markdown, or an enabled skill as page `skills/<name>`; `offset` (1-based line) and `limit` (default 2000 lines) page through long results using `next_offset` |
 
 MCP exposes these twelve tools: the eleven shared with the [AI Assistant](user-guide/assistant.md),
 plus `snapshot`. The assistant-only `delegate` and `load_skill` tools are
 not exposed through MCP. Instead, enabled [skills](user-guide/assistant.md#skills) are offered
 as MCP prompts (`prompts/list` and `prompts/get`) and as resources
-(`rustgis://skills/<name>`). Every built-in documentation page is a
+(`rustgis://skills/<name>`), and `search_docs` and `read_doc` reach them too, for a client
+with tools only. Every built-in documentation page is a
 resource (`rustgis://docs/cli.md`, `rustgis://docs/user-guide/maps.md`…) that a client can attach
-to a conversation. The server's instructions tell the model to check parameters in
-`search_commands`, give file paths in full and discover enabled skills with `resources/list`. Clients that offer
-prompts can also use `prompts/list`.
+to a conversation. The server's instructions list the command namespaces with how many commands
+each has, tell the model to run a command it knows and search for others, to give file paths in
+full and to read skills with `read_doc`; they stay under 3,500 characters, since some clients cut
+a server's instructions at 4,096. `list_layers`, `view_map`, `search_commands`, `run_command` and
+`run` carry `_meta: {"anthropic/alwaysLoad": true}`, so a client that loads tool definitions only
+when needed (Claude Code) loads these at the start; other clients ignore it.
 A command's `path` (and `coverage` in `layout.publication`, `dir` in a QGIS or GeoLibre import) may be `~` or start with `~/`, the
 home folder, or be relative: it is then read from the saved project's folder, and refused while
 the project isn't saved. The access level is checked against the full path. Used as given, so
 give them in full: other file parameters (a mosaic's `inputs`, a tool's `output`). Not paths to
 resolve, and used as given: `sourcecoop.list`'s `path` (a prefix in the bucket),
 `gp.setGeolibre`'s `path` (a program) and a plugin command's parameters.
-An “ignores” notice says which keys the command reads, if any. After a successful call,
-check the result and apply any remaining changes, passing the keys it reads. After a failure,
+For a script that does again what the agent did, `gp.historyScript` with a `path` writes the
+geoprocessing history as a Python script for the [`rustgis` package](python.md), and
+`gp.historyCode` writes one run as Python, a Script pane line or a `rustgis-cli` command. Writing
+it is a file write, so the access level applies. A notebook (`notebook.open`, `notebook.editCell`,
+`notebook.save`) holds code the agent writes itself. `project.sessionScript` returns every command
+the session ran that changed the project or wrote a file, as Python or as `run` lines, from the
+[session log](user-guide/workspace.md#session-log), and writes it to a file when given a `path`.
+What the log no longer holds isn't in it, and a command it can't run as it ran (one that failed,
+an undo in the `run` format) is a comment saying why. In the standalone server's own session it is
+an ordinary file command; in the desktop app's it reads the user's log, so it asks at every level.
+Without a `path`, its answer includes `{fileName, text, commands, comments}`. With a `path`, the
+file holds the script and the answer is `{fileName, commands, comments, path}` without `text`, so a
+large script is not copied into the tool result (in the browser nothing is written at `path`:
+the command answers with a pending download, and the answer once it is delivered keeps `text`).
+An agent that can't read files there leaves `path` out to get the script in the answer.
+An agent's call (`run_command`, each line of `run`, `run_tool`) with a key the command or tool
+doesn't read is refused before it runs, at every access level: run without that key, it could make
+part of a change that then needs Undo, on the desktop in the user's own history. A `run` script with
+such a line is refused before its first line runs, so an earlier line never writes a file or changes
+the project. The command line, Python, plugins and scripts
+the user runs still run without the key and say which it ignores. A failed call also
+returns `structuredContent` with its `message` and, when they are known, its `code` (an
+[error code](user-guide/error-codes.md)), its `subject` (`{"kind": "layer", "id": 3}`, the one layer
+of the active map the call names) and its `outcome`: `unchanged` (the project is as it was, and the
+command reaches nothing else) or `projectUnchanged` (the project is as it was; a file, service or
+setting the command reaches may not be). For a `run` that fails as its
+script runs it is the JSON of the answer, whose message is `error`, with the same parts in it. Without an `outcome`,
 check the project state before retrying. Successful JSON tool results use the default
 [tool-output budget](user-guide/assistant.md#tool-output-limits): an estimated 10,000 tokens
 per result. Read large documentation results in sections or continue with `next_offset`.
@@ -398,17 +504,52 @@ per result. Read large documentation results in sections or continue with `next_
 
 The standalone stdio server starts at **Ask**. Choose a level with `--access ask`,
 `--access project` or `--access full`. Start it with `--project path/to/atlas.rgis` to give
-Project folder a saved project. At Full access, adding a local file with `"qgisStyle": false`,
-when RustGIS can list the files its read opens in advance (a GeoTIFF with its `.aux.xml`, world
-file and `.prj`, a CSV, a GeoJSON, a GeoPackage), and saving to a new `.rgis`, or to the open
-project's own, run without approval, as in `rustgis-cli run`. Without `"qgisStyle": false`, Add
-Data also reads a QGIS style (`.qml`) beside the file, and a style can name pictures anywhere, so
-it asks. A save that would replace another existing file asks. The standalone server can't ask
-for approval, so it returns an error wherever the level still requires it. The error says what
-held the call back and what lets it run. At Full access it names the file when RustGIS can
-identify it (not, for example, a raster in a folder of more than 10,000 entries). For a style beside the file, it
-says to pass `"qgisStyle": false`. It can start a new project or load the sample in its own
+Project folder a saved project, or with `--folder DIR` for Project folder access in `DIR` without
+one (see [Project folder without a project](#project-folder-without-a-project)). At Full access, adding a local file when RustGIS can list the
+files its read opens in advance (a GeoTIFF with its `.aux.xml`, world file and `.prj`, a
+Shapefile with its `.shx`, `.dbf`, `.prj` and `.cpg`, a CSV, a GeoJSON, a GeoPackage), and saving
+to a new `.rgis`, or to the open project's own, run without approval, as in `rustgis-cli run`.
+Those files include the QGIS style (`.qml`) Add Data reads beside the file; for the agent it
+reads only the pictures embedded in that style, not those it names by file, which could be
+anywhere (`"qgisStyle": false` leaves the style unread). A save that would replace another
+existing file asks. The standalone server can't ask for approval, so it returns an error
+wherever the level still requires it. The error says what held the call back and what lets it
+run. At Full access it names the file when RustGIS can identify it (not, for example, a raster
+or Shapefile in a folder of more than 10,000 entries). It can start a new project or load the sample in its own
 session at any level. Use the desktop relay to approve requests to replace the open desktop project.
+An Import QGIS Style call by an MCP agent likewise reads only marker pictures embedded in a
+style. A QGIS project import from an attached agent with an explicit full grant follows the same
+rule. A marker whose picture this leaves unread is drawn as a circle and reported as
+`dropped.style-picture`.
+For `layer.addDataText` or `layer.addDataBytes`, a style supplied as `qgisStyleText` has no folder.
+A picture it names by file is unread for every caller and is reported as
+`dropped.marker-picture`; an embedded picture is read.
+
+### Project folder without a project
+
+`--folder DIR` gives the server Project folder access with `DIR` as the folder, by the same rules
+as a saved project's folder at `--access project` (see
+[the assistant's access levels](user-guide/assistant.md#access)). In `DIR` and the folders below
+it, the agent adds data from CSV, TSV, text, Excel, GeoJSON, FlatGeobuf, GeoParquet, GeoPackage,
+GPX, Shapefile and GeoTIFF files, and exports maps, features, tables and history scripts to new
+files. A Shapefile's parts and a GeoTIFF's world file, `.aux.xml`, `.ovr` and `.prj` must be plain
+files beside it too, and each is checked again as it is opened, also when a linked layer reads it
+later. Anything else needs approval, which the standalone server can't ask for, so those calls
+return an error: overwriting a file, hidden files and folders, links, other formats (a VRT, other
+rasters), files elsewhere and the internet. Give the agent full paths inside `DIR`; the server names the folder in
+its instructions.
+
+- `DIR` must be a folder that exists, inside your home folder or beside it: not the home folder
+  itself, one above it, a filesystem's root, or a hidden folder (or one inside one). `~` and
+  relative paths are read as in your shell. Links on the way to `DIR` are resolved at the start to
+  record the target folder and checked again on each file operation; while `DIR` is gone, no longer
+  a folder, or a link leads elsewhere, files ask again.
+- It sets the level, so it can't be combined with `--yes` or another `--access` (`--access project`
+  is allowed), nor with `--attach`, where the desktop app's own setting holds.
+- `--sample`, `--project` and `--data` open what they name as before, from anywhere. With
+  `--project`, `DIR` takes the place of that project's folder, and stays the folder if the agent
+  opens or saves another project.
+- `--save` follows its usual rules and may name a file outside `DIR`.
 
 The older standalone `--yes` option still works. It grants file, network and plugin access in a
 private session with the same file and SQL checks as `--access full`, and keeps the original

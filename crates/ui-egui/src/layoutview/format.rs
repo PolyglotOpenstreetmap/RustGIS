@@ -1,6 +1,7 @@
 //! The Format pane of the selected layout element; each element's own rows are in its file under `format/`.
 
 mod anchor;
+mod bivariate;
 mod chart;
 mod checklist;
 mod colorbar;
@@ -10,6 +11,7 @@ mod legend_breaks;
 mod north;
 mod picture;
 mod scalebar;
+mod shadow;
 mod shapes;
 mod table;
 mod text;
@@ -20,6 +22,8 @@ use crate::points::Unit;
 use crate::theme::{Tokens, semibold};
 use crate::widgets::Dragged;
 use anchor::*;
+use bivariate::*;
+pub(super) use bivariate::{class_orders, order_settles};
 use chart::*;
 use colorbar::*;
 use egui::{Color32, Ui, vec2};
@@ -29,11 +33,12 @@ use north::*;
 use picture::*;
 use rustgis_engine::map::layout::{
     Element, ElementKind, FrameShape, INK, LAYOUT_TEXT_SIZE, Layout, MAX_BACKGROUND_PADDING, MAX_BACKGROUND_RADIUS, MAX_BACKGROUND_WIDTH,
-    Orientation,
+    Orientation, PictureClip,
 };
 use rustgis_engine::map::symbology::Dash;
 use scalebar::*;
 use serde_json::{Value, json};
+use shadow::*;
 use shapes::*;
 use std::sync::Arc;
 use table::*;
@@ -61,6 +66,11 @@ pub(super) enum Field {
     Own(&'static str),
     /// A legend's own text for a layer, or for one of that layer's classes (#3436).
     Label { layer: Arc<str>, class: Option<Arc<str>> },
+    /// A map frame's grid's coordinate system, by the grid's instance, not its place (#4353).
+    Grid(u64),
+    /// A section line's name box, by the line's instance and the name it has: a line renamed
+    /// from outside drops the text, as one removed does.
+    Section(u64, Arc<str>),
 }
 
 impl From<&'static str> for Field {
@@ -84,42 +94,36 @@ pub(super) fn legend_text(kind: &ElementKind, layer: &str, class: Option<&str>) 
     text.cloned().unwrap_or_default()
 }
 
-/// A section line's place among its frame's, for the name box `field` is.
-pub(super) fn section_place(field: &Field) -> Option<usize> {
-    match field {
-        Field::Own(f) => SECTION_NAMES.iter().position(|n| n == f),
-        Field::Label { .. } => None,
-    }
-}
-
 /// The Filter box of a map frame shaped by a layer's polygons (#3457): it is sent inside the
 /// frame's `shape`, with its layer.
 pub(super) const SHAPE_FILTER: &str = "shape filter";
 
-/// The coordinate system boxes of a frame's grids, by the grid's place (#4019).
-pub(super) const GRID_CRS: [&str; rustgis_engine::map::layout::MAX_GRIDS] = ["crs", "crs1", "crs2", "crs3"];
+/// A frame's grid with that instance, and its place.
+pub(super) fn grid_at(kind: &ElementKind, instance: u64) -> Option<(usize, &rustgis_engine::map::layout::Grid)> {
+    kind.grid_list().enumerate().find(|(_, g)| g.instance.id() == instance)
+}
 
-/// A grid's place among its frame's, for the coordinate system box `field` is.
-pub(super) fn grid_place(field: &Field) -> Option<usize> {
-    match field {
-        Field::Own(f) => GRID_CRS.iter().position(|n| n == f),
-        Field::Label { .. } => None,
-    }
+/// A frame's section line with that instance, while it has that name.
+pub(super) fn section_of<'a>(kind: &'a ElementKind, instance: u64, name: &str) -> Option<&'a rustgis_engine::map::layout::Section> {
+    let ElementKind::MapFrame { sections, .. } = kind else { return None };
+    sections.iter().find(|s| s.instance.id() == instance && s.name == name)
 }
 
 /// The `layout.update` parameters giving `field`, whose value is `current`, the text `text`.
-pub(super) fn field_change(field: &Field, current: &str, text: String) -> Value {
-    let grid = grid_place(field);
+/// `place` is a grid's among its frame's, as it is now; `None` for any other field.
+pub(super) fn field_change(field: &Field, current: &str, text: String, place: Option<usize>) -> Value {
     match field {
-        // A section line is told by its name; a grid's coordinate system is as the box sends it.
-        Field::Own(_) if section_place(field).is_some() => json!({"section": {"name": current, "newName": text}}),
+        // A section line is told by its name.
+        Field::Section(..) => json!({"section": {"name": current, "newName": text}}),
         // Trimmed again: the command reads the text as given, and `save_fields` already trimmed it.
-        Field::Own(_) if grid.is_some() => match grid {
+        Field::Grid(_) => match place {
             Some(n @ 1..) => json!({"grid": {"crs": text.trim(), "index": n}}),
             _ => json!({"grid": {"crs": text.trim()}}),
         },
         // An emptied unit label gives the unit's abbreviation back.
         Field::Own("unitLabel") if text.is_empty() => json!({"unitLabel": Value::Null}),
+        // A bivariate key's order box is a list.
+        Field::Own(key @ ("xClasses" | "yClasses")) => json!({*key: order_named(&text)}),
         Field::Own(key) => json!({*key: text}),
         Field::Label { layer, class: None } => json!({"labels": {&**layer: text}}),
         Field::Label { layer, class: Some(class) } => json!({"classLabels": {&**layer: {&**class: text}}}),
@@ -160,7 +164,8 @@ pub(super) fn send(app: &mut RustGisApp, key: &DraftKey, current: &str, text: St
     // A blank label where the legend has none of its own changes nothing either.
     let unchanged = match &key.2 {
         Field::Own("name") => text.trim() == current || text.trim().is_empty(),
-        Field::Own(f) => SECTION_NAMES.contains(f) && text.trim() == current,
+        Field::Section(..) => text.trim() == current,
+        Field::Own(_) | Field::Grid(_) => false,
         Field::Label { .. } => current.is_empty() && text.trim().is_empty(),
     };
     if text == current || unchanged {
@@ -240,11 +245,10 @@ pub(super) fn outline_rows(
 ) {
     egui::Grid::new(grid).num_columns(2).show(ui, |ui| {
         ui.label(tl!("Color"));
-        let mut c = crate::theme::c32(line.color);
-        let resp = crate::widgets::color_button(ui, &mut c);
-        if resp.changed() {
+        let (resp, picked) = crate::widgets::rgba_button(ui, line.color);
+        if let Some(c) = picked {
             crate::widgets::one_step_per_press(app, &resp);
-            update(app, json!({line.key: {"color": crate::theme::rgba(c).hex()}}));
+            update(app, json!({line.key: {"color": c.hex()}}));
         }
         ui.end_row();
         let input_label = ui.label(tl!("Line width"));
@@ -414,9 +418,10 @@ pub(super) fn properties(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, li:
                     ElementKind::Text { .. } => text_rows(app, ui, &e, &update),
                     ElementKind::Legend { .. } => legend_property_rows(app, ui, li, &e, &update),
                     ElementKind::Colorbar { .. } => colorbar_rows(app, ui, layout, li, &e, &update),
+                    ElementKind::Bivariate(_) => bivariate_rows(app, ui, layout, li, &e, &update),
                     ElementKind::MapFrame { .. } => frame_rows(app, ui, li, &e, &update),
                     ElementKind::NorthArrow { .. } => north_arrow_rows(app, ui, &e, &update),
-                    ElementKind::Picture { .. } => picture_rows(app, ui, &e, &update),
+                    ElementKind::Picture { .. } => picture_rows(app, ui, li, &e, &update),
                     ElementKind::ScaleBar { .. } => scale_bar_rows(app, ui, layout, li, &e, &update),
                     ElementKind::Chart { .. } => chart_rows(app, ui, layout, li, &e, &update),
                     ElementKind::Table { .. } => table_look(app, ui, li, &e, &update),
@@ -424,8 +429,8 @@ pub(super) fn properties(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, li:
                     ElementKind::Line { .. } => line_rows(app, ui, li, &e, &update),
                     _ => {}
                 }
-                // A legend's, colorbar's, table's or chart's ink (#2257), on and off as a background
-                // is: off is the default dark grey, which isn't the same as a dark grey ink (a table
+                // A legend's, colorbar's, table's, chart's or bivariate key's ink (#2257), on and off
+                // as a background is: off is the default dark grey, which isn't the same as a dark grey ink (a table
                 // keeps its white cells only without one). Turned on, it starts white over a dark
                 // colour and dark grey otherwise (`first_ink`), so its text never disappears.
                 if e.kind.takes_ink() {
@@ -439,11 +444,10 @@ pub(super) fn properties(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, li:
                             update(app, json!({"color": ink}));
                         }
                         let Some(current) = ink else { return };
-                        let mut c = crate::theme::c32(current);
-                        let resp = crate::widgets::color_button(ui, &mut c);
-                        if resp.changed() {
+                        let (resp, picked) = crate::widgets::rgba_button(ui, current);
+                        if let Some(c) = picked {
                             crate::widgets::one_step_per_press(app, &resp);
-                            update(app, json!({"color": crate::theme::rgba(c).hex()}));
+                            update(app, json!({"color": c.hex()}));
                         }
                     });
                     ui.end_row();
@@ -470,11 +474,10 @@ pub(super) fn properties(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, li:
                 |ui| {
                     for (label, key, current) in [("Fill", "fill", b.fill), ("Outline", "outline", b.outline)] {
                         ui.label(tl!(label));
-                        let mut c = crate::theme::c32(current);
-                        let resp = crate::widgets::color_button(ui, &mut c);
-                        if resp.changed() {
+                        let (resp, picked) = crate::widgets::rgba_button(ui, current);
+                        if let Some(c) = picked {
                             crate::widgets::one_step_per_press(app, &resp);
-                            update(app, json!({"background": {key: crate::theme::rgba(c).hex()}}));
+                            update(app, json!({"background": {key: c.hex()}}));
                         }
                         ui.end_row();
                     }
@@ -506,6 +509,8 @@ pub(super) fn properties(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, li:
             );
         });
     }
+    // Its soft shadow (#3458), for every element that casts one.
+    shadow_section(app, ui, li, &e, &update);
     ui.add_space(8.0);
     if let ElementKind::MapFrame { .. } = e.kind {
         ui.toggle_value(&mut app.layout.navigate, tl!("Pan and Zoom Map"))
@@ -596,14 +601,18 @@ pub(super) fn first_ink(layout: &Layout, e: &Element) -> rustgis_engine::map::Rg
 /// Whether `e` is a map or a picture covering a page point (mm): what lies under it there doesn't
 /// show, and it has no one colour of its own. A map covers its shape, a picture its image as drawn,
 /// fitted and centred in its box (transparent pixels counted as covering), or the whole box where
-/// it doesn't decode and a placeholder is drawn. Only a picture whose box holds the point is
-/// decoded.
+/// it doesn't decode and a placeholder is drawn; a picture cut to a shape (#5200) covers that
+/// shape, with its image or its placeholder, turned as the picture is. Only an uncut picture whose
+/// box holds the point is decoded.
 fn hides(e: &Element, (x, y): (f64, f64)) -> bool {
+    // A turned picture is drawn turned about its centre, so the point is read in its unturned box.
+    let (x, y) = e.unturned(x, y);
     // The point in the box's unit square, and from the box's centre in millimetres.
     let (u, v) = ((x - e.x) / e.w, (y - e.y) / e.h);
     let (dx, dy) = (x - e.x - e.w / 2.0, y - e.y - e.h / 2.0);
     let in_box = (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v);
     match &e.kind {
+        ElementKind::Picture { clip, radius, .. } if *clip != PictureClip::Rectangle => clip.holds((e.x, e.y, e.w, e.h), *radius, (x, y)),
         ElementKind::Picture { image, .. } => {
             in_box
                 && rustgis_engine::render::picture_drawn_size(image).is_none_or(|(iw, ih)| {
@@ -641,12 +650,20 @@ fn winds_around(points: &[(f64, f64)], (x, y): (f64, f64)) -> bool {
 }
 
 /// The fills `e` draws at a page point (mm), the lower first: its background's, rounded corners
-/// counted as square, then a rectangle's or an ellipse's own. Maps, pictures, text and lines have
-/// no one fill to read.
+/// counted as square (a cut picture's along its shape, #5200), then a rectangle's or an ellipse's
+/// own. Maps, pictures, text and lines have no one fill to read.
 fn fills_at(e: &Element, (x, y): (f64, f64)) -> impl Iterator<Item = rustgis_engine::map::Rgba> {
     let (x, y) = e.unturned(x, y);
     let inside = |(bx, by, bw, bh): (f64, f64, f64, f64)| x >= bx && x <= bx + bw && y >= by && y <= by + bh;
-    let background = e.background.filter(|_| inside(e.background_box())).map(|b| b.fill);
+    let holds = |b: &rustgis_engine::map::layout::Background| match e.kind.picture_clip() {
+        Some((clip, radius)) if clip != PictureClip::Rectangle => {
+            // As the page draws it: the clip's corners grown by the padding, or the background's own.
+            let corner = if radius > 0.0 { radius + b.padding } else { 0.0 };
+            clip.holds(e.background_box(), b.radius.max(corner), (x, y))
+        }
+        _ => inside(e.background_box()),
+    };
+    let background = e.background.filter(holds).map(|b| b.fill);
     // The point from the box's centre, in half widths and half heights: within 1 of it, the ellipse.
     let from_centre = (((x - e.x) / e.w) * 2.0 - 1.0).hypot(((y - e.y) / e.h) * 2.0 - 1.0);
     let shape = match e.kind {

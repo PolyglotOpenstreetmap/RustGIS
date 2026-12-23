@@ -552,6 +552,17 @@ fn flush_stray_lines() {
     }
 }
 
+/// Formats a [`LossCode::DroppedGlyph`] notice for `subject` with the same wording and
+/// 256-character cap as renderer-recorded glyph notices, or `None` if `chars` is empty (#4992).
+pub fn missing_glyphs_note(subject: &str, chars: impl IntoIterator<Item = char>) -> Option<Note> {
+    let mut missing = MissingGlyphs::default();
+    missing.add(chars);
+    if missing.chars.is_empty() {
+        return None;
+    }
+    Some(Detail::Glyphs { subject: subject.to_string(), missing }.into_note())
+}
+
 /// Counts distinct unavailable glyphs actually omitted from text or replaced by a marker's
 /// fallback shape. Deduplication also prevents halos and repeated painting from inflating counts.
 pub(crate) fn missing_glyphs(chars: impl IntoIterator<Item = char>) {
@@ -802,6 +813,16 @@ pub(crate) fn legend_shadow_left_out(name: &str, what: &str) {
     );
 }
 
+/// Layout picture `named` (its layout, name and id), cut to a shape (#5200), isn't drawn: the
+/// picture it is recorded in, no larger than the page, couldn't be allocated.
+pub(crate) fn cut_picture_left_out(named: &str) {
+    note_loss(
+        format!("\0cut picture\0{named}"),
+        LossCode::DroppedPicture,
+        format!("{named}: its picture, cut to its shape, isn't drawn, as there isn't memory for it; a smaller export may draw it"),
+    );
+}
+
 /// Layer `name`'s legend swatch isn't drawn (#4127): the picture it is composited in couldn't be
 /// allocated.
 pub(crate) fn legend_swatch_left_out(name: &str) {
@@ -930,6 +951,70 @@ pub(crate) fn levels_by_batch(name: &str) {
     );
 }
 
+/// Layer `name`, set to be filled outside its polygons, draws them as they are, the setting kept:
+/// `why` ([`rustgis_map::Layer::inverted_apart_on`]: styled feature by feature, extruded, read in
+/// place, the globe).
+pub(crate) fn inverted_not_drawn(name: &str, why: &str) {
+    note_loss(
+        format!("{name}\0inverted kept\0{why}"),
+        LossCode::ApproximatedPolygonsInverted,
+        format!("{name}: it draws its polygons filled, not the map outside them, while {why}"),
+    );
+}
+
+/// Layer `name`, set to be filled outside its polygons, draws them as they are: copying the rings
+/// it cuts out of the view would take more memory than there is.
+pub(crate) fn inverted_past_memory(name: &str) {
+    note_loss(
+        format!("{name}\0inverted past memory"),
+        LossCode::ApproximatedPolygonsInverted,
+        format!(
+            "{name}: it draws its polygons filled, not the map outside them: their rings in view have more vertices than memory allows copying; zoom in, or filter or clip the layer to fewer features"
+        ),
+    );
+}
+
+/// Layer `name`, set to draw its features merged, draws them apart on the globe.
+pub(crate) fn merged_on_the_globe(name: &str) {
+    note_loss(
+        format!("{name}\0merged on the globe"),
+        LossCode::ApproximatedMergedFeatures,
+        format!("{name}: on the globe it draws its features apart, not merged: the flat map merges them"),
+    );
+}
+
+/// Layer `name` is set to draw its features merged and draws them apart, the setting kept: `why`
+/// ([`rustgis_map::Layer::merged_apart`]).
+pub(crate) fn merged_kept_not_drawn(name: &str, why: &str) {
+    note_loss(
+        format!("{name}\0merged kept\0{why}"),
+        LossCode::ApproximatedMergedFeatures,
+        format!("{name}: it draws its features apart, not merged, while {why}"),
+    );
+}
+
+/// Layer `name`, set to draw its features merged, draws them apart: its lines and polygons have
+/// more vertices than memory allows merging ([`rustgis_map::merge::merge`]).
+pub(crate) fn merged_past_memory(name: &str) {
+    note_loss(
+        format!("{name}\0merged past memory"),
+        LossCode::ApproximatedMergedFeatures,
+        format!(
+            "{name}: it draws its features apart, not merged: they have more vertices than memory allows merging; filter or clip the layer to fewer features to merge them"
+        ),
+    );
+}
+
+/// Layer `name`, read in place from its source, is set to draw its features merged and draws them
+/// apart: its batches and the features of each view change from frame to frame.
+pub(crate) fn merged_read_in_place(name: &str) {
+    note_loss(
+        format!("{name}\0merged in place"),
+        LossCode::ApproximatedMergedFeatures,
+        format!("{name}: read in place from its file, it draws its features apart, not merged: load all its features to merge them"),
+    );
+}
+
 /// Displaced points of layer `name`, drawn in symbol levels, whose marks went down a point at a
 /// time: a displacement group's points are drawn after the layer's other features, each whole.
 pub(crate) fn displaced_marks_unlevelled(name: &str) {
@@ -980,8 +1065,9 @@ pub(crate) fn obstacles_uncount(counted: std::collections::BTreeMap<String, usiz
 /// Notes what [`obstacles_left_out`] counted, a notice for each layer, and forgets it.
 fn flush_obstacles_left() {
     for (name, n) in OBSTACLES_LEFT.with(|m| std::mem::take(&mut *m.borrow_mut())) {
-        note(
+        note_loss(
             format!("{name}\0obstacles"),
+            LossCode::ApproximatedLabelObstacles,
             format!(
                 "{name}: {n} points, lines or polygons in view aren't kept off by labels, as a frame holds only as many obstacles as memory allows and walks only so much of its lines, outlines and fills; zoom in or filter the layer"
             ),
@@ -1096,6 +1182,82 @@ pub(crate) fn terrain_tiles_kept() -> bool {
 /// had tiles still on their way that may fail too.
 pub(crate) fn forget_terrain_tiles() {
     SAID.with_borrow_mut(|s| s.retain(|(key, _)| key != TERRAIN_TILES));
+}
+
+/// What to say of `n` elevation tiles of tile layer `layer` that the server has no data for
+/// (HTTP 404 or 410): routine over the sea, so not a loss (#3282).
+pub(crate) fn elevation_no_data_text(layer: &str, n: usize) -> String {
+    let tiles = if n == 1 { "1 elevation tile".to_string() } else { format!("{n} elevation tiles") };
+    format!("{layer}: {tiles} in view had no data, often over the sea, and are drawn flat, without hillshade or color relief")
+}
+
+/// What to say of `n` elevation tiles of tile layer `layer` that couldn't be read, the first for
+/// `reason` (#3282).
+pub(crate) fn elevation_failed_text(layer: &str, n: usize, reason: &str) -> String {
+    let tiles = if n == 1 { "1 elevation tile".to_string() } else { format!("{n} elevation tiles") };
+    format!(
+        "{layer}: {tiles} in view couldn't be read, so the ground they cover is drawn flat, without hillshade or color relief (first: {reason})"
+    )
+}
+
+/// What to say of `n` tiles of a plain raster layer `layer`, read from a raster-dem source, that
+/// the server has no data for (HTTP 404 or 410): not a loss, as for relief (#5292).
+pub(crate) fn raster_dem_no_data_text(layer: &str, n: usize) -> String {
+    let (tiles, parts, verb) =
+        if n == 1 { ("1 raster tile".to_string(), "that part", "is") } else { (format!("{n} raster tiles"), "those parts", "are") };
+    format!("{layer}: {tiles} in view had no data, so {parts} of its picture {verb} left out")
+}
+
+/// What to say of `n` tiles of a plain raster layer `layer`, read from a raster-dem source, that
+/// couldn't be read, the first for `reason` (#5292).
+pub(crate) fn raster_dem_failed_text(layer: &str, n: usize, reason: &str) -> String {
+    let (tiles, parts, verb) =
+        if n == 1 { ("1 raster tile".to_string(), "that part", "is") } else { (format!("{n} raster tiles"), "those parts", "are") };
+    format!("{layer}: {tiles} in view couldn't be read, so {parts} of its picture {verb} left out (first: {reason})")
+}
+
+/// Notes what the elevation tiles in view that drew nothing of the map's tile layer `index`,
+/// named `layer`, leave flat or out of its picture (`gaps`), each kind once a layer
+/// ([`ELEVATION_TILES`]; two layers of one name each): those the server has no data for as a plain
+/// notice, those that couldn't be read as a [`LossCode::DroppedReliefTiles`] or
+/// [`LossCode::DroppedRasterTiles`] loss.
+pub(crate) fn elevation_gaps(index: usize, layer: &str, gaps: &rustgis_tiles::ElevationGaps) {
+    elevation_gap_kind(index, layer, &gaps.relief, true);
+    elevation_gap_kind(index, layer, &gaps.raster, false);
+}
+
+fn elevation_gap_kind(index: usize, layer: &str, gaps: &rustgis_tiles::ElevationGapCounts, relief: bool) {
+    let kind = if relief { "relief" } else { "raster" };
+    if gaps.no_data > 0 {
+        let text = if relief { elevation_no_data_text(layer, gaps.no_data) } else { raster_dem_no_data_text(layer, gaps.no_data) };
+        note(format!("{ELEVATION_TILES}{kind}\0no data\0{index}\0{layer}"), text);
+    }
+    if gaps.failed > 0 {
+        let reason = gaps.reason.as_deref().unwrap_or("unknown");
+        let (code, text) = if relief {
+            (LossCode::DroppedReliefTiles, elevation_failed_text(layer, gaps.failed, reason))
+        } else {
+            (LossCode::DroppedRasterTiles, raster_dem_failed_text(layer, gaps.failed, reason))
+        };
+        note_loss(format!("{ELEVATION_TILES}{kind}\0failed\0{index}\0{layer}"), code, text);
+    }
+}
+
+/// Starts the kinds of the notices of a tile layer's elevation tiles that drew nothing
+/// ([`elevation_gaps`]).
+const ELEVATION_TILES: &str = "\0elevation tiles\0";
+
+/// The kinds of the notices of tile layers' elevation tiles that drew nothing this thread keeps
+/// already.
+pub(crate) fn elevation_gaps_kept() -> Vec<String> {
+    SAID.with_borrow(|s| s.iter().filter(|(key, _)| key.starts_with(ELEVATION_TILES)).map(|(key, _)| key.clone()).collect())
+}
+
+/// Forgets the notices of tile layers' elevation tiles that drew nothing but those of the kinds
+/// `kept` (said before), for a frame drawn again until its tiles have come: its last pass says
+/// the counts it drew, not its first, which had tiles still on their way.
+pub(crate) fn forget_elevation_gaps_but(kept: &[String]) {
+    SAID.with_borrow_mut(|s| s.retain(|(key, _)| !key.starts_with(ELEVATION_TILES) || kept.contains(key)));
 }
 
 /// Notes [`ground_without_height_text`].
@@ -1471,5 +1633,18 @@ mod missing_font_tests {
         layer(Some("Clean"));
         layer(None);
         assert!(take().is_empty(), "clean text must not report a loss");
+    }
+
+    #[test]
+    fn obstacle_budget_loss_survives_a_store_full_of_wall_notices() {
+        let (_, said) = crate::shadows_said(|| {
+            for i in 0..KEPT {
+                walls_left_plain(&format!("Layer {i}"), 1);
+            }
+            obstacles_left_out("Roads", 7);
+        });
+        let losses: Vec<_> = said.notices.iter().filter(|n| n.loss == Some(LossCode::ApproximatedLabelObstacles)).collect();
+        assert_eq!(losses.len(), 1, "{:?}", said.notices);
+        assert!(losses[0].contains("Roads: 7 points, lines or polygons"), "{losses:?}");
     }
 }

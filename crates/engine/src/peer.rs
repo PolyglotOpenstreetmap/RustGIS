@@ -171,6 +171,7 @@ fn source_choice(layer: Option<&rustgis_map::Layer>) -> Result<Option<String>, (
             &s.table,
             &s.shapefile_crs,
             &s.lidar_crs,
+            &s.parquet_crs,
             &s.dbf_encoding,
             s.embedded.as_deref(),
             s.gdal.as_ref().map(|g| (public(&g.path), &g.layer, g.family, &g.crs)),
@@ -191,6 +192,7 @@ fn source_choice(layer: Option<&rustgis_map::Layer>) -> Result<Option<String>, (
             &r.subdataset,
             &r.crs,
             r.placement,
+            &r.georef,
             r.time_zarr.as_ref().map(|z| (public(&z.store), &z.variable, &z.index, &z.dim, z.offset, &z.dates, &z.crs)),
             r.rows.as_ref().map(|g| (public(&g.url), g.bytes, g.bbox)),
         )

@@ -44,10 +44,14 @@ struct Form {
     rows: std::sync::Weak<rustgis_engine::data::Table>,
     kind: String,
     image: Option<u32>,
+    frame: Option<rustgis_engine::box_edit::Frame>,
     pending: bool,
     apply_after_fit: bool,
     proposal: Option<Proposal>,
     error: Option<String>,
+}
+fn grid_current(app: &RustGisApp, f: &Form) -> bool {
+    f.image.is_some() || f.frame.as_ref().is_none_or(|frame| *frame == crate::annotation::layer_frame(app))
 }
 fn valid(app: &RustGisApp, f: &Form) -> bool {
     app.session.map().instance_id() == f.map
@@ -146,6 +150,7 @@ pub(crate) fn open(app: &mut RustGisApp, p: &Value) -> Result<(), String> {
         rows: l.dataset.features.allocation_key(),
         kind: kind.into(),
         image: None,
+        frame: None,
         pending: false,
         apply_after_fit: false,
         proposal: None,
@@ -189,6 +194,15 @@ pub(crate) fn landed(app: &mut RustGisApp, request: Option<u64>, result: crate::
         #[cfg(not(target_arch = "wasm32"))]
         app.reads.cancel_shape_conversion(f.request);
         app.session.notify(tl!("Conversion closed because the source, selection or tool changed."), false);
+        return;
+    }
+    if !grid_current(app, &f) {
+        f.pending = false;
+        f.apply_after_fit = false;
+        f.proposal = None;
+        f.frame = None;
+        f.error = Some(tl!("The construction grid changed. Preview the conversion again.").into());
+        app.conversion.form = Some(f);
         return;
     }
     if let crate::Landed::Ran(Ok(ref answer)) = result
@@ -244,6 +258,19 @@ pub(crate) fn panel(app: &mut RustGisApp, ui: &mut egui::Ui) {
         app.session.notify(tl!("Conversion closed because the source, selection or tool changed."), false);
         return;
     }
+    if !grid_current(app, &f) {
+        let was_pending = f.pending;
+        let had_proposal = f.proposal.is_some();
+        #[cfg(not(target_arch = "wasm32"))]
+        if was_pending {
+            app.reads.cancel_shape_conversion(f.request);
+        }
+        f.pending = false;
+        f.apply_after_fit = false;
+        f.proposal = None;
+        f.frame = None;
+        f.error = (was_pending || had_proposal).then(|| tl!("The construction grid changed. Preview the conversion again.").into());
+    }
     ui.heading(tl!("Convert to Shape"));
     ui.small(tl!("Replaces only this polygon. Its ID and attributes are preserved. Apply is undoable."));
     let mut changed = false;
@@ -258,6 +285,7 @@ pub(crate) fn panel(app: &mut RustGisApp, ui: &mut egui::Ui) {
     if changed {
         f.proposal = None;
         f.image_stamp = None;
+        f.frame = None;
         f.error = None;
     }
     let reviewed = f.proposal.is_some();
@@ -301,23 +329,26 @@ pub(crate) fn panel(app: &mut RustGisApp, ui: &mut egui::Ui) {
         }
         return;
     }
+    let mut grid_changed = false;
     ui.add_enabled_ui(!f.pending, |ui| {
         let title = f
             .image
             .and_then(|id| app.session.map().layer(id))
-            .map(|l| l.name.clone())
+            .map(|l| crate::i18n::shaped(&l.name))
             .unwrap_or_else(|| crate::annotation::layer_grid_name(app));
-        egui::ComboBox::from_label(tl!("Construction Grid")).selected_text(crate::i18n::shaped(&title)).show_ui(ui, |ui| {
-            changed |= ui.selectable_value(&mut f.image, None, crate::annotation::layer_grid_name(app)).changed();
+        crate::annotation::labeled_combo_box(ui, "shape-convert-construction-grid", tl!("Construction Grid"), &title, |ui| {
+            grid_changed |= ui.selectable_value(&mut f.image, None, crate::annotation::layer_grid_name(app)).changed();
             for l in app.session.map().layers.iter().filter(|l| l.raster.is_some()) {
-                changed |= ui.selectable_value(&mut f.image, Some(l.id), crate::i18n::shaped(&l.name)).changed();
+                grid_changed |= ui.selectable_value(&mut f.image, Some(l.id), crate::i18n::shaped(&l.name)).changed();
             }
         });
     });
-    if changed {
+    if grid_changed {
+        let had_proposal = f.proposal.is_some();
         f.proposal = None;
         f.image_stamp = None;
-        f.error = None;
+        f.frame = None;
+        f.error = had_proposal.then(|| tl!("The construction grid changed. Preview the conversion again.").into());
     }
     let shape_layer_units = crate::annotation::grid_units(&crate::annotation::layer_frame(app)).unwrap_or_default();
     ui.small(if f.image.is_some() {
@@ -381,7 +412,12 @@ pub(crate) fn panel(app: &mut RustGisApp, ui: &mut egui::Ui) {
         f.error = None;
         let mut p = json!({"layer":f.layer,"row":f.row,"kind":f.kind,"request":f.request});
         if let Some(image) = f.image {
+            f.frame = None;
             p["image"] = json!(image);
+        } else {
+            let frame = crate::annotation::layer_frame(app);
+            p["frame"] = json!(&frame);
+            f.frame = Some(frame);
         }
         p
     });
@@ -397,7 +433,7 @@ fn number(ui: &mut egui::Ui, label: &str, value: &mut f64) {
     });
 }
 pub(crate) fn draw(app: &RustGisApp, painter: &egui::Painter, rect: egui::Rect) {
-    let Some(f) = app.conversion.form.as_ref().filter(|f| valid(app, f)) else { return };
+    let Some(f) = app.conversion.form.as_ref().filter(|f| valid(app, f) && grid_current(app, f)) else { return };
     let Some(p) = &f.proposal else { return };
     let Ok(rustgis_engine::data::Geometry::Polygon(polys)) = p.shape.geometry() else { return };
     let Some(ring) = polys.first().and_then(|p| p.first()) else { return };
@@ -427,7 +463,7 @@ mod tests {
         open(&mut app, &json!({"kind":"rotatedBox"})).unwrap();
         app
     }
-    fn harness(app: RustGisApp) -> egui_kittest::Harness<'static, RustGisApp> {
+    pub(super) fn harness(app: RustGisApp) -> egui_kittest::Harness<'static, RustGisApp> {
         egui_kittest::Harness::builder()
             .with_size(egui::vec2(500., 1100.))
             .with_max_steps(1000)
@@ -579,6 +615,79 @@ mod tests {
         h.run();
         assert!(h.state().conversion.form.is_none());
         assert_eq!(h.state().session.box_spec(id, 0).unwrap().frame, expected);
+    }
+
+    #[test]
+    fn shape_conversion_uses_the_maps_grid_for_a_geographic_layer() {
+        let expected = Frame { epsg: 31983, ..Frame::default() };
+        let b = BoxSpec { frame: expected.clone(), center: [500_000., -7_500_000.], width: 1_000., height: 1_000., angle: 0. };
+        let mut session = Session::new(Project::default());
+        session.map_mut().projection = rustgis_engine::map::Projection::from_code("EPSG:31983").unwrap();
+        let id = session.map_mut().add_dataset(Dataset::new("Imported", GeometryType::Polygon, vec![]));
+        session.active_layer = Some(id);
+        session.run("edit.enable", &json!({"on":true})).unwrap();
+        session.run("edit.addFeature", &json!({"geometry":rustgis_engine::data::io::geometry_to_geojson(&b.geometry().unwrap())})).unwrap();
+        let mut app = RustGisApp::new(session);
+        open(&mut app, &json!({"kind":"rotatedBox"})).unwrap();
+        let mut h = harness(app);
+        h.get_by_label("Convert Now").click();
+        h.run();
+        assert_eq!(h.state().session.box_spec(id, 0).unwrap().frame, expected);
+    }
+
+    #[test]
+    fn shape_conversion_invalidates_preview_and_pending_fit_when_map_grid_changes() {
+        let map_grid = Frame { epsg: 31983, ..Frame::default() };
+        let b = BoxSpec { frame: map_grid.clone(), center: [500_000., -7_500_000.], width: 1_000., height: 1_000., angle: 0. };
+        let make_app = || {
+            let mut session = Session::new(Project::default());
+            session.map_mut().projection = rustgis_engine::map::Projection::from_code("EPSG:31983").unwrap();
+            let id = session.map_mut().add_dataset(Dataset::new("Imported", GeometryType::Polygon, vec![]));
+            session.active_layer = Some(id);
+            session.run("edit.enable", &json!({"on":true})).unwrap();
+            session
+                .run("edit.addFeature", &json!({"geometry":rustgis_engine::data::io::geometry_to_geojson(&b.geometry().unwrap())}))
+                .unwrap();
+            let mut app = RustGisApp::new(session);
+            open(&mut app, &json!({"kind":"rotatedBox"})).unwrap();
+            (app, id)
+        };
+
+        // Changing the map projection invalidates a reviewed preview before Apply.
+        let (app, id) = make_app();
+        let mut h = harness(app);
+        h.get_by_label("Preview Conversion").click();
+        h.run();
+        assert!(h.state().conversion.form.as_ref().unwrap().proposal.is_some());
+        h.state_mut().session.map_mut().projection = rustgis_engine::map::Projection::WebMercator;
+        h.run();
+        assert!(h.state().conversion.form.as_ref().unwrap().proposal.is_none());
+        assert!(h.query_by_label("Apply Conversion").is_none());
+        h.get_by_label("Convert Now").click();
+        h.run();
+        // The grid the pane now offers on a Web Mercator map: the UTM zone around the view (#4906).
+        let now = crate::annotation::layer_frame(h.state());
+        assert_ne!(now, map_grid);
+        assert_eq!(h.state().session.box_spec(id, 0).unwrap().frame, now);
+
+        // A pending Convert Now fit whose map projection changed before landing must not apply.
+        let (mut app, id) = make_app();
+        let request = app.conversion.form.as_ref().unwrap().request;
+        let answer = app
+            .session
+            .run("edit.previewShapeConversion", &json!({"row":0,"kind":"rotatedBox","request":request,"frame":map_grid}))
+            .unwrap();
+        let form = app.conversion.form.as_mut().unwrap();
+        form.pending = true;
+        form.apply_after_fit = true;
+        form.frame = Some(map_grid);
+        let depth = app.session.undo_depth();
+        app.session.map_mut().projection = rustgis_engine::map::Projection::WebMercator;
+        landed(&mut app, Some(request), crate::Landed::Ran(Ok(answer)));
+        let form = app.conversion.form.as_ref().unwrap();
+        assert!(!form.pending && !form.apply_after_fit && form.proposal.is_none() && form.frame.is_none() && form.error.is_some());
+        assert_eq!(app.session.undo_depth(), depth);
+        assert!(app.session.box_spec(id, 0).is_none());
     }
 
     #[test]
@@ -854,5 +963,81 @@ mod overlap_tests {
         assert_eq!(app.conversion.menu.map(|t| (t.layer, t.row)), Some((id, 0)));
         pick(&mut app, c, true);
         assert_eq!(app.conversion.menu.map(|t| (t.layer, t.row)), Some((id, 1)));
+    }
+
+    #[test]
+    fn shape_conversion_notifies_when_grid_changes_after_preview() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = super::tests::app();
+        app.session.view_size = (800.0, 600.0);
+        assert!(app.session.zoom_to(&rustgis_engine::geom::Extent::new(-42.95, -20.80, -42.82, -20.70)));
+        let mut h = super::tests::harness(app);
+        h.get_by_label("Preview Conversion").click();
+        h.run();
+        assert!(h.state().conversion.form.as_ref().unwrap().proposal.is_some());
+        assert!(h.state().conversion.form.as_ref().unwrap().error.is_none());
+
+        // Move the view into another UTM zone while reviewing the completed preview.
+        assert!(h.state_mut().session.zoom_to(&rustgis_engine::geom::Extent::new(-49.0, -20.80, -48.8, -20.70)));
+        h.run();
+        let form = h.state().conversion.form.as_ref().unwrap();
+        assert!(form.proposal.is_none(), "stale preview must be cleared");
+        assert_eq!(
+            form.error.as_deref(),
+            Some("The construction grid changed. Preview the conversion again."),
+            "clearing a completed preview on grid change must show a notice"
+        );
+    }
+
+    #[test]
+    fn shape_conversion_grid_picker_notifies_on_proposal_and_clears_prior_error_without_one() {
+        use egui_kittest::kittest::Queryable;
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+        let mut app = super::tests::app();
+        let raster = Raster::new(
+            "image",
+            16,
+            16,
+            vec![vec![1.; 256]],
+            GeoTransform { origin_x: 840., origin_y: -840., pixel_width: 20., pixel_height: -20. },
+            Crs::from_epsg(3857).unwrap(),
+            None,
+            ColorHint::Gray,
+            "UInt8",
+        )
+        .unwrap();
+        let bytes = geotiff::write(&raster, 0).unwrap();
+        let image =
+            app.session.map_mut().add_raster("Image pixels", rustgis_engine::map::RasterLayer::from_bytes(raster, "image.tif", bytes));
+        let mut h = super::tests::harness(app);
+
+        // Switching grids after a completed preview must clear the preview and show the notice.
+        h.get_by_label("Preview Conversion").click();
+        h.run();
+        assert!(h.state().conversion.form.as_ref().unwrap().proposal.is_some());
+        h.get_by_label("Construction Grid").click();
+        h.run();
+        h.get_by_label("Image pixels").click();
+        h.run();
+        let form = h.state().conversion.form.as_ref().unwrap();
+        assert_eq!(form.image, Some(image));
+        assert!(form.proposal.is_none(), "switching grid must clear completed preview");
+        assert_eq!(
+            form.error.as_deref(),
+            Some("The construction grid changed. Preview the conversion again."),
+            "switching grid after a preview must show the stale-preview notice"
+        );
+
+        // Switching grids with no active proposal must clear any prior error message.
+        h.state_mut().conversion.form.as_mut().unwrap().error = Some("Earlier preview failed.".into());
+        h.run();
+        h.get_by_label("Construction Grid").click();
+        h.run();
+        h.get_by_label("Web Mercator grid metres").click();
+        h.run();
+        let form = h.state().conversion.form.as_ref().unwrap();
+        assert_eq!(form.image, None);
+        assert!(form.proposal.is_none());
+        assert_eq!(form.error, None, "switching grid with no proposal must clear prior errors");
     }
 }

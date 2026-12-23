@@ -44,8 +44,9 @@ removes a bookmark with the button beside it, and exports or imports them as a `
 file. Imported bookmarks show the same place on a map in another projection; places that projection
 can't show are skipped. Type a scale in the status bar to jump to it: the map zooms from the whole
 world in past 2:1, close enough for site plans at 1:20 and finds drawings at 1:1 (type `2:1` for twice
-life size). Beside it are the zoom level, bearing and pitch; click them to face north and look
-straight down again. More navigation tools are under [View effects](#view-effects) below.
+life size), or pick one from the list beside it, whose scales you can set in
+[**Settings › Zoom › Scale List**](workspace.md#views-and-tools). Beside it are the zoom level,
+bearing and pitch; click them to face north and look straight down again. More navigation tools are under [View effects](#view-effects) below.
 
 **Measurement units.** In **Home › Inspect › Measure**, choose **Metric** or **Imperial**.
 The choice is remembered and updates existing distance and area measurements, the live
@@ -124,7 +125,8 @@ tilt the map. Its arrow opens a menu for the exaggeration and a block diagram (b
 one, its box (the DEM's extent, or the current map view; over elevation tiles, only the view), its
 depth and the walls' colour. `map.terrain` sets it: `{"layer": "DEM"}`, or `{}` for the active raster layer when
 no terrain is on, or `{"tiles": "https://…/{z}/{x}/{y}.png", "encoding": "terrarium"}`, with `"exaggeration"`
-(0 to 20, default 1) to stretch the heights; `{"exaggeration": 2}` alone changes only that, and
+(0 to 20, default 1) to stretch the heights (a value outside it is drawn at the nearest limit, and said; a project
+saved with one, or a map imported with one, opens the same way, with a `changed.repaired` loss notice); `{"exaggeration": 2}` alone changes only that, and
 `{"off": true}` flattens the map again. Terrain is saved with the project and shows in exported
 maps; a flat (untilted) view, the globe and other projections stay flat, extruded layers are
 not lifted onto the relief yet, and identify and selection still pick on the flat ground. Over elevation tiles, a
@@ -165,8 +167,9 @@ a fill colour partly transparent is laid over `color`). The contacts go straight
 outlined: only where they cross the box's edge comes from the map, and the walls show no dip or
 thickness. Off every polygon the walls are `color`, and so is the background of a polygon with
 no solid fill. The hatches and markers of the class's fill layers (Fill Layers) over its topmost
-solid fill, or over `color` when it has none, are drawn on the wall too, in its plane and in
-perspective, as a geologic block diagram shows its rock units: a hatch's angle is from the
+solid fill (by level where the layer draws its fills in levels), or over `color` when it has
+none, are drawn on the wall too, in its plane and in perspective, as a geologic block diagram
+shows its rock units: a hatch's angle is from the
 horizontal (0° gives bedding lines), and a pattern is as big on the wall as on the ground at the
 view's centre (a reference scale grows it as it does on the ground). A pattern too fine to draw
 on a wall shows as its colour mixed over the fill. Gradient and shapeburst fills aren't drawn on
@@ -225,9 +228,9 @@ With water on the terrain (below), `"block": {"water": {"depth": 12}}` shows it 
 section: where the block's edge (a round block's circle too) runs inside a water polygon (the first in the layer's rows where
 they overlap, among the features its definition query keeps), the wall shows a band of water from
 the water's level down to its floor, over the walls' colours, in the water layer's solid fill (the
-topmost of its fill layers; one partly transparent laid over a light blue, as a section is opaque),
-lit as the wall is and darker with depth, half as bright at the full
-depth, with a line at the level and one along the floor as dark as the shore band. A DEM holds the
+topmost of its fill layers, by level where it draws them in levels; one partly transparent laid
+over a light blue, as a section is opaque), lit as the wall is and darker with
+depth, half as bright at the full depth, with a line at the level and one along the floor as dark as the shore band. A DEM holds the
 water's surface, not its bed, so the depth is given: `"depth"` in metres for every water body, or
 `"field": "prof"` names a numeric field of the water layer holding each one's depth (`"depth"` then
 serves the rows with no value, empty or 0). Both are stretched by the exaggeration, and the floor
@@ -335,8 +338,8 @@ side with a picture of the classes, hatches and contacts the map shows on it, un
 ground texture's pixel size; and **Base**, flat at the block's base. The texture holds no light:
 the 3D viewer lights the model, so a hillshade layer shown on the map is the one light baked in.
 Units are metres east (x), up (y) and south (z) of the box's south-west corner, scaled as at the
-box's centre, with heights above sea level times the exaggeration; the file's `extras` give the
-corner's longitude and latitude. The view's sky, fog and shadows aren't in the model, nor the
+box's centre, with heights above sea level times the exaggeration drawn; the file's `extras` give the
+corner's longitude and latitude and that exaggeration. The view's sky, fog and shadows aren't in the model, nor the
 water's section on the walls (said). In the desktop app it
 runs in the background, with the export and **Cancel** in the status bar (elevation tiles are
 waited for, up to a minute); from a script or the command line it runs to its end before it
@@ -403,7 +406,9 @@ The status bar shows the pointer's coordinates while it is over the map, and kee
 position (dimmed) when it leaves, so you can move to the status bar and click it. It reads `—`
 until the pointer has been over the map, and again after you switch to another map or open another
 project. Click the coordinates to step through six formats; the choice is remembered and also
-sets the right-click menu's first row. The same place in each:
+sets the right-click menu's first row. A local engineering drawing's map reads in its own metres
+whatever the format ([Local engineering drawings](coordinates.md#local-engineering-drawings)). The
+same place in each:
 
 | Format | Example | Notes |
 | --- | --- | --- |
@@ -569,7 +574,7 @@ The gallery also offers these tile layers.
   template (query parameters included), its zoom range and its credit, and Zoom To Layer its
   `bounds` (a layer's own `bounds`, when it has them, take precedence). The document's `minzoom` and `maxzoom` replace the layer's zoom range
   (`minZoom`, `maxZoom`); the layer's own stay only where the document names none. A layer's
-  `tms` and `subdomains` don't apply: the document's templates are used as they are.
+  `tms` and `subdomains` don't apply to the document's templates.
 - **Vector tiles** (Mapbox Vector Tiles, `.pbf`) from a template or a TileJSON address, drawn in
   a built-in style that knows the OpenMapTiles, Protomaps and Shortbread schemas.
 - **PMTiles archives** (`.pmtiles`) of raster or vector tiles: a web address, read a tile at a
@@ -680,6 +685,18 @@ minimum (a city's basemap from zoom 12 up, say), and its tiles at its maximum ar
 when zoomed in past it (`map.setTiles={"name":"OSM","minZoom":12,"maxZoom":16}`). Zoom levels
 are whole numbers from 0 to 24. A TileJSON, a MapLibre style, an archive or a GeoTIFF gives its
 own range, and a range given for one when it is added is ignored, with a notice that says so.
+For TileJSON and MapLibre sources, the map reports zoom levels it rounds or limits to 0–30.
+If the resulting minimum exceeds the maximum, it reports both levels and draws no tiles from
+that source.
+
+TileJSON and MapLibre sources use `scheme` to set the direction of tile rows. In `tms`, rows
+count from the south. In `xyz` (the default), they count from the north. A style source's
+explicit scheme takes precedence over its TileJSON's. An invalid scheme falls back to `xyz`
+with a notice. An explicit `{-y}` always counts from
+the south. Use `"tms": true` in `map.addTiles` for a direct template. RustGIS reports when
+it ignores that option on adding a layer, opening a project or importing a map. A GeoLibre
+layer's TMS setting does not override a TileJSON. Without a scheme, the default is XYZ.
+
 A blend mode (Multiply, Screen, Overlay, Darken, Lighten, Difference) combines a tile layer with
 what is drawn beneath it (tile layers, the basemap, and map layers when it's placed over them): stack imagery over a hillshade and set it to Multiply to
 let the terrain show through. Overlays stay over the basemaps; choosing a built-in basemap
@@ -687,6 +704,9 @@ removes the web basemaps but keeps the overlays. Tile layers are saved with the 
 their credits are shown in the corner of the map and drawn on exports. A layer's own credit
 (`attribution`) stands in place of its tiles' (a TileJSON's or an archive's), which show when it
 names none; a MapLibre style keeps its sources' credits beside it.
+
+**Tone** in a tile layer's menu greys, lightens or changes the contrast of that layer alone
+(`layer.tone`, see [Layer effects](cartography.md#layer-effects)).
 
 Use Explore to click features in vector PMTiles, MBTiles or MVT layers added as data and see
 their source-layer names and attributes in a pop-up. This works with **Topmost Layer** or
@@ -859,7 +879,9 @@ project switches its countries when the new borders arrive; others keep the laye
 
 ## Projections
 
-The flat map is drawn in Web Mercator by default. **View › Projection** switches it to another
+The flat map is drawn in Web Mercator by default; in a new project, the first layer added in a
+projected system of its own draws it in that system instead (see
+[The project's coordinate system](#the-projects-coordinate-system)). **View › Projection** switches it to another
 projection. The coordinate system button in the status bar opens the **Coordinate Systems**
 window (see [Finding a coordinate system](#finding-a-coordinate-system)), as does **Coordinate
 System…** on the right-click menu of the map's entry at the top of
@@ -1064,19 +1086,24 @@ its own (one drawn in longitude/latitude, say) is written in the project's syste
 can hold one (GeoPackage, Shapefile, FlatGeobuf, GeoParquet), and says so. A geocentric project system holds no map
 coordinates, so outputs and exports stay in longitude/latitude in it.
 
-**While it has none, take it from the first layer added** gives the project the system of the next
+**While it has none, take it from the first layer added**, on in a new project (**New Project**,
+the command line, Python, the browser and the phone start with it; the sample World Atlas and
+projects saved without it don't), gives the project the system of the next
 layer added from data (**Home › Add**: a file, a URL, a service, a database; or a map imported, an
 offline map opened, layers pasted) that says what system
 it is in (a raster's, or a file's such as a GeoPackage's or a Shapefile's `.prj`), and says so; Undo
 takes it back with the layer. A tool's output gives none. A feature layer in WGS 84 gives none,
 whether its file names it or names no system and it is taken for longitude/latitude, so a later
-layer in a projected system gives its own; nor does a raster read as WGS 84 because its coordinates
-look like degrees. A raster that names WGS 84 or another system in degrees gives that, and new maps
-then stay in Web Mercator. A large GeoTIFF file the app draws while its overview loads gives the
+layer in a projected system gives its own; nor does a raster in WGS 84, whether it names it or is
+read so because its coordinates look like degrees. A raster that names another system in degrees
+gives that, and maps then stay in Web Mercator. The map the layer went into is drawn in the system too, when it was
+empty and still in Web Mercator (the map of a new project), so a layer in a projected system is drawn
+as it is stored, without a Web Mercator copy of it; a map whose projection was changed keeps it, as
+does one that already held a layer in longitude/latitude. A large GeoTIFF file the app draws while its overview loads gives the
 system its header names as it is added; another raster read in place gives its system once its
 pixels have arrived, at the next change to the project. The setting and the option are saved with
-the project; an older RustGIS refuses a project that has them (it needs `project-crs`) rather than
-saving it again without them.
+the project; an older RustGIS refuses a project that has a system (it needs `project-crs`) rather
+than saving it again without it. A project still waiting for its first layer doesn't need it.
 
 In the **Coordinate Systems** window, **Use the project's** and **Use the first layer's** pick the
 project's system or that of the map's first layer with one, and Apply draws the map in it.
@@ -1194,3 +1221,11 @@ in the status bar tries the GPU again, as does the next start (the setting stays
 that follow from running out in the same moment aren't said on their own. Any other error the
 graphics card reports is said once, as the map (or, with the map on the CPU, the window) may
 then be drawn wrongly; so is running out of memory with the map already on the CPU.
+
+A tilted map's 3D layers use the graphics card in the desktop and phone apps whether GPU
+Rendering is on or off, so that a tilted city of extruded buildings moves smoothly. To keep
+them off the graphics card, turn GPU Rendering on and then off again: off by your choice, it
+keeps them on the CPU, and that is remembered too. Running out of memory while sending them to
+the card also leaves them on the CPU, with a notice, until GPU Rendering is next turned on (if it
+is already on, turn it off and on again); on the phone, which has no such switch, until the app
+is restarted.

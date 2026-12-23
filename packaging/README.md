@@ -8,6 +8,19 @@ to host yourself (see [Installation](../docs/installation.md#self-host-the-web-a
 and `cli.Dockerfile`, the command line's image. `.github/workflows/docker.yml` publishes both to
 ghcr.io.
 
+`mcpb/manifest.json` describes the MCP bundle (`rustgis-mcp-<version>-<os>-<arch>.mcpb`) that
+`package.sh` makes on every platform: `rustgis-cli` with that manifest, which clients such as
+Claude Desktop install as an MCP server (see [MCP Server](../docs/mcp.md)); its Data folder
+setting is passed as `--folder`. `package.sh` fills in
+its `@VERSION@`, `@PLATFORM@` and `@EXE@`, and the Release workflow's `mcpb` job checks each bundle
+with the MCPB tools. The bundles carry no signature of their own (`mcpb sign`), so clients show
+them as unsigned; the macOS `rustgis-cli` inside is signed and notarized like the CLI tarball.
+
+`pypi/rustgis-mcp/` is the `rustgis-mcp` package on PyPI, which only installs the `rustgis` package
+of the same version and gives its MCP server the command `rustgis-mcp`, so `uvx rustgis-mcp` and
+the MCP Registry's PyPI listing start it. Its `stamp.py` writes the workspace's version into it;
+`.github/workflows/python.yml` builds it and uploads it to PyPI after `rustgis`.
+
 ## Package managers
 
 After each release build, `.github/workflows/package-managers.yml` publishes the release to four

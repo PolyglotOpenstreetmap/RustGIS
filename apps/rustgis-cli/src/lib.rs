@@ -13,14 +13,14 @@
 //! rustgis-cli run … --strict [--allow dropped.ring]   # exit 3 when a command loses data (see the guide's loss codes)
 //! rustgis-cli run … --threads 4                    # the most threads one piece of work uses (default: the cores, up to 16)
 //! rustgis-cli ask [--sample | --project p.rgis | --data f.geojson …] "Which cities have over 10 million people?" \
-//!     [--provider anthropic|openai|chatgpt|gemini|openrouter|ollama|custom|requesty|trustedrouter|opper|mistral|ollama-cloud] [--model M] [--base-url URL] [--yes] [--save out.rgis] [--trace log.txt]
+//!     [--provider anthropic|openai|chatgpt|gemini|openrouter|ollama|custom|requesty|trustedrouter|opper|mistral|ollama-cloud|bedrock|bedrock-mantle] [--model M] [--base-url URL] [--yes] [--save out.rgis] [--trace log.txt]
 //! rustgis-cli ask --sample "Style the countries like this map" --image reference.png   # pictures go with the request (up to 4)
 //! rustgis-cli ask --models [--provider P]                # list the provider's models
 //! rustgis-cli ask --accounts | --account CLIENT_ID       # list or select a saved registration
 //! rustgis-cli ask --remove-account CLIENT_ID             # sign out and forget a saved registration
 //! rustgis-cli ask --login [--another-account]            # sign in with ChatGPT to use your ChatGPT plan
 //! rustgis-cli ask --logout
-//! rustgis-cli mcp [--sample | --project p.rgis | --data f.geojson …] [--yes | --access ask|project|full] [--save out.rgis]   # an MCP server on stdio
+//! rustgis-cli mcp [--sample | --project p.rgis | --data f.geojson …] [--yes | --access ask|project|full | --folder DIR] [--save out.rgis]   # an MCP server on stdio
 //! rustgis-cli mcp --attach [PORT] [--yes]   # the same, on the desktop app already open (its MCP Relay)
 //! rustgis-cli mcp-register [--client claude] [--name N] [--port P]   # register the open app's MCP over HTTP
 //! rustgis-cli plugins [install <file|folder> | uninstall <id> | enable <id> | disable <id>
@@ -33,7 +33,6 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 use std::io::{IsTerminal, Write};
-use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// `println!` that ignores a closed pipe (`rustgis-cli commands | head`).
@@ -53,11 +52,11 @@ use serde_json::{Map, Value, json};
 #[cfg(any(unix, windows))]
 mod mcp_input;
 
-fn usage() -> ExitCode {
+fn usage() -> u8 {
     eprintln!(
-        "usage:\n  rustgis-cli commands | tools\n  rustgis-cli explain [CODE]\n  rustgis-cli plugins [install <file|folder> | uninstall <id> | enable <id> | disable <id> | browse | get <id> | prepare <id>] [--registry URL]\n  rustgis-cli skills [add <SKILL.md|folder|.zip> | remove <name> | enable <name> | disable <name>]\n  rustgis-cli info <data>\n  rustgis-cli logo <out.png|out.ico|out.bmp> [--size N] [--canvas WxH --at X,Y (.bmp only)]\n  rustgis-cli render <data|project> <out.png> [--basemap NAME] [--tiles URL] [--width N] [--height N] [--dpi N] [--worldview auto|default|CODE] [--worldview-detail simplified|original]\n  rustgis-cli run [--sample] [--project P] [--data F]… --cmd 'id={{json}}'… [--save P] [--strict [--allow KIND|CODE]…] [--worldview auto|default|CODE] [--worldview-detail simplified|original]\n  rustgis-cli ask [--sample] [--project P] [--data F]… \"request\" [--image PICTURE]… [--provider P] [--model M] [--base-url URL] [--yes] [--save P]\n  rustgis-cli ask --models [--provider P]\n  rustgis-cli ask --login [--another-account] [--account CLIENT_ID] | --logout\n  rustgis-cli ask --accounts | --account CLIENT_ID | --remove-account CLIENT_ID\n  common options: --use-saved-secrets (use the connections, passwords, keys, ChatGPT sign-in and Earthdata Login token the RustGIS app saved; reads the system keychain), --threads N (the most threads one piece of work uses, 1-1024; default: the cores, up to 16), --read-budget-mib N (memory cap for complete chunked feature reads)\n  rustgis-cli mcp [--sample] [--project P] [--data F]… [--yes | --access ask|project|full] [--save P]\n  rustgis-cli mcp --attach [PORT] [--yes] [--token-file FILE] [--timeout SECONDS (5-600)]\n  rustgis-cli mcp-register [--client claude] [--name NAME] [--port PORT]"
+        "usage:\n  rustgis-cli commands | tools\n  rustgis-cli explain [CODE]\n  rustgis-cli plugins [install <file|folder> | uninstall <id> | enable <id> | disable <id> | browse | get <id> | prepare <id>] [--registry URL]\n  rustgis-cli skills [add <SKILL.md|folder|.zip> | remove <name> | enable <name> | disable <name>]\n  rustgis-cli info <data>\n  rustgis-cli logo <out.png|out.ico|out.bmp> [--size N] [--canvas WxH --at X,Y (.bmp only)]\n  rustgis-cli render <data|project> <out.png> [--basemap NAME] [--tiles URL] [--width N] [--height N] [--dpi N] [--worldview auto|default|CODE] [--worldview-detail simplified|original]\n  rustgis-cli run [--sample] [--project P] [--data F]… --cmd 'id={{json}}'… [--save P] [--strict [--allow KIND|CODE]…] [--worldview auto|default|CODE] [--worldview-detail simplified|original]\n  rustgis-cli ask [--sample] [--project P] [--data F]… \"request\" [--image PICTURE]… [--provider P] [--model M] [--base-url URL] [--yes] [--save P]\n  rustgis-cli ask --models [--provider P]\n  rustgis-cli ask --login [--another-account] [--account CLIENT_ID] | --logout\n  rustgis-cli ask --accounts | --account CLIENT_ID | --remove-account CLIENT_ID\n  common options: --use-saved-secrets (use the connections, passwords, keys, ChatGPT sign-in and Earthdata Login token the RustGIS app saved; reads the system keychain), --threads N (the most threads one piece of work uses, 1-1024; default: the cores, up to 16), --read-budget-mib N (memory cap for complete chunked feature reads)\n  rustgis-cli mcp [--sample] [--project P] [--data F]… [--yes | --access ask|project|full | --folder DIR] [--save P]\n  rustgis-cli mcp --attach [PORT] [--yes] [--token-file FILE] [--timeout SECONDS (5-600)]\n  rustgis-cli mcp-register [--client claude] [--name NAME] [--port PORT]"
     );
-    ExitCode::from(2)
+    2
 }
 
 /// `explain [CODE]`: what an error or loss code means and what to do about it, from the text built into
@@ -338,6 +337,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--token-file",
     "--timeout",
     "--access",
+    "--folder",
     "--threads",
     "--read-budget-mib",
     "--image",
@@ -733,14 +733,21 @@ fn ask(s: &mut Session, args: &[String], saved: Option<&Saved>, env: &Environmen
         }
         provider::use_catalog(&mut cfg, &models, explicit);
     }
-    if args.iter().any(|a| a == "--models") {
+    if models {
+        if let Some(why) = cfg.models_missing() {
+            return Err(format!("{provider}: {why}"));
+        }
         let r = transport(&provider::models_request(&cfg))?;
         if signed_in {
             for m in provider::parse_catalog(&r)? {
                 out!("{}\t{}", m.id, m.name);
             }
         } else {
-            for m in provider::parse_models(cfg.api(), &r)? {
+            let (ids, notice) = provider::parse_models_with_notice(cfg.api(), &r)?;
+            if let Some(why) = notice {
+                eprintln!("rustgis-cli: {why}");
+            }
+            for m in ids {
                 out!("{m}");
             }
         }
@@ -871,9 +878,19 @@ fn scrub_json_value(value: &mut Value, key: &str, depth: usize) {
             }
         }
         Value::Object(map) => {
+            // Signed rounds must be replayed verbatim. Their text can also
+            // contain private sections split across several sibling blocks.
+            if map.get("role").and_then(Value::as_str) == Some("assistant")
+                && let Some(content) = map.get_mut("content")
+                && content.as_array().is_some_and(|blocks| blocks.iter().any(|b| b.get("reasoningContent").is_some()))
+            {
+                *content = Value::String("[redacted]".into());
+            }
             let entries = std::mem::take(map);
             for (k, mut v) in entries {
-                let sensitive = rustgis_engine::data::address::log_sensitive(&k);
+                // The native Converse replay and the next request's signed blocks are private.
+                let sensitive = matches!(k.as_str(), "converseContent" | "reasoningContent" | "reasoning_content")
+                    || rustgis_engine::data::address::log_sensitive(&k);
                 let k = mask_trace_secrets(&rustgis_engine::data::diagnostics::redact_parameter(&k), key);
                 if sensitive {
                     v = Value::String("[redacted]".into());
@@ -1078,11 +1095,38 @@ fn read_error(why: rustgis_assistant::framing::Error, source: &str) -> String {
     }
 }
 
+/// `mcp --folder DIR`: the folder Project folder access works in, in place of a saved project's
+/// folder ([`rustgis_engine::policy::GrantedFolder`]). It gives that level, so it is refused with
+/// `--yes` or another `--access`, and with `--attach`, where the app's own setting holds. `None`
+/// without it.
+fn mcp_folder(args: &[String]) -> Result<Option<rustgis_engine::policy::GrantedFolder>, String> {
+    if args.iter().any(|a| a.starts_with("--folder=")) {
+        return Err("mcp --folder: give the folder after a space, as --folder DIR".into());
+    }
+    let Some(given) = opt(args, "--folder") else { return Ok(None) };
+    if args.iter().filter(|a| *a == "--folder").count() > 1 {
+        return Err("mcp --folder: give one folder".into());
+    }
+    if args.iter().any(|a| a == "--attach") {
+        return Err("mcp --attach uses the desktop app's Connected agent access setting; --folder is for a server's own project".into());
+    }
+    if args.iter().any(|a| a == "--yes") {
+        return Err("mcp: choose either --yes or --folder".into());
+    }
+    if let Some(level) = opt(args, "--access").filter(|level| *level != "project") {
+        return Err(format!("mcp --folder gives Project folder access in that folder; leave out --access {level}"));
+    }
+    rustgis_engine::policy::GrantedFolder::new(std::path::Path::new(&in_shell(given)))
+        .map(Some)
+        .map_err(|e| format!("mcp --folder {given}: {e}"))
+}
+
 /// `mcp`: a Model Context Protocol server on standard input and output, one JSON-RPC message per
 /// line, until the client closes its end. Only messages go to standard output; notes go to
 /// standard error. `--attach [PORT]` serves the same protocol on the desktop app's session
 /// instead of a private one.
-fn mcp(s: &mut Session, args: &[String]) -> Result<(), String> {
+/// `folder` is the one [`mcp_folder`] checked at start.
+fn mcp(s: &mut Session, args: &[String], folder: Option<rustgis_engine::policy::GrantedFolder>) -> Result<(), String> {
     use rustgis_assistant::AssistantAccess;
     let allow_access = args.iter().any(|a| a == "--yes");
     let level = opt(args, "--access");
@@ -1119,6 +1163,7 @@ fn mcp(s: &mut Session, args: &[String]) -> Result<(), String> {
     let mut server = rustgis_assistant::mcp::Server::new(allow_access);
     server.skills = rustgis_assistant::skills::installed();
     server.access_level = match level {
+        None if folder.is_some() => Some(AssistantAccess::ProjectFolder),
         Some("ask") | None if !allow_access => Some(AssistantAccess::Ask),
         Some("project") => Some(AssistantAccess::ProjectFolder),
         Some("full") => Some(AssistantAccess::Full),
@@ -1130,11 +1175,14 @@ fn mcp(s: &mut Session, args: &[String]) -> Result<(), String> {
         Some((read, write, finish)) => (Some(read), Some(write), Some(finish)),
         None => (None, None, None),
     };
-    eprintln!(
-        "rustgis-cli: MCP server ready ({} layers; access: {})",
-        s.map().layers.len(),
-        level.unwrap_or(if allow_access { "--yes" } else { "ask" })
-    );
+    let access = match &folder {
+        Some(folder) => format!("project, in {}", folder.real().display()),
+        None => level.unwrap_or(if allow_access { "--yes" } else { "ask" }).to_string(),
+    };
+    if let Some(folder) = folder {
+        s.grant_assistant_folder(folder);
+    }
+    eprintln!("rustgis-cli: MCP server ready ({} layers; access: {access})", s.map().layers.len());
     if level == Some("project") && s.assistant_project_folder().is_err() {
         eprintln!("rustgis-cli: the project has no saved folder of its own, so files and the internet ask (and are refused here)");
     }
@@ -1285,18 +1333,22 @@ fn mcp_stdio(
     }
 }
 
-/// Runs the command line, then stops the session plugins' programs its commands started.
-fn main() -> ExitCode {
+/// Runs the command line on `args` (the program's arguments without its name, such as
+/// `["mcp", "--sample"]`), stops the session plugins' programs its commands started, and returns
+/// the exit status. The `rustgis-cli` program and the Python package's `rustgis-mcp` both call
+/// it, so the two take the same options. It reads standard input, writes standard output and
+/// error, and installs the process's panic hook: it is meant to be the whole of a process's work.
+pub fn main_with(args: Vec<String>) -> u8 {
     // A bug caught in a command says so, with a reference to its details.
     rustgis_engine::data::incident::install();
-    let code = cli();
+    let code = cli(args);
     // Session plugins' programs a command started end with the command line.
     rustgis_engine::plugins::session::stop_all();
     code
 }
 
 /// The command line: loads the plugins, then runs the subcommand the arguments name.
-fn cli() -> ExitCode {
+fn cli(args: Vec<String>) -> u8 {
     // Datum grids: RustGIS's own folder, then those PROJ uses on this computer (#2032 A4).
     rustgis_engine::data::raster::crs::use_grid_folders();
     // A RUSTGIS_MEMORY_BYTES left set would change every memory limit; say so on each run.
@@ -1308,20 +1360,32 @@ fn cli() -> ExitCode {
             m as f64 / (1u64 << 30) as f64
         );
     }
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first().map(|s| s.as_str()) else { return usage() };
     let strict = match Strict::from_args(cmd, &args) {
         Ok(strict) => strict,
         Err(e) => {
             eprintln!("rustgis-cli: {e}");
-            return ExitCode::from(2);
+            return 2;
         }
     };
     // Before plugins load or anything is read or downloaded.
+    if cmd != "mcp" && args.iter().any(|a| a == "--folder" || a.starts_with("--folder=")) {
+        eprintln!("rustgis-cli: --folder belongs to mcp");
+        return 2;
+    }
     if let Err(e) = check_values(cmd, &args) {
         eprintln!("rustgis-cli: {e}");
-        return ExitCode::from(2);
+        return 2;
     }
+    // Checked and bound once, before plugins load: the server works in this folder, not in
+    // whatever the path leads to later.
+    let mut granted = match if cmd == "mcp" { mcp_folder(&args) } else { Ok(None) } {
+        Ok(granted) => granted,
+        Err(e) => {
+            eprintln!("rustgis-cli: {e}");
+            return 2;
+        }
+    };
     let attaching = cmd == "mcp" && args.iter().any(|a| a == "--attach");
     if let Some(value) = args.iter().find_map(|a| a.strip_prefix("--read-budget-mib=")).or_else(|| opt(&args, "--read-budget-mib")) {
         use rustgis_engine::data::source::read_budget;
@@ -1329,11 +1393,11 @@ fn cli() -> ExitCode {
             eprintln!(
                 "rustgis-cli: --read-budget-mib applies to local reads. Set it in the open app under Settings › Performance › Whole-Read Memory."
             );
-            return ExitCode::from(2);
+            return 2;
         }
         if !value.parse::<u32>().is_ok_and(|n| read_budget::set(Some(n)).is_ok()) {
             eprintln!("rustgis-cli: --read-budget-mib {value}: expected a whole number from 1 to {}", read_budget::MOST_MIB);
-            return ExitCode::from(2);
+            return 2;
         }
         if let Some(note) = read_budget::lowered_note() {
             eprintln!("rustgis-cli: {note}");
@@ -1350,7 +1414,7 @@ fn cli() -> ExitCode {
                 rustgis_engine::plugins::Package::from_path(std::path::Path::new(p)).and_then(|pkg| rustgis_engine::plugins::load(pkg, p));
             if let Err(e) = loaded {
                 eprintln!("rustgis-cli: {p}: {e}");
-                return ExitCode::FAILURE;
+                return 1;
             }
         }
     }
@@ -1361,12 +1425,12 @@ fn cli() -> ExitCode {
     let worldview = opt(&args, "--worldview").unwrap_or("auto");
     if worldview != "auto" && rustgis_engine::sample::Worldview::from_code(worldview).is_none() {
         eprintln!("rustgis-cli: --worldview {worldview}: expected auto, default or a worldview's code (such as chn, ind or usa)");
-        return ExitCode::from(2);
+        return 2;
     }
     let detail = opt(&args, "--worldview-detail").unwrap_or("simplified");
     if rustgis_engine::sample::Detail::from_code(detail).is_none() {
         eprintln!("rustgis-cli: --worldview-detail {detail}: expected simplified or original");
-        return ExitCode::from(2);
+        return 2;
     }
     let wanted = rustgis_engine::sample::wanted_view(worldview, detail);
     // `mcp --attach` relays to the running app, which shows its own worldview; `ask`'s model,
@@ -1380,7 +1444,7 @@ fn cli() -> ExitCode {
     // After the options' own checks, before the download and the work.
     if let Err(e) = early_save_check(cmd, &args) {
         eprintln!("rustgis-cli: {e}");
-        return ExitCode::FAILURE;
+        return 1;
     }
     if matches!(cmd, "render" | "run" | "ask" | "mcp")
         && !attaching
@@ -1390,11 +1454,11 @@ fn cli() -> ExitCode {
         // Asked for by name, it is needed; the system's choice falls back to the built-in borders.
         if worldview != "auto" {
             eprintln!("rustgis-cli: --worldview {worldview}: {e}");
-            return ExitCode::FAILURE;
+            return 1;
         }
         if opt(&args, "--worldview-detail").is_some() {
             eprintln!("rustgis-cli: --worldview-detail {detail}: {e}");
-            return ExitCode::FAILURE;
+            return 1;
         }
         eprintln!("rustgis-cli: warning: {e}; the map shows the default borders");
     }
@@ -1407,12 +1471,12 @@ fn cli() -> ExitCode {
         // `mcp --attach` runs the calls in the open app, whose own setting holds.
         if cmd == "mcp" && args.iter().any(|a| a == "--attach") {
             eprintln!("rustgis-cli: --threads doesn't reach the open app; set it there (Settings › Performance › Threads)");
-            return ExitCode::from(2);
+            return 2;
         }
         let n = t.trim().parse::<usize>().ok();
         if n.is_none_or(|n| rustgis_engine::data::threads::set_max(Some(n)).is_err()) {
             eprintln!("rustgis-cli: --threads {t}: expected a whole number from 1 to {}", rustgis_engine::data::threads::MOST);
-            return ExitCode::from(2);
+            return 2;
         }
     }
     let mut s = Session::new(Project::default());
@@ -1568,7 +1632,7 @@ fn cli() -> ExitCode {
             if !args.iter().any(|a| a == "--attach") {
                 open_inputs(&mut s, None, &args)?;
             }
-            mcp(&mut s, &args)
+            mcp(&mut s, &args, granted.take())
         }
         "run" => {
             // Nothing waits on `run` but the shell (an assistant or an MCP client does, and has a
@@ -1610,10 +1674,10 @@ fn cli() -> ExitCode {
         _ => Err(format!("unknown subcommand '{cmd}'")),
     })();
     match res {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => 0,
         Err(e) => {
             eprintln!("rustgis-cli: {e}");
-            if strict.is_some_and(|strict| strict.stopped.get()) { ExitCode::from(LOSS_EXIT) } else { ExitCode::FAILURE }
+            if strict.is_some_and(|strict| strict.stopped.get()) { LOSS_EXIT } else { 1 }
         }
     }
 }
@@ -1758,7 +1822,7 @@ mod tests {
 
     #[test]
     fn every_option_read_with_opt_num_or_side_is_checked_by_check_values() {
-        let source = include_str!("main.rs");
+        let source = include_str!("lib.rs");
         let mut missing = Vec::new();
         for call in ["opt(&args, \"", "opt(args, \"", "num(&args, \"", "num(args, \"", "side(&mut s, &args, \""] {
             for part in source.split(call).skip(1) {
@@ -1925,6 +1989,34 @@ mod tests {
             let _ = ask(&mut s, &args(management), Some(&opted_in), &env);
         }
         assert!(store.accounts().is_empty(), "asked for {:?}", store.accounts());
+    }
+
+    #[test]
+    fn trace_omits_signed_assistant_text_even_when_tags_span_blocks() {
+        let body = serde_json::json!({"messages":[
+            {"role":"user","content":[{"text":"visible question"}]},
+            {"role":"assistant","content":[
+                {"reasoningContent":{"reasoningText":{"text":"private","signature":"opaque"}}},
+                {"text":"<think"},{"text":"ing>secret</thinking>answer"}
+            ]},
+            {"role":"assistant","content":[{"text":"ordinary answer"}]}
+        ]});
+        let trace = scrub_trace_body(&body.to_string(), "");
+        assert!(trace.contains("visible question") && trace.contains("ordinary answer"));
+        assert!(!trace.contains("private") && !trace.contains("opaque") && !trace.contains("secret"));
+    }
+
+    #[test]
+    fn trace_hides_bedrock_reasoning_on_both_turns() {
+        for body in [
+            r#"{"converseContent":[{"reasoningContent":{"reasoningText":{"text":"private","signature":"opaque"}}}],"content":"visible"}"#,
+            r#"{"messages":[{"content":[{"reasoningContent":{"redactedContent":"opaque"}},{"text":"visible"}]}]}"#,
+            r#"data: {"choices":[{"delta":{"reasoning_content":"private","content":"visible"}}]}"#,
+        ] {
+            let trace = scrub_trace_body(body, "");
+            assert!(trace.contains("visible"));
+            assert!(!trace.contains("private") && !trace.contains("opaque"));
+        }
     }
 
     #[test]

@@ -290,6 +290,18 @@ fn problems(h: &mut dyn Window, surface: &str, whole_window: bool, bare: &Bare) 
     let at = format!("{surface} at {}", h.ctx().content_rect().width());
     let mut found = Vec::new();
     let all: Vec<Control> = controls(h).into_iter().filter(|c| !bare.under.contains(&c.layer)).collect();
+    // In a menu, `under` holds the layers already drawn before it opened. Every control
+    // left in `all` is on the popup's layers. Egui keeps one popup open per viewport.
+    if !bare.under.is_empty() {
+        for control in &all {
+            let advice = match control.role {
+                Role::ComboBox => "Put the choices in menu rows or a submenu (submenu, submenu_row or long_submenu).",
+                Role::ColorWell => "Draw the picker in the menu with CloseOnClickOutside, or put the colour button in a pane or dialog.",
+                _ => continue,
+            };
+            found.push(format!("{at}: {} opens a popup that closes its menu. {advice}", control.name()));
+        }
+    }
     // What the bare window shows (the header, the ribbon, the Layers pane) is tested on the surfaces
     // of the whole window, not again on each of the rest, unless this surface moves or narrows it.
     let here: Vec<&Control> = all.iter().filter(|c| whole_window || !unmoved(bare, c)).collect();
@@ -585,7 +597,7 @@ pub fn run(window: &mut dyn Window, suite: &Suite, surfaces: Vec<Surface>) {
     let h = window;
     // The window with nothing opened: a surface shows controls it hasn't got.
     let opened = open(h, suite, &Surface::new("bare", Vec::new(), |_, _| true));
-    assert!(opened.is_ok(), "{opened:?}");
+    assert!(opened.is_ok(), "{opened:?}. Fix the shared test window setup");
     let bare: Vec<Bare> = suite
         .sizes
         .iter()
@@ -598,7 +610,10 @@ pub fn run(window: &mut dyn Window, suite: &Suite, surfaces: Vec<Surface>) {
     let (mut found, mut tested, mut read) = (BTreeSet::new(), BTreeSet::new(), 0);
     for surface in &surfaces {
         let opened = open(h, suite, surface);
-        assert!(opened.is_ok(), "{opened:?}");
+        assert!(
+            opened.is_ok(),
+            "{opened:?}. For a new pane, dialog, view or sheet, add a surface with setup and a shown predicate that confirms it opened"
+        );
         let name = &surface.name;
         for (size, bare) in suite.sizes.iter().zip(&bare) {
             // A surface that downloads as it is laid out at another size fails as one that
@@ -607,10 +622,10 @@ pub fn run(window: &mut dyn Window, suite: &Suite, surfaces: Vec<Surface>) {
             h.set_size(*size);
             h.run_steps(3);
             let ctx = h.ctx().clone();
-            assert!((surface.shown)(h.app(), &ctx), "{name} at {}: not shown", size.x);
+            assert!((surface.shown)(h.app(), &ctx), "{name} at {}: not shown. Fix the surface setup or its shown predicate", size.x);
             let all = controls(h);
             let own = surface.bare || all.iter().any(|c| !bare.controls.contains_key(&c.id));
-            assert!(own, "{name} at {}: shows no control of its own", size.x);
+            assert!(own, "{name} at {}: shows no control of its own. Give custom controls a role and name with widget_info", size.x);
             read += all.len();
             found.extend(problems(h, name, surface.whole, bare));
             assert!(DOWNLOADS.get() == downloads, "{name} at {}: it downloads as it is laid out", size.x);
@@ -622,13 +637,16 @@ pub fn run(window: &mut dyn Window, suite: &Suite, surfaces: Vec<Surface>) {
     assert_eq!(tested.len(), surfaces.len(), "two surfaces share a name");
     // Reading few of the controls would pass as few problems.
     let each = read / (tested.len() * suite.sizes.len());
-    assert!(each >= suite.min_controls, "only {each} controls were read on a surface, on average");
+    assert!(
+        each >= suite.min_controls,
+        "only {each} controls were read on a surface, on average. Check surface setup and give custom controls a role and name with widget_info"
+    );
     let known: BTreeSet<String> =
         suite.known.iter().filter(|k| tested.iter().any(|s| k.starts_with(&format!("{s} at ")))).map(|k| k.to_string()).collect();
     let new: Vec<&String> = found.difference(&known).collect();
     assert!(
         new.is_empty(),
-        "controls or text that overlap, or controls that scrolling doesn't bring into view. Let the row wrap, scroll or shrink; don't list it as known:\n{new:#?}"
+        "layout reach found new problems. For overlap or clipping, let the row wrap, scroll or shrink. For nested popups, follow the guidance below. Don't list new problems as known:\n{new:#?}"
     );
     let gone: Vec<&String> = known.difference(&found).collect();
     assert!(gone.is_empty(), "no longer there: take these out of the known problems:\n{gone:#?}");

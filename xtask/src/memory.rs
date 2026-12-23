@@ -4,17 +4,31 @@
 //! It writes a generated point table (`ROWS` rows, 60 mixed fields) and a join table into a
 //! temporary directory and has the command line turn the point table into FlatGeobuf, whose reader
 //! peaks little above the table it reads (reading CSV briefly holds about twice the table, which
-//! would hide a later copy under the load's peak). Then it runs `rustgis-cli run` once per
-//! scenario, each in its own process under GNU `time` (`/usr/bin/time`, which reports the child's
-//! peak resident memory), and divides each scenario's peak by the peak of the scenario that only
-//! loads the table. Those ratios depend less on the machine than megabytes do; they are checked
-//! against `xtask/memory-limits.txt`.
+//! would hide a later copy under the load's peak), and into a zipped Shapefile for the scenario
+//! that reads one. Then it runs `rustgis-cli run` once per scenario, each in its own process under
+//! GNU `time` (`/usr/bin/time`, which reports the child's peak resident memory), and subtracts the
+//! peak of the scenario that only loads the table from each scenario's: what the workflow adds over
+//! loading, in MiB. That leaves out what every scenario shares (the program's own pages, the loaded
+//! table), so a cheaper load doesn't move it, and it varies less between runs and machines than the
+//! peak does. These, the load peak itself and the growth from 24 to 32 edits are checked against
+//! `xtask/memory-limits.txt`. Each scenario's peak as a multiple of the load's is printed too, for
+//! a pull request to give what a change holds as a multiple of the layer.
 //!
-//! A ratio over its limit fails the check: something now holds more memory than it did. A ratio
+//! A value over its limit fails the check: something now holds more memory than it did. A value
 //! well under its limit is reported, so the limit can come down with the fix that lowered it
-//! (`--update` writes the measured ratios plus the margin). The limits only ever move down.
+//! (`--update` writes the measured values plus their headroom). The limits only ever move down.
 //!
-//! Without `--cli`, it builds the release `rustgis-cli` first.
+//! Without `--cli`, it builds the dev `rustgis-cli` first, the build CI measures. A release build
+//! adds within 1.5 MiB of it in each scenario, but its load peaks 36 MiB lower, so a local run
+//! would pass a `load_mib` CI fails, and `--update` would write a load limit CI can't meet. A
+//! `--cli` given by hand with `--update` should be a dev build for the same reason.
+//!
+//! `cargo xtask memory --formats` only reports (#4648): what each file format takes once read, as
+//! a multiple of its size on disk, for the sizing of an ArcGIS package's datasets
+//! (`crates/engine/src/cmd/packages.rs`, `read_tenths`). It writes two generated tables (the wide
+//! one above and a narrow one of 90,000 bare points) in each format the command line writes
+//! without GDAL, reads each file alone in its own process, and divides the peak above an idle
+//! run's by the file's size on disk. It checks and changes no limit.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -33,28 +47,32 @@ const FIELDS: usize = 60;
 const MEMORY: u64 = 8 << 30;
 /// Threads the command line may use, so a runner's core count doesn't change the peak.
 const THREADS: &str = "4";
-/// Headroom over a measured ratio: 0.10 plus 5% of it. Repeated runs of one binary agree within
-/// 0.06, and the dev-profile binary CI runs measures up to 4% under the release one (its larger
-/// program raises the baseline). One more copy of the table adds about 0.75, more than the margin
-/// of every ratio but the full Undo history's (0.94 at 17); there `edits_growth`, near 0, catches
-/// a history that grows past its budget, and `edits_2` an edit that copies more.
-fn margin(ratio: f64) -> f64 {
-    0.10 + ratio * 0.05
+/// Headroom over what a scenario adds, in MiB: 15 plus 5% of it, about what the earlier limits on
+/// ratios allowed (0.10 plus 5% of a ratio, at a load peak of 106 MiB). Over 40 runs on GitHub
+/// runners what a scenario adds moved by up to 14 MiB between runs, and a release build adds within
+/// 1.5 MiB of the dev build this check and CI run, though its peaks are 36 MiB lower. A copy of
+/// half the table (the export scenario) adds about 26 MiB, past every limit's headroom.
+fn margin(added: f64) -> f64 {
+    15.0 + added * 0.05
 }
 
-/// The one absolute limit: loading's peak in MiB. Every ratio divides by it, so a loader that
-/// held twice as much would lower them all and pass; the generated table is the same every run,
-/// so its load peak is too (168 MiB here, 172 on a GitHub runner's dev build).
+/// The load peak in MiB, the one absolute limit: every other value subtracts it, so a loader that
+/// held twice as much would lower them all and pass. The generated table is the same every run,
+/// so its load peak is too, within a few MiB of the program's own pages (106 MiB on a GitHub
+/// runner's dev build).
 const LOAD: &str = "load_mib";
 
-/// Headroom over a measured value: 15% for the load peak in MiB, else [`margin`].
-fn headroom(name: &str, value: f64) -> f64 {
-    if name == LOAD { value * 0.15 } else { margin(value) }
+/// The growth from 24 to 32 one-cell edits in MiB, once Undo's memory budget is full (#2431).
+const GROWTH: &str = "edits_growth_mib";
+
+/// The name of a scenario's line in [`LIMITS`]: what it adds over loading, in MiB.
+fn key(scenario: &str) -> String {
+    if scenario == "load" { LOAD.to_string() } else { format!("{scenario}_added_mib") }
 }
 
-/// How a value reads in messages: MiB for the load peak, else a multiple of it.
-fn unit(name: &str) -> &'static str {
-    if name == LOAD { " MiB" } else { "× the baseline" }
+/// Headroom over a measured value: 15% for the load peak, else [`margin`].
+fn headroom(name: &str, value: f64) -> f64 {
+    if name == LOAD { value * 0.15 } else { margin(value) }
 }
 /// The file of limits, from the workspace root.
 pub(crate) const LIMITS: &str = "xtask/memory-limits.txt";
@@ -109,10 +127,55 @@ fn scenarios(dir: &Path) -> Vec<Scenario> {
             ],
             save: false,
         },
+        Scenario {
+            name: "export_filtered",
+            what: "Set a definition query, then Export Features to CSV without cloning",
+            cmds: vec![
+                r#"layer.definitionQuery={"layer":"rows","where":"f1 < 500000"}"#.into(),
+                format!(r#"share.exportLayer={{"layer":"rows","path":{}}}"#, path("filtered.csv")),
+            ],
+            save: false,
+        },
+        Scenario {
+            name: "select",
+            what: "a click and a rectangle select, through the index of the points' boxes (#2330)",
+            cmds: vec![
+                r#"select.atPoint={"lon":-93.3,"lat":45.0,"tolerancePx":50}"#.into(),
+                r#"select.byRect={"minLon":-93.35,"minLat":44.95,"maxLon":-93.25,"maxLat":45.05}"#.into(),
+            ],
+            save: false,
+        },
         Scenario { name: "edits_2", what: "2 one-cell edits", cmds: edits(2), save: false },
         Scenario { name: "edits_24", what: "24 one-cell edits: Undo holds as much as its budget", cmds: edits(24), save: false },
         Scenario { name: "edits_32", what: "32 one-cell edits", cmds: edits(32), save: false },
         Scenario { name: "save", what: "1 one-cell edit, then save the project", cmds: edits(1), save: true },
+        // A fifth of the table: a publish in the dev build CI runs takes about a minute for all of it.
+        Scenario {
+            name: "publish_geojson",
+            what: "a fifth of the table to GeoJSON, add it, 1 one-cell edit, then Publish to Source",
+            cmds: vec![
+                r#"gp.run={"tool":"exportFeatures","params":{"input":"rows","where":"f1 < 200000","output":"part"}}"#.into(),
+                format!(r#"share.exportLayer={{"layer":"part","path":{}}}"#, path("part.geojson")),
+                format!(r#"layer.addData={{"path":{},"name":"g","stream":false}}"#, path("part.geojson")),
+                r#"edit.setValue={"layer":"g","row":0,"field":"f1","value":0}"#.into(),
+                r#"source.publish={"layer":"g"}"#.into(),
+            ],
+            save: false,
+        },
+        // The same fifth to a Shapefile: Publish to Source writes it twice in memory and reads it
+        // back, so what it adds is a few times the file.
+        Scenario {
+            name: "publish_shapefile",
+            what: "a fifth of the table to a Shapefile, add it, 1 one-cell edit, then Publish to Source",
+            cmds: vec![
+                r#"gp.run={"tool":"exportFeatures","params":{"input":"rows","where":"f1 < 200000","output":"part"}}"#.into(),
+                format!(r#"share.exportLayer={{"layer":"part","path":{}}}"#, path("part.shp")),
+                format!(r#"layer.addData={{"path":{},"name":"s"}}"#, path("part.shp")),
+                r#"edit.setValue={"layer":"s","row":0,"field":"f1","value":0}"#.into(),
+                r#"source.publish={"layer":"s"}"#.into(),
+            ],
+            save: false,
+        },
     ];
     let load = format!(r#"layer.addData={{"path":{},"name":"rows"}}"#, path("rows.fgb"));
     for scenario in &mut scenarios {
@@ -123,6 +186,14 @@ fn scenarios(dir: &Path) -> Vec<Scenario> {
         name: "project_open_embedded",
         what: "open the saved project with its embedded table",
         cmds: vec![format!(r#"project.open={{"path":{}}}"#, path("saved.rgis"))],
+        save: false,
+    });
+    // The same table from a zipped Shapefile, read without the FlatGeobuf before it: the zip's
+    // members are read as they inflate, so it holds about what loading the table does.
+    scenarios.push(Scenario {
+        name: "load_zip",
+        what: "load the table from a zipped Shapefile",
+        cmds: vec![format!(r#"layer.addData={{"path":{},"name":"z"}}"#, path("rows.zip"))],
         save: false,
     });
     scenarios
@@ -197,7 +268,7 @@ fn isolate(cmd: &mut Command, dir: &Path) -> Result<(), String> {
 }
 
 /// Prints the notices a successful run gave (fields cut, rows skipped, a CRS assumed), so a
-/// change in what the generated tables load as shows in the log beside the ratios.
+/// change in what the generated tables load as shows in the log beside the peaks.
 fn echo_notices(label: &str, stderr: &[u8]) {
     for line in String::from_utf8_lossy(stderr).lines().filter(|l| !l.trim().is_empty()) {
         println!("  {label}: {line}");
@@ -206,19 +277,25 @@ fn echo_notices(label: &str, stderr: &[u8]) {
 
 /// Runs one scenario and returns its peak resident memory in KiB.
 fn peak_kib(cli: &Path, dir: &Path, s: &Scenario) -> Result<u64, String> {
-    let report = dir.join(format!("{}.peak", s.name));
-    let mut cmd = Command::new("/usr/bin/time");
-    cmd.args(["-f", "%M", "-o"]).arg(&report).arg(cli).args(RUN);
-    isolate(&mut cmd, dir)?;
     let saved = dir.join("saved.rgis");
     if s.name == "project_open_embedded" && !saved.exists() {
         return Err(format!("scenario {} opens {}, which the save scenario writes: run save before it", s.name, saved.display()));
     }
-    for c in &s.cmds {
+    peak_of(cli, dir, s.name, &s.cmds, s.save.then_some(saved.as_path()))
+}
+
+/// Runs `cmds` in one `rustgis-cli run` process (saving the project to `save` when given) and
+/// returns its peak resident memory in KiB; `name` names its report file.
+fn peak_of(cli: &Path, dir: &Path, name: &str, cmds: &[String], save: Option<&Path>) -> Result<u64, String> {
+    let report = dir.join(format!("{name}.peak"));
+    let mut cmd = Command::new("/usr/bin/time");
+    cmd.args(["-f", "%M", "-o"]).arg(&report).arg(cli).args(RUN);
+    isolate(&mut cmd, dir)?;
+    for c in cmds {
         cmd.arg("--cmd").arg(c);
     }
-    if s.save {
-        cmd.arg("--save").arg(&saved);
+    if let Some(saved) = save {
+        cmd.arg("--save").arg(saved);
     }
     let out = cmd
         .stdin(Stdio::null())
@@ -230,16 +307,16 @@ fn peak_kib(cli: &Path, dir: &Path, s: &Scenario) -> Result<u64, String> {
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         let tail: Vec<&str> = err.lines().rev().take(20).collect();
-        return Err(format!("scenario {} failed ({}):\n{}", s.name, out.status, tail.into_iter().rev().collect::<Vec<_>>().join("\n")));
+        return Err(format!("scenario {name} failed ({}):\n{}", out.status, tail.into_iter().rev().collect::<Vec<_>>().join("\n")));
     }
-    echo_notices(s.name, &out.stderr);
+    echo_notices(name, &out.stderr);
     text.lines()
         .rev()
         .find_map(|l| l.trim().parse::<u64>().ok())
-        .ok_or_else(|| format!("scenario {}: no peak memory in /usr/bin/time's report: {text:?}", s.name))
+        .ok_or_else(|| format!("scenario {name}: no peak memory in /usr/bin/time's report: {text:?}"))
 }
 
-/// The limits file: `name = ratio` lines; `#` starts a comment.
+/// The limits file: `name = MiB` lines; `#` starts a comment.
 pub(crate) fn parse_limits(text: &str) -> Result<Vec<(String, f64)>, String> {
     let mut out = Vec::new();
     for (n, line) in text.lines().enumerate() {
@@ -247,46 +324,44 @@ pub(crate) fn parse_limits(text: &str) -> Result<Vec<(String, f64)>, String> {
         if line.is_empty() {
             continue;
         }
-        let (name, value) = line.split_once('=').ok_or_else(|| format!("{LIMITS}:{}: expected `name = ratio`", n + 1))?;
+        let (name, value) = line.split_once('=').ok_or_else(|| format!("{LIMITS}:{}: expected `name = MiB`", n + 1))?;
         let value: f64 = value.trim().parse().map_err(|e| format!("{LIMITS}:{}: {e}", n + 1))?;
         if !(value.is_finite() && value > 0.0) {
-            return Err(format!("{LIMITS}:{}: the ratio must be a positive number", n + 1));
+            return Err(format!("{LIMITS}:{}: the limit must be a positive number", n + 1));
         }
         out.push((name.trim().to_string(), value));
     }
     Ok(out)
 }
 
-/// The ratios to check: each scenario's peak over the baseline's, and the growth from 24 to 32
-/// edits. Each edit's Undo step holds a copy of the table (about 0.75 of the baseline), and from
-/// about 21 edits on the 2 GiB the Undo history keeps at [`MEMORY`] is full, so more edits should
-/// add nothing.
-pub(crate) fn ratios(peaks: &[(&str, u64)]) -> Result<Vec<(String, f64)>, String> {
-    let get = |n: &str| peaks.iter().find(|(p, _)| *p == n).map(|(_, kib)| *kib as f64);
+/// The values to check, in MiB: the load peak, what each other scenario adds over it, and the growth
+/// from 24 to 32 edits. Each edit's Undo step holds a copy of the table (about 0.75 of the load
+/// peak), and from about 21 edits on the 2 GiB the Undo history keeps at [`MEMORY`] is full, so
+/// more edits should add nothing.
+pub(crate) fn measures(peaks: &[(&str, u64)]) -> Result<Vec<(String, f64)>, String> {
+    let mib = |kib: u64| kib as f64 / 1024.0;
+    let get = |n: &str| peaks.iter().find(|(p, _)| *p == n).map(|(_, kib)| mib(*kib));
     let base = get("load").filter(|b| *b > 0.0).ok_or("no baseline peak")?;
-    let mut out: Vec<(String, f64)> = vec![(LOAD.to_string(), base / 1024.0)];
-    out.extend(peaks.iter().filter(|(n, _)| *n != "load").map(|(n, kib)| (n.to_string(), *kib as f64 / base)));
+    let mut out: Vec<(String, f64)> = vec![(LOAD.to_string(), base)];
+    out.extend(peaks.iter().filter(|(n, _)| *n != "load").map(|(n, kib)| (key(n), (mib(*kib) - base).max(0.0))));
     if let (Some(full), Some(more)) = (get("edits_24"), get("edits_32")) {
-        out.push(("edits_growth".into(), (more - full).max(0.0) / base));
+        out.push((GROWTH.into(), (more - full).max(0.0)));
     }
     Ok(out)
 }
 
-/// Compares measured ratios with the limits: the failures, and the notes on limits that could
+/// Compares measured values with the limits: the failures, and the notes on limits that could
 /// come down.
 pub(crate) fn compare(measured: &[(String, f64)], limits: &[(String, f64)]) -> (Vec<String>, Vec<String>) {
     let (mut over, mut under) = (Vec::new(), Vec::new());
-    for (name, ratio) in measured {
+    for (name, value) in measured {
         match limits.iter().find(|(n, _)| n == name) {
-            None => over.push(format!("{name}: {ratio:.2}{}, but {LIMITS} has no limit for it", unit(name))),
-            Some((_, limit)) if *ratio > *limit => over.push(format!(
-                "{name}: {ratio:.2}{u}, over its limit of {limit:.2}{u} by {:.2} (+{:.0}%)",
-                ratio - limit,
-                (ratio / limit - 1.0) * 100.0,
-                u = unit(name)
-            )),
-            Some((_, limit)) if *ratio + 2.0 * headroom(name, *ratio) < *limit => {
-                under.push(format!("{name}: {ratio:.2}{u}, well under its limit of {limit:.2}{u}", u = unit(name)))
+            None => over.push(format!("{name}: {value:.1} MiB, but {LIMITS} has no limit for it")),
+            Some((_, limit)) if *value > *limit => {
+                over.push(format!("{name}: {value:.1} MiB, over its limit of {limit:.1} MiB by {:.1} MiB", value - limit))
+            }
+            Some((_, limit)) if *value + 2.0 * headroom(name, *value) < *limit => {
+                under.push(format!("{name}: {value:.1} MiB, well under its limit of {limit:.1} MiB"))
             }
             Some(_) => {}
         }
@@ -299,31 +374,30 @@ pub(crate) fn compare(measured: &[(String, f64)], limits: &[(String, f64)]) -> (
     (over, under)
 }
 
-/// The limits file `--update` writes: each measured value plus its headroom, rounded up (to 0.05,
-/// or 5 MiB for the load peak), never above the current limit.
+/// The limits file `--update` writes: each measured value plus its headroom, rounded up to 5 MiB,
+/// never above the current limit.
 fn updated(text: &str, measured: &[(String, f64)], limits: &[(String, f64)]) -> String {
     let mut out: String = text.lines().take_while(|l| l.starts_with('#') || l.trim().is_empty()).map(|l| format!("{l}\n")).collect();
-    for (name, ratio) in measured {
-        let step = if name == LOAD { 0.2 } else { 20.0 };
-        let new = ((ratio + headroom(name, *ratio)) * step).ceil() / step;
+    for (name, value) in measured {
+        let new = ((value + headroom(name, *value)) / 5.0).ceil() * 5.0;
         let limit = limits.iter().find(|(n, _)| n == name).map_or(new, |(_, l)| l.min(new));
         let _ = writeln!(out, "{name} = {limit:.2}");
     }
     out
 }
 
-/// Builds the release `rustgis-cli` when no `--cli` is given, and returns the executable Cargo
-/// reports for it, wherever the target directory is configured.
+/// Builds the dev `rustgis-cli`, the one CI measures, when no `--cli` is given, and returns the
+/// executable Cargo reports for it, wherever the target directory is configured.
 fn build_cli(root: &Path) -> Result<PathBuf, String> {
-    println!("$ cargo build --release --locked -p rustgis-cli");
+    println!("$ cargo build --locked -p rustgis-cli");
     let out = Command::new(env!("CARGO"))
-        .args(["build", "--release", "--locked", "-p", "rustgis-cli", "--message-format=json-render-diagnostics"])
+        .args(["build", "--locked", "-p", "rustgis-cli", "--message-format=json-render-diagnostics"])
         .current_dir(root)
         .stderr(Stdio::inherit())
         .output()
         .map_err(|e| e.to_string())?;
     if !out.status.success() {
-        return Err("cargo build --release -p rustgis-cli failed".into());
+        return Err("cargo build -p rustgis-cli failed".into());
     }
     String::from_utf8_lossy(&out.stdout)
         .lines()
@@ -334,26 +408,33 @@ fn build_cli(root: &Path) -> Result<PathBuf, String> {
 }
 
 /// `cargo xtask memory`: writes the data, runs every scenario once under GNU time with the memory
-/// override, prints each ratio against its limit, and fails when one is over; `--update` lowers
-/// limits that fell, never raising one.
+/// override, prints what each adds over loading against its limit, and fails when one is over;
+/// `--update` lowers limits that fell, never raising one.
 pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
-    const USAGE: &str = "usage: cargo xtask memory [--cli <rustgis-cli>] [--update]";
+    const USAGE: &str = "usage: cargo xtask memory [--cli <rustgis-cli>] [--update] [--formats]";
     if !cfg!(target_os = "linux") {
         return Err("cargo xtask memory runs on Linux only (it reads peak memory through GNU time)".into());
     }
-    let (mut cli, mut update) = (None, false);
+    let (mut cli, mut update, mut formats) = (None, false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--cli" => cli = Some(PathBuf::from(it.next().ok_or(USAGE)?)),
             "--update" => update = true,
+            "--formats" => formats = true,
             _ => return Err(USAGE.into()),
         }
+    }
+    if formats && update {
+        return Err("--formats only reports; it changes no limit".into());
     }
     let cli = match cli {
         Some(c) => c,
         None => build_cli(root)?,
     };
+    if formats {
+        return read_formats(&cli);
+    }
     let limits_path = root.join(LIMITS);
     let limits_text = std::fs::read_to_string(&limits_path).map_err(|e| format!("{LIMITS}: {e}"))?;
     let limits = parse_limits(&limits_text)?;
@@ -365,18 +446,27 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
     let peaks = result?;
 
     let named: Vec<(&str, u64)> = peaks.iter().map(|(s, kib)| (s.name, *kib)).collect();
-    let measured = ratios(&named)?;
-    println!("{:<14} {:>9} {:>8} {:>8}  what", "scenario", "peak MiB", "ratio", "limit");
+    let measured = measures(&named)?;
+    let base = named.iter().find(|(n, _)| *n == "load").map_or(1.0, |(_, kib)| (*kib).max(1) as f64);
+    let fmt = |v: Option<f64>| v.map_or("-".to_string(), |v| format!("{v:.1}"));
+    let limit_of = |name: &str| limits.iter().find(|(n, _)| n == name).map(|(_, l)| *l);
+    // The value checked is the added MiB, or the peak for the load; × load is for pull requests.
+    println!("{:<22} {:>8} {:>9} {:>7} {:>8}  what", "scenario", "peak MiB", "added MiB", "× load", "limit");
     for (s, kib) in &peaks {
-        let ratio = measured.iter().find(|(n, _)| n == s.name).map(|(_, r)| *r);
-        let key = if s.name == "load" { LOAD } else { s.name };
-        let limit = limits.iter().find(|(n, _)| n == key).map(|(_, l)| *l);
-        let fmt = |v: Option<f64>| v.map_or("-".to_string(), |v| format!("{v:.2}"));
-        println!("{:<14} {:>9.0} {:>8} {:>8}  {}", s.name, *kib as f64 / 1024.0, fmt(ratio), fmt(limit), s.what);
+        let added = (s.name != "load").then(|| measured.iter().find(|(n, _)| *n == key(s.name)).map_or(0.0, |(_, v)| *v));
+        let limit = limit_of(&key(s.name));
+        let times = *kib as f64 / base;
+        println!("{:<22} {:>8.1} {:>9} {:>7.2} {:>8}  {}", s.name, *kib as f64 / 1024.0, fmt(added), times, fmt(limit), s.what);
     }
-    if let Some((_, g)) = measured.iter().find(|(n, _)| n == "edits_growth") {
-        let limit = limits.iter().find(|(n, _)| n == "edits_growth").map_or("-".to_string(), |(_, l)| format!("{l:.2}"));
-        println!("{:<14} {:>9} {:>8.2} {:>8}  the peak's growth from 24 to 32 edits", "edits_growth", "", g, limit);
+    if let Some((_, g)) = measured.iter().find(|(n, _)| n == GROWTH) {
+        println!(
+            "{:<22} {:>8} {:>9.1} {:>7} {:>8}  the peak's growth from 24 to 32 edits",
+            "edits_growth",
+            "",
+            g,
+            "",
+            fmt(limit_of(GROWTH))
+        );
     }
 
     let (mut over, under) = compare(&measured, &limits);
@@ -398,11 +488,130 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "memory: the peak grew past its limit\n  {}\nA scenario holds more memory than it did: look for a new copy of the layer's rows in the commands it runs. \
-             Limits only come down; if the growth is deliberate and unavoidable, raise its line in {LIMITS} and say why in the pull request.",
+            "memory: the peak grew past its limit\n  {}\nFind what allocates or retains more memory in the listed scenario and reduce its peak. \
+             A deliberate, unavoidable increase in {LIMITS} needs a maintainer's approval comment using the line printed by CI's No limit raised check.",
             over.join("\n  ")
         ))
     }
+}
+
+/// Rows in the narrow table of `--formats`: bare points, where each row's own cost dominates.
+/// Under 100,000, past which a Shapefile, GeoPackage, FlatGeobuf or GeoJSON is read in place a view
+/// at a time instead of into memory (docs/user-guide/data-formats.md), which would measure no read.
+const NARROW_ROWS: usize = 90_000;
+/// How many times each read is measured: the highest peak counts, the lowest idle run.
+const REPEATS: usize = 3;
+/// The formats `--formats` writes and reads back, by extension (all written without GDAL).
+const FORMATS: [&str; 7] = ["csv", "geojson", "shp", "gpkg", "fgb", "parquet", "kml"];
+
+/// Writes `narrow.csv`: `NARROW_ROWS` points with a `key`.
+fn write_narrow(dir: &Path) -> Result<(), String> {
+    let mut rng = Rng(2);
+    let mut csv = String::from("x,y,key\n");
+    for row in 0..NARROW_ROWS {
+        let x = -93.5 + rng.below(400_000) as f64 / 1e6;
+        let y = 44.8 + rng.below(400_000) as f64 / 1e6;
+        let _ = writeln!(csv, "{x:.6},{y:.6},{row}");
+    }
+    std::fs::write(dir.join("narrow.csv"), csv).map_err(|e| format!("narrow.csv: {e}"))
+}
+
+/// The bytes of the files in `folder`, which holds one dataset (a Shapefile's parts together).
+fn folder_bytes(folder: &Path) -> Result<u64, String> {
+    let mut total = 0u64;
+    for entry in std::fs::read_dir(folder).map_err(|e| format!("{}: {e}", folder.display()))? {
+        let entry = entry.map_err(|e| format!("{}: {e}", folder.display()))?;
+        let path = entry.path();
+        let meta = entry.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+        if meta.is_file() {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    Ok(total)
+}
+
+/// How many times its size on disk a read took: the peak over an idle process's, in bytes, over
+/// the bytes on disk. 0 for a file with no bytes, and for a peak under the idle one.
+fn read_multiple(peak_kib: u64, idle_kib: u64, disk: u64) -> f64 {
+    if disk == 0 {
+        return 0.0;
+    }
+    peak_kib.saturating_sub(idle_kib) as f64 * 1024.0 / disk as f64
+}
+
+/// `cargo xtask memory --formats`: what each format takes once read, as a multiple of its size on
+/// disk, for the sizing of a package's datasets (`read_tenths` in the engine's `cmd/packages.rs`).
+fn read_formats(cli: &Path) -> Result<(), String> {
+    let dir = std::env::temp_dir().join(format!("rustgis-memory-formats-{}", std::process::id()));
+    std::fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let result = read_formats_in(cli, &dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+fn read_formats_in(cli: &Path, dir: &Path) -> Result<(), String> {
+    write_tables(dir)?;
+    write_narrow(dir)?;
+    // Idle: the process with nothing to do, the baseline each read's peak is over.
+    let mut idle = u64::MAX;
+    for _ in 0..REPEATS {
+        idle = idle.min(peak_of(cli, dir, "idle", &[], None)?);
+    }
+    println!("idle process: {:.0} MiB (lowest of {REPEATS} runs); each read's highest of {REPEATS}", idle as f64 / 1024.0);
+    println!("{:<8} {:<7} {:>9} {:>9} {:>8}", "shape", "format", "disk MiB", "peak MiB", "x disk");
+    let mut highest: Vec<(&str, f64, usize)> = Vec::new();
+    for (shape, stem) in [("wide", "rows"), ("narrow", "narrow")] {
+        let source = quoted(&dir.join(format!("{stem}.csv")));
+        for ext in FORMATS {
+            let folder = dir.join(format!("{stem}-{ext}"));
+            std::fs::create_dir(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+            let file = folder.join(format!("t.{ext}"));
+            if ext != "csv" {
+                let mut write = Command::new(cli);
+                isolate(&mut write, dir)?;
+                let out = write
+                    .args(RUN)
+                    .arg("--cmd")
+                    .arg(format!(r#"layer.addData={{"path":{source},"name":"t"}}"#))
+                    .arg("--cmd")
+                    .arg(format!(r#"share.exportLayer={{"layer":"t","path":{}}}"#, quoted(&file)))
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .output()
+                    .map_err(|e| format!("{}: {e}", cli.display()))?;
+                if !out.status.success() {
+                    println!("{shape:<8} {ext:<7} not measured: writing it failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+                    continue;
+                }
+            } else {
+                std::fs::copy(dir.join(format!("{stem}.csv")), &file).map_err(|e| format!("{}: {e}", file.display()))?;
+            }
+            let disk = folder_bytes(&folder)?;
+            let read = [format!(r#"layer.addData={{"path":{},"name":"t"}}"#, quoted(&file))];
+            let mut peak = 0;
+            for _ in 0..REPEATS {
+                peak = peak.max(peak_of(cli, dir, "read", &read, None)?);
+            }
+            let multiple = read_multiple(peak, idle, disk);
+            println!("{shape:<8} {ext:<7} {:>9.1} {:>9.0} {multiple:>8.2}", disk as f64 / (1 << 20) as f64, peak as f64 / 1024.0);
+            match highest.iter_mut().find(|(e, _, _)| *e == ext) {
+                Some((_, h, n)) => {
+                    *h = h.max(multiple);
+                    *n += 1;
+                }
+                None => highest.push((ext, multiple, 1)),
+            }
+        }
+    }
+    println!("highest of the two shapes, rounded up to 0.5 (tenths for read_tenths):");
+    for (ext, multiple, shapes) in highest {
+        if shapes == 2 {
+            println!("  {ext:<8} {:>3}", (multiple * 2.0).ceil() as u64 * 5);
+        } else {
+            println!("  {ext:<8} incomplete ({shapes} of 2 shapes measured; max {multiple:.2}x)");
+        }
+    }
+    Ok(())
 }
 
 /// Runs every scenario on freshly written tables.
@@ -416,14 +625,16 @@ fn measure(cli: &Path, dir: &Path) -> Result<Vec<(Scenario, u64)>, String> {
         .arg(format!(r#"layer.addData={{"path":{},"name":"rows"}}"#, quoted(&dir.join("rows.csv"))))
         .arg("--cmd")
         .arg(format!(r#"share.exportLayer={{"layer":"rows","path":{}}}"#, quoted(&dir.join("rows.fgb"))))
+        .arg("--cmd")
+        .arg(format!(r#"share.exportLayer={{"layer":"rows","path":{}}}"#, quoted(&dir.join("rows.zip"))))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .output()
         .map_err(|e| format!("{}: {e}", cli.display()))?;
     if !out.status.success() {
-        return Err(format!("writing rows.fgb failed ({}): {}", out.status, String::from_utf8_lossy(&out.stderr).trim()));
+        return Err(format!("writing rows.fgb and rows.zip failed ({}): {}", out.status, String::from_utf8_lossy(&out.stderr).trim()));
     }
-    echo_notices("rows.fgb", &out.stderr);
+    echo_notices("rows.fgb and rows.zip", &out.stderr);
     let mut out = Vec::new();
     for s in scenarios(dir) {
         let kib = peak_kib(cli, dir, &s)?;
@@ -441,48 +652,84 @@ mod tests {
         let text = include_str!("../memory-limits.txt");
         let limits = parse_limits(text).unwrap();
         let mut names: Vec<String> = vec![LOAD.to_string()];
-        names.extend(scenarios(Path::new("/x")).iter().filter(|s| s.name != "load").map(|s| s.name.to_string()));
-        names.push("edits_growth".into());
+        names.extend(scenarios(Path::new("/x")).iter().filter(|s| s.name != "load").map(|s| key(s.name)));
+        names.push(GROWTH.into());
         let limited: Vec<String> = limits.iter().map(|(n, _)| n.clone()).collect();
         assert_eq!(names, limited);
     }
 
     #[test]
-    fn ratios_compare_with_their_limits() {
-        let peaks = [("load", 100), ("edits_2", 150), ("edits_24", 150), ("edits_32", 300)];
-        let measured = ratios(&peaks).unwrap();
+    fn added_memory_compares_with_its_limits() {
+        // Peaks in KiB: loading 100 MiB, two edits 150 MiB, 24 edits 150 MiB, 32 edits 300 MiB.
+        let peaks = [("load", 100 << 10), ("edits_2", 150 << 10), ("edits_24", 150 << 10), ("edits_32", 300 << 10)];
+        let measured = measures(&peaks).unwrap();
         assert_eq!(
             measured,
             vec![
-                (LOAD.into(), 100.0 / 1024.0),
-                ("edits_2".into(), 1.5),
-                ("edits_24".into(), 1.5),
-                ("edits_32".into(), 3.0),
-                ("edits_growth".into(), 1.5)
+                (LOAD.into(), 100.0),
+                ("edits_2_added_mib".into(), 50.0),
+                ("edits_24_added_mib".into(), 50.0),
+                ("edits_32_added_mib".into(), 200.0),
+                (GROWTH.into(), 150.0)
             ]
         );
-        let limits =
-            parse_limits("# c\nload_mib = 0.12\nedits_2 = 2.0\nedits_24 = 1.6\nedits_32 = 2.5 # grows\nedits_growth = 1.6\n").unwrap();
+        let limits = parse_limits(
+            "# c\nload_mib = 120\nedits_2_added_mib = 90\nedits_24_added_mib = 60\nedits_32_added_mib = 150 # grows\nedits_growth_mib = 160\n",
+        )
+        .unwrap();
         let (over, under) = compare(&measured, &limits);
         assert_eq!(over.len(), 1, "{over:?}");
-        assert!(over[0].starts_with("edits_32: 3.00× the baseline, over its limit of 2.50×"), "{over:?}");
+        assert!(over[0].starts_with("edits_32_added_mib: 200.0 MiB, over its limit of 150.0 MiB by 50.0 MiB"), "{over:?}");
         assert_eq!(under.len(), 1, "{under:?}");
-        assert!(under[0].starts_with("edits_2"), "{under:?}");
-        assert!(parse_limits("edits_2 = -1").is_err() && parse_limits("edits_2").is_err());
+        assert!(under[0].starts_with("edits_2_added_mib"), "{under:?}");
+        assert!(parse_limits("edits_2_added_mib = -1").is_err() && parse_limits("edits_2_added_mib").is_err());
 
-        // A loader holding twice as much lowers every ratio, but its own limit catches it.
+        // A loader holding twice as much lowers what every scenario adds, but its own limit catches it.
         let (over, _) = compare(&[(LOAD.into(), 344.0)], &[(LOAD.into(), 200.0)]);
-        assert!(over[0].starts_with("load_mib: 344.00 MiB, over its limit of 200.00 MiB"), "{over:?}");
+        assert!(over[0].starts_with("load_mib: 344.0 MiB, over its limit of 200.0 MiB"), "{over:?}");
+    }
+
+    #[test]
+    fn a_cheaper_load_leaves_what_a_scenario_adds_alone() {
+        // The same 60 MiB on top of a load of 150 MiB and of 100: a peak ratio would rise from 1.40
+        // to 1.60 and fail a limit set before the load got cheaper; what the scenario adds stays.
+        let before = measures(&[("load", 150 << 10), ("publish_geojson", 210 << 10)]).unwrap();
+        let after = measures(&[("load", 100 << 10), ("publish_geojson", 160 << 10)]).unwrap();
+        assert_eq!(before[1], ("publish_geojson_added_mib".to_string(), 60.0));
+        assert_eq!(after[1], before[1]);
     }
 
     #[test]
     fn update_only_lowers_limits() {
-        let text = "# head\n\nedits_2 = 2.00\nedits_8 = 2.50\n";
+        let text = "# head\n\nedits_2_added_mib = 40.00\nedits_8_added_mib = 20.00\n";
         let limits = parse_limits(text).unwrap();
-        let measured = vec![("edits_2".to_string(), 1.5), ("edits_8".to_string(), 3.0)];
-        assert_eq!(updated(text, &measured, &limits), "# head\n\nedits_2 = 1.70\nedits_8 = 2.50\n");
+        let measured = vec![("edits_2_added_mib".to_string(), 12.0), ("edits_8_added_mib".to_string(), 30.0)];
+        // 12 MiB gets 15 plus 5% and rounds up to 5 MiB; 30 MiB would get 50, over its limit of 20.
+        assert_eq!(updated(text, &measured, &limits), "# head\n\nedits_2_added_mib = 30.00\nedits_8_added_mib = 20.00\n");
         // The load peak gets 15% and rounds up to 5 MiB.
         assert_eq!(updated("", &[(LOAD.into(), 172.0)], &[]), "load_mib = 200.00\n");
+    }
+
+    #[test]
+    fn a_read_is_a_multiple_of_its_size_on_disk() {
+        // 3 MiB over an idle 1 MiB, for a file of 1 MiB: read took three times its size.
+        assert_eq!(read_multiple(4096, 1024, 1 << 20), 3.0);
+        assert_eq!(read_multiple(4096, 1024, 0), 0.0, "no bytes on disk, no multiple");
+        assert_eq!(read_multiple(512, 1024, 1 << 20), 0.0, "under the idle peak is none");
+    }
+
+    #[test]
+    fn folder_bytes_reports_missing_folder() {
+        let missing = std::env::temp_dir().join(format!("rustgis-memory-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&missing);
+        assert!(folder_bytes(&missing).is_err());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn formats_only_report() {
+        let args = ["--formats".to_string(), "--update".to_string()];
+        assert_eq!(run(Path::new("."), &args).unwrap_err(), "--formats only reports; it changes no limit");
     }
 
     #[test]

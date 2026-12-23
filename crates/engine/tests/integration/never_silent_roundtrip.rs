@@ -17,11 +17,20 @@ use rustgis_engine::{
 };
 use serde_json::json;
 
-const FORMATS: [&str; 8] = ["geojson", "csv", "fgb", "gpkg", "parquet", "shp", "kml", "gpx"];
+const FORMATS: [&str; 10] = ["geojson", "csv", "fgb", "gpkg", "parquet", "shp", "kml", "gpx", "kmz", "zip"];
 
 /// Formats that hold only features with geometry: an export to one leaves the others out and says
 /// so, and what comes back is compared with the layer without them.
-const GEOMETRY_ONLY: [&str; 4] = ["fgb", "shp", "kml", "gpx"];
+const GEOMETRY_ONLY: [&str; 6] = ["fgb", "shp", "kml", "gpx", "kmz", "zip"];
+
+/// The format whose limits an extension has: a KMZ is a zipped KML, and a `.zip` holds a Shapefile's files.
+fn kind(ext: &str) -> &str {
+    match ext {
+        "kmz" => "kml",
+        "zip" => "shp",
+        other => other,
+    }
+}
 
 /// Changes a format makes without a notice, as (format, the start of a change from [`changes`],
 /// why). Each is what the format can hold or how its reader works, not a loss of a value's
@@ -63,6 +72,39 @@ const QUIET: &[(&str, &str, &str)] = &[
         "csv",
         "lack a usable longitude/latitude position; adding the file back may read columns",
         "a warning about which columns to pick, not a loss",
+    ),
+    // The same fields beside the exported coordinate pair: the reader says which pair it took.
+    // A layer has at most four fields, so at most two besides x/y can collide with longitude/lon
+    // or latitude/lat; CSV export picks one of these six pairs.
+    (
+        "csv",
+        "used 'longitude' and 'latitude' for point coordinates (the file also has",
+        "says which columns the points came from: the exported ones, so nothing is lost",
+    ),
+    (
+        "csv",
+        "used 'lon' and 'latitude' for point coordinates (the file also has",
+        "says which columns the points came from: the exported ones, so nothing is lost",
+    ),
+    (
+        "csv",
+        "used 'lng' and 'latitude' for point coordinates (the file also has",
+        "says which columns the points came from: the exported ones, so nothing is lost",
+    ),
+    (
+        "csv",
+        "used 'longitude' and 'lat' for point coordinates (the file also has",
+        "says which columns the points came from: the exported ones, so nothing is lost",
+    ),
+    (
+        "csv",
+        "used 'longitude' and 'lat_dd' for point coordinates (the file also has",
+        "says which columns the points came from: the exported ones, so nothing is lost",
+    ),
+    (
+        "csv",
+        "used 'lon' and 'lat' for point coordinates (the file also has",
+        "says which columns the points came from: the exported ones, so nothing is lost",
     ),
     ("csv", "with an apostrophe for spreadsheet protection", "what the file holds for a spreadsheet; the reader takes the apostrophe off"),
 ];
@@ -481,10 +523,9 @@ fn prose(notice: &str) -> String {
 }
 
 /// Whether `change`, in `field` if any, is said by a notice of its kind, the export's or the
-/// reading's (#2639): a rename by a notice of that rename (`'a' → 'a_1'`, or `renamed`, the names
-/// a format's own rules give, such as KML's `name`); a change in a field's type or values by a
-/// notice naming the field for something other than its rename; a change in no field by a notice
-/// with its words ([`NO_FIELD_WORDS`]).
+/// reading's (#2639): a rename by a notice of that rename (`'a' → 'a_1'`); a change in a field's
+/// type or values by a notice naming the field for something other than its rename; a change in
+/// no field by a notice with its words ([`NO_FIELD_WORDS`]).
 fn is_said(change: &str, field: Option<&str>, said: &Said, renamed: &[(String, String)]) -> bool {
     let mut notices = said.export.iter().chain(&said.read);
     let Some(f) = field else {
@@ -635,23 +676,25 @@ fn an_export_that_changes_a_layer_says_so() {
                 explained.extend(finite);
             }
             let notices: Vec<String> = said.export.iter().chain(&said.read).cloned().collect();
-            let mut renamed = renames(&notices);
+            let renamed = renames(&notices);
+            let mut column_map = renamed.clone();
             // KML and GPX write the first field named like `name` as each feature's name, which
-            // reads back as `name`.
-            if matches!(ext, "kml" | "gpx")
+            // reads back as `name`. Keep this inferred pairing for column matching only so
+            // `is_said` still requires a notice for any case change (`NAME` → `name`).
+            if matches!(kind(ext), "kml" | "gpx")
                 && let Some(f) = held.fields.iter().find(|f| f.name.eq_ignore_ascii_case("name"))
             {
-                renamed.insert(0, (f.name.clone(), "name".to_string()));
+                column_map.insert(0, (f.name.clone(), "name".to_string()));
             }
             let found = match back {
-                Ok(back) => changes(&held, &back, &renamed),
+                Ok(back) => changes(&held, &back, &column_map),
                 // Every feature left out, as said above: a file with nothing to read, which its
                 // reading says, and nothing to compare (nor a clean trip to check).
                 Err(_) if held.features.is_empty() && !explained.is_empty() => continue,
                 Err(e) => vec![(format!("not read back: {e}"), None)],
             };
             // Each change is said by a notice of its kind ([`is_said`]).
-            let (allowed, rest): (Vec<Change>, Vec<Change>) = found.into_iter().partition(|(c, _)| declared(ext, c));
+            let (allowed, rest): (Vec<Change>, Vec<Change>) = found.into_iter().partition(|(c, _)| declared(kind(ext), c));
             let silent: Vec<String> =
                 rest.iter().filter(|(c, field)| !is_said(c, field.as_deref(), &said, &renamed)).map(|(c, _)| c.clone()).collect();
             if !silent.is_empty() {
@@ -667,7 +710,7 @@ fn an_export_that_changes_a_layer_says_so() {
             if rest.is_empty() && !allowed.iter().any(|(c, _)| c.starts_with("not read back")) {
                 let of_allowed =
                     |n: &String| allowed.iter().any(|(_, field)| field.as_ref().is_some_and(|f| n.contains(&format!("'{f}'"))));
-                let quiet = |n: &String| QUIET.iter().any(|(f, part, _)| (*f == ext || *f == "*") && n.contains(part));
+                let quiet = |n: &String| QUIET.iter().any(|(f, part, _)| (*f == kind(ext) || *f == "*") && n.contains(part));
                 let loud: Vec<&String> =
                     notices.iter().filter(|n| !explained.contains(&n.as_str()) && !of_allowed(n) && !quiet(n)).collect();
                 if !loud.is_empty() {
