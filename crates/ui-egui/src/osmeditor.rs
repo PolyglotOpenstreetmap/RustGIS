@@ -152,6 +152,7 @@ pub(super) struct Panel {
     area: Option<files::AreaPick>,
     incoming: Option<download::Incoming>,
     imagery: imagery::Background,
+    styles: mapcss::Styles,
     tool: Tool,
     profile: interaction::Profile,
     vertices: Vec<Vertex>,
@@ -312,6 +313,7 @@ impl Panel {
     }
 
     pub(super) fn show(&mut self, ctx: &egui::Context) {
+        self.styles.show(ctx);
         if !self.visible {
             return;
         }
@@ -941,6 +943,7 @@ mod download;
 mod files;
 mod imagery;
 mod interaction;
+mod mapcss;
 mod picker;
 mod publish;
 mod relation;

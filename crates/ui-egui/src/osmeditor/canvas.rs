@@ -147,6 +147,9 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
         }
     }
     let legs = panel.stops.as_ref().filter(|r| r.show_legs);
+    let map = app.session.map();
+    let zoom = crate::mapmenu::web_zoom(map.ground_res(), map.center_lonlat().y).floor() as u8;
+    let mut labels_left = 200;
     for id in ways {
         let Some(o) = data.get(ObjectId::Way(id)) else { continue };
         let Element::Way { nodes, .. } = &o.element else { continue };
@@ -159,7 +162,9 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
         }
         let target = (drawing && !(matches!(panel.tool, Tool::Extend(_)) && panel.id == Some(o.id())))
             || (connecting && !dragged.is_some_and(|n| nodes.contains(&n)));
-        let stroke = if selected { Stroke::new(4., accent) } else { Stroke::new(2.5, ink) };
+        let style = if selected || legs.is_some() { Default::default() } else { panel.styles.paint(data, o, zoom) };
+        let stroke = if selected { Stroke::new(4., accent) } else { Stroke::new(style.width.unwrap_or(2.5), style.color.unwrap_or(ink)) };
+        let mut label = style.text;
         for (index, pair) in nodes.windows(2).enumerate() {
             let (Some(a), Some(b)) = (locate(pair[0]), locate(pair[1])) else { continue };
             if !rect.intersects(egui::Rect::from_two_pos(a, b)) {
@@ -178,6 +183,19 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
                 stroke
             };
             painter.line_segment([a, b], stroke);
+            if labels_left > 0
+                && rect.contains(a.lerp(b, 0.5))
+                && let Some(text) = label.take()
+            {
+                painter.text(
+                    a.lerp(b, 0.5),
+                    egui::Align2::CENTER_BOTTOM,
+                    text.chars().take(50).collect::<String>(),
+                    egui::FontId::proportional(13.),
+                    style.text_color.unwrap_or(ui.visuals().text_color()),
+                );
+                labels_left -= 1;
+            }
             if selected && origin.is_some_and(|p| distance(p, a, b) < 7.) {
                 over_selection = true;
             }
@@ -252,7 +270,34 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
         if legs.is_some() && !selected {
             continue;
         }
-        painter.circle_filled(p, 4., if selected { accent } else { ink });
+        if selected {
+            painter.circle_filled(p, 4., accent);
+        } else {
+            let style = panel.styles.paint(data, o, zoom);
+            let size = style.size.unwrap_or(8.);
+            let fill = style.fill.unwrap_or(ink);
+            match style.shape {
+                mapcss::Shape::Circle => {
+                    painter.circle_filled(p, size * 0.5, fill);
+                }
+                mapcss::Shape::Square => {
+                    painter.rect_filled(egui::Rect::from_center_size(p, egui::Vec2::splat(size)), 0., fill);
+                }
+            }
+            if labels_left > 0
+                && node != Some(id)
+                && let Some(text) = style.text
+            {
+                painter.text(
+                    p + egui::vec2(size * 0.5 + 3., 0.),
+                    egui::Align2::LEFT_CENTER,
+                    text.chars().take(50).collect::<String>(),
+                    egui::FontId::proportional(13.),
+                    style.text_color.unwrap_or(ui.visuals().text_color()),
+                );
+                labels_left -= 1;
+            }
+        }
         if selected
             && panel.basic.extra.is_empty()
             && !panel.basic.pending()
