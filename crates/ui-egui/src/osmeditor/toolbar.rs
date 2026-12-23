@@ -79,9 +79,15 @@ impl Panel {
                 }
             }
             "select" => self.tool = Tool::Select,
-            "point" => self.tool = Tool::Point,
-            "polygon" => self.tool = Tool::Area,
-            "draw" => self.tool = Tool::Draw,
+            "point" | "polygon" | "draw" => {
+                // A context-menu pick can still be waiting for the Select inspector.
+                self.basic.request = None;
+                self.tool = match action {
+                    "point" => Tool::Point,
+                    "polygon" => Tool::Area,
+                    _ => Tool::Draw,
+                };
+            }
             "snap" => self.snap = !self.snap,
             "undo" | "redo" => self.history(action == "undo"),
             "changes" => self.changes_open = true,
@@ -237,9 +243,7 @@ pub(crate) fn tab(app: &mut RustGisApp, ui: &mut egui::Ui) {
     if app.osm_editor.active() {
         group(ui, "Workspace", |ui| {
             col(ui, |ui| {
-                let p = &mut app.osm_editor;
-                ui.menu_button(tl!("Tools"), |ui| workspace::tools(p, ui, true));
-                ui.menu_button(tl!("Panels"), |ui| workspace::panels(p, ui, true));
+                workspace::menus(&mut app.osm_editor, ui);
             })
         });
         group(ui, "Edit", |ui| {

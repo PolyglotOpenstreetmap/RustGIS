@@ -13,19 +13,21 @@ fn icon(ui: &mut Ui, name: &str, title: &str, active: bool, why: Option<&str>) -
     response.on_hover_text(title).on_disabled_hover_text(why.unwrap_or_default()).clicked()
 }
 
-fn control(ui: &mut Ui, in_menu: bool, name: &str, title: &str, active: bool, why: Option<&str>) -> bool {
+pub(super) fn menus(p: &mut Panel, ui: &mut Ui) {
+    use egui::containers::menu::{MenuButton, MenuConfig};
+    let config = MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    MenuButton::new(tl!("Tools")).config(config.clone()).ui(ui, |ui| tools(p, ui, true));
+    MenuButton::new(tl!("Panels")).config(config).ui(ui, |ui| panels(p, ui, true));
+}
+
+fn toggle(ui: &mut Ui, in_menu: bool, name: &str, title: &str, mut active: bool, why: Option<&str>) -> bool {
     if !in_menu {
         return icon(ui, name, title, active, why);
     }
-    let clicked =
-        ui.add_enabled(why.is_none(), egui::Button::new(title).selected(active)).on_disabled_hover_text(why.unwrap_or_default()).clicked();
-    if clicked {
-        ui.close();
-    }
-    clicked
+    ui.add_enabled(why.is_none(), egui::Checkbox::new(&mut active, title)).on_disabled_hover_text(why.unwrap_or_default()).changed()
 }
 
-pub(super) fn tools(p: &mut Panel, ui: &mut Ui, in_menu: bool) {
+fn tools(p: &mut Panel, ui: &mut Ui, in_menu: bool) {
     for cmd in commands::tools(p.profile) {
         let checked = match cmd.action {
             "select" => p.tool == Tool::Select,
@@ -34,16 +36,28 @@ pub(super) fn tools(p: &mut Panel, ui: &mut Ui, in_menu: bool) {
             "polygon" => p.tool == Tool::Area,
             _ => p.snap,
         };
-        if control(ui, in_menu, cmd.icon, tl!(cmd.title), checked, p.why_not(cmd.action).map(crate::i18n::t)) {
+        let why = p.why_not(cmd.action).map(crate::i18n::t);
+        let title = tl!(cmd.title);
+        let clicked = if in_menu && cmd.action != "snap" {
+            let row = ui.add_enabled_ui(why.is_none(), |ui| crate::widgets::choice_row(ui, checked, title)).inner;
+            let picked = row.on_disabled_hover_text(why.unwrap_or_default()).clicked();
+            if picked {
+                ui.close();
+            }
+            picked
+        } else {
+            toggle(ui, in_menu, cmd.icon, title, checked, why)
+        };
+        if clicked {
             let _ = p.act(cmd.action, [0.; 4]);
             p.inspector_hidden = false;
         }
     }
 }
 
-pub(super) fn panels(p: &mut Panel, ui: &mut Ui, in_menu: bool) {
+fn panels(p: &mut Panel, ui: &mut Ui, in_menu: bool) {
     let lock = p.needs_inspector().then_some(tl!("Finish the current operation before hiding the inspector."));
-    if control(ui, in_menu, "table", tl!("Object inspector"), !p.inspector_hidden, lock) {
+    if toggle(ui, in_menu, "table", tl!("Object inspector"), !p.inspector_hidden, lock) {
         p.inspector_hidden = !p.inspector_hidden;
     }
     for (name, title, open) in [
@@ -52,7 +66,7 @@ pub(super) fn panels(p: &mut Panel, ui: &mut Ui, in_menu: bool) {
         ("picture", tl!("Street imagery"), &mut p.imagery.street.open),
         ("symbology", tl!("MapCSS styles"), &mut p.styles.open),
     ] {
-        if control(ui, in_menu, name, title, *open, None) {
+        if toggle(ui, in_menu, name, title, *open, None) {
             *open = !*open;
         }
     }
@@ -178,4 +192,42 @@ pub(crate) fn show(app: &mut RustGisApp, ui: &mut Ui) {
         let height = ui.available_height();
         egui::ScrollArea::vertical().show(ui, |ui| dock(app, ui, height));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::kittest::Queryable;
+
+    #[test]
+    fn changing_drawing_tools_discards_only_unconsumed_geometry_requests() -> Result<(), String> {
+        let mut p = Panel::default();
+        p.select(&serde_json::json!({"object":"way -2","text":include_str!("../../../data/src/osm/walk.osm")}))?;
+        p.act("id", [0.; 4])?;
+        for action in ["draw", "point", "polygon"] {
+            p.basic.request = Some("Reverse");
+            p.act("snap", [0.; 4])?;
+            assert_eq!(p.basic.request, Some("Reverse"));
+            p.act(action, [0.; 4])?;
+            assert!(!p.needs_inspector());
+            p.act("select", [0.; 4])?;
+            assert_eq!(p.basic.request, None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn panels_stays_open_for_multiple_visibility_changes() {
+        let mut h =
+            egui_kittest::Harness::builder().with_size(egui::vec2(600., 400.)).build_ui_state(|ui, p| menus(p, ui), Panel::default());
+        h.run_steps(3);
+        h.get_by_label("Panels").click();
+        h.run_steps(4);
+        for title in ["Object inspector", "MapCSS styles"] {
+            h.get_by_label(title).click();
+            h.run_steps(4);
+            assert!(h.query_by_label(title).is_some());
+        }
+        assert!(h.state().inspector_hidden && h.state().styles.open);
+    }
 }
