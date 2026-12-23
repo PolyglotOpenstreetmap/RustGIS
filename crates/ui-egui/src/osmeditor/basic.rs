@@ -70,7 +70,6 @@ impl Panel {
     /// Whether a question or running work holds the map's gestures back.
     pub(super) fn held(&self) -> bool {
         self.confirm
-            || self.changes_open
             || self.stops.is_some()
             || self.job.is_some()
             || self.incoming.is_some()

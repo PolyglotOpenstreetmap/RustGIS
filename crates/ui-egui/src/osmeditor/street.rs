@@ -186,20 +186,14 @@ impl Viewer {
         }
     }
 
-    pub fn show(&mut self, app: &mut RustGisApp, ui: &mut egui::Ui, rect: egui::Rect) {
+    pub fn show(&mut self, app: &mut RustGisApp, ui: &mut egui::Ui) {
         if !self.open {
             return;
         }
         self.poll(ui.ctx());
         let map = app.session.map();
         let Some(c) = map.to_lonlat(map.camera.center).filter(|p| p.is_finite()) else { return };
-        let mut open = true;
-        egui::Window::new(tl!("Street imagery"))
-            .open(&mut open)
-            .default_width(420.)
-            .default_pos(rect.left_top() + egui::vec2(12., 16.))
-            .vscroll(true)
-            .show(ui.ctx(), |ui| {
+        ui.scope(|ui| {
                 ui.weak(tl!("Search sends a small box around the map centre to the selected provider and loads the nearest preview."));
                 ui.add_enabled_ui(self.job.is_none(), |ui| {
                     ui.horizontal_wrapped(|ui| {
@@ -334,7 +328,6 @@ impl Viewer {
                 ui.label(format!("{} · {:.6}, {:.6}{heading}", photo.date, photo.lat, photo.lon));
                 ui.hyperlink_to(tl!("Open original photo"), &photo.viewer);
             });
-        self.open = open;
     }
 
     /// Return true only when the photo overlay owns this click.

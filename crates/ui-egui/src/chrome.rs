@@ -511,7 +511,7 @@ pub fn status_bar(app: &mut RustGisApp, ui: &mut Ui) {
                     }
                     if ui.small_button(tl!("Messages")).on_hover_text(tl!("Review messages and failed network requests")).clicked() {
                         app.ui.messages_tab = Some(crate::diagnosticlog::Tab::History);
-                        app.ui.open_right(crate::RightPane::DiagnosticLog);
+                        app.request_gis_pane(crate::RightPane::DiagnosticLog, false);
                     }
                     let count = crate::diagnosticlog::observe(app);
                     if count > 0
@@ -525,7 +525,7 @@ pub fn status_bar(app: &mut RustGisApp, ui: &mut Ui) {
                             .clicked()
                     {
                         app.ui.messages_tab = Some(crate::diagnosticlog::Tab::NeedsAttention);
-                        app.ui.open_right(crate::RightPane::DiagnosticLog);
+                        app.request_gis_pane(crate::RightPane::DiagnosticLog, false);
                     }
                     // What the readouts leave room for: this group without the notice, which is cut to fit.
                     let width = ui.min_rect().width();
@@ -557,7 +557,7 @@ pub fn status_bar(app: &mut RustGisApp, ui: &mut Ui) {
                         .on_hover_text(notice_hover(n))
                         .clicked() {
                         app.ui.messages_tab = Some(crate::diagnosticlog::Tab::History);
-                        app.ui.open_right(crate::RightPane::DiagnosticLog);
+                        app.request_gis_pane(crate::RightPane::DiagnosticLog, false);
                     }
                 });
             });

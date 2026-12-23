@@ -151,7 +151,6 @@ pub(crate) fn begin_drag(app: &mut crate::RustGisApp, ui: &egui::Ui, rect: egui:
 pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: &egui::Response) {
     let mut background = std::mem::take(&mut app.osm_editor.imagery);
     background.paint(app, ui, rect);
-    background.street.show(app, ui, rect);
     let photo_click = background.street.coverage(app, ui, rect, resp);
     app.osm_editor.imagery = background;
     let panel = &app.osm_editor;

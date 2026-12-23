@@ -127,6 +127,7 @@ pub(crate) fn follow_view(app: &mut RustGisApp) {
 /// Puts the copy out of view at once, for a map's tab that was clicked: the map is drawn with its
 /// own camera in the same frame.
 pub(crate) fn leave(app: &mut RustGisApp) {
+    app.osm_editor.view.raise = false;
     app.osm_editor.view.shown = false;
     settle(app);
 }
@@ -166,6 +167,39 @@ pub(crate) fn tab_name(app: &RustGisApp) -> Option<&'static str> {
 mod tests {
     use super::*;
     use rustgis_engine::geom::Coord;
+
+    #[test]
+    fn explicit_gis_requests_park_the_copy_and_reveal_even_an_already_selected_pane() {
+        use crate::RightPane;
+        use serde_json::json;
+        let mut app = RustGisApp::with_sample();
+        app.start(&Default::default()).unwrap();
+        app.run("ui.osmTags", json!({"object":"node 1","text":r#"<osm version="0.6"><node id="1" lat="50" lon="4"/></osm>"#})).unwrap();
+        follow_view(&mut app);
+        app.osm_editor.edit_for_test();
+        let selection = app.osm_editor.id;
+        for (command, pane) in [("ui.pane.geoprocessing", RightPane::Geoprocessing), ("ui.pane.diagnosticLog", RightPane::DiagnosticLog)] {
+            app.ui.open_right(pane);
+            app.osm_editor.reveal();
+            app.run(command, Value::Null).unwrap();
+            follow_view(&mut app);
+            assert!(!app.osm_editor.active());
+            assert_eq!(app.ui.right, Some(pane));
+            app.run(command, Value::Null).unwrap();
+            assert_ne!(app.ui.right, Some(pane));
+            app.osm_editor.reveal();
+            follow_view(&mut app);
+        }
+        app.run("ui.pane.diagnosticLog", json!({"close":true})).unwrap();
+        assert!(app.run("table.open", json!({"layer":"missing layer"})).is_err());
+        assert!(app.osm_editor.active());
+        app.run("table.open", json!({"layer":"Cities"})).unwrap();
+        assert!(app.session.table_layer.is_some() && !app.osm_editor.active());
+        app.osm_editor.reveal();
+        follow_view(&mut app);
+        assert!(app.osm_editor.active() && app.osm_editor.needs_save());
+        assert_eq!(app.osm_editor.id, selection);
+    }
 
     /// A map's camera put aside under one projection comes back as that place under another,
     /// and work only asked for already keeps other work and sources out.

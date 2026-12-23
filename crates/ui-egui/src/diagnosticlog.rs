@@ -1488,7 +1488,7 @@ pub(crate) fn show_record(app: &mut RustGisApp, id: u64) {
     app.ui.backstage = false;
     app.ui.messages_tab = Some(Tab::History);
     app.ui.history_focus = Some(id);
-    app.ui.open_right(crate::RightPane::DiagnosticLog);
+    app.request_gis_pane(crate::RightPane::DiagnosticLog, false);
 }
 
 /// The History tab: the filter and a menu with Copy diagnostics, Report a Problem and Clear on one
