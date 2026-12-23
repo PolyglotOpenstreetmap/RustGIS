@@ -11,6 +11,88 @@ fn ds() -> Dataset {
 }
 
 #[test]
+fn coded_syntax_failures_have_readable_causes_and_keep_plain_api_text() {
+    let data = ds();
+    for (input, detail, summary) in [
+        ("'open", "unterminated quote", "The expression is missing a closing quote."),
+        ("\"name", "unterminated quote", "The expression is missing a closing quote."),
+        ("", "the expression is empty", "The expression is empty."),
+        ("#", "unexpected '#'", "The expression contains an unexpected character."),
+        ("!", "unexpected '!'", "The expression contains an unexpected character."),
+        ("@", "unexpected '@'", "The expression contains an unexpected character."),
+    ] {
+        assert_eq!(parse(input, &data).unwrap_err(), detail);
+        assert_eq!(parse_fields(input, &data).unwrap_err(), detail);
+        let expected = crate::error::ErrorCode::InvalidExpression.message(format!("{summary}\n\n{detail}"));
+        assert_eq!(parse_with_diagnostics(input, &data).unwrap_err(), expected);
+        assert_eq!(parse_fields_with_diagnostics(input, &data).unwrap_err(), expected);
+    }
+}
+
+#[test]
+fn grammar_failures_keep_plain_detail_and_specific_primary() {
+    let data = ds();
+    for (input, detail, summary) in [
+        ("area(", "expected a value, found the end of the expression", "A value is missing at the end of the expression."),
+        ("pop >", "expected a value, found the end of the expression", "A value is missing at the end of the expression."),
+        ("pop > )", "expected a value, found ')'", "The expression needs a value here."),
+        ("(pop > 1", "missing ')'", "The expression is missing a closing parenthesis."),
+        ("(pop 1)", "missing ')'", "A closing parenthesis ')' is needed before the unexpected value or symbol."),
+        ("pop IN (1 2)", "expected ',' or ')', found 2", "Separate values with a comma or close the parentheses."),
+        ("pop IN 1", "expected '(' after IN, found 1", "Start the IN list with an opening parenthesis."),
+        ("pop IS 1", "expected NULL after IS", "Write NULL after IS or IS NOT."),
+        ("pop BETWEEN 1 OR 2", "expected AND after BETWEEN …", "Separate the BETWEEN bounds with AND."),
+        ("pop NOT = 1", "expected LIKE, IN or BETWEEN after NOT", "Write LIKE, IN or BETWEEN after NOT."),
+        ("CASE WHEN 1 END", "expected THEN, found 'END'", "The CASE expression is missing THEN."),
+        ("CASE 1 END", "expected WHEN, found 'END'", "The CASE expression is missing WHEN."),
+        ("CASE WHEN 1 THEN 2", "expected END, found the end of the expression", "The CASE expression is missing END."),
+        ("1 2", "unexpected 2", "The expression has an unexpected extra value, word or symbol."),
+    ] {
+        assert_eq!(parse(input, &data).unwrap_err(), detail);
+        assert_eq!(parse_fields(input, &data).unwrap_err(), detail);
+        let expected = crate::error::ErrorCode::InvalidExpression.message(format!("{summary}\n\n{detail}"));
+        assert_eq!(parse_with_diagnostics(input, &data).unwrap_err(), expected);
+        assert_eq!(parse_fields_with_diagnostics(input, &data).unwrap_err(), expected);
+    }
+    for input in ["unknown(1)", "1e999", "area()", "pop + 'x'"] {
+        assert_eq!(parse_with_diagnostics(input, &data).map(|_| ()), parse(input, &data).map(|_| ()));
+    }
+    // A field the layer doesn't have is said with its code where codes are given.
+    assert_eq!(parse("nope", &data).unwrap_err(), "no field named 'nope'");
+    assert_eq!(parse_with_diagnostics("nope", &data).unwrap_err(), "[error.field-not-found] no field named 'nope'");
+    for input in ["pop > 1", "(pop)", "pop IN (1, 2)", "CASE WHEN pop > 1 THEN 2 ELSE 3 END"] {
+        assert!(parse_with_diagnostics(input, &data).is_ok(), "{input}");
+    }
+}
+
+#[test]
+fn malformed_number_literals_keep_plain_detail_and_specific_primary() {
+    let data = ds();
+    for literal in ["1.2.3", ".", "..1"] {
+        let input = format!("pop > {literal}");
+        let detail = format!("bad number '{literal}'");
+        let expected = crate::error::ErrorCode::InvalidExpression.message(format!(
+            "A number in the expression is not written correctly. Use digits with at most one decimal point.\n\n{detail}"
+        ));
+        assert_eq!(parse(&input, &data).unwrap_err(), detail);
+        assert_eq!(parse_fields(&input, &data).unwrap_err(), detail);
+        assert_eq!(parse_with_diagnostics(&input, &data).unwrap_err(), expected);
+        assert_eq!(parse_fields_with_diagnostics(&input, &data).unwrap_err(), expected);
+    }
+    for input in ["pop > .5", "pop > 1.", "pop > 1.2e+3", "pop > 9007199254740993"] {
+        assert!(parse_with_diagnostics(input, &data).is_ok(), "{input}");
+    }
+    for input in ["9223372036854775809", "9007199254740993.0", "2.99999999999999999", "1e999"] {
+        let plain = parse(input, &data).unwrap_err();
+        assert_eq!(crate::error::ErrorCode::from_message(&plain), None);
+        assert_eq!(parse_with_diagnostics(input, &data).unwrap_err(), plain);
+        assert_eq!(parse_fields_with_diagnostics(input, &data).unwrap_err(), plain);
+    }
+    let too_long = "1".repeat(MAX_LEN + 1);
+    assert_eq!(parse_with_diagnostics(&too_long, &data).unwrap_err(), "the expression is too long");
+}
+
+#[test]
 fn clauses() {
     let d = ds();
     assert_eq!(select("pop > 300000", &d).unwrap(), vec![0, 1]);
@@ -212,12 +294,18 @@ fn errors_name_what_is_wrong() {
     let d = ds();
     let err = |s: &str| parse(s, &d).err().unwrap_or_default();
     assert_eq!(err("nosuch(1)"), "unknown function 'nosuch'");
+    // A typo names the closest functions, the first as it is called.
+    let typo = err("uppr('a')");
+    assert!(typo.starts_with("unknown function 'uppr'; did you mean upper(s)"), "{typo}");
+    // A synonym: formatting a number is turning it into text (`format` and `string` are one class).
+    let synonym = err("format_number(1)");
+    assert!(synonym.starts_with("unknown function 'format_number'; did you mean to_string(x)"), "{synonym}");
     assert_eq!(err("@nosuch"), "unknown variable '@nosuch'");
     assert_eq!(err("bogus + 1"), "no field named 'bogus'");
     assert_eq!(err("round()"), "round takes 1 to 2 arguments");
     assert_eq!(err("pi(1)"), "pi takes 0 arguments");
     assert_eq!(err("abs(1, 2)"), "abs takes 1 argument");
-    assert_eq!(err("CASE WHEN TRUE THEN 1"), "expected END, found the end");
+    assert_eq!(err("CASE WHEN TRUE THEN 1"), "expected END, found the end of the expression");
     assert!(parse(&format!("max({})", vec!["1"; 40].join(",")), &d).is_err());
     assert!(parse("1 < 2 < 3", &d).is_err());
 }
@@ -603,6 +691,44 @@ fn ambiguous_polar_area_is_a_counted_expression_error() {
     assert!(value(&expression, &clean, 0, &Env::default()).as_f64().is_some_and(|area| area > 5e14));
 }
 
+/// Dates, date-times and yes/no kept typed (a layer read whole) select the rows they select kept
+/// as values (rows added one at a time).
+#[test]
+fn typed_dates_and_yes_no_select_what_values_do() {
+    let fields = vec![Field::new("issued", FieldType::Date), Field::new("ts", FieldType::DateTime), Field::new("open", FieldType::Boolean)];
+    let n = crate::columns::PART + 300;
+    let row = |i: usize| {
+        if i.is_multiple_of(11) {
+            return vec![Value::Null, Value::Null, Value::Null];
+        }
+        let issued = crate::Date::from_ymd(2025, 1, 1).and_then(|d| crate::Date::from_days(i64::from(d.days()) + i as i64 % 900));
+        let micros = 1_767_225_600_000_000 + i as i64 * 3_600_000_123;
+        let ts = if i.is_multiple_of(2) { crate::DateTime::local(micros) } else { crate::DateTime::with_offset(micros, 120) };
+        vec![Value::Date(issued.unwrap()), Value::DateTime(ts.unwrap()), Value::Bool(i.is_multiple_of(3))]
+    };
+    let mut values = Dataset::new("t", GeometryType::None, fields.clone());
+    for i in 0..n {
+        values.push(None, row(i));
+    }
+    let mut typed = Dataset::new("t", GeometryType::None, fields);
+    typed.features = crate::Features::from((0..n).map(|i| crate::Feature::new(i as u64 + 1, None, row(i))).collect::<Vec<_>>());
+    let parts = |d: &Dataset| d.features.table.parts().iter().map(|p| p.cols.iter().all(|c| c.is_typed())).collect::<Vec<_>>();
+    assert_eq!(parts(&typed), [true, true]);
+    assert!(values.features.table.parts().iter().all(|p| p.cols.iter().all(|c| !c.is_encoded())));
+    for clause in [
+        "issued >= '2026-01-01'",
+        "issued BETWEEN '2025-03-01' AND '2025-09-30' AND open",
+        "ts < '2026-03-05T08:00Z' OR ts > '2026-05-01T00:00:00+02:00'",
+        "ts > issued AND NOT open",
+        "issued IS NULL OR open = false",
+        "issued LIKE '2026-%'",
+    ] {
+        let selected = select(clause, &typed).unwrap();
+        assert!(!selected.is_empty() && selected.len() < n, "{clause} selects some rows");
+        assert_eq!(selected, select(clause, &values).unwrap(), "{clause}");
+    }
+}
+
 #[test]
 fn where_clauses_compare_dates() {
     let mut d = Dataset::new("t", GeometryType::None, vec![Field::new("issued", FieldType::Date), Field::new("ts", FieldType::DateTime)]);
@@ -805,7 +931,9 @@ fn every_keyword_is_listed_once_and_read() {
 /// give the guide CRLF line endings (`core.autocrlf`), so they are read as LF.
 fn guide_section(heading: &str) -> String {
     let guide = include_str!("../../../../docs/user-guide/expressions.md").replace("\r\n", "\n");
-    let start = guide.find(&format!("\n## {heading}\n")).unwrap_or_else(|| panic!("no {heading} section"));
+    let start = guide
+        .find(&format!("\n## {heading}\n"))
+        .unwrap_or_else(|| panic!("restore the {heading} section in docs/user-guide/expressions.md"));
     let rest = guide.get(start + 1..).unwrap_or_default();
     rest.get(3..).and_then(|r| r.find("\n## ")).map_or(rest, |end| rest.get(..end + 3).unwrap_or(rest)).to_string()
 }
@@ -821,22 +949,25 @@ fn the_user_guide_lists_what_the_catalogs_hold() {
         let first = row.split('|').nth(1).unwrap_or_default();
         for call in first.split('`').skip(1).step_by(2) {
             let name = call.split('(').next().unwrap_or_default();
-            assert!(super::functions().any(|s| s.name == name), "the guide lists `{call}`, which isn't a function");
+            assert!(
+                super::functions().any(|s| s.name == name),
+                "docs/user-guide/expressions.md: remove or correct the unknown function `{call}` in Functions"
+            );
         }
     }
     // The units the measures take.
     for m in [Measure::Area, Measure::Perimeter, Measure::Length] {
         for (unit, _) in m.units() {
-            assert!(listed.contains(&format!("'{unit}'")), "Functions should name the unit '{unit}'");
+            assert!(listed.contains(&format!("'{unit}'")), "docs/user-guide/expressions.md: Functions should name the unit '{unit}'");
         }
     }
     let values = guide_section("Values");
     for name in VARS.iter().flat_map(|s| s.names) {
-        assert!(values.contains(&format!("`{name}`")), "Values should list `{name}`");
+        assert!(values.contains(&format!("`{name}`")), "docs/user-guide/expressions.md: Values should list `{name}`");
     }
     let grammar = guide_section("Grammar");
     for k in Kw::ALL {
-        assert!(grammar.contains(&format!("\"{}\"", k.word())), "the grammar should use \"{}\"", k.word());
+        assert!(grammar.contains(&format!("\"{}\"", k.word())), "docs/user-guide/expressions.md: Grammar should use \"{}\"", k.word());
     }
 }
 

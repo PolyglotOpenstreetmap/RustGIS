@@ -190,9 +190,10 @@ layer already has stays in the form: the photos go after what is typed in it. A 
 `photos` that isn't text can't list them, and the sheet says so.
 
 **Snap** turns the map's snapping on and off (its settings are the desktop's: Edit › Snapping).
-With it on, the cross's place snaps to a vertex, a line's end or an edge in reach, for adding and
-editing alike: a green ring marks where, and the sheet says what it snapped to. A vertex being
-moved doesn't snap to itself or its own edges.
+With it on, the cross's place snaps to a vertex, a line's end, an edge, a midpoint, a crossing of
+two edges, or a circle's center or quadrant point (a polygon's centroid too, when turned on) in
+reach, for adding and editing alike: a green ring marks where, and the sheet says what it snapped
+to. A vertex being moved doesn't snap to itself or the edges meeting it.
 
 What it doesn't do yet: editing an existing feature's attributes, and a new layer to capture into.
 
@@ -352,10 +353,15 @@ architecture (arm64 for phones and tablets, x86_64 for emulators and some Chrome
 Bundle holding both, signed with the release key, and the iOS app, signed for the App Store; it
 attaches them to the release (`RustGIS-<version>-android-arm64.apk`,
 `RustGIS-<version>-android-x86_64.apk`, `RustGIS-<version>-android.aab` and
-`RustGIS-<version>-ios.ipa`, each with its `.sha256`) and uploads the iOS app to TestFlight, where
-the internal testers' group gets it. The bundle installs only through Google Play and the IPA only
-through TestFlight and the App Store; they are on the release for the stores and for the record. A
-manual run builds and signs both as workflow artifacts, and uploads to TestFlight only when asked.
+`RustGIS-<version>-ios.ipa`, each with its `.sha256`) and uploads the iOS app to App Store Connect,
+where the internal testers' group gets it in TestFlight. For a release that isn't a pre-release,
+`.github/workflows/ios-submit.yml` then submits that build for App Review, released on the App
+Store once Apple approves it, with a What's New line that links the release. The bundle installs
+only through Google Play and the IPA only through TestFlight and the App Store; they are on the
+release for the stores and for the record. A manual run builds and signs both as workflow
+artifacts, and uploads to TestFlight only when asked. To submit a build uploaded before, run App
+Store submit (`ios-submit.yml`) from main with its version and build number: nothing is built or
+uploaded again. A version already submitted or on sale is said and left as it is.
 Building and signing are separate jobs: the build jobs run every crate's build script with no
 secret and hand on only the unsigned app, and the sign jobs run on fresh runners, from a checkout
 no build has run in (`build-apk.sh --sign-only`, `build-ios.sh --sign-only`). The signature vouches

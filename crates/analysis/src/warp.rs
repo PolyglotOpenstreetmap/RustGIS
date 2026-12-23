@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 
-use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, Transformer, max_samples};
+use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, SampleGrid, Transformer, max_samples};
 use rustgis_geom::Coord;
 
 use crate::georef::Fit;
@@ -87,6 +87,10 @@ struct Reproject {
 
 impl Reproject {
     fn new(points: Crs, out: Crs) -> Result<Reproject, String> {
+        // A local engineering drawing has no place on the globe to warp it to, nor another grid in it (#1971).
+        if let Some(e) = points.engineering_mismatch(out) {
+            return Err(e);
+        }
         Ok(Reproject { from: points.transformer()?, to: out.transformer()?, same: points == out })
     }
 
@@ -111,6 +115,7 @@ impl Reproject {
 
 /// Reads pixels at fractional image positions.
 struct Sampler<'a> {
+    grid: SampleGrid,
     r: &'a Raster,
     method: Resampling,
     /// The band whose value weighs the others (alpha), if the image has one.
@@ -121,16 +126,16 @@ struct Sampler<'a> {
 
 impl Sampler<'_> {
     /// The value of band `b` at index `idx`, if it is a real measurement.
-    fn at(&self, b: usize, idx: usize) -> Option<f32> {
-        let v = *self.r.bands.get(b)?.data.get(idx)?;
+    fn at(&self, b: usize, idx: Option<usize>) -> Option<f32> {
+        let v = *self.r.bands.get(b)?.data.get(idx?)?;
         self.r.is_valid(v).then_some(v)
     }
 
     /// Every band at image position (`c`, `row`), in pixels from the top left corner; NaN where
     /// there's no value. The position must be inside the image.
     fn sample(&self, c: f64, row: f64, out: &mut [f32]) {
-        let (w, h) = (i64::from(self.r.width), i64::from(self.r.height));
-        let index = |i: i64, j: i64| (j.clamp(0, h - 1) * w + i.clamp(0, w - 1)) as usize;
+        let (w, h) = self.grid.size();
+        let index = |i: i64, j: i64| self.grid.index(i.clamp(0, i64::from(w) - 1) as usize, j.clamp(0, i64::from(h) - 1) as usize);
         // The pixel under the position. The 1e-10 (as in GDAL) keeps a position a rounding error
         // below a pixel's edge in the pixel after it.
         let centre = index((c + 1e-10).floor() as i64, (row + 1e-10).floor() as i64);
@@ -164,7 +169,7 @@ impl Sampler<'_> {
         }
     }
 
-    fn bilinear(&self, b: usize, index: &dyn Fn(i64, i64) -> usize, i0: i64, j0: i64, fu: f64, fv: f64) -> f32 {
+    fn bilinear(&self, b: usize, index: &dyn Fn(i64, i64) -> Option<usize>, i0: i64, j0: i64, fu: f64, fv: f64) -> f32 {
         let weighted = self.alpha.filter(|a| *a != b);
         let (mut sum, mut weight) = (0.0f64, 0.0f64);
         for (di, dj, w) in [(0, 0, (1.0 - fu) * (1.0 - fv)), (1, 0, fu * (1.0 - fv)), (0, 1, (1.0 - fu) * fv), (1, 1, fu * fv)] {
@@ -181,7 +186,7 @@ impl Sampler<'_> {
     /// Catmull-Rom over the sixteen pixels around the position; `None` where one has no value,
     /// and for a colour band unless all sixteen have the same alpha above 0 (bilinear, which
     /// weighs colours by alpha, takes the rest).
-    fn cubic(&self, b: usize, index: &dyn Fn(i64, i64) -> usize, i0: i64, j0: i64, fu: f64, fv: f64) -> Option<f32> {
+    fn cubic(&self, b: usize, index: &dyn Fn(i64, i64) -> Option<usize>, i0: i64, j0: i64, fu: f64, fv: f64) -> Option<f32> {
         let kernel = |t: f64| {
             [
                 (-t * t * t + 2.0 * t * t - t) / 2.0,
@@ -221,7 +226,10 @@ impl Sampler<'_> {
 /// see-through. Geographic output cells are square in degrees.
 pub fn warp(r: &Raster, fit: &Fit, o: &Options) -> Result<Raster, String> {
     let re = Reproject::new(o.points_crs, o.crs)?;
-    let (w, h) = (f64::from(r.width), f64::from(r.height));
+    // A fit addresses file pixels. Keep its footprint and interpolation in
+    // that grid, mapping each neighbour to the oriented bands only at lookup.
+    let (w, h) = r.file_grid().size();
+    let (w, h) = (f64::from(w), f64::from(h));
     // An overview's pixels are bigger than the full image's, which the fit is in; a grid of
     // posts read at a step also starts before the file's corner (each cell centered on its post).
     let (sx, sy) = r.file_pixels();
@@ -249,9 +257,9 @@ pub fn warp(r: &Raster, fit: &Fit, o: &Options) -> Result<Raster, String> {
         Some(c) if !(c.is_finite() && c > 0.0) => return Err("cellSize must be a positive number".into()),
         Some(c) => {
             if too_many(cells(c)) {
-                return Err(format!(
-                    "a cell size of {c} makes a grid of more than {max} samples, this computer's limit: give a larger cellSize"
-                ));
+                return Err(rustgis_data::error::ErrorCode::MemoryBudgetExceeded.message(format!(
+                    "The output grid exceeds this operation's memory limit. Use a larger cell size.\n\nRequested cell size: {c}\nMemory limit: {max} samples"
+                )));
             }
             c
         }
@@ -266,7 +274,9 @@ pub fn warp(r: &Raster, fit: &Fit, o: &Options) -> Result<Raster, String> {
                 cell *= (load(n) / max as f64).sqrt().max(1.01);
             }
             if too_many(cells(cell)) {
-                return Err("the warped image is too large to hold: give a cellSize".into());
+                return Err(rustgis_data::error::ErrorCode::MemoryBudgetExceeded.message(
+                    "The warped image exceeds this operation's memory limit. Set cellSize to a larger value, or clip the source first.",
+                ));
             }
             cell
         }
@@ -373,10 +383,10 @@ impl Grid {
         let (w, h) = (((max_x - min_x) / cx).round().max(1.0), ((max_y - min_y) / cy).round().max(1.0));
         let max = max_samples();
         if w * h > max as f64 {
-            return Err(format!(
-                "a cell size of {cx} makes a grid of {} × {} cells, more than this computer's {max}: give a larger cellSize or a smaller extent",
+            return Err(rustgis_data::error::ErrorCode::MemoryBudgetExceeded.message(format!(
+                "The output grid exceeds this operation's memory limit. Use a larger cell size or a smaller extent.\n\nRequested grid: {} × {} cells\nCell size: {cx}\nMemory limit: {max} cells",
                 w as u64, h as u64
-            ));
+            )));
         }
         Ok(Grid { crs, min_x, max_y, cell_x: cx, cell_y: cy, width: w as usize, height: h as usize })
     }
@@ -389,7 +399,7 @@ impl Grid {
 
 /// The bounds in `crs` of `r`'s footprint, and about the size of its pixel there.
 pub fn footprint_in(r: &Raster, crs: Crs) -> Result<([f64; 4], f64), String> {
-    r.require_coordinates()?;
+    r.require_coordinates_coded()?;
     let re = Reproject::new(r.crs, crs)?;
     let t = r.transform;
     let place = |c: f64, row: f64| {
@@ -470,11 +480,246 @@ pub fn project(r: &Raster, g: &Grid, method: Method, name: String) -> Result<Ras
     project_on(None, r, g, method, name)
 }
 
+/// Maximum corner count (`(width + 1) * (height + 1)`) for an exact cell-by-cell corner scan in
+/// [`mode_max_covered_pixels`]; larger cross-CRS target grids use a conservative macro-cell bound.
+const MODE_EXACT_CORNERS: usize = 16_384;
+/// Macro-cell divisions per axis for cross-CRS target grids larger than [`MODE_EXACT_CORNERS`].
+const MODE_MACRO_DIVS: usize = 64;
+
 /// [`project`] for values read cell by cell (band math): the source's bands only, no alpha band
 /// added, and every cell without a value (outside the source, or no value in that band) NaN,
 /// whatever the pixel type, so a cell outside can't be taken for a zero.
 pub fn project_values(r: &Raster, g: &Grid, method: Method, name: String) -> Result<Raster, String> {
-    project_with(None, r, g, method, name, Canvas::values(r))
+    project_values_on(None, r, g, method, name)
+}
+
+/// [`project_values`] on `threads` worker threads (`None`: the default for the grid's work).
+pub fn project_values_on(threads: Option<usize>, r: &Raster, g: &Grid, method: Method, name: String) -> Result<Raster, String> {
+    project_with(threads, r, g, method, name, Canvas::values(r))
+}
+
+/// Worker thread count [`aggregated`] uses by default for projecting a `src_w` × `src_h` raster of
+/// `bands` bands onto a `dst_w` × `dst_h` grid.
+pub fn aggregated_threads(src_w: usize, src_h: usize, dst_w: usize, dst_h: usize, bands: usize) -> usize {
+    let work = dst_w.saturating_mul(dst_h).saturating_add(src_w.saturating_mul(src_h)).saturating_mul(bands.saturating_add(1));
+    crate::parallel::threads_for_rows(dst_h, work, dst_w.saturating_add(1).saturating_mul(56))
+}
+
+/// Source pixels inside the bounding box of one output cell's corners `quad` (matching
+/// [`Aggregate::row`]'s wrap and `first`/`past` box), expanded by `pad` pixels on each side.
+fn quad_covered_pixels(mut quad: [(f64, f64); 4], w: usize, h: usize, wrap: Option<f64>, eastward: bool, pad: f64) -> usize {
+    let [tl, tr, br, bl] = quad;
+    let mut span = quad.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(p.0), hi.max(p.0)));
+    let mut wrapped = false;
+    let drop = |from: &(f64, f64), to: &(f64, f64)| from.0 - to.0;
+    if let Some(turn) = wrap.filter(|turn| {
+        let whole = !eastward && span.0 <= 0.0 && span.1 >= w as f64;
+        !whole && (drop(&tl, &tr) >= turn / 2.0 || drop(&bl, &br) >= turn / 2.0)
+    }) {
+        let half = turn / 2.0;
+        let ends = [false, drop(&tl, &tr) >= half, drop(&bl, &br) >= half, false];
+        let mut shifted = quad;
+        for (p, end) in shifted.iter_mut().zip(ends) {
+            if p.0 < half || end {
+                p.0 += turn;
+            }
+        }
+        let moved = shifted.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(p.0), hi.max(p.0)));
+        let (shifted_width, width) = (moved.1 - moved.0, span.1 - span.0);
+        if shifted_width < width || (shifted_width == width && eastward) {
+            (quad, span, wrapped) = (shifted, moved, true);
+        }
+    }
+    let (c0, c1) = (span.0 - pad, span.1 + pad);
+    let (r0, r1) = quad.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(p.1), hi.max(p.1)));
+    let (r0, r1) = (r0 - pad, r1 + pad);
+    let turn = if wrapped { wrap.unwrap_or(0.0) } else { 0.0 };
+    if c1 <= 0.0 || r1 <= 0.0 || c0 >= w as f64 + turn || r0 >= h as f64 {
+        return 0;
+    }
+    let first = |lo: f64| (lo - 0.5).ceil().max(0.0) as usize;
+    let past = |hi: f64, n: usize| ((hi - 0.5).floor() + 1.0).clamp(0.0, n as f64) as usize;
+    let rows = past(r1, h).saturating_sub(first(r0));
+    let cols = if wrapped {
+        past(c1, w).saturating_sub(first(c0)).saturating_add(past(c1 - turn, w).saturating_sub(first(c0 - turn))).min(w)
+    } else {
+        past(c1, w).saturating_sub(first(c0))
+    };
+    cols.saturating_mul(rows).min(w.saturating_mul(h))
+}
+
+/// Conservative upper bound on the source pixels one cell of `dst` can cover during `mode`
+/// resampling of a `src_w` × `src_h` raster (`src_t`, `src_crs`) in [`aggregated`]. Same-CRS
+/// non-wrapping grids check overlap first (returning `Some(0)` when disjoint); cross-CRS grids
+/// transform cell corners into source pixel coordinates the way [`project_with`] and
+/// [`Aggregate::row`] do. Returns `None` when no conservative bound can be computed (invalid
+/// transforms or unsupported CRS).
+pub fn mode_max_covered_pixels(src_w: u32, src_h: u32, src_t: GeoTransform, src_crs: Crs, dst: &Grid) -> Option<usize> {
+    if src_w == 0 || src_h == 0 || dst.width == 0 || dst.height == 0 {
+        return Some(0);
+    }
+    if !(src_t.origin_x.is_finite()
+        && src_t.origin_y.is_finite()
+        && src_t.pixel_width.is_finite()
+        && src_t.pixel_height.is_finite()
+        && src_t.pixel_width != 0.0
+        && src_t.pixel_height != 0.0
+        && dst.min_x.is_finite()
+        && dst.max_y.is_finite()
+        && dst.cell_x.is_finite()
+        && dst.cell_y.is_finite()
+        && dst.cell_x > 0.0
+        && dst.cell_y > 0.0)
+    {
+        return None;
+    }
+    let (w, h) = (src_w as usize, src_h as usize);
+    let src_pixels = w.checked_mul(h)?;
+    let pixel = src_t.pixel_width.abs();
+    let (west, east) = (src_t.origin_x, src_t.origin_x + w as f64 * src_t.pixel_width);
+    let wrap =
+        (src_crs.is_geographic() && pixel > 0.0 && (west + 180.0).abs() <= pixel && (east - 180.0).abs() <= pixel).then_some(360.0 / pixel);
+    let first = |lo: f64| (lo - 0.5).ceil().max(0.0) as usize;
+    let past = |hi: f64, n: usize| ((hi - 0.5).floor() + 1.0).clamp(0.0, n as f64) as usize;
+    if src_crs == dst.crs {
+        let dst_max_x = dst.min_x + dst.width as f64 * dst.cell_x;
+        let dst_min_y = dst.max_y - dst.height as f64 * dst.cell_y;
+        if !(dst_max_x.is_finite() && dst_min_y.is_finite()) {
+            return None;
+        }
+        let (a_c, a_r) = src_t.to_pixel(Coord::new(dst.min_x, dst.max_y));
+        let (b_c, b_r) = src_t.to_pixel(Coord::new(dst_max_x, dst_min_y));
+        if !(a_c.is_finite() && a_r.is_finite() && b_c.is_finite() && b_r.is_finite()) {
+            return None;
+        }
+        let (gc0, gc1) = (a_c.min(b_c), a_c.max(b_c));
+        let (gr0, gr1) = (a_r.min(b_r), a_r.max(b_r));
+        if gr1 <= 0.0 || gr0 >= h as f64 {
+            return Some(0);
+        }
+        let ov_rows = past(gr1, h).saturating_sub(first(gr0));
+        if ov_rows == 0 {
+            return Some(0);
+        }
+        let ov_cols = if wrap.is_none() {
+            if gc1 <= 0.0 || gc0 >= w as f64 {
+                return Some(0);
+            }
+            let ov = past(gc1, w).saturating_sub(first(gc0));
+            if ov == 0 {
+                return Some(0);
+            }
+            ov
+        } else {
+            w
+        };
+        let span = |d: f64, s: f64, limit: usize| -> Option<usize> {
+            let ratio = d / s;
+            if !ratio.is_finite() {
+                return None;
+            }
+            // A cell of width `ratio` source pixels can include `floor(ratio) + 1` pixel centres
+            // when its edges fall on half-integers, and `ceil(ratio) + 1` when `d / s` rounds down
+            // on decimal grids (for example `0.3 / 0.1 = 2.9999999999999996`).
+            let n = ratio.ceil() + 1.0;
+            Some(if n >= limit as f64 { limit } else { (n as usize).clamp(1, limit) })
+        };
+        let cols = span(dst.cell_x, src_t.pixel_width.abs(), w)?.min(ov_cols);
+        let rows = span(dst.cell_y, src_t.pixel_height.abs(), h)?.min(ov_rows);
+        return Some(cols.saturating_mul(rows).min(src_pixels));
+    }
+    let re = Reproject::new(src_crs, dst.crs).ok()?;
+    let source = |x: f64, y: f64| -> Option<(f64, f64)> {
+        let (px, py) = re.back(x, y)?;
+        let (c, row) = src_t.to_pixel(Coord::new(px, py));
+        (c.is_finite() && row.is_finite()).then_some((c, row))
+    };
+    let (ow, oh) = (dst.width, dst.height);
+    if ow.checked_add(1).and_then(|cw| oh.checked_add(1).and_then(|ch| cw.checked_mul(ch))).is_some_and(|n| n <= MODE_EXACT_CORNERS) {
+        let x_at = |i: usize| dst.min_x + i as f64 * dst.cell_x;
+        let mut top = vec![None; ow + 1];
+        let mut bottom = vec![None; ow + 1];
+        let mut nodes = Vec::new();
+        row_positions(&x_at, dst.max_y, &source, &mut nodes, &mut top);
+        let mut max_covered = 0usize;
+        for oy in 0..oh {
+            row_positions(&x_at, dst.max_y - (oy + 1) as f64 * dst.cell_y, &source, &mut nodes, &mut bottom);
+            for ox in 0..ow {
+                let corners = (top.get(ox), top.get(ox + 1), bottom.get(ox + 1), bottom.get(ox));
+                let (Some(Some(tl)), Some(Some(tr)), Some(Some(br)), Some(Some(bl))) = corners else { continue };
+                let cov = quad_covered_pixels([*tl, *tr, *br, *bl], w, h, wrap, dst.cell_x > 0.0, 0.0);
+                max_covered = max_covered.max(cov);
+                if max_covered == src_pixels {
+                    return Some(src_pixels);
+                }
+            }
+            std::mem::swap(&mut top, &mut bottom);
+        }
+        return Some(max_covered);
+    }
+    // Large cross-CRS target grid: partition into macro-cells and bound each by its 9-point box.
+    // Any macro-cell with an unprojectable sample, near-polar latitude, wide longitude span or
+    // wrap hazard falls back to `src_pixels` (never underestimates).
+    let nx = ow.min(MODE_MACRO_DIVS);
+    let ny = oh.min(MODE_MACRO_DIVS);
+    let mut max_covered = 0usize;
+    let wide_lon_cols = if src_crs.is_geographic() { Some(90.0 / pixel) } else { None };
+    for my in 0..ny {
+        let oy0 = my * oh / ny;
+        let oy1 = (my + 1) * oh / ny;
+        let y0 = dst.max_y - oy0 as f64 * dst.cell_y;
+        let y1 = dst.max_y - oy1 as f64 * dst.cell_y;
+        let ym = 0.5 * (y0 + y1);
+        for mx in 0..nx {
+            let ox0 = mx * ow / nx;
+            let ox1 = (mx + 1) * ow / nx;
+            let x0 = dst.min_x + ox0 as f64 * dst.cell_x;
+            let x1 = dst.min_x + ox1 as f64 * dst.cell_x;
+            let xm = 0.5 * (x0 + x1);
+            let pts = [
+                source(x0, y0),
+                source(xm, y0),
+                source(x1, y0),
+                source(x0, ym),
+                source(xm, ym),
+                source(x1, ym),
+                source(x0, y1),
+                source(xm, y1),
+                source(x1, y1),
+            ];
+            let mut valid = [(0.0f64, 0.0f64); 9];
+            for (slot, pt) in valid.iter_mut().zip(pts) {
+                let Some(p) = pt else {
+                    return Some(src_pixels);
+                };
+                *slot = p;
+            }
+            let (mut c0, mut c1, mut r0, mut r1) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
+            for (c, r) in valid {
+                c0 = c0.min(c);
+                c1 = c1.max(c);
+                r0 = r0.min(r);
+                r1 = r1.max(r);
+            }
+            let hazardous = wide_lon_cols
+                .is_some_and(|lim| c1 - c0 >= lim || valid.iter().any(|&(c, r)| src_t.to_world(c, r).y.abs() >= 85.0))
+                || wrap.is_some_and(|turn| c1 - c0 >= turn / 4.0);
+            if hazardous {
+                return Some(src_pixels);
+            }
+            let (c0, c1, r0, r1) = (c0 - TOLERANCE, c1 + TOLERANCE, r0 - TOLERANCE, r1 + TOLERANCE);
+            if c1 <= 0.0 || r1 <= 0.0 || c0 >= w as f64 || r0 >= h as f64 {
+                continue;
+            }
+            let rows = past(r1, h).saturating_sub(first(r0));
+            let cols = past(c1, w).saturating_sub(first(c0));
+            max_covered = max_covered.max(cols.saturating_mul(rows).min(src_pixels));
+            if max_covered == src_pixels {
+                return Some(src_pixels);
+            }
+        }
+    }
+    Some(max_covered)
 }
 
 /// [`project`] on `threads` threads (none: as many as pay off). Each cell is made from the source
@@ -485,15 +730,15 @@ fn project_on(threads: Option<usize>, r: &Raster, g: &Grid, method: Method, name
 
 /// [`project_on`] onto `canvas`.
 fn project_with(threads: Option<usize>, r: &Raster, g: &Grid, method: Method, name: String, canvas: Canvas) -> Result<Raster, String> {
-    r.require_coordinates()?;
+    r.require_coordinates_coded()?;
     let out_bands = canvas.out_bands;
     // The samples held, and the buffers a row needs.
     let max = max_samples();
     if g.width as f64 * (g.height as f64 * out_bands as f64 + COLUMN_COST) > max as f64 {
-        return Err(format!(
-            "{} × {} cells of {} band(s) are more than this computer's {max} samples: give a larger cellSize or a smaller extent",
+        return Err(rustgis_data::error::ErrorCode::MemoryBudgetExceeded.message(format!(
+            "The output grid exceeds this operation's memory limit. Use a larger cell size or a smaller extent.\n\nRequested grid: {} × {} cells with {} band(s)\nMemory limit: {max} samples",
             g.width, g.height, out_bands
-        ));
+        )));
     }
     let re = Reproject::new(r.crs, g.crs)?;
     let t = r.transform;
@@ -572,7 +817,7 @@ pub fn rasterize_in(g: &Grid, from: Crs, shapes: &[Shape], nodata: f32) -> Resul
     let too_big =
         || format!("{} × {} cells are more than this computer's {max}: give a larger cellSize or a smaller extent", g.width, g.height);
     if g.width.checked_mul(g.height).is_none_or(|n| n > max) {
-        return Err(too_big());
+        return Err(crate::rasterops::grid_budget_error(g.width, g.height, max));
     }
     if shapes.iter().any(|s| s.value == nodata || (s.value.is_nan() && nodata.is_nan())) {
         return Err("a shape's value is the no-data value: give another nodata".into());
@@ -618,6 +863,7 @@ pub fn rasterize_in(g: &Grid, from: Crs, shapes: &[Shape], nodata: f32) -> Resul
 
 /// How an output raster holds a source's bands.
 struct Canvas {
+    grid: SampleGrid,
     /// The source's bands.
     nb: usize,
     /// Its alpha band, if it has one.
@@ -666,7 +912,16 @@ impl Canvas {
             (true, false) => ColorHint::GrayAlpha,
             _ => r.color.clone(),
         };
-        Canvas { nb, alpha_src, add_alpha, out_bands: nb + usize::from(add_alpha), clear, outside, color }
+        Canvas {
+            grid: if picture { r.file_grid() } else { r.display_grid() },
+            nb,
+            alpha_src,
+            add_alpha,
+            out_bands: nb + usize::from(add_alpha),
+            clear,
+            outside,
+            color,
+        }
     }
 
     /// How `r` is held for its values ([`project_values`]): its own bands as stored, an alpha band
@@ -674,7 +929,16 @@ impl Canvas {
     /// every cell without a value.
     fn values(r: &Raster) -> Canvas {
         let nb = r.bands.len();
-        Canvas { nb, alpha_src: None, add_alpha: false, out_bands: nb, clear: false, outside: f32::NAN, color: r.color.clone() }
+        Canvas {
+            grid: r.display_grid(),
+            nb,
+            alpha_src: None,
+            add_alpha: false,
+            out_bands: nb,
+            clear: false,
+            outside: f32::NAN,
+            color: r.color.clone(),
+        }
     }
 
     /// Cell `at` of a row (its slice of each band, see [`Rows`]) set to `values` (no value where
@@ -822,10 +1086,11 @@ fn sampled(
     source: &Source,
     name: String,
 ) -> Result<Raster, String> {
-    let (w, h) = (f64::from(r.width), f64::from(r.height));
+    let (w, h) = canvas.grid.size();
+    let (w, h) = (f64::from(w), f64::from(h));
     let (ow, oh) = (g.width, g.height);
     let method = if matches!(r.color, ColorHint::Palette(_)) { Resampling::Nearest } else { method };
-    let sampler = Sampler { r, method, alpha: canvas.alpha_src, round: !r.data_type.starts_with("Float") };
+    let sampler = Sampler { grid: canvas.grid, r, method, alpha: canvas.alpha_src, round: !r.data_type.starts_with("Float") };
     let mut bands = canvas.bands(ow, oh)?;
     if ow == 0 {
         return canvas.finish(r, g, bands, Method::Sample(method), name);
@@ -880,7 +1145,7 @@ fn aggregated(
     let (ow, oh) = (g.width, g.height);
     let mode = mode || matches!(r.color, ColorHint::Palette(_));
     let round = !r.data_type.starts_with("Float");
-    let nearest = Sampler { r, method: Resampling::Nearest, alpha: None, round };
+    let nearest = Sampler { grid: canvas.grid, r, method: Resampling::Nearest, alpha: None, round };
     let mut bands = canvas.bands(ow, oh)?;
     if ow == 0 {
         return canvas.finish(r, g, bands, if mode { Method::Mode } else { Method::Average }, name);
@@ -896,9 +1161,8 @@ fn aggregated(
     let each = Aggregate { r, canvas: &canvas, nearest, mode, round, wrap, eastward: g.cell_x > 0.0 };
     // A cell's work in `MIN_ROW_WORK`'s units (some 30 ns): its corners, and the pixels it takes
     // per band (the source's pixels, shared among the cells that cover them).
-    let work = ow.saturating_mul(oh).saturating_add(w.saturating_mul(h)).saturating_mul(canvas.nb.saturating_add(1));
     // A thread's scratch: two edges of corners and their exact nodes.
-    let threads = threads.unwrap_or_else(|| crate::parallel::threads_for_rows(oh, work, ow.saturating_add(1).saturating_mul(56)));
+    let threads = threads.unwrap_or_else(|| aggregated_threads(w, h, ow, oh, canvas.nb));
     crate::control::begin(oh);
     crate::parallel::for_each_row(
         Rows::of(&mut bands, ow),
@@ -1710,7 +1974,8 @@ mod tests {
         }
         assert!(a.min_x <= 5_123_456.7 && a.min_x + a.width as f64 * 100.0 >= 5_200_000.0);
         let e = Grid::snapped(crs, [0.0, 0.0, 1e6, 1e6], (0.01, 0.01), (0.0, 0.0)).unwrap_err();
-        assert!(e.contains("give a larger cellSize"), "{e}");
+        assert!(e.contains("larger cell size"), "{e}");
+        assert_eq!(rustgis_data::error::ErrorCode::from_message(&e), Some(rustgis_data::error::ErrorCode::MemoryBudgetExceeded));
         for bad in [(0.0, 1.0), (-1.0, 1.0), (f64::NAN, 1.0), (1.0, f64::INFINITY)] {
             assert!(Grid::snapped(crs, [0.0, 0.0, 10.0, 10.0], bad, (0.0, 0.0)).is_err(), "{bad:?}");
         }
@@ -1828,7 +2093,9 @@ mod tests {
         // 64 cells less the hole's 4, and the corner.
         assert_eq!(b.cells, 64 - 4 + 1);
         let huge = Grid { width: max_samples(), height: 2, ..g };
-        assert!(rasterize(&huge, &shapes, -1.0).unwrap_err().contains("give a larger cellSize"));
+        let error = rasterize(&huge, &shapes, -1.0).unwrap_err();
+        assert!(error.contains("larger cell size"));
+        assert_eq!(rustgis_data::error::ErrorCode::from_message(&error), Some(rustgis_data::error::ErrorCode::MemoryBudgetExceeded));
     }
 
     /// Two 1° squares on a 10 × 10 grid of 1° cells, valued `a` and `b`.
@@ -2071,5 +2338,18 @@ mod tests {
         let at_eight = |x: f64, y: f64| if x == 180.0 { Some((8.25, (90.0 - y) / 90.0)) } else { folded(x, y) };
         // Columns 0 to 3: (1 + 100 + 100 + 100) / 4.
         assert_eq!(one_cell(&r, 180.0, 360.0, false, &at_eight), Some(75.25));
+    }
+
+    #[test]
+    fn mode_max_covered_pixels_does_not_undercount_decimal_grids_or_half_integer_edges() {
+        let src_t = GeoTransform { origin_x: 0.0, origin_y: 0.0, pixel_width: 0.1, pixel_height: -0.1 };
+        let utm = Crs::Epsg(32628);
+        // Decimal grid where right edge rounds past a pixel centre (21.5): spans 3 columns × 2 rows = 6 pixels.
+        let dst_two = Grid { crs: utm, min_x: 1.950_000_000_000_000_2, max_y: 0.0, cell_x: 0.2, cell_y: 0.2, width: 1, height: 1 };
+        assert!(mode_max_covered_pixels(100, 100, src_t, utm, &dst_two).unwrap() >= 6);
+        // `0.3 / 0.1 == 2.9999999999999996` in f64: a cell aligned to half-integers spans 4 × 4 = 16 centres
+        // (`1.05 / 0.1 == 10.5`, `(1.05 + 0.3) / 0.1 == 13.5`).
+        let dst_three = Grid { crs: utm, min_x: 1.05, max_y: -1.05, cell_x: 0.3, cell_y: 0.3, width: 1, height: 1 };
+        assert!(mode_max_covered_pixels(100, 100, src_t, utm, &dst_three).unwrap() >= 16);
     }
 }

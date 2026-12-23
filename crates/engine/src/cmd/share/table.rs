@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::path::Path;
 
-use rustgis_data::{Dataset, Value as Cell, progress};
+use rustgis_data::{Dataset, ValueRef, progress};
 use serde_json::{Value, json};
 
 use super::super::exports::{Work, Wrote};
@@ -17,7 +17,9 @@ fn options(ds: &Dataset, p: &Value) -> Result<(Vec<(usize, bool)>, Option<usize>
     if let Some(raw) = p.get("sort").filter(|v| !v.is_null()) {
         for key in raw.as_array().ok_or("sort must be an array of {field, descending?} objects")? {
             let name = key.get("field").and_then(Value::as_str).ok_or("each sort key needs a field name")?;
-            let field = ds.field_index(name).ok_or_else(|| format!("no field named '{name}'"))?;
+            let field = ds
+                .field_index(name)
+                .ok_or_else(|| rustgis_data::error::ErrorCode::FieldNotFound.message(format!("no field named '{name}'")))?;
             let descending = match key.get("descending") {
                 None => false,
                 Some(v) => v.as_bool().ok_or("descending must be true or false")?,
@@ -35,7 +37,7 @@ fn options(ds: &Dataset, p: &Value) -> Result<(Vec<(usize, bool)>, Option<usize>
 
 /// Compares mixed integer/float cells without rounding whole numbers past 2^53. Bounds are
 /// checked before the truncating cast; nonfinite values are handled as nulls by the caller.
-fn compare_number(a: &Cell, b: &Cell) -> Ordering {
+fn compare_number(a: &ValueRef<'_>, b: &ValueRef<'_>) -> Ordering {
     let integer_float = |i: i64, f: f64| {
         if f >= -(i64::MIN as f64) {
             Ordering::Less
@@ -46,8 +48,8 @@ fn compare_number(a: &Cell, b: &Cell) -> Ordering {
         }
     };
     match (a, b) {
-        (Cell::Int(i), Cell::Float(f)) => integer_float(*i, *f),
-        (Cell::Float(f), Cell::Int(i)) => integer_float(*i, *f).reverse(),
+        (ValueRef::Int(i), ValueRef::Float(f)) => integer_float(*i, *f),
+        (ValueRef::Float(f), ValueRef::Int(i)) => integer_float(*i, *f).reverse(),
         _ => Ordering::Equal,
     }
 }
@@ -55,27 +57,27 @@ fn compare_number(a: &Cell, b: &Cell) -> Ordering {
 /// Compares stored values without coercing text to numbers. Nulls and nonfinite numbers (which
 /// exports write as null) stay last in both directions;
 /// mixed stored types have a fixed order, so even hostile rows yield a consistent comparison.
-fn compare(a: &Cell, b: &Cell, descending: bool) -> Ordering {
-    let null = |v: &Cell| matches!(v, Cell::Null) || matches!(v, Cell::Float(f) if !f.is_finite());
+fn compare(a: &ValueRef<'_>, b: &ValueRef<'_>, descending: bool) -> Ordering {
+    let null = |v: &ValueRef<'_>| matches!(v, ValueRef::Null) || matches!(v, ValueRef::Float(f) if !f.is_finite());
     match (null(a), null(b)) {
         (true, true) => return Ordering::Equal,
         (true, false) => return Ordering::Greater,
         (false, true) => return Ordering::Less,
         (false, false) => {}
     }
-    let rank = |v: &Cell| match v {
-        Cell::Int(_) | Cell::Float(_) => 0,
-        Cell::Bool(_) => 1,
-        Cell::Date(_) | Cell::DateTime(_) => 2,
-        Cell::Text(_) => 3,
-        Cell::Null => 4,
+    let rank = |v: &ValueRef<'_>| match v {
+        ValueRef::Int(_) | ValueRef::Float(_) => 0,
+        ValueRef::Bool(_) => 1,
+        ValueRef::Date(_) | ValueRef::DateTime(_) => 2,
+        ValueRef::Text(_) => 3,
+        ValueRef::Null => 4,
     };
     let order = match (a, b) {
-        (Cell::Int(a), Cell::Int(b)) => a.cmp(b),
-        (Cell::Float(a), Cell::Float(b)) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
-        (Cell::Int(_), Cell::Float(_)) | (Cell::Float(_), Cell::Int(_)) => compare_number(a, b),
-        (Cell::Text(a), Cell::Text(b)) => a.cmp(b),
-        (Cell::Bool(a), Cell::Bool(b)) => a.cmp(b),
+        (ValueRef::Int(a), ValueRef::Int(b)) => a.cmp(b),
+        (ValueRef::Float(a), ValueRef::Float(b)) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
+        (ValueRef::Int(_), ValueRef::Float(_)) | (ValueRef::Float(_), ValueRef::Int(_)) => compare_number(a, b),
+        (ValueRef::Text(a), ValueRef::Text(b)) => a.cmp(b),
+        (ValueRef::Bool(a), ValueRef::Bool(b)) => a.cmp(b),
         _ => rank(a).cmp(&rank(b)).then_with(|| a.partial_cmp(b).unwrap_or(Ordering::Equal)),
     };
     if descending { order.reverse() } else { order }
@@ -107,7 +109,7 @@ fn ordered(ds: &mut Dataset, sort: &[(usize, bool)], limit: Option<usize>) -> Re
         merged.try_reserve_exact(n).map_err(|e| e.to_string())?;
         let cmp = |a: usize, b: usize| {
             sort.iter()
-                .map(|&(field, descending)| compare(ds.value(a, field), ds.value(b, field), descending))
+                .map(|&(field, descending)| compare(&ds.value(a, field), &ds.value(b, field), descending))
                 .find(|o| *o != Ordering::Equal)
                 .unwrap_or(Ordering::Equal)
         };
@@ -151,7 +153,10 @@ pub(in crate::cmd) fn table_work(s: &Session, p: &Value) -> Result<Work, String>
     let path = ps(p, "path").ok_or("path is required")?.to_string();
     let ext = Path::new(&path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let gpkg = super::gpkg_table(p, &ext)?;
-    let mut ds = s.project.tables.get(s.table_index(p)?).ok_or("no such table")?.dataset.clone();
+    super::refuse_parquet_keys_for_table(p)?;
+    let table = s.project.tables.get(s.table_index(p)?).ok_or("no such table")?;
+    let ds = table.dataset.clone();
+    let query = table.definition_query.clone();
     let (sort, limit) = options(&ds, p)?;
     let download = s.download_room()?;
     // The browser downloads the file: nothing is written over a source.
@@ -161,10 +166,14 @@ pub(in crate::cmd) fn table_work(s: &Session, p: &Value) -> Result<Work, String>
         super::refuse_own_source(s, &path, &gpkg, download.is_some(), &own)?;
     }
     Ok(Box::new(move || {
+        let mut whole = std::borrow::Cow::Owned(ds);
+        let query_report = rustgis_data::export::filter_dataset(&mut whole, query.as_deref()).map_err(|e| e.to_string())?;
+        let mut ds = whole.into_owned();
         let omitted = ordered(&mut ds, &sort, limit)?;
         let default = ds.name.clone();
         let null_numbers = rustgis_data::export::numbers_written_as_null(&ds.features, &ds.fields, &ext);
-        let mut notes = rustgis_data::export_notes([(&ds, ds.lonlat_extent())], &path, rustgis_data::raster::Crs::LonLat);
+        let lonlat = ds.lonlat_extent_checked().map_err(|e| e.to_string())?;
+        let mut notes = rustgis_data::export_notes([(&ds, lonlat)], &path, rustgis_data::raster::Crs::LonLat);
         if matches!(ext.as_str(), "shp" | "zip") {
             notes.extend(rustgis_data::io::shapefile_names_note(&ds.fields, &path));
             notes.extend(rustgis_data::io::shapefile_geometry_notes(&ds, &path, rustgis_data::raster::Crs::LonLat));
@@ -183,11 +192,12 @@ pub(in crate::cmd) fn table_work(s: &Session, p: &Value) -> Result<Work, String>
         let mut held = None;
         let written = if let Some(room) = download {
             let (bytes, left_out, notes, _) =
-                room.encode(&path, |limit| rustgis_data::io::write_bytes_noted_within(&ds, &ext, crs, &path, limit))?;
+                room.encode(&path, |limit| rustgis_data::io::write_bytes_noted_within(&ds, &ext, crs, &path, Default::default(), limit))?;
             held = Some(std::sync::Arc::new(bytes));
             super::PathWritten { left_out, table: None, notes, declaration_changes: super::DeclarationChanges::Unchanged }
         } else {
-            rustgis_data::io::write_path_compared(&ds, Path::new(&path), crs, &gpkg).map_err(|e| e.to_string())?
+            rustgis_data::io::write_path_compared(&ds, Path::new(&path), crs, &gpkg)
+                .map_err(|e| super::super::exports::data_error(&e, &path))?
         };
         let super::PathWritten { left_out, table, notes: placed, declaration_changes } = written;
         notes.extend(placed);
@@ -200,6 +210,7 @@ pub(in crate::cmd) fn table_work(s: &Session, p: &Value) -> Result<Work, String>
                 [("path", path.clone().into()), ("count", omitted.to_string().into())],
             )
         });
+        let query_note = super::query_export_note(&path, &default, &query_report);
         let mut refused_notes =
             table.iter().flat_map(|t| super::table_write_notes(&path, &gpkg, &default, t)).map(|note| note.english()).collect::<Vec<_>>();
         let declaration_note = super::declaration_change_note(&path, None, &declaration_changes);
@@ -207,10 +218,16 @@ pub(in crate::cmd) fn table_work(s: &Session, p: &Value) -> Result<Work, String>
         if let Some(note) = super::null_numbers_note(&path, null_numbers) {
             refused_notes.push(note.english());
         }
+        if let Some(note) = &query_note {
+            refused_notes.push(note.english());
+        }
         if let Some(note) = &omitted_note {
             refused_notes.push(note.english());
         }
-        let answer = json!({"path": path});
+        let mut answer = json!({"path": path, "filtered": query_report.filtered});
+        if let Some(error) = &query_report.parse_error {
+            answer["queryError"] = json!(error);
+        }
         let written_path = Some(path.clone());
         Ok(Wrote {
             answer,
@@ -220,6 +237,7 @@ pub(in crate::cmd) fn table_work(s: &Session, p: &Value) -> Result<Work, String>
             written_path,
             download: held,
             then: Some(Box::new(move |s, out| {
+                super::notify_written_query(s, query_note);
                 if let Some(note) = omitted_note {
                     let mark = s.notice_mark();
                     s.notify_text(note, false);
@@ -243,6 +261,7 @@ pub(in crate::cmd) fn table_work(s: &Session, p: &Value) -> Result<Work, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustgis_data::Value as Cell;
     use std::sync::{Arc, Mutex};
 
     /// Counts sorting work without a frame or a writer installing its own progress probe.

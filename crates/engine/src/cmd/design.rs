@@ -3,9 +3,10 @@
 //! Corrections. Every feature edit goes through [`apply`], which enforces the layer's design.
 
 use rustgis_data::value::PastClasses;
-use rustgis_data::{Feature, FieldType, Geometry, GeometryType, RowRef, Value};
+use rustgis_data::{Feature, FieldType, Geometry, GeometryType, RowRef, Value, ValueRef};
 use rustgis_geom::{
-    Aeqd, Coord, MAX_LAT, POLE_TOLERANCE, SphericalMean, haversine_m, lonlat_to_merc, lonlat_to_plane, merc_to_lonlat, plane_to_lonlat,
+    Aeqd, Coord, Extent, MAX_LAT, POLE_TOLERANCE, SphericalMean, haversine_m, lonlat_to_merc, lonlat_to_plane, merc_to_lonlat,
+    plane_to_lonlat,
 };
 use rustgis_map::design::{
     AttributeRule, ContingentSet, Domain, DomainKind, Elevation, FeatureTemplate, Relationship, RuleKind, Subtype, Subtypes, TopologyRule,
@@ -20,6 +21,7 @@ use crate::{CmdResult, CommandSpec as C, OnACopy, Session};
 mod shared_vertex;
 mod sketch;
 pub use sketch::{MAX_LINE, trace_between};
+mod snap_derived;
 mod snap_vertex;
 
 /// One edited feature: its state before (none for an insert) and its row after (none for a
@@ -89,19 +91,129 @@ pub struct EditCounts {
 
 /// Whether a retained display expression reads area; stale field references do not count.
 pub(crate) fn has_area_display(l: &rustgis_map::Layer) -> bool {
+    has_area_display_with(l, &l.renderer, &l.labels, &l.symbol_by)
+}
+
+/// Like [`has_area_display`], evaluating candidate symbology (`renderer`, `labels`, `symbol_by`)
+/// against `l`'s fields, definition query and display filters before applying or pasting it (#4381).
+pub(crate) fn has_area_display_with(
+    l: &rustgis_map::Layer,
+    renderer: &rustgis_map::symbology::Renderer,
+    labels: &rustgis_map::Labeling,
+    by: &rustgis_map::symbol_by::SymbolBy,
+) -> bool {
     let uses_area =
         |text: &str| rustgis_data::query::parse_fields(text, &l.dataset).is_ok_and(|expr| rustgis_data::query::uses_area(&expr));
-    let by = &l.symbol_by;
     l.definition_query
         .as_deref()
         .into_iter()
         .chain(l.display_filters.iter().map(|filter| filter.where_.as_str()))
-        .chain(l.renderer.expression())
+        .chain(renderer.expression())
         .chain([&by.size, &by.fill, &by.stroke, &by.stroke_width, &by.angle].into_iter().filter_map(|text| text.as_deref()))
-        .chain(std::iter::once(&l.labels.default).chain(l.labels.classes.iter()).flat_map(|class| {
-            [&class.where_, &class.by.text, &class.by.size, &class.by.color, &class.by.angle].into_iter().filter_map(|text| text.as_deref())
+        .chain(std::iter::once(&labels.default).chain(labels.classes.iter()).flat_map(|class| {
+            [&class.where_, &class.by.text, &class.by.size, &class.by.color, &class.by.angle, &class.priority]
+                .into_iter()
+                .filter_map(|text| text.as_deref())
         }))
         .any(uses_area)
+}
+
+/// Commands that may need a background ambiguous-area scan on pole-reaching layers before running (#4381).
+pub const AREA_COMMANDS: [&str; 2] = ["style.apply", "layer.pasteSymbology"];
+
+const AREA_KEY: &str = "ambiguous areas";
+
+struct AreaNeeded {
+    map: u64,
+    layer: u32,
+    measure: rustgis_map::AreasMeasure,
+}
+
+struct AreaDone {
+    needed: AreaNeeded,
+    areas: rustgis_data::Result<rustgis_map::source::AmbiguousAreas>,
+}
+
+struct AreaPrepared {
+    done: Vec<AreaDone>,
+    clipboard: Option<super::symbology_copy::SymbologyClip>,
+}
+
+/// Ask-time state preserved by [`areas_ahead`] and installed by [`install_measured_areas`].
+pub(crate) struct MeasuredAreas {
+    pub(crate) clipboard: Option<super::symbology_copy::SymbologyClip>,
+}
+
+fn areas_needed(s: &Session, command: &str, p: &Json) -> Vec<AreaNeeded> {
+    let map = s.map().instance_id();
+    let layers: Vec<&rustgis_map::Layer> = match command {
+        "style.apply" => {
+            let Some(name) = super::ps(p, "name") else { return Vec::new() };
+            let Some(st) = s.project.styles.iter().find(|t| t.name.eq_ignore_ascii_case(name)) else { return Vec::new() };
+            let Ok(id) = s.layer_id(p) else { return Vec::new() };
+            let Some(l) = s.map().layer(id) else { return Vec::new() };
+            if st.geometry != l.geometry_type() || !has_area_display_with(l, &st.renderer, &st.labels, &l.symbol_by) {
+                return Vec::new();
+            }
+            vec![l]
+        }
+        "layer.pasteSymbology" => super::symbology_copy::area_candidates(s, p),
+        _ => return Vec::new(),
+    };
+    layers.into_iter().filter_map(|l| Some(AreaNeeded { map, layer: l.id, measure: l.ambiguous_areas_measure()? })).collect()
+}
+
+/// Whether `command` (`style.apply` or `layer.pasteSymbology`) with `p` needs an uncached
+/// ambiguous-area scan on at least one target layer (#4381).
+pub fn measures_ambiguous_areas(s: &Session, command: &str, p: &Json) -> bool {
+    AREA_COMMANDS.contains(&command) && !areas_needed(s, command, p).is_empty()
+}
+
+/// Prepares the background ambiguous-area scan for `style.apply` or `layer.pasteSymbology`, or
+/// `None` when every target layer can answer without scanning (#4381).
+pub(crate) fn areas_ahead(s: &Session, command: &str, p: &Json) -> Option<super::reads::ReadWork> {
+    let needed = areas_needed(s, command, p);
+    if needed.is_empty() {
+        return None;
+    }
+    let clipboard = (command == "layer.pasteSymbology").then(|| s.symbology_clipboard.clone()).flatten();
+    Some(super::reads::ahead("Checking polygon areas", AREA_KEY.into(), move || {
+        let total: usize = needed.iter().map(|n| n.measure.len()).sum();
+        rustgis_data::progress::begin(total);
+        let mut done = Vec::with_capacity(needed.len());
+        for needed in needed {
+            let areas = rustgis_data::progress::check().and_then(|()| needed.measure.run());
+            let cancelled = matches!(areas, Err(rustgis_data::DataError::Cancelled));
+            done.push(AreaDone { needed, areas });
+            if cancelled {
+                break;
+            }
+        }
+        AreaPrepared { done, clipboard }
+    }))
+}
+
+/// Installs ambiguous-area counts measured off the window thread before `style.apply` or
+/// `layer.pasteSymbology` mutates the map. Returns `Ok(None)` when the command ran synchronously
+/// without a background scan, `Ok(Some(_))` when every measured layer installed cleanly, or `Err`
+/// without mutating layer symbology if the scan was cancelled, failed, or a layer's geometry
+/// changed while the scan was running (#4381).
+pub(crate) fn install_measured_areas(s: &mut Session) -> Result<Option<MeasuredAreas>, String> {
+    let Some(AreaPrepared { done, clipboard }) = super::reads::take::<AreaPrepared>(s, AREA_KEY) else { return Ok(None) };
+    for d in &done {
+        if let Err(err) = &d.areas {
+            return Err(err.to_string());
+        }
+    }
+    for AreaDone { needed: AreaNeeded { map, layer, measure }, areas } in done {
+        let areas = areas.map_err(|e| e.to_string())?;
+        if let Some(l) = s.project.maps.iter().find(|m| m.instance_id() == map).and_then(|m| m.layer(layer))
+            && !l.keep_ambiguous_areas(&measure, areas)
+        {
+            return Err(format!("{} changed while checking polygon areas; retry", l.name));
+        }
+    }
+    Ok(Some(MeasuredAreas { clipboard }))
 }
 
 /// Explain unavailable areas in retained display expressions without discarding their text.
@@ -114,8 +226,10 @@ pub(crate) fn display_area_messages<'a>(layers: impl Iterator<Item = &'a rustgis
     let (mut rings, mut features, mut names, mut windowed) = (0usize, 0usize, Vec::new(), false);
     for layer in layers.filter(|layer| has_area_display(layer)) {
         let before = features;
-        // Kept with the layer, and found without reading its rings when it doesn't reach both
-        // poles (#4381): applying or pasting a symbology doesn't read every feature again.
+        // Kept with the layer, and found without reading its rings when it neither reaches both
+        // poles nor spans more than 180° of longitude (#4381, #5280); a layer only that wide counts
+        // none here until the background check has counted it. Applying or pasting a symbology
+        // doesn't read every feature again.
         let counts = layer
             .source
             .as_ref()
@@ -133,16 +247,20 @@ pub(crate) fn display_area_messages<'a>(layers: impl Iterator<Item = &'a rustgis
     }
     let scope = if windowed { "; streamed-layer counts cover only decoded features for the current views" } else { "" };
     Some(format!(
-        "{} layer(s) ({}): area is ambiguous for {rings} ring(s) in {features} feature(s): a ring through both poles winds beyond one whole surface{scope}; area values for affected features are unavailable; saved display expressions are retained",
+        "{} layer(s) ({}): area is ambiguous for {rings} ring(s) in {features} feature(s): {}{scope}; area values for affected features are unavailable; saved display expressions are retained",
         names.len(),
-        crate::names_said(&names)
+        crate::names_said(&names),
+        rustgis_data::AMBIGUOUS_WHY
     ))
 }
+
+/// Source-owned refusal shared by editing conditions and their terminal errors.
+pub(crate) const EDITING_DISABLED: &str = "editing is turned off (Edit › Edit)";
 
 /// Editing is on and a feature layer is active.
 pub(crate) fn need_editable(s: &Session) -> Option<&'static str> {
     if !s.map().editing.settings.enabled {
-        return Some("editing is turned off (Edit › Edit)");
+        return Some(EDITING_DISABLED);
     }
     need_feature_layer(s)
 }
@@ -159,7 +277,7 @@ pub(crate) fn need_editable_or_table(s: &Session) -> Option<&'static str> {
 /// Editing is on and features are selected.
 pub(crate) fn need_editable_selection(s: &Session) -> Option<&'static str> {
     if !s.map().editing.settings.enabled {
-        return Some("editing is turned off (Edit › Edit)");
+        return Some(EDITING_DISABLED);
     }
     super::need_selection(s)
 }
@@ -236,7 +354,7 @@ fn apply_core<B: AsPrior>(
         return Ok(());
     }
     if !s.map().editing.settings.enabled {
-        return Err("editing is turned off (Edit › Edit)".into());
+        return Err(rustgis_data::error::ErrorCode::EditingDisabled.message(EDITING_DISABLED));
     }
     let elevation = s.map().editing.settings.elevation.clone();
     // Elevation from a surface: sampled before the layer is borrowed mutably.
@@ -396,7 +514,7 @@ fn apply_core<B: AsPrior>(
                                     ruled
                                         .iter()
                                         .filter(|fi| **fi != field)
-                                        .map(|&fi| (fi, Cow::Owned(l.dataset.features.value(r, fi).clone()))),
+                                        .map(|&fi| (fi, Cow::Owned(l.dataset.features.value(r, fi).to_value()))),
                                 )
                                 .collect(),
                         ),
@@ -654,7 +772,7 @@ pub(crate) fn refusal(
         }
     }
     for c in &design.contingent {
-        let vals: Vec<&Value> = c.fields.iter().map(|f| ds.field_index(f).map(|fi| ds.value(r, fi)).unwrap_or(&Value::Null)).collect();
+        let vals: Vec<ValueRef> = c.fields.iter().map(|f| ds.field_index(f).map(|fi| ds.value(r, fi)).unwrap_or(ValueRef::Null)).collect();
         let any_touched = c.fields.iter().any(|f| ds.field_index(f).is_some_and(touched));
         if !any_touched || vals.iter().all(|v| v.is_null()) {
             continue;
@@ -759,14 +877,29 @@ pub fn commands() -> Vec<C> {
             if let Some(t) = f(p, "tolerancePx") {
                 sn.tolerance_px = t.clamp(1.0, 100.0);
             }
-            for (k, slot) in [("vertex", &mut sn.vertex), ("edge", &mut sn.edge), ("end", &mut sn.end)] {
+            for (k, slot) in [
+                ("vertex", &mut sn.vertex),
+                ("edge", &mut sn.edge),
+                ("end", &mut sn.end),
+                ("midpoint", &mut sn.midpoint),
+                ("intersection", &mut sn.intersection),
+                ("center", &mut sn.center),
+                ("quadrant", &mut sn.quadrant),
+                ("geometricCenter", &mut sn.geometric_center),
+            ] {
                 if let Some(v) = b(p, k) {
                     *slot = v;
                 }
             }
-            Ok(json!({"enabled": sn.enabled, "tolerancePx": sn.tolerance_px, "vertex": sn.vertex, "edge": sn.edge, "end": sn.end}))
+            Ok(json!({
+                "enabled": sn.enabled, "tolerancePx": sn.tolerance_px, "vertex": sn.vertex, "edge": sn.edge, "end": sn.end,
+                "midpoint": sn.midpoint, "intersection": sn.intersection, "center": sn.center, "quadrant": sn.quadrant,
+                "geometricCenter": sn.geometric_center,
+            }))
         }).roles(&[]).effects(crate::policy::Effects::NONE)
-        .params(r#"{"on"?: bool, "tolerancePx"?: number, "vertex"?: bool, "edge"?: bool, "end"?: bool}"#),
+        .params(
+            r#"{"on"?: bool, "tolerancePx"?: number, "vertex"?: bool, "edge"?: bool, "end"?: bool, "midpoint"?: bool, "intersection"?: bool, "center"?: bool, "quadrant"?: bool, "geometricCenter"?: bool}"#,
+        ),
         C::new("edit.snap", "Snap Point", "Edit › Snapping", snap).roles(&[]).effects(crate::policy::Effects::NONE).view().params(r#"{"lon", "lat"}"#),
         // Modify features.
         C::new("edit.move", "Move", "Edit › Features › Modify", |s, p| {
@@ -898,14 +1031,14 @@ pub fn commands() -> Vec<C> {
             })
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .when(need_editable_selection),
-        C::new("edit.setGeometry", "Set Geometry", "Edit › Features › Modify", set_geometry).roles(&[]).effects(crate::policy::Effects::NONE)
+        C::new("edit.setGeometry", "Set Geometry", "Edit › Features › Modify", set_geometry).inputs(super::Inputs::single_layer).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(need_editable)
             .params(r#"{"layer"?, "row": number, "geometry": GeoJSON geometry}"#),
-        C::new("edit.vertex", "Edit Vertex", "Edit › Features › Modify", edit_vertex).roles(&[]).effects(crate::policy::Effects::NONE).when(need_editable).params(
+        C::new("edit.vertex", "Edit Vertex", "Edit › Features › Modify", edit_vertex).inputs(super::Inputs::single_layer).roles(&[]).effects(crate::policy::Effects::NONE).when(need_editable).params(
             r#"{"layer"?, "row": number, "action": "move"|"insert"|"delete", "part"?: number, "ring"?: number, "index": number (insert: the vertex the new one follows), "lon"?, "lat"?, "x"?, "y"? (in place of lon/lat: in the layer's own coordinates, written as they are)}"#,
         ),
         C::new("edit.merge", "Merge", "Edit › Features › Modify", merge).roles(&[]).effects(crate::policy::Effects::NONE).when(need_editable_selection),
-        C::new("edit.moveSharedVertex", "Move Shared Vertex", "Edit › Features › Modify", shared_vertex::run).roles(&[]).effects(crate::policy::Effects::NONE).when(need_editable).params(
+        C::new("edit.moveSharedVertex", "Move Shared Vertex", "Edit › Features › Modify", shared_vertex::run).inputs(super::Inputs::single_layer).roles(&[]).effects(crate::policy::Effects::NONE).when(need_editable).params(
             r#"{"layer"?, "row": number, "part"?: number, "ring"?: number, "index": number, "lon"?: degrees, "lat"?: degrees, "x"?, "y"? (in place of lon/lat: in the layer's own coordinates)}"#,
         ),
         C::new("edit.explode", "Explode", "Edit › Features › Modify", explode).roles(&[]).effects(crate::policy::Effects::NONE).when(need_editable_selection),
@@ -1660,6 +1793,7 @@ fn set_geometry(s: &mut Session, p: &Json) -> CmdResult {
     let row = p.get("row").and_then(Json::as_u64).ok_or("row is required")? as usize;
     let g = super::edit::geometry_param(p)?;
     replace_geometry(s, id, row, g)?;
+    super::edit::say_dropped_heights(s, p.get("geometry"));
     Ok(Json::Null)
 }
 
@@ -1877,7 +2011,7 @@ fn selection_layer(s: &Session) -> Result<u32, String> {
     let ls: Vec<u32> = s.map().layers.iter().filter(|l| !l.selection.is_empty()).map(|l| l.id).collect();
     match ls.as_slice() {
         [id] => Ok(*id),
-        [] => Err("nothing is selected".into()),
+        [] => Err(rustgis_data::error::ErrorCode::NothingSelected.message(super::NOTHING_SELECTED)),
         _ => Err("select features in one layer only".into()),
     }
 }
@@ -1931,7 +2065,7 @@ fn merge(s: &mut Session, _: &Json) -> CmdResult {
         }
         l.dataset.edit_from_lonlat(merged, &held)?
     };
-    let keep = sel.first().copied().ok_or("nothing selected")?;
+    let keep = sel.first().copied().ok_or_else(|| rustgis_data::error::ErrorCode::NothingSelected.message(super::NOTHING_SELECTED))?;
     let mut changes = Vec::new();
     for r in sel.iter().skip(1).rev() {
         if let Some(before) = l.dataset.features.remove_row(*r) {
@@ -1974,7 +2108,7 @@ fn explode(s: &mut Session, _: &Json) -> CmdResult {
             changes.push(Change { before: Some(f.clone()), row: Some(r) });
         }
         for g in it {
-            l.dataset.push(Some(g), f.as_row().values().cloned().collect());
+            l.dataset.push(Some(g), f.as_row().values().map(|v| v.to_value()).collect());
             let nr = l.dataset.features.len() - 1;
             new_rows.push(nr);
             changes.push(Change { before: None, row: Some(nr) });
@@ -2140,7 +2274,7 @@ fn split(s: &mut Session, p: &Json) -> CmdResult {
         let (a, b) =
             (l.dataset.edit_from_lonlat(Geometry::Line(a_parts), &held)?, l.dataset.edit_from_lonlat(Geometry::Line(b_parts), &held)?);
         let before = f.to_feature();
-        let attrs = f.values().cloned().collect();
+        let attrs = f.values().map(|v| v.to_value()).collect();
         l.dataset.features.set_geometry(r, Some(a));
         changes.push(Change { before: Some(before), row: Some(r) });
         l.dataset.push(Some(b), attrs);
@@ -2240,7 +2374,7 @@ fn split_own(s: &mut Session, id: u32, grid: OwnGrid, at: Coord) -> CmdResult {
         b_parts.extend(parts.iter().skip(pi + 1).cloned());
         let Some(f) = l.dataset.features.row(r) else { continue };
         let before = f.to_feature();
-        let attrs = f.values().cloned().collect();
+        let attrs = f.values().map(|v| v.to_value()).collect();
         l.dataset.features.set_geometry(r, Some(Geometry::Line(a_parts)));
         l.dataset.push(Some(Geometry::Line(b_parts)), attrs);
         changes.push(Change { before: Some(before), row: Some(r) });
@@ -2459,7 +2593,8 @@ pub(super) fn traverse_geometry(s: &Session, p: &Json) -> Result<(u32, Geometry)
 /// the first so named ignoring case, so a name with case twins is refused. Every design command
 /// finds its fields through this (#1955).
 fn design_field(ds: &rustgis_data::Dataset, name: &str, what: &'static str) -> Result<usize, String> {
-    super::edit::kept_field(ds, name, what)?.ok_or_else(|| format!("no field named '{name}'"))
+    super::edit::kept_field(ds, name, what)?
+        .ok_or_else(|| rustgis_data::error::ErrorCode::FieldNotFound.message(format!("no field named '{name}'")))
 }
 
 fn domain(s: &mut Session, p: &Json) -> CmdResult {
@@ -2468,7 +2603,10 @@ fn domain(s: &mut Session, p: &Json) -> CmdResult {
     let l = s.map().layer(id).ok_or("no such layer")?;
     if b(p, "clear").unwrap_or(false) {
         // Clearing takes off whatever domain the name reads, twins or not.
-        let fi = l.dataset.field_index(field).ok_or_else(|| format!("no field named '{field}'"))?;
+        let fi = l
+            .dataset
+            .field_index(field)
+            .ok_or_else(|| rustgis_data::error::ErrorCode::FieldNotFound.message(format!("no field named '{field}'")))?;
         let fname = l.dataset.fields.get(fi).map(|f| f.name.clone()).ok_or("no field")?;
         let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
         l.design.domains.retain(|d| !d.field.eq_ignore_ascii_case(&fname));
@@ -2521,6 +2659,8 @@ fn domain(s: &mut Session, p: &Json) -> CmdResult {
     let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
     l.design.domains.retain(|x| !x.field.eq_ignore_ascii_case(&fname));
     l.design.domains.push(d);
+    // The values checked are the features read for the view of a layer read in place.
+    super::select::say_streamed_checked(s, id, super::select::Checked::Domain);
     Ok(json!({"field": fname, "outside": bad}))
 }
 
@@ -2612,7 +2752,7 @@ fn drawn_past(ds: &rustgis_data::Dataset, renderer: &rustgis_map::Renderer, fiel
         .enumerate()
         .filter(|(r, f)| rows.get(*r).copied().unwrap_or(true) && f.geometry().is_some())
         // (Each value's text as `Dataset::unique_values` writes it, a missing one empty.)
-        .filter(|(_, f)| !classes.contains(f.values().nth(fi).map(Value::to_string).unwrap_or_default().as_str()))
+        .filter(|(_, f)| !classes.contains(f.values().nth(fi).map(|v| v.to_string()).unwrap_or_default().as_str()))
         .count()
 }
 
@@ -2640,7 +2780,7 @@ fn attribute_rule(s: &mut Session, p: &Json) -> CmdResult {
             l.dataset.fields.get(fi).map(|f| f.name.clone()).ok_or("no field")?
         }
         RuleKind::Constraint => {
-            rustgis_data::query::parse(&expression, &l.dataset)?;
+            rustgis_data::query::parse_with_diagnostics(&expression, &l.dataset)?;
             String::new()
         }
     };
@@ -2898,7 +3038,9 @@ fn template(s: &mut Session, p: &Json) -> CmdResult {
     Ok(answer)
 }
 
-/// The nearest vertex, line end or edge of a visible feature layer within the snapping tolerance.
+/// The nearest snap target of a visible feature layer within the snapping tolerance: a vertex, line
+/// end, edge midpoint, crossing of two edges, circle center or quadrant point, polygon centroid or,
+/// failing those, a place on an edge. `kind` says which.
 fn snap(s: &mut Session, p: &Json) -> CmdResult {
     let c = Coord::new(f(p, "lon").ok_or("lon is required")?, f(p, "lat").ok_or("lat is required")?);
     Ok(match snap_at(s, c) {
@@ -2911,8 +3053,11 @@ fn snap(s: &mut Session, p: &Json) -> CmdResult {
 /// drawing the snap marker without running a command (projected shapes are cached on the way).
 ///
 /// Point features and MultiPoint members are vertex targets only, never edges or line ends.
-/// Vertices and line ends take priority over edges. Equal distances keep the original layer,
-/// row and member order.
+/// The nearest of the points (every kind but an edge) wins, whatever its kind, and any of them beats
+/// an edge. Equal distances go to the first found: within each path the kinds come in the order end,
+/// vertex, midpoint, followed for polygons by circle center, quadrant, centroid; between features
+/// the original layer, row and member order decides; and crossings, found once every feature has
+/// been looked at, come last.
 pub fn snap_at(s: &mut Session, c: Coord) -> Option<(Coord, &'static str)> {
     snap_except(s, c, None)
 }
@@ -2951,7 +3096,8 @@ fn snap_excluding(
     let tol = sn.tolerance_px * s.map().camera.res;
     let scale = s.scale();
     let (flat, key) = (s.map().flat(), s.map().projection.code());
-    // Vertices and ends win over edges whenever one is within the tolerance.
+    // Points (vertices, ends and the places worked out from shapes) win over edges whenever one is
+    // within the tolerance, the nearest first.
     // Each with the feature (layer id, row) it is of.
     type Best = Option<(f64, Coord, &'static str, (u32, usize))>;
     let (mut best_point, mut best_edge): (Best, Best) = (None, None);
@@ -2962,6 +3108,8 @@ fn snap_excluding(
             *slot = Some((d2, at, kind, of.get()));
         }
     };
+    // The edges within reach, to find where two cross once every layer has been looked at.
+    let mut reach = snap_derived::Reach::new(m, tol);
     let held = s.map().held_by_group(scale);
     for l in s.map_mut().layers.iter_mut().filter(|l| l.visible && !l.is_raster() && !l.graphics) {
         if !l.in_scale_range(scale) || held.contains(&l.id) {
@@ -2969,18 +3117,30 @@ fn snap_excluding(
         }
         let id = l.id;
         l.projected_in(&flat, &key);
-        let boxes = l.projected_extents();
-        for (row, g) in l.projected_cache().iter().enumerate() {
-            let Some(g) = g.as_ref().filter(|_| skip != Some((id, row))) else { continue };
+        let (boxes, shapes) = (l.projected_extents(), l.projected_cache());
+        // The rows whose kept box may be within reach, through the layer's index, ascending.
+        let near = |e: &Extent| {
+            let quadrant = if sn.quadrant { snap_derived::quadrant_reach_bound(e.width(), e.height()) } else { 0.0 };
+            e.padded(0.0, tol + quadrant).contains(m)
+        };
+        for row in l.projected_rows_where(near) {
+            let Some(g) = shapes.get(row).filter(|_| skip != Some((id, row))) else { continue };
             // Its box as kept with the projected shape: a snap asks on every pointer move.
-            if !boxes.get(row).copied().unwrap_or_else(|| g.extent()).padded(0.0, tol).contains(m) {
+            // A circle's quadrant points can lie slightly outside its vertices' box.
+            let box_ = boxes.get(row).copied().unwrap_or_else(|| g.extent());
+            let pad = if sn.quadrant && matches!(g, Geometry::Polygon(_)) {
+                tol + snap_derived::quadrant_reach(box_.width(), box_.height())
+            } else {
+                tol
+            };
+            if !box_.padded(0.0, pad).contains(m) {
                 continue;
             }
             of.set((id, row));
             if let Some((_, _, v)) = vertex.filter(|(layer, source_row, _)| *layer == id && *source_row == row) {
                 // In longitude/latitude, from the layer's own coordinates, as the map projects it.
                 if let Some(source) = l.dataset.features.geometry(row).and_then(|g| l.dataset.geometry_to_lonlat(g).ok()) {
-                    snap_vertex::consider(&source, v, &flat, sn, m, &mut consider);
+                    snap_vertex::consider(&source, v, &flat, sn, m, &mut reach, &mut consider);
                 }
                 continue;
             }
@@ -3010,23 +3170,58 @@ fn snap_excluding(
                         consider((v.x - m.x).powi(2) + (v.y - m.y).powi(2), *v, "vertex");
                     }
                 }
-                if sn.edge {
+                if sn.edge || sn.midpoint || sn.intersection {
                     for w in path.windows(2) {
                         let (Some(a), Some(b2)) = (w.first(), w.get(1)) else { continue };
-                        let (dx, dy) = (b2.x - a.x, b2.y - a.y);
-                        let len2 = dx * dx + dy * dy;
-                        let t = if len2 > 0.0 { (((m.x - a.x) * dx + (m.y - a.y) * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
-                        let q = Coord::new(a.x + t * dx, a.y + t * dy);
-                        consider((q.x - m.x).powi(2) + (q.y - m.y).powi(2), q, "edge");
+                        if sn.edge {
+                            let (dx, dy) = (b2.x - a.x, b2.y - a.y);
+                            let len2 = dx * dx + dy * dy;
+                            let t = if len2 > 0.0 { (((m.x - a.x) * dx + (m.y - a.y) * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
+                            let q = Coord::new(a.x + t * dx, a.y + t * dy);
+                            consider((q.x - m.x).powi(2) + (q.y - m.y).powi(2), q, "edge");
+                        }
+                        if sn.midpoint {
+                            let q = snap_derived::middle(*a, *b2);
+                            consider(snap_derived::d2(q, m), q, "midpoint");
+                        }
+                        if sn.intersection {
+                            reach.add(*a, *b2);
+                        }
+                    }
+                }
+            }
+            // The center and quadrant points of a ring that is a circle on the map, and a polygon's
+            // centroid, each part by itself.
+            if let Geometry::Polygon(polys) = g {
+                for rings in polys {
+                    if sn.center || sn.quadrant {
+                        for (center, radius) in rings.iter().filter_map(|ring| snap_derived::circle(ring)) {
+                            if sn.center {
+                                consider(snap_derived::d2(center, m), center, "center");
+                            }
+                            if sn.quadrant {
+                                for q in snap_derived::quadrants(center, radius) {
+                                    consider(snap_derived::d2(q, m), q, "quadrant");
+                                }
+                            }
+                        }
+                    }
+                    if sn.geometric_center
+                        && let Some(q) = snap_derived::centroid(rings)
+                    {
+                        consider(snap_derived::d2(q, m), q, "geometricCenter");
                     }
                 }
             }
         }
     }
+    // Where two edges of the layers looked at cross; the vertex and end of a shared point come first.
+    reach.crossings(|at| consider(snap_derived::d2(at, m), at, "intersection"));
     // A vertex or a line end is the feature's own place, exactly as it reads in longitude/latitude,
     // not the map's place for it brought back (a hair off it): an edit snapped to it lands on it,
-    // and is written as it is stored.
+    // and is written as it is stored. The places worked out from shapes are not stored anywhere.
     if let Some((_, at, kind, (id, row))) = best_point
+        && matches!(kind, "vertex" | "end")
         && let Some(own) = stored_place(s, id, row, at)
     {
         return Some((own, kind));
@@ -3190,6 +3385,11 @@ fn same_topology(was: &[TopologyInput], now: &[TopologyInput]) -> bool {
 struct TopologyChecked {
     errors: Vec<crate::TopologyIssue>,
     incomplete: Vec<String>,
+    /// The incomplete rules the general notice names: all but those said by `split_limited`.
+    incomplete_said: Vec<String>,
+    /// Gaps rules stopped by their layer's split limit, "{rule} on '{layer}'", with a notice of
+    /// their own (#4701).
+    split_limited: Vec<String>,
     skipped: Vec<String>,
     query_errors: Vec<Option<String>>,
     /// What changed how a rule was checked (#2032 C2e-5), said once per kind: rules checked in
@@ -3219,6 +3419,8 @@ fn check_topology(inputs: &[TopologyInput], tol: f64) -> Result<TopologyChecked,
     let cancelled = || "the topology check was cancelled".to_string();
     let mut errors = Vec::new();
     let mut incomplete = Vec::new();
+    let mut incomplete_said = Vec::new();
+    let mut split_limited = Vec::new();
     let mut skipped = Vec::new();
     let mut query_errors = Vec::with_capacity(inputs.len());
     let (mut fell_back, mut bent) = (Vec::new(), Vec::new());
@@ -3331,13 +3533,22 @@ fn check_topology(inputs: &[TopologyInput], tol: f64) -> Result<TopologyChecked,
                 t::not_covered(&data, &rows, by)
             }
             // Its covering layer is gone: nothing checked, nothing said, as it always was.
-            (TopologyRule::MustBeCoveredBy { .. }, None) => t::Checked { errors: Vec::new(), complete: true, skipped: 0 },
+            (TopologyRule::MustBeCoveredBy { .. }, None) => {
+                t::Checked { errors: Vec::new(), complete: true, skipped: 0, split_limited: false }
+            }
         };
         rustgis_data::progress::check().map_err(|_| cancelled())?;
         // A feature left out for want of a place can make its neighbours' issues (a gap where it
         // lay, a dangle where it joined, a point it covered): the rule is said to be incomplete.
         if !checked.complete || checked.skipped > 0 || left_out {
             incomplete.push(i.rule.label().to_string());
+        }
+        let (general, split) = incomplete_notices(&checked, left_out);
+        if general {
+            incomplete_said.push(i.rule.label().to_string());
+        }
+        if split {
+            split_limited.push(format!("{} on '{}'", i.rule.label(), i.layer));
         }
         if checked.skipped > 0 {
             // The features left out are the covering layer's.
@@ -3370,7 +3581,7 @@ fn check_topology(inputs: &[TopologyInput], tol: f64) -> Result<TopologyChecked,
         }
         query_errors.push(error);
     }
-    Ok(TopologyChecked { errors, incomplete, skipped, query_errors, fell_back, bent, unplaced, unlocated })
+    Ok(TopologyChecked { errors, incomplete, incomplete_said, split_limited, skipped, query_errors, fell_back, bent, unplaced, unlocated })
 }
 
 /// The tolerance `topology.validate` checks dangles with, in metres.
@@ -3424,6 +3635,30 @@ pub(crate) fn topology_ahead(s: &Session, p: &Json) -> Option<super::reads::Read
 /// can't be given in longitude/latitude, whose `lon` and `lat` are then null.
 fn issue_json(e: &crate::TopologyIssue) -> Json {
     json!({"rule": e.rule, "layer": e.layer, "rows": e.rows, "lon": e.lon, "lat": e.lat, "located": e.lon.is_finite() && e.lat.is_finite()})
+}
+
+/// Which notices explain an incomplete rule, as (the general one, the split-limit one) (#4701).
+/// A gaps rule stopped by its layer's split limit gets the split-limit notice, which says what to
+/// do; the general one is kept for anything else that left it incomplete (features left out).
+fn incomplete_notices(checked: &rustgis_analysis::topology::Checked, left_out: bool) -> (bool, bool) {
+    if checked.complete && checked.skipped == 0 && !left_out {
+        return (false, false);
+    }
+    let split = checked.split_limited;
+    (!split || checked.skipped > 0 || left_out, split)
+}
+
+/// The notice for gaps rules stopped by their layer's split limit (#4701): which limit, that no
+/// gaps listed doesn't mean there are none, and how to get a complete check.
+fn split_limit_note(rules: &[String]) -> crate::notice_text::NoticeText {
+    crate::notice_text::NoticeText::format(
+        "{count} topology rule(s) stopped before looking for gaps, as keeping their layer's long edges to their longitude/latitude lines needed more than {million} million splits: {rules}. No gaps listed doesn't mean there are none; filter or clip the layer(s) to fewer or smaller polygons and validate again",
+        [
+            ("count", rules.len().to_string().into()),
+            ("million", (rustgis_analysis::topology::MAX_LAYER_DENSIFY_SPLITS / 1_000_000).to_string().into()),
+            ("rules", rules.join(", ").into()),
+        ],
+    )
 }
 
 /// Checks every topology rule; the errors are kept for the Error Inspector. The work grows with
@@ -3481,7 +3716,8 @@ fn topology_validate(s: &mut Session, p: &Json) -> CmdResult {
         super::gp::record_read(s, TOPOLOGY_AHEAD, p, recorded);
         return answer;
     }
-    let TopologyChecked { errors, incomplete, skipped, query_errors, fell_back, bent, unplaced, unlocated } = found?;
+    let TopologyChecked { errors, incomplete, incomplete_said, split_limited, skipped, query_errors, fell_back, bent, unplaced, unlocated } =
+        found?;
     if !fell_back.is_empty() {
         s.warn(format!(
             "{} topology rule(s) checked in longitude/latitude, as their layer's own system can't hold their covering layer: {}",
@@ -3513,12 +3749,15 @@ fn topology_validate(s: &mut Session, p: &Json) -> CmdResult {
             unchecked.join(", ")
         ));
     }
-    if !incomplete.is_empty() {
+    if !incomplete_said.is_empty() {
         s.warn(format!(
             "{} topology rule(s) weren't checked completely ({}): a check stopped early, left out a polygon, or measured a line winding round a pole coarsely, so their counts may be off",
-            incomplete.len(),
-            incomplete.join(", ")
+            incomplete_said.len(),
+            incomplete_said.join(", ")
         ));
+    }
+    if !split_limited.is_empty() {
+        s.warn_text(split_limit_note(&split_limited));
     }
     if !skipped.is_empty() {
         s.warn(format!(
@@ -3668,9 +3907,66 @@ pub(super) fn include_new_feature_surface(input: &super::InputContext<'_>, input
 mod tests {
     use super::*;
 
-    /// A check of a layer held in another system, read ahead, is known to have read what the
-    /// rules read now: both share the layer's rows (each check converts its own copy as it runs),
-    /// and its errors are those of the same layer in longitude/latitude.
+    /// #1354, #5280: a loop around a pole with no side to read (a ring along 0.3° N all the way
+    /// round) has no `$area`, and applying a style labeling by it says why, though its box
+    /// reaches neither pole: the layer, wider than 180° of longitude, is counted off the window
+    /// thread. A loop with a side to read says nothing.
+    #[test]
+    fn a_refused_loop_under_an_area_label_is_said() {
+        let said = |lat: f64| {
+            let ring: Vec<rustgis_geom::Coord> =
+                (0..12).map(|i| rustgis_geom::Coord::new(-30.0 * f64::from(i), lat)).chain([rustgis_geom::Coord::new(0.0, lat)]).collect();
+            let mut ds = rustgis_data::Dataset::new("Band", rustgis_data::GeometryType::Polygon, vec![]);
+            ds.push(Some(rustgis_data::Geometry::Polygon(vec![vec![ring]])), vec![]);
+            let mut s = crate::Session::new(crate::Project::default());
+            let id = s.map_mut().add_dataset(ds);
+            s.run("style.new", &serde_json::json!({"layer": id, "name": "by area"})).unwrap();
+            s.project.styles[0].labels.default.by.text = Some("$area".into());
+            // Its box known, as once drawn: it reaches neither pole.
+            let _ = s.map().layer(id).map(rustgis_map::Layer::extent);
+            let params = serde_json::json!({"layer": id, "name": "by area"});
+            assert!(measures_ambiguous_areas(&s, "style.apply", &params));
+            let mark = s.notice_mark();
+            let ahead = crate::cmd::reads::read_ahead(&mut s, "style.apply", &params).unwrap();
+            let done = ahead.run(&rustgis_analysis::control::Control::stoppable()).unwrap();
+            crate::cmd::reads::read_land(&mut s, done).unwrap();
+            s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("area is ambiguous")).collect::<Vec<_>>()
+        };
+        let refused = said(0.3);
+        assert!(refused.len() == 1 && refused[0].contains("Band") && refused[0].contains("1 ring(s) in 1 feature(s)"), "{refused:?}");
+        assert_eq!(said(80.0), Vec::<String>::new());
+    }
+
+    /// #4701: a gaps rule stopped by its layer's split limit says which limit it met, that no gaps
+    /// listed doesn't mean the layer has none, and how to get a complete check.
+    #[test]
+    fn a_gaps_rule_stopped_at_the_split_limit_says_why_and_what_to_do() {
+        let note = split_limit_note(&["Must Not Have Gaps on 'Parcels'".to_string()]);
+        assert!(matches!(note, crate::notice_text::NoticeText::Format { .. }), "the notice is kept translatable");
+        let note = note.english();
+        assert!(note.starts_with("1 topology rule(s) stopped before looking for gaps"), "{note}");
+        assert!(note.contains("more than 8 million splits"), "{note}");
+        assert!(note.contains("Must Not Have Gaps on 'Parcels'"), "{note}");
+        assert!(note.contains("doesn't mean there are none"), "{note}");
+        assert!(note.contains("filter or clip"), "{note}");
+    }
+
+    /// #4701: which notice explains an incomplete rule. One stopped only by the split limit gets the
+    /// split-limit notice alone; one that also left features out gets both, so neither is lost.
+    #[test]
+    fn an_incomplete_rule_is_explained_by_the_right_notices() {
+        let checked =
+            |complete, skipped, split_limited| rustgis_analysis::topology::Checked { errors: Vec::new(), complete, skipped, split_limited };
+        // (general notice, split-limit notice)
+        assert_eq!(incomplete_notices(&checked(true, 0, false), false), (false, false));
+        assert_eq!(incomplete_notices(&checked(false, 0, false), false), (true, false));
+        assert_eq!(incomplete_notices(&checked(false, 0, true), false), (false, true));
+        assert_eq!(incomplete_notices(&checked(false, 2, true), false), (true, true));
+        assert_eq!(incomplete_notices(&checked(false, 0, true), true), (true, true));
+        assert_eq!(incomplete_notices(&checked(true, 1, false), false), (true, false));
+        assert_eq!(incomplete_notices(&checked(true, 0, false), true), (true, false));
+    }
+
     #[test]
     fn a_held_layers_topology_read_ahead_is_still_current() {
         let ring = |x: f64| {

@@ -276,10 +276,12 @@ fn attempt(app: &mut RustGisApp) -> Option<crate::PrefUpdate> {
 pub fn save_prefs_at_exit(app: &mut RustGisApp, wait: std::time::Duration) {
     let deadline = web_time::Instant::now() + wait;
     save_sources_at_exit(app, deadline);
-    // The windows of their own: only busy keeps them, as anything else isn't tried again.
+    // The windows of their own and checked shortcut saves: only busy keeps them, as anything else
+    // isn't tried again.
     let windows_left = crate::detach::save_at_exit(app, deadline).then_some(crate::PrefsLeft::Busy);
+    let shortcuts_left = crate::shortcutui::save_at_exit(app, deadline).then_some(crate::PrefsLeft::Busy);
     let left = app.services.retry_prefs.as_ref().and_then(|retry| retry(deadline.saturating_duration_since(web_time::Instant::now())));
-    if let Some(left) = left.or(windows_left) {
+    if let Some(left) = left.or(windows_left).or(shortcuts_left) {
         let (why, said) = match left {
             crate::PrefsLeft::Busy => {
                 ("another copy of RustGIS kept its preferences busy", crate::tl!("another copy of RustGIS kept its preferences busy"))
@@ -467,6 +469,14 @@ pub fn open(app: &mut RustGisApp, s: &Source) -> Result<(), String> {
                 }
             }
             app.run("ui.addUrl", p).map(|_| ())
+        }
+        "tiles" if text(x, "encoding").is_some() => {
+            let mut p = json!({"tiles": s.address, "name": s.name});
+            if let Some(encoding) = text(x, "encoding") {
+                p["encoding"] = json!(encoding);
+            }
+            crate::analysispane::run_elsewhere(app, "rasterFunctions", "raster.elevationFromTiles", p);
+            Ok(())
         }
         "tiles" => {
             let mut p = json!({"url": s.address, "name": s.name});
@@ -812,6 +822,10 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 let mut groups: Vec<&str> = Vec::new();
                 let lib = library();
                 for (g, _) in lib {
+                    // Elevation From Tiles runs on the desktop only, so hide the Elevation library group in the browser.
+                    if cfg!(target_arch = "wasm32") && *g == "Elevation" {
+                        continue;
+                    }
                     if !groups.contains(g) {
                         groups.push(g);
                     }
@@ -989,7 +1003,7 @@ mod tests {
             let clean = cache::split_download_limit(&url).0.to_string();
             let links = if clean == first { json!([{"rel":"next","type":"application/geo+json","href":next}]) } else { json!([]) };
             let body = json!({"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[0,0]},"properties":{}}],"links":links});
-            let origin = Origin::with_observed_reach(&clean, Reach::Public.min(ceiling)).unwrap();
+            let origin = Origin::with_observed_reach(&clean, Reach::Public.narrow(ceiling)).unwrap();
             done(Ok(cache::Fetched { validators: Default::default(), bytes: body.to_string().into_bytes(), origin }));
         });
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
@@ -1021,5 +1035,30 @@ mod tests {
         open(&mut app, &recent).unwrap();
         let asked = app.ui.downloads.last().map(|d| (d.params["coverage"].clone(), d.params["coverageCrs"].clone()));
         assert_eq!(asked, Some((json!(true), json!("EPSG:2056"))));
+    }
+
+    /// Clicking an encoded elevation tile source in the Library runs `raster.elevationFromTiles`
+    /// instead of adding raw height-encoded RGB pixels as a tile basemap layer.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_elevation_tile_source_starts_elevation_from_tiles_not_a_tile_layer() {
+        let _turn = crate::fetching::turn();
+        cache::set_fetcher(|_, done| done(Err("offline".into())));
+        let mut app = RustGisApp::with_sample();
+        let tiles_before = app.session.map().tiles.len();
+        let elevation = library().iter().find(|(g, _)| *g == "Elevation").map(|(_, s)| s.clone()).expect("Elevation group in library");
+        open(&mut app, &elevation).unwrap();
+        assert_eq!(app.session.map().tiles.len(), tiles_before, "elevation tiles are not added as a colour tile layer");
+        assert!(app.workflow.job.is_some(), "expected background job to start, got error: {:?}", app.workflow.error);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while crate::analysispane::land_job(&mut app) {
+            assert!(std::time::Instant::now() < deadline, "elevation job did not finish");
+            std::thread::yield_now();
+        }
+        assert!(
+            app.workflow.error.as_deref().is_some_and(|e| e.contains("no elevation tile could be read")),
+            "expected elevation tile error, got {:?}",
+            app.workflow.error
+        );
     }
 }

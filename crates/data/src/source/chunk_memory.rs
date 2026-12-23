@@ -124,12 +124,32 @@ pub fn clip_row(
 /// reader as they are decoded. Only the whole reader needs to measure its decoder's memory.
 pub(crate) enum ReadRows<'a> {
     Chunks(Chunker<'a>),
-    Whole { check_workspace: &'a dyn Fn(usize) -> crate::Result<()>, visit: &'a mut dyn FnMut(Feature, usize) -> crate::Result<()> },
+    Whole {
+        check_workspace: &'a dyn Fn(usize) -> crate::Result<()>,
+        /// Only server walks use this to choose how to measure the WKB decode.
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code, reason = "only native server-row admission reads the budget"))]
+        workspace_left: Option<&'a dyn Fn() -> usize>,
+        visit: &'a mut dyn FnMut(Feature, usize) -> crate::Result<()>,
+        /// Tracks mixed features and budget refusals when a read takes one row per geometry
+        /// type for each mixed feature ([`super::FeatureSource::visit_every_kind`]).
+        split: Option<&'a super::split::SplitProgress>,
+    },
 }
 
 impl<'a> ReadRows<'a> {
     pub(crate) fn is_whole(&self) -> bool {
         matches!(self, ReadRows::Whole { .. })
+    }
+
+    /// Progress of a read that takes every geometry type of mixed features.
+    pub(crate) fn split(&self) -> Option<&'a super::split::SplitProgress> {
+        if let ReadRows::Whole { split, .. } = self { *split } else { None }
+    }
+
+    /// Bytes left in the read budget beside rows already kept, when the caller provides it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn workspace_left(&self) -> Option<usize> {
+        if let ReadRows::Whole { workspace_left, .. } = self { workspace_left.map(|left| left()) } else { None }
     }
 
     pub(crate) fn check_workspace(&self, bytes: usize) -> crate::Result<()> {

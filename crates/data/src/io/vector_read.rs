@@ -22,6 +22,7 @@ pub struct ReadOptions<'a> {
     pub encoding: Option<&'a str>,
     pub layer: Option<&'a str>,
     pub csv: CsvOptions,
+    pub(super) split_collections: bool,
 }
 
 /// Input to the native vector reader.
@@ -44,6 +45,11 @@ impl<'a> ReadInput<'a> {
     /// File bytes that can be moved into the provider.
     pub fn owned(file_name: &'a str, bytes: Vec<u8>) -> Self {
         Self { source: ReadSource::Bytes { file_name, bytes: Cow::Owned(bytes) }, options: ReadOptions::default() }
+    }
+
+    pub(super) fn for_import(mut self) -> Self {
+        self.options.split_collections = true;
+        self
     }
 
     pub(super) fn with_encoding(mut self, encoding: Option<&'a str>) -> Self {
@@ -158,11 +164,12 @@ fn reader(ext: &str) -> Option<Reader> {
 }
 
 fn unsupported(ext: &str) -> DataError {
-    let message = match ext {
-        "shx" | "prj" | "cpg" => format!("{ext} on its own: it is part of a Shapefile; add it together with its .shp"),
-        _ => formats::esri_package(ext).map_or_else(|| ext.to_string(), formats::package_text),
-    };
-    DataError::Unsupported(message)
+    match ext {
+        "shx" | "prj" | "cpg" => DataError::NoReader(format!("{ext} on its own: it is part of a Shapefile; add it together with its .shp")),
+        // A package is read by unpacking it, which its callers say with their own code.
+        _ => formats::esri_package(ext)
+            .map_or_else(|| DataError::NoReader(ext.to_string()), |what| DataError::Unsupported(formats::package_text(what))),
+    }
 }
 
 /// Reads native vector data. A recognised extension takes precedence; an unrecognised name can
@@ -223,7 +230,7 @@ fn read_disk(path: &Path, options: ReadOptions<'_>, mode: Mode) -> Result<Vec<La
                 crate::provenance::read(path)?
             };
             if mode == Mode::First && matches!(reader.first, FirstLayer::CityGmlXml) && !is_citygml(&file_name, &bytes) {
-                return Err(DataError::Unsupported(ext));
+                return Err(unsupported(&ext));
             }
             if mode == Mode::First {
                 check_bytes(&file_name, &bytes, max_bytes())?;
@@ -285,10 +292,12 @@ fn require_layers(layers: &[LayerRead], file_name: &str) -> Result<()> {
 fn finish(mut layers: Vec<LayerRead>, file_name: &str, replace_source: bool) -> Result<Vec<LayerRead>> {
     require_layers(&layers, file_name)?;
     for layer in &mut layers {
-        if replace_source {
-            layer.dataset.source = Some(file_name.to_string());
-        } else {
-            layer.dataset.source.get_or_insert_with(|| file_name.to_string());
+        for ds in std::iter::once(&mut layer.dataset).chain(&mut layer.report.split) {
+            if replace_source {
+                ds.source = Some(file_name.to_string());
+            } else {
+                ds.source.get_or_insert_with(|| file_name.to_string());
+            }
         }
     }
     Ok(layers)
@@ -327,13 +336,18 @@ fn plain(data: impl IntoIterator<Item = (Dataset, ReadReport)>) -> Vec<LayerRead
     data.into_iter().map(|(dataset, report)| LayerRead { dataset, report, styles: Vec::new(), group: None }).collect()
 }
 
-pub(crate) fn geojson(input: BytesInput<'_>) -> Result<Vec<LayerRead>> {
-    Ok(plain([super::read_geojson(input.text()?, input.stem())?]))
+fn read_geojson(text: &str, name: &str, options: &ReadOptions<'_>) -> Result<Vec<LayerRead>> {
+    let read = if options.split_collections { super::read_geojson_for_import } else { super::read_geojson };
+    Ok(plain([read(text, name)?]))
 }
 
-pub(crate) fn geojson_path(path: &Path, _: ReadOptions<'_>) -> Result<Vec<LayerRead>> {
+pub(crate) fn geojson(input: BytesInput<'_>) -> Result<Vec<LayerRead>> {
+    read_geojson(input.text()?, input.stem(), &input.options)
+}
+
+pub(crate) fn geojson_path(path: &Path, options: ReadOptions<'_>) -> Result<Vec<LayerRead>> {
     check_size(path)?;
-    Ok(plain([super::read_geojson(&crate::provenance::read_to_string(path)?, stem(path, "layer"))?]))
+    read_geojson(&crate::provenance::read_to_string(path)?, stem(path, "layer"), &options)
 }
 
 pub(crate) fn json_path(path: &Path, options: ReadOptions<'_>) -> Result<Vec<LayerRead>> {
@@ -352,7 +366,7 @@ pub(crate) fn json_path(path: &Path, options: ReadOptions<'_>) -> Result<Vec<Lay
         require_layers(&layers, leaf)?;
         Ok(layers)
     } else {
-        Ok(plain([super::read_geojson(&text, stem(path, "layer"))?]))
+        read_geojson(&text, stem(path, "layer"), &options)
     }
 }
 
@@ -426,6 +440,11 @@ pub(crate) fn lidar(input: BytesInput<'_>) -> Result<Vec<LayerRead>> {
 
 pub(crate) fn lidar_path(path: &Path, options: ReadOptions<'_>) -> Result<Vec<LayerRead>> {
     Ok(plain([crate::lidar::read(BufReader::new(crate::provenance::open(path)?), stem(path, "layer"), options.csv.crs)?]))
+}
+
+pub(crate) fn vpc_path(path: &Path, options: ReadOptions<'_>) -> Result<Vec<LayerRead>> {
+    let source = crate::source::lidar::LidarSource::open_vpc(path, stem(path, "layer"), options.csv.crs)?;
+    Ok(plain([crate::source::materialize(&source)?]))
 }
 
 pub(crate) fn provider(input: BytesInput<'_>) -> Result<Vec<LayerRead>> {
@@ -543,14 +562,14 @@ pub(crate) fn json(input: BytesInput<'_>) -> Result<Vec<LayerRead>> {
     }
     let text = input.text()?;
     if crate::topojson::looks_like_topojson(text) {
-        return Ok(plain(crate::topojson::read(input.file_name, text)?));
+        return topojson(input);
     }
-    let name = Path::new(input.file_name).file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
-    Ok(plain([super::read_geojson(text, name)?]))
+    read_geojson(text, input.stem(), &input.options)
 }
 
 pub(crate) fn topojson(input: BytesInput<'_>) -> Result<Vec<LayerRead>> {
-    Ok(plain(crate::topojson::read(input.file_name, input.text()?)?))
+    let read = if input.options.split_collections { crate::topojson::read_for_import } else { crate::topojson::read };
+    Ok(plain(read(input.file_name, input.text()?)?))
 }
 
 #[cfg(test)]
@@ -661,12 +680,16 @@ mod tests {
         point.push(Some(crate::Geometry::Point(crate::Coord::new(1.0, 2.0))), vec![]);
         crate::io::write_path(&point, &dir.0.join("sites.shp")).unwrap();
         crate::io::write_path(&point, &dir.0.join("sites.gpkg")).unwrap();
+        // A list names its tiles by path, so it and one of them are files.
+        std::fs::write(dir.0.join("tile.las"), crate::lidar::tests::las(2, 0, &[(1.0, 2.0, 3.0, 2)], None)).unwrap();
+        let list = r#"{"type":"FeatureCollection","features":[{"assets":{"data":{"href":"tile.las"}}}]}"#;
+        std::fs::write(dir.0.join("sites.vpc"), list).unwrap();
 
         let declared = FORMATS.iter().filter(|format| format.reads_natively()).flat_map(|format| format.extensions);
         for &ext in declared {
             let file_name = sample_name("sites", ext);
             let layers = match ext {
-                "shp" | "gpkg" => read(ReadInput::path(&dir.0.join(&file_name))),
+                "shp" | "gpkg" | "vpc" => read(ReadInput::path(&dir.0.join(&file_name))),
                 "dbf" => read(ReadInput::owned(&file_name, std::fs::read(dir.0.join(&file_name)).unwrap())),
                 _ => {
                     let (_, bytes) = samples.iter().find(|(sample, _)| *sample == ext).expect(ext);
@@ -747,7 +770,7 @@ mod tests {
         assert_eq!(capture.inputs()[0].size, Some(table.len() as u64));
 
         let companion = read(ReadInput::bytes("parcels.mid", table));
-        assert!(matches!(companion, Err(DataError::Unsupported(ext)) if ext == "mid"));
+        assert!(matches!(companion, Err(DataError::NoReader(ext)) if ext == "mid"));
 
         // An Esri package says what it is and how to get at its data, by path or by bytes, and
         // isn't read to look for another format (#4159); in any letter case.
@@ -762,6 +785,8 @@ mod tests {
 
         let known = read(ReadInput::bytes("download.gpx", TOPO));
         assert!(matches!(known, Err(DataError::Format(_))));
-        assert!(matches!(super::super::read_layers("download.bin", TOPO), Err(DataError::Unsupported(_))));
+        let unknown = super::super::read_layers("download.bin", TOPO);
+        assert!(matches!(&unknown, Err(DataError::NoReader(_))));
+        assert_eq!(unknown.err().and_then(|e| e.code()), Some(crate::error::ErrorCode::UnsupportedFormat));
     }
 }

@@ -3,7 +3,7 @@
 
 use rustgis_analysis::sketch_edit;
 use rustgis_data::Geometry;
-use rustgis_geom::Coord;
+use rustgis_geom::{Coord, Extent};
 use serde_json::{Value, json};
 
 use super::{Change, apply, apply_with, selection_layer};
@@ -52,11 +52,15 @@ pub(super) fn cut_polygon(s: &mut Session, p: &Value) -> CmdResult {
     // the pieces meet its segments where they run straight, and only the points the cut makes
     // are new (#2032 C2f-7).
     let own = s.map().layer(id).and_then(super::OwnGrid::of);
-    if let Some(grid) = own {
-        let line = super::line_in_own(s, id, &line)?;
-        return cut_polygon_with(s, id, &line, Some(grid));
-    }
-    cut_polygon_with(s, id, &line, None)
+    let done = match own {
+        Some(grid) => {
+            let line = super::line_in_own(s, id, &line)?;
+            cut_polygon_with(s, id, &line, Some(grid))?
+        }
+        None => cut_polygon_with(s, id, &line, None)?,
+    };
+    crate::cmd::edit::say_dropped_heights(s, p.get("line"));
+    Ok(done)
 }
 
 /// [`cut_polygon`] with `line` in longitude/latitude, or, given the layer's `own` grid, in its
@@ -139,7 +143,7 @@ fn cut_polygon_with(s: &mut Session, id: u32, line: &[Coord], own: Option<super:
         changes.push(Change { before: Some(before.clone()), row: Some(r) });
         selection.push(r);
         for g in pieces {
-            l.dataset.push(Some(g), before.as_row().values().cloned().collect());
+            l.dataset.push(Some(g), before.as_row().values().map(|v| v.to_value()).collect());
             let row = l.dataset.features.len() - 1;
             changes.push(Change { before: None, row: Some(row) });
             selection.push(row);
@@ -198,6 +202,7 @@ pub(super) fn reshape(s: &mut Session, p: &Value) -> CmdResult {
     if n > 0 {
         s.notify(format!("Reshape removed {n} hole(s) left outside the new boundary of row {r}"), false);
     }
+    crate::cmd::edit::say_dropped_heights(s, p.get("line"));
     Ok(json!({"row": r, "holesRemoved": n}))
 }
 
@@ -297,9 +302,14 @@ fn nearest_edge(s: &mut Session, from: Coord, to: Coord, px: f64, only: Option<u
         l.projected_in(&flat, &key);
         // The boxes `projected_in` keeps, row for row: no walk over every shape's vertices on
         // each pointer move.
-        let boxes = l.projected_extents();
-        for (row, g) in l.projected_cache().iter().enumerate() {
-            let Some(g) = g.as_ref().filter(|_| drawn.get(row) == Some(&true)) else { continue };
+        let (boxes, shapes) = (l.projected_extents(), l.projected_cache());
+        // The rows whose kept box may reach both points, through the layer's index, ascending.
+        let reaches = |e: &Extent| {
+            let e = e.padded(0.0, tol);
+            e.contains(a) && e.contains(b)
+        };
+        for row in l.projected_rows_where(reaches) {
+            let Some(g) = shapes.get(row).filter(|_| drawn.get(row) == Some(&true)) else { continue };
             let e = boxes.get(row).copied().unwrap_or_else(|| g.extent()).padded(0.0, tol);
             if !e.contains(a) || !e.contains(b) {
                 continue;

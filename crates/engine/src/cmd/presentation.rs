@@ -26,7 +26,8 @@ pub fn commands() -> Vec<C> {
             let given = super::within("name", "a presentation's name", ps(p, "name").unwrap_or("Presentation").trim(), 200)?;
             let title = page_title(ps(p, "title").unwrap_or(&s.project.name))?;
             let (name, cut) = unique_name(s, "New Presentation", "the name given", &given);
-            let mut pres = Presentation { name: name.clone(), ..Presentation::default() };
+            let mut pres = Presentation::default();
+            pres.name = name.clone();
             // A title page to start from.
             pres.pages.push(Page {
                 title,
@@ -435,11 +436,7 @@ pub fn page_layout(s: &Session, pres: &Presentation, page: &Page) -> Layout {
                 let k = (bw / iw.max(1) as f64).min(bh / ih.max(1) as f64);
                 (iw as f64 * k, ih as f64 * k)
             });
-            l.add(
-                "Picture",
-                (m + (bw - pw) / 2.0, top + (bh - ph) / 2.0, pw, ph),
-                ElementKind::Picture { image: image.clone(), source: None },
-            );
+            l.add("Picture", (m + (bw - pw) / 2.0, top + (bh - ph) / 2.0, pw, ph), ElementKind::picture(image.clone(), None));
             if let PageKind::Video { source, .. } = &page.kind {
                 l.add(
                     "Play",

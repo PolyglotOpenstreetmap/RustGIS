@@ -107,6 +107,8 @@ pub struct Record {
     pub loss: Option<crate::loss::LossCode>,
     /// The command run that said it, when a command did.
     pub run: Option<Run>,
+    /// What is known of the failed command it says, when it is that command's own error.
+    pub failed: Option<crate::cmd_error::Failed>,
 }
 
 /// One run of a command, as the messages it said remember it: the pane groups them by it and can
@@ -126,6 +128,9 @@ pub struct Run {
     /// What the run worked on, as its parameters name it (a layer, a table, an input or a map;
     /// never a file path), redacted as a message is.
     pub target: Option<String>,
+    /// The tool it ran, by its English name, when the command runs one (`gp.run`) or lands one
+    /// run on another thread (`gp.finish`): the pane heads the run with it.
+    pub tool: Option<String>,
 }
 
 #[derive(Default)]
@@ -239,6 +244,7 @@ impl History {
             network: None,
             loss: None,
             run: None,
+            failed: None,
         });
     }
 
@@ -263,6 +269,7 @@ impl History {
             network: None,
             loss,
             run,
+            failed: None,
         })
     }
 
@@ -295,6 +302,25 @@ impl History {
             record.details = bounded(&redact(details), MAX_DETAILS_BYTES);
         }
         state.generation = state.generation.wrapping_add(1);
+    }
+
+    /// Keeps with the record `id`, if it still is kept, what is known of the failed command it says.
+    pub fn failed(&self, id: u64, failed: crate::cmd_error::Failed) {
+        let mut state = lock(&self.0);
+        if let Some(record) = state.records.iter_mut().rev().find(|r| r.id == id) {
+            record.failed = Some(failed);
+            state.generation = state.generation.wrapping_add(1);
+        }
+    }
+
+    /// Replaces the message of the record kept as `id`, if it still is: used when an entry's
+    /// single omission notice updates its running total as later inputs land.
+    pub fn update_message(&self, id: u64, message: &Redacted) {
+        let mut state = lock(&self.0);
+        if let Some(record) = state.records.iter_mut().rev().find(|r| r.id == id) {
+            record.message = truncated(message.as_str(), MAX_MESSAGE_BYTES);
+            state.generation = state.generation.wrapping_add(1);
+        }
     }
 
     /// Oldest first; both the count and every string in this independent snapshot are bounded.
@@ -394,6 +420,7 @@ impl Capture {
                     network: None,
                     loss: None,
                     run: None,
+                    failed: None,
                 },
             );
             guard.absences_overflow_said = Some(id);
@@ -413,6 +440,7 @@ impl Capture {
             network: Some(Network { url, method: known_method(method), status: Some(status), duration_ms: None, kind: NetworkKind::Http }),
             loss: None,
             run: None,
+            failed: None,
         };
         let id = store(&mut guard, record);
         guard.absences_said.push((server, id));
@@ -454,6 +482,7 @@ impl Capture {
             network: Some(network),
             loss: None,
             run: None,
+            failed: None,
         };
         let mut state = lock(&state);
         if once
@@ -506,7 +535,7 @@ fn store(state: &mut State, mut record: Record) -> u64 {
 /// An address (without its query) with the value of each `name=value` in its path that names a
 /// secret replaced (`/files;token=abc/x.png`, `/token=abc/x.png`): the path is kept, as context,
 /// so a credential carried in it must not be.
-fn path_secrets_redacted(address: &str) -> String {
+pub(crate) fn path_secrets_redacted(address: &str) -> String {
     let mut out = String::with_capacity(address.len());
     for (s, segment) in address.split('/').enumerate() {
         if s > 0 {
@@ -528,6 +557,26 @@ fn path_secrets_redacted(address: &str) -> String {
         }
     }
     out
+}
+
+/// Whether a schemeless value given as a file's path holds a credential, as a connection string or
+/// in a folder's name. Asked before its last part is taken as a file name: that drops the name that
+/// marks the credential, and [`redact`] could no longer tell it.
+///
+/// A single ASCII letter followed by `:/` or `:\` is treated as a Windows drive prefix rather than
+/// a login so paths such as `C:\data\roads@2x.geojson` keep their file name; a schemeless login
+/// with a one-letter username and a leading `/` or `\` in its password shares that shape.
+pub fn path_holds_secret(path: &str) -> bool {
+    let trimmed = path.trim();
+    // A drive's colon isn't a login's (`C:\data\roads@2x.geojson`).
+    let without_drive = match trimmed.as_bytes() {
+        [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => trimmed.get(2..).unwrap_or(trimmed),
+        _ => trimmed,
+    };
+    redact_parameter(without_drive) != without_drive
+        || without_drive
+            .rsplit_once(['/', '\\'])
+            .is_some_and(|(parent, _)| parent.split(['/', '\\']).any(|segment| path_secrets_redacted(segment) != segment))
 }
 
 /// Text that has been through [`redact`]. Only [`Redacted::new`] makes one, so a path that takes
@@ -671,7 +720,7 @@ fn base64_shaped(word: &str) -> bool {
 /// A slash (or a backslash, which URL parsers read as one) before `@` can disguise userinfo as
 /// an authority and path; a `?` or `#` before an `@` in the authority disguises it as a query
 /// or fragment. Takes the whole address, query included.
-fn ambiguous_userinfo(address: &str) -> bool {
+pub(crate) fn ambiguous_userinfo(address: &str) -> bool {
     let Some((_, rest)) = address.split_once("://") else { return false };
     // `u:123?w@host`: the password ends at the `@`, not at the `?` a parser stops at.
     let raw_authority = rest.split(['/', '\\']).next().unwrap_or("");

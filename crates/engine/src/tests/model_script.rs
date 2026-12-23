@@ -116,6 +116,7 @@ fn a_graph_passed_under_a_files_models_name_is_refused() {
     s.run("model.new", &json!({"name": "From disk", "graph": chain("Out"), "imported": true})).unwrap();
     let e = s.run("model.script", &json!({"name": "from disk", "graph": chain("Out")})).unwrap_err().to_string();
     assert!(e.contains("came in a file"), "{e}");
+    assert_eq!(rustgis_data::error::ErrorCode::from_message(&e).map(|code| code.spec().id), Some("error.operation-not-permitted"));
 }
 
 /// Each new layer as a run or a script leaves it: its feature count and first shape.
@@ -239,6 +240,7 @@ fn each_tool_a_script_names_makes_that_layer_and_the_others_make_none() {
         ("xyTableToPoint", json!({"input": "Cities", "x": "pop_max", "y": "pop_max", "crs": "EPSG:3857"})),
         ("zonalStats", json!({"raster": "Raster", "polygons": "Countries"})),
         ("calculateGeometry", json!({"input": "Countries", "property": "area"})),
+        ("compareRepairs", json!({"input": "Countries"})),
         ("odCostMatrix", json!({"network": "Lines", "origins": "Cities", "destinations": "Cities"})),
         ("pivotTable", json!({"input": "Cities", "pivot": "name", "value": "pop_max"})),
         ("selectByAttributes", json!({"input": "Cities", "where": "pop_max > 1"})),

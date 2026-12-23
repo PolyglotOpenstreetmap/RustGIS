@@ -265,7 +265,7 @@ fn poll_listing(app: &mut RustGisApp, ctx: &egui::Context) {
         Ok((files, reach)) => {
             // The files came in the listing: they reach no further than it was read.
             if let Some(r) = st.reaches.get_mut(i) {
-                *r = (*r).min(reach);
+                *r = (*r).narrow(reach);
             }
             if files.is_empty() {
                 st.info = Some(tl!("The dataset has nothing RustGIS can add").to_string());
@@ -622,7 +622,7 @@ pub fn dialog(app: &mut RustGisApp, ui: &mut egui::Ui) {
         });
     }
     if let Some(e) = &st.error {
-        ui.label(egui::RichText::new(e).color(t.red));
+        crate::diagnosticlog::error_line(ui, e, |text| text.color(t.red));
     }
     if let Some(i) = &st.info {
         ui.label(egui::RichText::new(i).color(t.text_dim));
@@ -793,7 +793,7 @@ fn card(
                             }
                         } else if !d.resources.is_empty() {
                             ui.add_enabled_ui(!busy, |ui| {
-                                ui.menu_button(tl!("Add ▾"), |ui| {
+                                crate::widgets::menu_button(ui, tl!("Add ▾"), egui::PopupCloseBehavior::CloseOnClick, |ui| {
                                     for r in &d.resources {
                                         if ui.button(&r.format).on_hover_text(&r.url).clicked() {
                                             // A file of a dataset is named after the file.
@@ -936,7 +936,7 @@ mod tests {
             cache::set_fetcher_with_origin(move |url, ceiling, done, _| {
                 let clean = cache::split_download_limit(&url).0.to_string();
                 log.lock().unwrap().push((clean.clone(), ceiling));
-                let origin = Origin::with_observed_reach(&clean, observed.min(ceiling)).unwrap();
+                let origin = Origin::with_observed_reach(&clean, observed.narrow(ceiling)).unwrap();
                 let body =
                     if clean.ends_with(".geojson") { r#"{"type":"FeatureCollection","features":[]}"#.to_string() } else { answer.clone() };
                 done(Ok(cache::Fetched { validators: Default::default(), bytes: body.into_bytes(), origin }));

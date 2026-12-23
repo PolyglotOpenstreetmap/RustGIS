@@ -301,6 +301,16 @@ impl SymbolBy {
         self.stroke_width.as_deref().is_some_and(|t| query::parse_fields(t, ds).is_ok())
     }
 
+    /// Whether the Fill colour expression draws on `ds`, as [`SymbolBy::draws_stroke_width`].
+    pub fn draws_fill(&self, ds: &Dataset) -> bool {
+        self.fill.as_deref().is_some_and(|t| query::parse_fields(t, ds).is_ok())
+    }
+
+    /// Whether the Stroke colour expression draws on `ds`, as [`SymbolBy::draws_stroke_width`].
+    pub fn draws_stroke(&self, ds: &Dataset) -> bool {
+        self.stroke.as_deref().is_some_and(|t| query::parse_fields(t, ds).is_ok())
+    }
+
     /// Whether the Size expression draws on `ds`, as [`SymbolBy::draws_stroke_width`].
     pub fn draws_size(&self, ds: &Dataset) -> bool {
         self.size.as_deref().is_some_and(|t| query::parse_fields(t, ds).is_ok())
@@ -412,6 +422,16 @@ impl<'a> Styler<'a> {
         match &self.classer {
             Some(c) => l.renderer.switched_off_with(&l.dataset, row, c),
             None => l.renderer.switched_off(&l.dataset, row),
+        }
+    }
+
+    /// The class `row` falls in ([`crate::Renderer::class_key`]), for merging features class by
+    /// class.
+    pub fn class_key(&self, row: usize) -> Option<usize> {
+        let l = self.layer;
+        match &self.classer {
+            Some(c) => l.renderer.class_key(&l.dataset, row, c),
+            None => l.renderer.class_key(&l.dataset, row, &crate::Classer::default()),
         }
     }
 

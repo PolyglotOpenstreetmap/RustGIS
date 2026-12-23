@@ -39,6 +39,21 @@ error_codes! {
         "The command identifier is not registered in this RustGIS session.",
         "Check the command identifier in Command Search or in the list returned by rustgis-cli commands.",
     ),
+    MissingGeoreferencing => (
+        "error.missing-georeferencing",
+        "This raster has no known position on the map.",
+        "Georeference the image first, or choose a raster with known coordinates.",
+    ),
+    IncompatibleCoordinateBody => (
+        "error.incompatible-coordinate-body",
+        "These coordinates and the map refer to different celestial bodies.",
+        "Use coordinates and a coordinate system for the same body as the map.",
+    ),
+    CoordinateConversionFailed => (
+        "error.coordinate-conversion-failed",
+        "This position could not be converted using the selected coordinate system.",
+        "Check the coordinates and their source coordinate system. Make sure the position is within the supported area.",
+    ),
     LayerNotFound => (
         "error.layer-not-found",
         "The requested layer is not in the current map.",
@@ -49,6 +64,11 @@ error_codes! {
         "The target layer is not the feature or raster layer required by the command.",
         "Choose a layer of the type named in the message. If the command specifies a layer, change or remove that layer name or ID before trying again.",
     ),
+    LayerReadInPlace => (
+        "error.layer-read-in-place",
+        "This layer is being read directly from its source and is not ready for editing.",
+        "Use Load All Features for the named layer, then retry the edit. In a task, put the load step before the edit.",
+    ),
     NoActiveLayer => (
         "error.no-active-layer",
         "The command needs a layer, but no existing layer is selected.",
@@ -57,22 +77,42 @@ error_codes! {
     InvalidExpression => (
         "error.invalid-expression",
         "An expression could not be read because its syntax is invalid.",
-        "Check the expression syntax, including quotes and brackets, and check field and function names against the target data and expression guide.",
+        "Check the expression for missing values, quotes, parentheses or keywords and unexpected characters, then try again.",
     ),
     FieldNotFound => (
         "error.field-not-found",
         "The requested field is not in the resolved layer or standalone table.",
         "Check the field name in the target data. Choose an existing field or add it before retrying.",
     ),
+    RowNotFound => (
+        "error.row-not-found",
+        "The requested row number is not present in the resolved layer or standalone table.",
+        "Open the target's current rows and choose an existing row. Command row numbers start at 0 and can change after deletion or reload.",
+    ),
     TableNotFound => (
         "error.table-not-found",
         "The requested standalone table is not in the current project.",
         "Check the table name or id in the current project. Reopen the source or choose an existing table.",
     ),
+    LayoutNotFound => (
+        "error.layout-not-found",
+        "The requested layout is not in the current project.",
+        "Check the layout name or index. Open an existing layout or create one before retrying.",
+    ),
+    NoActiveLayout => (
+        "error.no-active-layout",
+        "The command needs a layout, but none is open and there is no single layout to use.",
+        "Open or create a layout, or supply an existing layout name or index.",
+    ),
     MissingProgram => (
         "error.missing-program",
         "A required external program or its launch dependency could not be found when starting it.",
         "Check that the external program used by this operation and its runtime dependencies are installed. Check its configured program folder and PATH, then retry.",
+    ),
+    ProgramLaunchDenied => (
+        "error.program-launch-denied",
+        "The operating system refused to start a required external program.",
+        "Check execution permissions and security settings for the program, its folder and runtime dependencies. Check the configured program folder and PATH, or reinstall the program, then retry.",
     ),
     FileNotFound => (
         "error.file-not-found",
@@ -83,6 +123,36 @@ error_codes! {
         "error.permission-denied",
         "The operating system refused access to a file or folder.",
         "Check the file and folder permissions, or choose a location you can read or write.",
+    ),
+    ApprovalRequired => (
+        "error.approval-required",
+        "This operation needs your approval, but this call cannot ask for or use it.",
+        "Follow the diagnostic's guidance for this caller. Run the operation yourself in RustGIS, or use a caller that can request and consume your approval.",
+    ),
+    OperationNotPermitted => (
+        "error.operation-not-permitted",
+        "This caller or imported item is not permitted to perform this operation.",
+        "Follow the diagnostic's guidance for the caller or imported item. Use a permitted caller or recreate the imported steps as instructed; approval does not remove every restriction.",
+    ),
+    OperationCancelled => (
+        "error.operation-cancelled",
+        "The operation was stopped at the caller's request.",
+        "Run the operation again when you are ready.",
+    ),
+    ProjectPathRequired => (
+        "error.project-path-required",
+        "Choose where to save this project.",
+        "Use Save As and choose a file location. For a command, supply a save path.",
+    ),
+    EditingDisabled => (
+        "error.editing-disabled",
+        "Editing is turned off for the current map.",
+        "Turn on editing in the Edit tab, then try again.",
+    ),
+    DatabaseNotConnected => (
+        "error.database-not-connected",
+        "No database is connected for this operation.",
+        "If you meant to disconnect, no further action is needed. To use PostGIS data, use the desktop app: open Home › Add Data › Database and choose Load for editing.",
     ),
     StorageFull => (
         "error.storage-full",
@@ -109,6 +179,11 @@ error_codes! {
         "A file exceeded the size the operating system or filesystem permits.",
         "Write the output in smaller pieces, or choose a filesystem that supports larger files.",
     ),
+    MemoryBudgetExceeded => (
+        "error.memory-budget-exceeded",
+        "This operation needs more memory than its safety limit allows.",
+        "Reduce the input or output size, or work on smaller areas. For a grid, try a larger cell size.",
+    ),
     OutOfMemory => (
         "error.out-of-memory",
         "The operating system reported that an allocation could not be satisfied.",
@@ -129,6 +204,31 @@ error_codes! {
         "A supplied command parameter has an unsupported type, value or size.",
         "Correct the parameter named in the diagnostic using the accepted type, range or choices in the command description.",
     ),
+    UnsupportedFormat => (
+        "error.unsupported-format",
+        "RustGIS has no reader for this kind of file.",
+        "Check that the file is in one of the formats listed in Data formats and that its extension says which. For a companion file (such as .shx, .prj, .cpg or .mid), add it together with its primary file; otherwise convert the file to a supported format, such as GeoPackage, and add it again.",
+    ),
+    UnknownTool => (
+        "error.unknown-tool",
+        "No published geoprocessing tool has this name or identifier.",
+        "Check the tool's name in the Geoprocessing pane or with rustgis-cli tools. A tool from an external suite or a plugin is listed only once its suite is located or its plugin loaded.",
+    ),
+    NothingSelected => (
+        "error.nothing-selected",
+        "The operation works on the selected features or rows, and none are selected.",
+        "Select the features or rows to work on, for example with Select by Attributes or by clicking them on the map, then run it again.",
+    ),
+    NetworkTimeout => (
+        "error.network-timeout",
+        "A network request reached its time limit before it finished.",
+        "Check the connection and that the service is available, then retry. If the request is large, ask for less data.",
+    ),
+    NetworkUnreachable => (
+        "error.network-unreachable",
+        "The request could not connect to or communicate with the remote service.",
+        "Check the address, the connection and that the service is available, then retry. If a secure connection was refused because of its certificate, retrying won't help: check the certificate and the computer's date and time.",
+    ),
 }
 
 // Typed errors without a classified cause can contain arbitrary file or layer names.
@@ -142,10 +242,63 @@ pub(crate) fn uncoded_with_context(message: &str, context: impl std::fmt::Displa
 #[error("{0}")]
 pub(crate) struct MissingProgram(#[source] pub(crate) std::io::Error);
 
+/// A known failed launch, retaining the program and the operating system's owned cause.
+#[derive(Debug, thiserror::Error)]
+#[error("the operating system refused to start external program '{program}': {source}")]
+pub(crate) struct ProgramLaunchDenied {
+    pub(crate) program: String,
+    #[source]
+    pub(crate) source: std::io::Error,
+}
+
+impl ProgramLaunchDenied {
+    pub(crate) fn redact(self, secret: &str) -> Self {
+        Self { program: crate::without_secret(self.program, secret), source: crate::redact_io(self.source, secret) }
+    }
+}
+
+pub(crate) const IO_PLAIN_STORAGE_FULL: &str = "the disk is full: free some space, or save somewhere else";
+pub(crate) const IO_PLAIN_QUOTA_EXCEEDED: &str = "the storage quota on this disk is used up: free some space, or save somewhere else";
+pub(crate) const IO_PLAIN_FILE_TOO_LARGE: &str =
+    "the file is larger than this disk or system allows: save it in pieces, or to a disk that holds larger files";
+pub(crate) const IO_PLAIN_READ_ONLY: &str = "the disk or folder is read-only: save somewhere else";
+pub(crate) const IO_PLAIN_PERMISSION_DENIED: &str =
+    "RustGIS isn't allowed to use this file or folder: check its permissions, or choose another";
+pub(crate) const IO_PLAIN_OUT_OF_MEMORY: &str = "the computer ran out of memory: close other programs, or work on a smaller part of the data, such as by filtering or clipping it first";
+
+/// Caller context retaining an owned system error's display, source and captured diagnostic code.
+#[derive(Debug, thiserror::Error)]
+#[error("{context}: {}", crate::io_text(.source))]
+pub(crate) struct IoContext {
+    context: String,
+    code: Option<ErrorCode>,
+    #[source]
+    source: std::io::Error,
+}
+
+impl IoContext {
+    pub(crate) fn redact(self, secret: &str) -> Self {
+        Self { context: crate::without_secret(self.context, secret), code: self.code, source: crate::redact_io(self.source, secret) }
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(crate) fn io_with_context(source: std::io::Error, context: impl std::fmt::Display) -> std::io::Error {
+    // Readers recognise a guard refusal's concrete marker, rather than its I/O kind.
+    if crate::open_guard::refusal(&source) {
+        return source;
+    }
+    let code = ErrorCode::of_io(&source);
+    std::io::Error::new(source.kind(), IoContext { context: context.to_string(), code, source })
+}
+
 impl ErrorCode {
     /// A typed terminal I/O failure; guard refusals and carried cancellation retain their own
     /// meaning instead of becoming generic filesystem errors.
     pub fn of_io(error: &std::io::Error) -> Option<Self> {
+        if let Some(context) = error.get_ref().and_then(|inner| inner.downcast_ref::<IoContext>()) {
+            return context.code;
+        }
         if crate::open_guard::refusal(error)
             || error
                 .get_ref()
@@ -156,6 +309,9 @@ impl ErrorCode {
         }
         if error.get_ref().is_some_and(|inner| inner.is::<MissingProgram>()) {
             return Some(Self::MissingProgram);
+        }
+        if error.get_ref().is_some_and(|inner| inner.is::<ProgramLaunchDenied>()) {
+            return Some(Self::ProgramLaunchDenied);
         }
         Self::from_io_kind(error.kind())
     }
@@ -175,10 +331,56 @@ impl ErrorCode {
         }
     }
 
+    /// Whether this code already says what the operating system's message says: the codes
+    /// [`Self::from_io_kind`] assigns (file not found, permission denied, …). A summary that shows
+    /// the code and the path can leave out the system's words, such as `No such file or directory
+    /// (os error 2)`; a history or a report keeps them. Other codes, and an error without a code,
+    /// need the producer's message to say what went wrong.
+    pub const fn says_system_message(self) -> bool {
+        matches!(
+            self,
+            Self::FileNotFound | Self::PermissionDenied | Self::StorageFull | Self::ReadOnly | Self::FileTooLarge | Self::OutOfMemory
+        )
+    }
+
+    /// The plain sentence a summary says for this code about one file, in English with a `{file}`
+    /// placeholder for the file's name, for the interface to translate: the one wording a toast,
+    /// the status bar, a History line and a Needs attention row share. Only the codes that say the
+    /// system's message ([`Self::says_system_message`]) and are about a file have one.
+    pub const fn file_cause(self) -> Option<&'static str> {
+        match self {
+            Self::FileNotFound => Some("Couldn't find {file}."),
+            Self::PermissionDenied => Some("The system refused access to {file}."),
+            Self::StorageFull => Some("There is no room left on the disk for {file}."),
+            Self::ReadOnly => Some("{file} is in a read-only place."),
+            Self::FileTooLarge => Some("{file} is too large."),
+            _ => None,
+        }
+    }
+
+    /// Plain-English prefixes [`crate::io_text`] writes before ` ({os_error})` for this code
+    /// instead of `i/o: ...`, so the interface can locate the system-message boundary and show the
+    /// localized [`Self::file_cause`] or meaning.
+    pub const fn io_plain_prefixes(self) -> &'static [&'static str] {
+        match self {
+            Self::StorageFull => &[IO_PLAIN_STORAGE_FULL, IO_PLAIN_QUOTA_EXCEEDED],
+            Self::FileTooLarge => &[IO_PLAIN_FILE_TOO_LARGE],
+            Self::ReadOnly => &[IO_PLAIN_READ_ONLY],
+            Self::PermissionDenied => &[IO_PLAIN_PERMISSION_DENIED],
+            Self::OutOfMemory => &[IO_PLAIN_OUT_OF_MEMORY],
+            _ => &[],
+        }
+    }
+
     /// Add caller context without burying an existing leading code inside the message.
+    /// When a producer separates its summary from details with a blank line, keep that summary
+    /// first and add the caller context to the details.
     pub fn with_context(message: &str, context: impl std::fmt::Display) -> String {
         match Self::split_message(message) {
-            Some((code, detail)) => code.message(format!("{context}: {detail}")),
+            Some((code, detail)) => match detail.split_once("\n\n") {
+                Some((summary, detail)) => code.message(format!("{summary}\n\n{context}: {detail}")),
+                None => code.message(format!("{context}: {detail}")),
+            },
             None => uncoded_with_context(message, context),
         }
     }
@@ -218,6 +420,14 @@ mod tests {
         assert_eq!(once, "[error.permission-denied] parcels.gpkg: system detail");
         assert_eq!(ErrorCode::with_context(&once, "Add Data"), "[error.permission-denied] Add Data: parcels.gpkg: system detail");
         assert_eq!(ErrorCode::with_context("plain diagnostic", "path"), "path: plain diagnostic");
+        let readable = ErrorCode::InvalidParameter.message("Cell size must be positive.\n\nOriginal input: -1");
+        let scripted = ErrorCode::with_context(&readable, "line 2: raster.resample");
+        let nested = ErrorCode::with_context(&scripted, "step 1 (Resample)");
+        assert_eq!(
+            nested,
+            "[error.invalid-parameter] Cell size must be positive.\n\nstep 1 (Resample): line 2: raster.resample: Original input: -1"
+        );
+        assert_eq!(ErrorCode::from_message(&nested), Some(ErrorCode::InvalidParameter));
         for code in ErrorCode::ALL {
             let context = code.message("parcels.geojson");
             let message = ErrorCode::with_context("plain diagnostic", &context);
@@ -225,6 +435,22 @@ mod tests {
             assert!(message.contains(&context));
             let message = ErrorCode::with_context(&coded, &context);
             assert_eq!(ErrorCode::from_message(&message), Some(ErrorCode::PermissionDenied));
+        }
+    }
+
+    #[test]
+    fn only_the_system_io_codes_say_the_system_message() {
+        use std::io::ErrorKind as K;
+        let from_io: Vec<_> =
+            [K::NotFound, K::PermissionDenied, K::StorageFull, K::QuotaExceeded, K::ReadOnlyFilesystem, K::FileTooLarge, K::OutOfMemory]
+                .into_iter()
+                .filter_map(ErrorCode::from_io_kind)
+                .collect();
+        for code in ErrorCode::ALL {
+            assert_eq!(code.says_system_message(), from_io.contains(code), "{}", code.spec().id);
+            if let Some(cause) = code.file_cause() {
+                assert!(code.says_system_message() && cause.contains("{file}"), "{}", code.spec().id);
+            }
         }
     }
 

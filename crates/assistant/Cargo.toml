@@ -22,6 +22,8 @@ image = { workspace = true, features = ["jpeg", "webp"] }
 # Calling the model on the desktop and the command line. The browser calls it with its own fetch
 # (the web app's `Services::http`).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Prelude and message checksums in a Bedrock ConverseStream response.
+crc32fast = "1"
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier", "gzip"] }
 # Random bytes for the sign-in's PKCE verifier and state.
 getrandom = "0.4"
@@ -39,5 +41,10 @@ rustix = { version = "1", features = ["process"] }
 [dev-dependencies]
 # A layer's rows as a slice, for tests written before they became columns (#2431).
 rustgis-data = { workspace = true, features = ["row-slice"] }
-# Exercise the existing real Wasm fixture through Agent and MCP entry points.
-rustgis-engine = { workspace = true, features = ["testing"] }
+# Exercise the existing real Wasm fixture through Agent and MCP entry points, and the web app's
+# GeoLibre runs (#3890).
+rustgis-engine = { workspace = true, features = ["testing", "geolibre"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+# ArcGIS packages (7-Zip) for the package listing tests (#4650).
+sevenz-rust2 = { version = "0.28", default-features = false, features = ["compress"] }

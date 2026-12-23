@@ -28,6 +28,8 @@ pub(crate) struct Cache {
     /// Whole-layer positions established for this window's definition query.
     pub row_order: Option<WindowRowOrder>,
     pub row_order_refused: bool,
+    /// How `@row_number` numbers the window's rows, with or without a definition query.
+    pub numbers: rustgis_data::RowNumbers,
     /// The system its rows are given in, the source's own ([`FeatureSource::coord_crs`]).
     pub crs: Crs,
 }
@@ -178,6 +180,8 @@ fn parsed_query(source: &dyn FeatureSource, query: &Query) -> Option<(Dataset, E
     let mut scratch = Dataset::new(info.name.clone(), info.geometry_type, query.fields.clone());
     // Its chunks come in the source's own system, which `$area` and `$length` measure from.
     scratch.held_in = source.coord_crs();
+    // `$area` reads a loop around a pole by the side its source says is inside (#1354).
+    scratch.polygon_on_left = source.polygon_on_left();
     let expr = rustgis_data::query::parse(&query.text, &scratch).ok()?;
     Some((scratch, expr))
 }
@@ -251,6 +255,7 @@ fn read_filtered(
             null_text: summary.null_text,
             notes: summary.notes,
             not_utf8: summary.not_utf8,
+            every_row: None,
         },
         areas,
     ))
@@ -326,6 +331,7 @@ fn whole(batch: Batch, projection: &crate::Projection, crs: Crs) -> (Batch, Cach
         whole: false,
         row_order: None,
         row_order_refused: false,
+        numbers: rustgis_data::RowNumbers::Unknown,
         crs,
     };
     (batch, cache)
@@ -499,6 +505,7 @@ fn trim(mut batch: Batch, mut projected: Drawn, bytes: usize, projection: &crate
             whole: false,
             row_order: None,
             row_order_refused: false,
+            numbers: rustgis_data::RowNumbers::Unknown,
             crs,
         },
     ))
@@ -877,8 +884,9 @@ mod tests {
             let id = map.add_streamed("weeks", super::super::SourceLayer::from_path("weeks.fgb", None, source));
             settle(&mut map, &extent);
             let layer = map.layer_mut(id).unwrap();
+            let rev_before = layer.replacement_revision();
             let rows = &layer.dataset.features;
-            let row = (0..rows.len()).find(|&r| rows.value(r, 0) == &Value::Int(1)).unwrap();
+            let row = (0..rows.len()).find(|&r| rows.value(r, 0) == Value::Int(1)).unwrap();
             layer.selection.push(row);
             layer.definition_query = Some("week = 1".into());
             settle(&mut map, &extent);
@@ -886,9 +894,26 @@ mod tests {
             let notes = layer.source.as_mut().unwrap().take_read_notes();
             let said = notes.iter().any(|n| n.text.contains("the selection was cleared"));
             assert_eq!((layer.selection.is_empty(), said), (numbered, numbered), "numbered: {numbered}");
+            assert_eq!(
+                layer.replacement_revision() != rev_before,
+                numbered,
+                "renumbered keyless view must bump replacement_revision: numbered={numbered}"
+            );
+            // Even without a selection, renumbering still bumps replacement_revision so open
+            // windowed Identify popups close instead of reusing an old fid (#5064).
+            let rev_after_first = layer.replacement_revision();
+            layer.selection.clear();
+            layer.definition_query = Some("week = 2".into());
+            settle(&mut map, &extent);
+            let layer = map.layer_mut(id).unwrap();
+            assert_eq!(
+                layer.replacement_revision() != rev_after_first,
+                numbered,
+                "renumbered keyless view without selection must still bump replacement_revision"
+            );
             // A second clearing, after the first notice was taken, is said again.
             let rows = &layer.dataset.features;
-            if let Some(row) = (0..rows.len()).find(|&r| rows.value(r, 0) == &Value::Int(1)) {
+            if let Some(row) = (0..rows.len()).find(|&r| rows.value(r, 0) == Value::Int(1)) {
                 layer.selection.push(row);
             }
             layer.definition_query = Some("week >= 1".into());
@@ -898,6 +923,126 @@ mod tests {
             let said = notes.iter().any(|n| n.text.contains("the selection was cleared"));
             assert_eq!((layer.selection.is_empty(), said), (numbered, numbered), "again, numbered: {numbered}");
         }
+    }
+
+    /// A selection made on the old rows while a renumbering read is pending cannot be restored
+    /// against the new rows' reused synthetic ids (#5106).
+    #[test]
+    fn a_pending_renumbering_read_lets_go_of_a_new_selection() {
+        use std::sync::{Condvar, Mutex};
+
+        struct ReleaseOnDrop(Arc<(Mutex<bool>, Condvar)>);
+        impl ReleaseOnDrop {
+            fn release(&self) {
+                let (lock, ready) = &*self.0;
+                *lock.lock().unwrap_or_else(|error| error.into_inner()) = true;
+                ready.notify_all();
+            }
+        }
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.release();
+            }
+        }
+
+        struct Blocked {
+            inner: Box<dyn FeatureSource>,
+            gate: Arc<(Mutex<bool>, Condvar)>,
+        }
+        impl FeatureSource for Blocked {
+            fn info(&self) -> &rustgis_data::source::SourceInfo {
+                self.inner.info()
+            }
+            fn read(&self, req: &Request) -> Result<Batch> {
+                let (lock, ready) = &*self.gate;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = ready.wait(released).unwrap();
+                }
+                self.inner.read(req)
+            }
+        }
+        struct PendingNumbered {
+            whole: Box<dyn FeatureSource>,
+            gate: Arc<(Mutex<bool>, Condvar)>,
+        }
+        impl FeatureSource for PendingNumbered {
+            fn info(&self) -> &rustgis_data::source::SourceInfo {
+                self.whole.info()
+            }
+            fn read(&self, req: &Request) -> Result<Batch> {
+                self.whole.read(req)
+            }
+            fn narrowed(&self, _: &Expr, _: &[Field]) -> Option<rustgis_data::source::Narrowed> {
+                Some(rustgis_data::source::Narrowed {
+                    source: Box::new(Blocked { inner: points(|week| week == 1), gate: self.gate.clone() }),
+                    applied: Applied::Exactly,
+                })
+            }
+            fn numbers_rows(&self) -> bool {
+                true
+            }
+        }
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = ReleaseOnDrop(gate.clone());
+        let source = PendingNumbered { whole: points(|_| true), gate: gate.clone() };
+        let mut layer = crate::Layer::new_streamed(1, super::super::SourceLayer::from_path("weeks.fgb", None, Box::new(source)));
+        let extent = Extent::new(-10.0, -10.0, 10.0, 10.0);
+        assert!(!layer.sync_source(&extent, true));
+        let revision = layer.replacement_revision();
+        layer.definition_query = Some("week = 1".into());
+        assert!(layer.sync_source(&extent, false), "the replacement read must remain pending");
+        layer.selection.push(0);
+
+        // View-memory eviction can interrupt the pending renumbering read with an empty install,
+        // then park the selected ids for the replacement window. The empty install must not
+        // consume the renumbering boundary or say that these ids were dropped.
+        let mut selected: Vec<_> =
+            layer.selection.iter().filter_map(|row| layer.dataset.features.row(*row)).map(|feature| feature.id()).collect();
+        if let Some(source) = &mut layer.source {
+            selected.append(&mut source.saved_selection);
+            source.reset_window();
+        }
+        layer.install(Vec::new());
+        if let Some(source) = &mut layer.source {
+            source.saved_selection = selected;
+        }
+        assert_eq!(layer.replacement_revision(), revision, "empty install consumed the renumbering revision bump");
+        assert!(layer.sync_source(&extent, false), "the read after eviction must remain pending");
+
+        release.release();
+        assert!(!layer.sync_source(&extent, true));
+        assert_ne!(layer.replacement_revision(), revision, "the renumbered rows did not bump the replacement revision");
+        assert_eq!(layer.dataset.features.value(0, 0), &Value::Int(1));
+        let notes = layer.source.as_mut().unwrap().take_read_notes();
+        assert_eq!(
+            (layer.selection.clone(), notes.iter().filter(|note| note.text.contains("the selection was cleared")).count()),
+            (Vec::<usize>::new(), 1)
+        );
+    }
+
+    /// Each streamed layer added or taken away changes the others' shares: a window they still
+    /// hold whole, or one their own limit cut short, isn't read again.
+    #[test]
+    fn another_layer_added_or_removed_reads_no_window_again() {
+        let mut map = crate::Map::new("budget");
+        let whole = map.add_streamed("whole", super::super::SourceLayer::from_path("memory.fgb", None, source()));
+        let mut capped = super::super::SourceLayer::from_path("memory.fgb", None, source());
+        capped.limit = 100;
+        let capped = map.add_streamed("capped", capped);
+        let extent = Extent::new(-10.0, -10.0, 10.0, 10.0);
+        settle(&mut map, &extent);
+        let reads = |map: &crate::Map, id| map.layer(id).and_then(|l| l.source.as_ref()).map(|s| s.reads);
+        let window = |map: &crate::Map, id| map.layer(id).and_then(|l| l.source.as_ref()).and_then(|s| s.window().map(|w| w.complete));
+        assert_eq!((window(&map, whole), window(&map, capped)), (Some(true), Some(false)));
+        assert_eq!((reads(&map, whole), reads(&map, capped)), (Some(1), Some(1)));
+        let added = map.add_streamed("added", super::super::SourceLayer::from_path("memory.fgb", None, source()));
+        settle(&mut map, &extent);
+        assert_eq!((reads(&map, whole), reads(&map, capped), reads(&map, added)), (Some(1), Some(1), Some(1)));
+        map.layers.retain(|l| l.id != added);
+        settle(&mut map, &extent);
+        assert_eq!((reads(&map, whole), reads(&map, capped)), (Some(1), Some(1)));
     }
 
     fn settle(map: &mut crate::Map, extent: &Extent) {
@@ -951,6 +1096,45 @@ mod tests {
         assert!(base_bytes(&batch, &(!cache.own).then(|| cache.projected.to_vec())) <= bytes * 3 / 4);
         assert!(!batch.complete);
         assert!(read_with_fields(source.as_ref(), &Request::all(), bytes, &crate::Projection::WebMercator, 0, Some(usize::MAX)).is_err());
+    }
+
+    /// Reading the view again (a new definition query's) keeps the size of a row measured, and so how
+    /// many features a frame samples: the map drew the file again for the count alone. The read
+    /// itself still measures its rows within the budget, as the new query's may be far larger.
+    #[test]
+    fn reading_again_keeps_how_many_features_a_frame_samples_and_reads_within_the_budget() {
+        /// Counts the reads made without a budget.
+        struct Unbudgeted(Box<dyn FeatureSource>, Arc<std::sync::atomic::AtomicUsize>);
+        impl FeatureSource for Unbudgeted {
+            fn info(&self) -> &rustgis_data::source::SourceInfo {
+                self.0.info()
+            }
+            fn read(&self, req: &Request) -> Result<Batch> {
+                self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.0.read(req)
+            }
+            fn read_budgeted(&self, req: &Request, bytes: usize) -> Result<Batch> {
+                self.0.read_budgeted(req, bytes)
+            }
+        }
+        let unbudgeted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reads = || unbudgeted.load(std::sync::atomic::Ordering::SeqCst);
+        let mut src = super::super::SourceLayer::from_path("memory.fgb", None, Box::new(Unbudgeted(source(), unbudgeted.clone())));
+        src.byte_budget = 64 * 1024;
+        let unmeasured = src.draw_limit();
+        src.projection = Some(crate::Projection::WebMercator);
+        let mut layer = crate::Layer::new_streamed(1, src);
+        assert!(!layer.sync_source(&Extent::new(-10.0, -10.0, 10.0, 10.0), true));
+        let src = layer.source.as_mut().unwrap();
+        let measured = src.draw_limit();
+        assert!(measured < unmeasured, "{measured}");
+        src.reread();
+        assert_eq!(src.draw_limit(), measured);
+        assert!(!layer.sync_source(&Extent::new(-10.0, -10.0, 10.0, 10.0), true));
+        assert_eq!((layer.dataset.features.is_empty(), reads()), (false, 0), "read again, within the budget");
+        // Another part of the same rows: their size is known.
+        assert!(!layer.sync_source(&Extent::new(0.0, 0.0, 0.5, 0.5), true));
+        assert_eq!(reads(), 1);
     }
 
     #[test]
@@ -1151,5 +1335,51 @@ mod tests {
         let result = read(&source, &Request::all(), budget, &projection, cache.mean_bytes);
         assert!(matches!(result, Err(DataError::Format(s)) if s.contains("one feature exceeds")));
         assert_eq!(source.limits.lock().unwrap().len(), 1);
+    }
+
+    /// A source that says, or doesn't, that its polygons lie on the left of their rings (#1354).
+    struct Sided(Box<dyn FeatureSource>, bool);
+    impl FeatureSource for Sided {
+        fn info(&self) -> &rustgis_data::source::SourceInfo {
+            self.0.info()
+        }
+        fn read(&self, req: &Request) -> Result<Batch> {
+            self.0.read(req)
+        }
+        fn visits_chunks(&self) -> bool {
+            self.0.visits_chunks()
+        }
+        fn visit_chunks(
+            &self,
+            extent: Option<Extent>,
+            bytes: usize,
+            visit: &mut dyn FnMut(Vec<rustgis_data::Feature>) -> Result<()>,
+        ) -> Result<Batch> {
+            self.0.visit_chunks(extent, bytes, visit)
+        }
+        fn polygon_on_left(&self) -> bool {
+            self.1
+        }
+    }
+
+    /// A sampled view's definition query walks the source with a dataset of its own, which reads a
+    /// loop around a pole by the side the source says is inside: a westward loop along 80° N is
+    /// everything south of it where the source says its polygons lie on the left of their rings,
+    /// and the Arctic cap otherwise (#1354).
+    #[test]
+    fn a_walked_area_query_reads_a_loop_by_the_side_its_source_says() {
+        let mut ds = Dataset::new("Caps", GeometryType::Polygon, vec![]);
+        let ring: Vec<Coord> = (0..12).map(|i| Coord::new(-30.0 * f64::from(i), 80.0)).chain([Coord::new(0.0, 80.0)]).collect();
+        ds.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+        let (bytes, _) = rustgis_data::io::write_bytes(&ds, "fgb").unwrap();
+        let query = Query { text: "$area > 1e14".into(), fields: vec![], env: Default::default() };
+        for (left, kept) in [(true, 1), (false, 0)] {
+            let source = Sided(rustgis_data::source::open_bytes("caps.fgb", bytes.clone(), None).unwrap(), left);
+            assert!(source.walks_views());
+            let (scratch, expr) = parsed_query(&source, &query).unwrap();
+            let (batch, areas) = read_filtered(&source, &Request::all(), usize::MAX, scratch, &expr, false, &query.env).unwrap();
+            assert_eq!(batch.features.len(), kept, "polygon_on_left: {left}");
+            assert_eq!(areas, super::super::AmbiguousAreas::default());
+        }
     }
 }

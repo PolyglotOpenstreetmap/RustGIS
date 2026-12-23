@@ -315,6 +315,14 @@ pub fn held_in(app: &RustGisApp, key: Key) -> Option<Pane> {
     app.ui.in_use.held.iter().find(|(held, _)| *held == key).map(|(_, pane)| *pane)
 }
 
+/// Drops repeats of `key` until it is released or pressed again (for example, when Escape closes a
+/// popup so holding the key does not trigger a second Escape action on the next frame).
+pub fn drop_repeats(app: &mut RustGisApp, key: Key) {
+    if !app.ui.in_use.orphaned.contains(&key) {
+        app.ui.in_use.orphaned.push(key);
+    }
+}
+
 /// Takes from `events` the key presses and repeats that `take` wants, given each with the pane it
 /// belongs to, and gives them back in order. In a window of its own (`window`), every key is that
 /// window's pane's; otherwise each is matched to its own of this frame's keys ([`follow`]), which
@@ -703,6 +711,138 @@ mod tests {
         press(&mut h, view.left_top() + vec2(12.0, 12.0));
         assert_eq!(pane(h.state()), Pane::View);
         assert_eq!(f2(&mut h), (Some("renameLayer"), "Rivers".to_string()), "on the map");
+    }
+
+    /// However Rename Layer is opened, the keys after it are its box's: Backspace clears the name,
+    /// not the layer picked in the layer list, and typing and Enter rename the layer (#5374).
+    #[test]
+    fn typing_after_opening_rename_is_the_boxs() {
+        let mut h = window(RustGisApp::with_sample());
+        let id = h.state().session.map().layer_by_name("Cities").unwrap().id;
+        // The layer's row: a table's window has its name too.
+        let row = |h: &Window| {
+            let list = rect(h, Pane::Layers);
+            h.get_all_by_label("Cities").map(|n| n.rect().center()).find(|at| list.contains(*at)).unwrap()
+        };
+        for way in ["F2", "menu", "Command Search", "menu, the table in its own window"] {
+            if way == "menu, the table in its own window" {
+                // Drawn after the dialogs, in this window, as in the browser.
+                h.state_mut().session.table_layer = Some(id);
+                h.state_mut().run("ui.table.window", json!({"detached": true})).unwrap();
+                h.run_steps(4);
+            }
+            let at = row(&h);
+            press(&mut h, at);
+            assert_eq!(pane(h.state()), Pane::Layers, "{way}");
+            match way {
+                "F2" => key(&mut h, Key::F2),
+                "Command Search" => {
+                    h.state_mut().ui.command_search = Some("layer.rename".into());
+                    h.run_steps(3);
+                    key(&mut h, Key::Enter);
+                }
+                _ => {
+                    for pressed in [true, false] {
+                        h.event(Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+                    }
+                    h.run_steps(3);
+                    let rename = h.get_by_label("Rename…").rect().center();
+                    press(&mut h, rename);
+                }
+            }
+            assert_eq!(h.state().dialogs.open, Some("renameLayer"), "{way}");
+            assert_eq!(h.state().dialogs.text, "Cities", "{way}");
+            key(&mut h, Key::Backspace);
+            assert!(h.state().session.map().layer(id).is_some(), "{way}: Backspace removed the layer behind the dialog");
+            assert_eq!(h.state().dialogs.text, "", "{way}: Backspace clears the name");
+            h.event(Event::Text("Towns".into()));
+            h.run_steps(2);
+            key(&mut h, Key::Enter);
+            assert_eq!(h.state().dialogs.open, None, "{way}");
+            assert_eq!(h.state().session.map().layer(id).unwrap().name, "Towns", "{way}");
+            h.state_mut().run("layer.rename", json!({"layer": id, "name": "Cities"})).unwrap();
+            h.run_steps(2);
+        }
+    }
+
+    /// After a name is refused the keys are still the Rename box's: Backspace doesn't remove the layer
+    /// picked in the layer list (#5374).
+    #[test]
+    fn typing_after_a_refused_rename_is_the_boxs() {
+        for button in [false, true] {
+            let mut h = window(RustGisApp::with_sample());
+            let id = h.state().session.map().layer_by_name("Cities").unwrap().id;
+            if button {
+                // The table in its own window is drawn after the dialogs, in this window, as in the browser.
+                h.state_mut().session.table_layer = Some(id);
+                h.state_mut().run("ui.table.window", json!({"detached": true})).unwrap();
+                h.run_steps(4);
+            }
+            let list = rect(&h, Pane::Layers);
+            let at = h.get_all_by_label("Cities").map(|n| n.rect().center()).find(|at| list.contains(*at)).unwrap();
+            press(&mut h, at);
+            key(&mut h, Key::F2);
+            key(&mut h, Key::Backspace);
+            if button {
+                let rename = h.get_by_role_and_label(egui::accesskit::Role::Button, "Rename").rect().center();
+                press(&mut h, rename);
+            } else {
+                // Backspace in the very next frame.
+                for k in [Key::Enter, Key::Backspace] {
+                    let down = Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+                    h.input_mut().events.push(down);
+                    h.step();
+                }
+                h.key_up(Key::Enter);
+                h.key_up(Key::Backspace);
+                h.run_steps(2);
+            }
+            assert_eq!(h.state().dialogs.open, Some("renameLayer"), "button {button}: an empty name is refused");
+            key(&mut h, Key::Backspace);
+            assert!(h.state().session.map().layer(id).is_some(), "button {button}: Backspace removed the layer behind the dialog");
+            h.event(Event::Text("Towns".into()));
+            h.run_steps(2);
+            key(&mut h, Key::Enter);
+            assert_eq!(h.state().dialogs.open, None, "button {button}");
+            assert_eq!(h.state().session.map().layer(id).unwrap().name, "Towns", "button {button}");
+        }
+    }
+
+    /// First-person keys belong to the map: W held walks it only when the map is the pane in use,
+    /// and F2 still renames the layout in the layout's window (#4612).
+    #[test]
+    fn first_person_keys_are_the_maps_alone() {
+        let camera = |h: &Window| {
+            let c = h.state().session.map().center_lonlat();
+            (c.x.to_bits(), c.y.to_bits())
+        };
+        let walked = |pane: Pane| {
+            let mut app = RustGisApp::with_sample();
+            app.session.map_mut().view.first_person = true;
+            let mut h = window(app);
+            let before = camera(&h);
+            use_for_tests(h.state_mut(), pane);
+            h.key_down(Key::W);
+            h.run_steps(4);
+            h.key_up(Key::W);
+            h.run_steps(2);
+            camera(&h) != before
+        };
+        assert!(walked(Pane::View), "W on the map walks it");
+        for pane in [Pane::Layout, Pane::Table, Pane::Layers] {
+            assert!(!walked(pane), "W with {pane:?} in use leaves the map");
+        }
+
+        // F2 in a layout in view, with the map in first person (run with RUSTGIS_LANGUAGE=en).
+        let mut app = RustGisApp::with_sample();
+        app.run("layout.new", json!({"name": "Sheet"})).unwrap();
+        app.run("layout.activate", json!({"name": "Sheet"})).unwrap();
+        app.session.map_mut().view.first_person = true;
+        let mut h = window(app);
+        use_for_tests(h.state_mut(), Pane::View);
+        key(&mut h, Key::F2);
+        assert_eq!(h.state().dialogs.open, Some("renameLayout"));
+        assert_eq!(h.state().dialogs.text, "Sheet");
     }
 
     /// Delete with nothing to act on says why, in each pane, and not twice while the notice shows.

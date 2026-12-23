@@ -11,6 +11,7 @@ use rustgis_data::capped::Limit;
 use rustgis_data::io::{DeclarationChanges, GpkgMode, GpkgTable, GpkgWritten, PathWritten};
 use rustgis_data::loss::Note;
 use rustgis_data::raster::Crs;
+use rustgis_data::source::parquet::ParquetLayout;
 use rustgis_render::View;
 use serde_json::{Value, json};
 
@@ -32,6 +33,8 @@ fn map_inputs(s: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, S
 fn layer_inputs(s: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     let mut inputs = super::whole::read_inputs(s, p)?;
     ps(p, "path").ok_or("path is required")?;
+    // The planner names the file this writes (#4005), not the one it reads.
+    inputs.file_read = inputs.file_given.take();
     inputs.file_places = inputs.file_places.zip(export_file_places(p)).map(|(mut source, dest)| {
         source.extend(dest);
         source
@@ -66,14 +69,55 @@ pub fn commands() -> Vec<C> {
             .export("Export Features", layer_work)
             .view()
             .when(need_layer)
-            .params(r#"{"layer"?, "path": "*.geojson|*.csv|*.fgb|*.gpkg|*.parquet|*.shp|*.zip|*.kml|*.kmz|*.gpx", "crs"?: "EPSG:… (or WKT) for a GeoPackage, Shapefile or FlatGeobuf, EPSG:… for a GeoParquet (default: the system the layer was read in, else EPSG:4326), or for a CSV's coordinate columns, x and y in a projected one (default: EPSG:4326)", "mode"?: "newFile (default: refuses an existing file) | addTable | replaceTable, for a GeoPackage", "tableName"?: "the GeoPackage table (default: the layer's name)"} Applies the layer's definition query and reports how many features it leaves out."#),
+            .params(r#"{"layer"?, "path": "*.geojson|*.csv|*.fgb|*.gpkg|*.parquet|*.shp|*.zip|*.kml|*.kmz|*.gpx", "crs"?: "EPSG:… (or WKT) for a GeoPackage, Shapefile or FlatGeobuf, EPSG:… for a GeoParquet (default: the system the layer was read in, else EPSG:4326), or for a CSV's coordinate columns, x and y in a projected one (default: EPSG:4326)", "mode"?: "newFile (default: refuses an existing file) | addTable | replaceTable, for a GeoPackage", "tableName"?: "the GeoPackage table (default: the layer's name)", "geoparquet"?: "1.1 (default, read by more programs) | 2.0 (Parquet's own geometry type, whose row-group statistics let readers skip the parts of the file outside an area), for a GeoParquet", "covering"?: "true to keep the bbox column with each row's box, false to leave it out, for a GeoParquet (default: kept in 1.1, left out in 2.0)", "spatialOrder"?: "true to write the rows reordered by location (a Hilbert curve through their boxes' centres), so reads of an area skip more of the file, false to keep the layer's order, for a GeoParquet (default: reordered in 2.0, kept in 1.1; kept, with a notice, for a layer written from its source a chunk at a time or a definition query that reads @row_number)"} Applies the layer's definition query and reports how many features it leaves out."#),
         C::new("share.exportTable", "Export Table", "Publish › Output", |s, p| super::exports::write_here(s, p, "share.exportTable")).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .export("Export Table", table_work)
         .params(
-            r#"{"table": name|id (a standalone table), "path": "*.geojson|*.csv|*.fgb|*.gpkg|*.parquet|*.shp|*.zip|*.kml|*.kmz|*.gpx", "mode"?: "newFile (default: refuses an existing file) | addTable | replaceTable, for a GeoPackage", "tableName"?: "the GeoPackage table (default: the table's name)", "sort"?: [{"field": name, "descending"?: false}], "limit"?: "nonnegative integer: keep the first N rows after sorting"}"#,
+            r#"{"table": name|id (a standalone table), "path": "*.geojson|*.csv|*.fgb|*.gpkg|*.parquet|*.shp|*.zip|*.kml|*.kmz|*.gpx", "mode"?: "newFile (default: refuses an existing file) | addTable | replaceTable, for a GeoPackage", "tableName"?: "the GeoPackage table (default: the table's name)", "sort"?: [{"field": name, "descending"?: false}], "limit"?: "nonnegative integer: keep the first N rows after sorting"} Applies the table's definition query and reports how many rows it leaves out."#,
         )
         .view(),
     ]
+}
+
+/// How a GeoParquet export is laid out, from `geoparquet` (its version, "1.1" or "2.0"),
+/// `covering` (whether it keeps the bbox column) and `spatialOrder` (whether its rows are
+/// reordered by location), which only a GeoParquet (extension `ext`) takes; the front end checks a
+/// request with them before asking for a file.
+pub fn parquet_layout(p: &Value, ext: &str) -> Result<ParquetLayout, String> {
+    use rustgis_data::source::parquet::GeoParquetVersion;
+    let given = |key: &str| p.get(key).filter(|v| !v.is_null());
+    let version = match given("geoparquet") {
+        None => GeoParquetVersion::default(),
+        Some(v) => match v.as_str().map(str::trim) {
+            Some("1.1" | "1.1.0") => GeoParquetVersion::V1_1,
+            Some("2.0" | "2.0.0") => GeoParquetVersion::V2_0,
+            Some(other) => return Err(format!("unknown geoparquet '{other}' (1.1 or 2.0)")),
+            None => return Err("geoparquet must be a string, 1.1 or 2.0".into()),
+        },
+    };
+    let covering = given("covering").map(|v| v.as_bool().ok_or("covering must be true or false")).transpose()?;
+    let spatial_order = given("spatialOrder").map(|v| v.as_bool().ok_or("spatialOrder must be true or false")).transpose()?;
+    if !matches!(ext, "parquet" | "geoparquet") && (given("geoparquet").is_some() || covering.is_some() || spatial_order.is_some()) {
+        return Err("geoparquet, covering and spatialOrder are for a GeoParquet (.parquet) export".into());
+    }
+    Ok(ParquetLayout { version, covering, spatial_order })
+}
+
+/// The GeoParquet options of a layer's export (`share.exportLayer`).
+pub const PARQUET_KEYS: [&str; 3] = ["geoparquet", "covering", "spatialOrder"];
+
+/// Whether `p` gives any of the GeoParquet options.
+pub fn parquet_keys_given(p: &Value) -> bool {
+    PARQUET_KEYS.iter().any(|k| p.get(k).is_some_and(|v| !v.is_null()))
+}
+
+/// Refuses the GeoParquet options for a table's export, which writes plain Parquet, rather than
+/// dropping them without a word.
+pub fn refuse_parquet_keys_for_table(p: &Value) -> Result<(), String> {
+    if parquet_keys_given(p) {
+        return Err("geoparquet, covering and spatialOrder are for a layer's GeoParquet export: a table is written as plain Parquet".into());
+    }
+    Ok(())
 }
 
 /// A GeoPackage export's table, from `mode` and `tableName`, which only a GeoPackage (extension
@@ -322,7 +366,8 @@ pub fn map_png(s: &mut Session, width: Option<f64>, height: Option<f64>, dpi: Op
 }
 
 /// [`map_png`] for a caller that draws several frames inside one [`saying_shadows`], which says
-/// what they all said of their cast shadows once. The animation and time exports draw so.
+/// what they all said of their cast shadows once. The time export draws so.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn map_png_unsaid(s: &mut Session, width: Option<f64>, height: Option<f64>, dpi: Option<f64>) -> Result<Vec<u8>, String> {
     let view_size = s.view_size;
     png_of(s.map_mut(), view_size, width, height, dpi, &Limit::none())
@@ -491,16 +536,33 @@ pub(super) fn view_held(camera: rustgis_map::camera::Camera, (vw, vh): (f64, f64
 
 /// [`view_held`] for a GeoTIFF of a turned view, drawn north up over the box around its frame
 /// ([`geotiff_work`]): how much of the box around the view that box holds. It holds the whole view
-/// where it holds its box, which a turned frame cut on one side may (#4600).
-fn box_held(camera: rustgis_map::camera::Camera, view_size: (f64, f64), width: Option<f64>, height: Option<f64>) -> (f64, f64) {
+/// where it holds its box, which a turned frame cut on one side may (#4600). Measured on the box
+/// as written, rounded out to whole pixels at `dpi` ([`north_up_box`]).
+fn box_held(
+    camera: rustgis_map::camera::Camera,
+    view_size: (f64, f64),
+    width: Option<f64>,
+    height: Option<f64>,
+    dpi: Option<f64>,
+) -> (f64, f64) {
     if view_held(camera, view_size, width, height) == (1.0, 1.0) {
         return (1.0, 1.0);
     }
-    let frame = export_view(camera, view_size, width, height, None);
-    let (fw, fh) = camera.rotated_size(frame.width, frame.height);
+    let frame = north_up_box(export_view(camera, view_size, width, height, dpi));
     let (vw, vh) = camera.rotated_size(view_size.0, view_size.1);
     let held = |frame_side: f64, view_side: f64| (frame_side * frame.camera.res / (view_side * camera.res)).min(1.0);
-    (held(fw, vw), held(fh, vh))
+    (held(frame.width, vw), held(frame.height, vh))
+}
+
+/// The north-up view over the box around the turned `view`, its sides in points whose pixels, once
+/// rounded, still cover the box: everything the view shows, and more at the corners.
+fn north_up_box(mut view: View) -> View {
+    let (bw, bh) = view.camera.rotated_size(view.width, view.height);
+    let ppp = view.pixels_per_point;
+    view.width = (bw * ppp).ceil() / ppp;
+    view.height = (bh * ppp).ceil() / ppp;
+    view.camera.bearing = 0.0;
+    view
 }
 
 /// The `dropped.view-extent` loss of a frame export that holds only `held` of the view
@@ -622,7 +684,7 @@ pub(crate) fn map_work(s: &Session, p: &Value) -> Result<Work, String> {
         let into = format!("{:.0} × {:.0} points", fin(width, vw), fin(height, vh));
         let camera = s.map().camera;
         if tif && is_turned(camera.bearing) {
-            middle_only(&path, &into, "its north-up picture shows", box_held(camera, s.view_size, width, height), false)
+            middle_only(&path, &into, "its north-up picture shows", box_held(camera, s.view_size, width, height, dpi), false)
         } else {
             middle_only(&path, &into, "it shows", view_held(camera, s.view_size, width, height), false)
         }
@@ -687,14 +749,7 @@ fn geotiff_work(
     let bearing = view.camera.bearing;
     let turned = is_turned(bearing);
     if turned {
-        // North up over the box around the turned view: everything it shows, and more at the
-        // corners.
-        // In points whose pixels, once rounded, still cover the box.
-        let (bw, bh) = view.camera.rotated_size(view.width, view.height);
-        let ppp = view.pixels_per_point;
-        view.width = (bw * ppp).ceil() / ppp;
-        view.height = (bh * ppp).ceil() / ppp;
-        view.camera.bearing = 0.0;
+        view = north_up_box(view);
         notices.push((
             rustgis_data::diagnostics::Severity::Info,
             format!("{path}: the map is turned {bearing:.0}°, so the GeoTIFF is drawn north up over the box around the view"),
@@ -728,13 +783,14 @@ fn geotiff_work(
                     held = Some(std::sync::Arc::new(bytes));
                     c
                 } else {
-                    rustgis_data::raster::cogwrite::write_file(&r, 0, Path::new(&path)).map_err(|e| format!("{path}: {e}"))?
+                    rustgis_data::raster::cogwrite::write_file(&r, 0, Path::new(&path))
+                        .map_err(|e| super::exports::data_error(&e, &path))?
                 };
                 (c.bytes, Some(json!({"overviews": c.levels.len().saturating_sub(1), "bigTiff": c.big})))
             } else {
                 let bytes = match download {
                     Some(room) => room.encode(&path, |limit| rustgis_data::raster::geotiff::write_within(&r, 0, limit))?,
-                    None => rustgis_data::raster::geotiff::write(&r, 0).map_err(|e| format!("{path}: {e}"))?,
+                    None => rustgis_data::raster::geotiff::write(&r, 0).map_err(|e| super::exports::data_error(&e, &path))?,
                 };
                 let len = bytes.len() as u64;
                 held = super::exports::place(download.is_some(), &path, bytes)?;
@@ -780,6 +836,7 @@ fn map_crs(m: &rustgis_map::Map) -> Result<Crs, String> {
             Err("the globe can't be saved as a GeoTIFF: switch to a flat projection (View › Projection), or export a PNG".into())
         }
         rustgis_map::Projection::WebMercator => Ok(Crs::WebMercator),
+        rustgis_map::Projection::Engineering => Ok(Crs::Engineering),
         rustgis_map::Projection::Custom(code) => {
             let (proj4, label) = rustgis_map::projection::lookup(code)?;
             // An EPSG system is written by its code; any other by its definition.
@@ -789,15 +846,13 @@ fn map_crs(m: &rustgis_map::Map) -> Result<Crs, String> {
                 return Ok(crs);
             }
             let shown = label.clone();
-            let def = rustgis_data::raster::crs::CustomCrs {
-                proj4,
-                label,
-                geokeys: Vec::new(),
-                doubles: Vec::new(),
-                ascii: String::new(),
-                wkt: None,
+            // An ESRI code is drawn by its WKT, so it is written by it too: its PROJ definition can
+            // place points elsewhere (World Miller by 21 km).
+            let esri = label.strip_prefix("ESRI:").and_then(|n| n.parse().ok()).and_then(rustgis_data::raster::crs::esri_crs);
+            let crs = match esri {
+                Some(crs) => crs,
+                None => Crs::custom_typed(rustgis_data::raster::crs::CustomCrs { proj4, label, ..Default::default() })?,
             };
-            let crs = Crs::custom(def)?;
             if !rustgis_data::raster::geotiff::describes(crs) {
                 return Err(format!(
                     "the map's projection, {shown}, can't be described in a GeoTIFF: switch the map to an EPSG projection, or export a PNG"
@@ -853,10 +908,12 @@ pub(crate) fn layer_work(s: &Session, p: &Value) -> Result<Work, String> {
     // The layer as it is now: its features are shared, and a streamed one's source is read on the
     // export's thread.
     let l = s.map().layer(id).ok_or("no layer")?.clone();
-    let asked = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty()).map(Crs::parse).transpose()?;
+    let asked = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty()).map(Crs::parse_coded).transpose()?;
     // Checked now, so a bad table option is refused before the export starts.
     let ext = Path::new(&path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let gpkg = gpkg_table(p, &ext)?;
+    let layout = parquet_layout(p, &ext)?;
+    let parquet_given = parquet_keys_given(p);
     let compatibility = ps(p, "crs").and_then(|text| asked.and_then(|crs| rustgis_data::raster::wkt::typed_crs_note(text, crs)));
     let (boxes, map) = (s.constructions.clone(), s.map().instance_id());
     let project = s.project.coordinate_system;
@@ -874,7 +931,7 @@ pub(crate) fn layer_work(s: &Session, p: &Value) -> Result<Work, String> {
     }
     Ok(Box::new(move || {
         let note = boxes.export_notes(map, &l)?;
-        let mut wrote = write_layer(&l, &path, &path, asked, project, gpkg, download)?;
+        let mut wrote = write_layer(&l, &path, &path, asked, project, (gpkg, layout, parquet_given), download)?;
         wrote.notes.extend(note);
         if let Some(note) = compatibility {
             wrote.notes.insert(0, note.prefixed("crs"));
@@ -948,7 +1005,7 @@ pub(crate) fn write_layer(
     shown: &str,
     asked: Option<Crs>,
     project: Option<Crs>,
-    gpkg: GpkgTable,
+    (gpkg, layout, parquet_given): (GpkgTable, ParquetLayout, bool),
     download: Option<Room>,
 ) -> Result<Wrote, String> {
     let ext = Path::new(&path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -973,7 +1030,19 @@ pub(crate) fn write_layer(
         (Cow::Borrowed(&l.dataset), rustgis_map::Unreadable::default())
     };
     let query = l.definition_query.as_deref();
-    let mut query_report = if chunks.is_none() {
+    // An in-memory layer with a definition query streams through a bounded chunk adapter on
+    // desktop formats that support chunked writing, avoiding a ~1x dataset clone in `filter_dataset`.
+    // Keep `.shp` on the whole-layer path so `shapefile_geometry_notes` still inspects kept rows,
+    // and keep untyped layers on the whole-layer path so `first_kind` never infers a geometry type
+    // from an excluded row before the definition query runs.
+    let stream_in_memory = download.is_none()
+        && !l.is_streamed()
+        && chunks.is_none()
+        && rustgis_data::export::streams(&ext)
+        && ext != "shp"
+        && l.dataset.geometry_type != rustgis_data::GeometryType::None
+        && query.is_some_and(|q| !q.trim().is_empty());
+    let mut query_report = if chunks.is_none() && !stream_in_memory {
         rustgis_data::export::filter_dataset(&mut whole, query).map_err(|e| e.to_string())?
     } else {
         Default::default()
@@ -991,94 +1060,132 @@ pub(crate) fn write_layer(
         return Err(format!("{path}: {e}"));
     }
     let parquet = matches!(ext.as_str(), "parquet" | "geoparquet");
+    // A definition query that reads `@row_number` picks rows by their place in the layer, so a
+    // GeoParquet keeps the layer's order on every path, which the export says.
+    let row_order_kept = parquet
+        && layout.spatial_order()
+        && ds.geometry_type != rustgis_data::GeometryType::None
+        && rustgis_data::export::spatial_order_kept_by(query);
+    let layout = if row_order_kept { ParquetLayout { spatial_order: Some(false), ..layout } } else { layout };
     // Whether a CSV has coordinate columns: a streamed layer that declares no type takes its
     // first geometry's, which the chunks written say.
     let mut csv_points = ds.geometry_type == rustgis_data::GeometryType::Point;
     let lonlat_extent;
     let declaration_changes;
     let mut stream_zm_noted = false;
-    let (written, left_out, skipped, table, unfit, null_numbers, moved, format_notes, dates) = match &chunks {
-        Some((src, layer)) => {
-            let (e, table) = rustgis_data::export::write_source_filtered(src.as_ref(), layer, Path::new(&path), crs, &gpkg, query)
-                .map_err(|e| e.to_string())?;
-            query_report = e.query;
-            declaration_changes = e.declaration_changes;
-            lonlat_extent = e.lonlat_extent;
-            if lonlat_extent.is_some() {
-                stream_zm_noted = e.read_notes.iter().any(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedZm));
-            }
-            csv_points |= e.csv.points;
-            // Counted as the chunks were written, as the layer holds none of them.
-            let unfit = rustgis_data::source::parquet::unfit_note(&layer.fields, &e.unfit, path);
-            let moved = rustgis_data::web_mercator_moved_note(path, &layer.name, e.beyond_web_mercator);
-            let mut dates: rustgis_data::loss::Notes = rustgis_data::source::unread_dates_note(&layer.fields, &e.unread_dates)
-                .map(|n| n.map_text(|n| format!("{path}: {}: {n} (empty in the export)", layer.name)))
-                .into_iter()
-                .collect();
-            dates.extend(
-                rustgis_data::source::rounded_dates_note(&layer.fields, &e.rounded_dates)
-                    .map(|n| n.map_text(|n| format!("{path}: {}: {n} when read for the export", layer.name))),
-            );
-            dates.extend(
-                rustgis_data::source::null_text_note(&layer.fields, &e.null_text)
-                    .map(|n| n.map_text(|n| format!("{path}: {}: {n} (empty in the export)", layer.name))),
-            );
-            dates.extend(
-                rustgis_data::source::not_utf8_note(&layer.fields, &e.not_utf8, e.not_utf8_in)
-                    .map(|n| n.prefixed(&format!("{path}: {}", layer.name))),
-            );
-            dates.extend(rustgis_data::io::utc_dates_note(&layer.fields, &e.utc_dates, path));
-            dates.extend(rustgis_data::io::fine_dates_note(&layer.fields, &e.fine_dates, path));
-            if ext == "fgb" {
-                dates.extend(rustgis_data::io::fgb_empty_dates_note(&layer.fields, &e.written_values, path));
-            }
-            dates.extend(e.date_messages.iter().map(|n| n.clone().map_text(|t| format!("{path}: {t}"))));
-            dates.extend(
-                e.read_notes.iter().map(|n| n.clone().map_text(|t| format!("{path}: {}: {t} when read for the export", layer.name))),
-            );
-            if lonlat_extent.is_some() {
-                dates.extend(l.added_source_fields_note(&layer.fields).map(|n| n.prefixed(&format!("{path}: {}", layer.name))));
-            }
-            let mut format_notes: rustgis_data::loss::Notes = e.csv.notes(&ds.fields, path).into();
-            format_notes.extend(e.csv.coordinates_note_in(&ds.fields, path, crs));
-            format_notes.extend(rustgis_data::io::unplaced_export_note(path, &layer.name, e.unplaced, crs));
-            // Text that reading the file back changes: CSV reads a blank cell as null; KML and GPX trim
-            // their values.
-            format_notes.extend(e.text.notes(&ds.fields, path));
-            format_notes.extend(e.format_notes);
-            (e.written, e.left_out, e.skipped, table, unfit, e.null_numbers, moved, format_notes, dates)
+    let streamed_export = chunks.is_some() || stream_in_memory;
+    // The type the file was written with: a streamed layer that declares none takes its first
+    // geometry's.
+    let mut written_geometry = ds.geometry_type;
+    let (written, left_out, skipped, table, unfit, null_numbers, moved, format_notes, dates) = if streamed_export {
+        let ((e, table), layer) = match &chunks {
+            Some((src, layer)) => (
+                rustgis_data::export::write_source_filtered(src.as_ref(), layer, Path::new(&path), crs, &gpkg, layout, query)
+                    .map_err(|e| super::exports::data_error(&e, path))?,
+                layer,
+            ),
+            None => (
+                rustgis_data::export::write_dataset_filtered(&l.dataset, Path::new(&path), crs, &gpkg, layout, query)
+                    .map_err(|e| super::exports::data_error(&e, path))?,
+                &l.dataset,
+            ),
+        };
+        query_report = e.query;
+        written_geometry = e.written_geometry.unwrap_or(written_geometry);
+        declaration_changes = e.declaration_changes;
+        let shape_or_xml = matches!(ext.as_str(), "shp" | "kml" | "kmz" | "gpx");
+        lonlat_extent = e.lonlat_extent;
+        if shape_or_xml && lonlat_extent.is_some() {
+            stream_zm_noted = e.read_notes.iter().any(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedZm));
         }
-        None => {
-            let mut format_notes = rustgis_data::io::export_losses_notes_in(ds, &ext, rustgis_data::io::name_field(ds), path, crs)
-                .map_err(|e| e.to_string())?;
-            // The layer's box in longitude/latitude comes back with the write, taken from the places
-            // converted for the file when it is written there, so each is converted once.
-            let (written, lonlat) = if let Some(room) = download {
-                let (bytes, left_out, notes, lonlat) =
-                    room.encode(path, |limit| rustgis_data::io::write_bytes_noted_within(ds, &ext, crs, path, limit))?;
-                held = Some(std::sync::Arc::new(bytes));
-                (PathWritten { left_out, table: None, notes, declaration_changes: DeclarationChanges::Unchanged }, lonlat)
-            } else {
-                rustgis_data::io::write_path_placed(ds, Path::new(&path), crs, &gpkg).map_err(|e| e.to_string())?
-            };
-            lonlat_extent = Some(lonlat);
-            let PathWritten { left_out, table, notes, declaration_changes: changes } = written;
-            declaration_changes = changes;
-            // What the writer says of the file: features left out, values changed, old parts kept.
-            format_notes.extend(notes);
-            let unfit = if parquet { rustgis_data::source::parquet::values_note(ds, path) } else { None };
-            let null_numbers = rustgis_data::export::numbers_written_as_null(&ds.features, &ds.fields, &ext);
-            let mut dates = read_notes(path, &ds.name, &unreadable);
-            dates.extend(gpkg_dates_note(ds, &ext, path));
-            (ds.features.len().saturating_sub(left_out), left_out, unread, table, unfit, null_numbers, None, format_notes, dates)
+        csv_points |= e.csv.points;
+        // Counted as the chunks were written, as the layer holds none of them.
+        let unfit = rustgis_data::source::parquet::unfit_note(&layer.fields, &e.unfit, path);
+        let moved = rustgis_data::web_mercator_moved_note(path, &layer.name, e.beyond_web_mercator);
+        let mut dates: rustgis_data::loss::Notes = rustgis_data::source::unread_dates_note(&layer.fields, &e.unread_dates)
+            .map(|n| n.map_text(|n| format!("{path}: {}: {n} (empty in the export)", layer.name)))
+            .into_iter()
+            .collect();
+        dates.extend(
+            rustgis_data::source::rounded_dates_note(&layer.fields, &e.rounded_dates)
+                .map(|n| n.map_text(|n| format!("{path}: {}: {n} when read for the export", layer.name))),
+        );
+        dates.extend(
+            rustgis_data::source::null_text_note(&layer.fields, &e.null_text)
+                .map(|n| n.map_text(|n| format!("{path}: {}: {n} (empty in the export)", layer.name))),
+        );
+        dates.extend(
+            rustgis_data::source::not_utf8_note(&layer.fields, &e.not_utf8, e.not_utf8_in)
+                .map(|n| n.prefixed(&format!("{path}: {}", layer.name))),
+        );
+        dates.extend(rustgis_data::io::utc_dates_note(&layer.fields, &e.utc_dates, path));
+        dates.extend(rustgis_data::io::fine_dates_note(&layer.fields, &e.fine_dates, path));
+        dates.extend(rustgis_data::io::text_in_dates_note(&layer.fields, &e.text_in_dates, path));
+        dates.extend(rustgis_data::io::unheld_yes_no_note(&layer.fields, &e.unheld_yes_no, path));
+        if ext == "fgb" {
+            dates.extend(rustgis_data::io::fgb_empty_dates_note(&layer.fields, &e.written_values, path));
         }
+        dates.extend(e.date_messages.iter().map(|n| n.clone().map_text(|t| format!("{path}: {t}"))));
+        dates.extend(e.read_notes.iter().map(|n| n.clone().map_text(|t| format!("{path}: {}: {t} when read for the export", layer.name))));
+        if shape_or_xml && lonlat_extent.is_some() {
+            dates.extend(l.added_source_fields_note(&layer.fields).map(|n| n.prefixed(&format!("{path}: {}", layer.name))));
+        }
+        let mut format_notes: rustgis_data::loss::Notes = e.csv.notes(&ds.fields, path).into();
+        format_notes.extend(e.csv.coordinates_note_in(&ds.fields, path, crs));
+        format_notes.extend(rustgis_data::io::unplaced_export_note(path, &layer.name, e.unplaced, crs));
+        // Text that reading the file back changes: CSV reads a blank cell as null; KML and GPX trim
+        // their values.
+        format_notes.extend(e.text.notes(&ds.fields, path));
+        format_notes.extend(e.format_notes);
+        // A layer read in place is written as its source gives it, a chunk at a time, so its rows
+        // can't be reordered without holding them all.
+        if parquet && chunks.is_some() && layout.spatial_order() && written_geometry != rustgis_data::GeometryType::None {
+            format_notes.push(Note::plain(format!(
+                "{path}: {}: the rows are in the order the layer is read in place, not reordered by location",
+                layer.name
+            )));
+        }
+        (e.written, e.left_out, e.skipped, table, unfit, e.null_numbers, moved, format_notes, dates)
+    } else {
+        let mut format_notes =
+            rustgis_data::io::export_losses_notes_in(ds, &ext, rustgis_data::io::name_field(ds), path, crs).map_err(|e| e.to_string())?;
+        // The layer's box in longitude/latitude comes back with the write, taken from the places
+        // converted for the file when it is written there, so each is converted once.
+        let (written, lonlat) = if let Some(room) = download {
+            let (bytes, left_out, notes, lonlat) =
+                room.encode(path, |limit| rustgis_data::io::write_bytes_noted_within(ds, &ext, crs, path, layout, limit))?;
+            held = Some(std::sync::Arc::new(bytes));
+            (PathWritten { left_out, table: None, notes, declaration_changes: DeclarationChanges::Unchanged }, lonlat)
+        } else {
+            rustgis_data::io::write_path_placed(ds, Path::new(&path), crs, &gpkg, layout)
+                .map_err(|e| super::exports::data_error(&e, path))?
+        };
+        lonlat_extent = Some(lonlat);
+        let PathWritten { left_out, table, notes, declaration_changes: changes } = written;
+        declaration_changes = changes;
+        // What the writer says of the file: features left out, values changed, old parts kept.
+        format_notes.extend(notes);
+        let unfit = if parquet { rustgis_data::source::parquet::values_note(ds, path) } else { None };
+        let null_numbers = rustgis_data::export::numbers_written_as_null(&ds.features, &ds.fields, &ext);
+        let mut dates = read_notes(path, &ds.name, &unreadable);
+        dates.extend(gpkg_dates_note(ds, &ext, path));
+        (ds.features.len().saturating_sub(left_out), left_out, unread, table, unfit, null_numbers, None, format_notes, dates)
     };
     // Use the extent of the rows kept by the export when available. Streamed writers count
-    // vertices moved in Web Mercator separately. A raster layer's extent is its raster's.
+    // vertices moved in Web Mercator separately, so pass metadata-only (empty-rows) datasets to
+    // `export_notes` on the streamed branch to avoid scanning unfiltered features (#4975).
     let extent = lonlat_extent.unwrap_or_else(|| l.extent());
-    let mut notes: rustgis_data::loss::Notes = rustgis_data::export_notes([(ds, extent)], path, crs);
-    coalesce_read_zm(&mut notes, path, ds, &unreadable);
-    if stream_zm_noted && let Some(generic) = rustgis_data::zm_export_note([ds], path) {
+    let streamed_meta = streamed_export.then(|| {
+        let mut meta = rustgis_data::Dataset::new(ds.name.clone(), ds.geometry_type, ds.fields.clone());
+        meta.crs = ds.crs;
+        meta.held_in = ds.held_in;
+        meta.zm_dropped = ds.zm_dropped;
+        meta
+    });
+    let notes_ds = streamed_meta.as_ref().unwrap_or(ds);
+    let mut notes: rustgis_data::loss::Notes = rustgis_data::export_notes([(notes_ds, extent)], path, crs);
+    coalesce_read_zm(&mut notes, path, notes_ds, &unreadable);
+    if stream_zm_noted && let Some(generic) = rustgis_data::zm_export_note([notes_ds], path) {
         notes.retain(|note| *note != generic);
     }
     notes.extend(default_note);
@@ -1090,7 +1197,7 @@ pub(crate) fn write_layer(
     let mut dbf_notes = rustgis_data::loss::Notes::new();
     if shapefile {
         dbf_notes.extend(rustgis_data::io::shapefile_names_note(&ds.fields, path));
-        if chunks.is_none() {
+        if !streamed_export {
             dbf_notes.extend(rustgis_data::io::shapefile_geometry_notes(ds, path, crs));
         }
     }
@@ -1103,6 +1210,18 @@ pub(crate) fn write_layer(
     let mut said = rustgis_data::loss::Notes::new();
     said.extend(rustgis_data::io::left_out_note(path, &ext, left_out));
     said.extend(format_notes);
+    if row_order_kept {
+        said.push(Note::plain(format!(
+            "{path}: {}: the rows are in the layer's order, not reordered by location, as the definition query reads @row_number",
+            ds.name
+        )));
+    }
+    // A table without geometry is written as plain Parquet, which has no GeoParquet version.
+    if parquet && written_geometry == rustgis_data::GeometryType::None && parquet_given {
+        said.push(Note::plain(format!(
+            "{path}: the layer has no geometry, so it was written as plain Parquet: geoparquet, covering and spatialOrder don't apply"
+        )));
+    }
     if skipped > 0 {
         said.push(super::whole::unread_note(path, skipped));
     }
@@ -1168,37 +1287,60 @@ pub(crate) fn write_layer(
     })
 }
 
+/// The export's query notice: a coded loss (`AssumedNoQuery`) when the definition query could not
+/// be read and was skipped, or plain text when it intentionally left out rows.
+pub(crate) struct QueryExportNote {
+    text: crate::notice_text::NoticeText,
+    loss: Option<rustgis_data::loss::LossCode>,
+}
+
+impl QueryExportNote {
+    pub(crate) fn english(&self) -> String {
+        self.text.english()
+    }
+}
+
 /// Reports a definition query's exclusions or parse error after a download is offered.
 pub fn notify_export_query(s: &mut Session, path: &str, layer: &str, report: &rustgis_data::export::QueryReport) {
     notify_written_query(s, query_export_note(path, layer, report));
 }
 
+/// Emits an export's query notice with its loss code (when the query failed to read).
+pub(crate) fn notify_query_note(s: &mut Session, note: Option<QueryExportNote>) {
+    if let Some(note) = note {
+        match note.loss {
+            Some(code) => s.notify_loss(code, note.text),
+            None => s.notify_text(note.text, false),
+        }
+    }
+}
+
 /// Retains a completed export's query notice even if a later command rolls back the session.
-pub(crate) fn notify_written_query(s: &mut Session, note: Option<crate::notice_text::NoticeText>) {
+pub(crate) fn notify_written_query(s: &mut Session, note: Option<QueryExportNote>) {
     if let Some(note) = note {
         let mark = s.notice_mark();
-        s.notify_text(note, false);
+        notify_query_note(s, Some(note));
         s.retain_written_notices(mark);
     }
 }
 
 /// The export's query notice, also included if delivery of a completed write is refused.
-pub(crate) fn query_export_note(
-    path: &str,
-    layer: &str,
-    report: &rustgis_data::export::QueryReport,
-) -> Option<crate::notice_text::NoticeText> {
+pub(crate) fn query_export_note(path: &str, layer: &str, report: &rustgis_data::export::QueryReport) -> Option<QueryExportNote> {
     if let Some(error) = &report.parse_error {
-        return Some(NoticeText::format(
-            "{path}: the definition query on {layer} could not be read ({error}) and was skipped during export",
-            [("path", path.to_string().into()), ("layer", layer.to_string().into()), ("error", error.clone().into())],
-        ));
+        return Some(QueryExportNote {
+            text: NoticeText::format(
+                "{path}: the definition query on {layer} could not be read ({error}) and was skipped during export",
+                [("path", path.to_string().into()), ("layer", layer.to_string().into()), ("error", error.clone().into())],
+            ),
+            loss: Some(rustgis_data::loss::LossCode::AssumedNoQuery),
+        });
     }
-    (report.filtered > 0).then(|| {
-        NoticeText::format(
+    (report.filtered > 0).then(|| QueryExportNote {
+        text: NoticeText::format(
             "{path}: the definition query on {layer} left out {count} of the source features",
             [("path", path.to_string().into()), ("layer", layer.to_string().into()), ("count", report.filtered.to_string().into())],
-        )
+        ),
+        loss: None,
     })
 }
 
@@ -1225,4 +1367,71 @@ pub(crate) fn null_numbers_note(path: &str, count: usize) -> Option<crate::notic
 /// Whether `a` and `b` are the same existing file.
 fn same_file(a: &Path, b: &Path) -> bool {
     matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn filtered_streamed_export_ignores_excluded_high_latitude_vertices_in_notices() {
+        let mut s = crate::Session::new(crate::Project::default());
+        let mut ds = rustgis_data::Dataset::new(
+            "Pts",
+            rustgis_data::GeometryType::Point,
+            vec![rustgis_data::Field::new("keep", rustgis_data::FieldType::Integer)],
+        );
+        ds.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(0.0, 10.0))), vec![rustgis_data::Value::Int(1)]);
+        ds.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(0.0, 89.0))), vec![rustgis_data::Value::Int(0)]);
+        let id = s.map_mut().add_dataset(ds);
+        s.run("layer.definitionQuery", &json!({"layer": id, "where": "keep = 1"})).unwrap();
+        let dir = std::env::temp_dir().join(format!("rustgis-filtered-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("kept.fgb");
+        let mark = s.notice_mark();
+        s.run("share.exportLayer", &json!({"layer": id, "path": out.to_string_lossy(), "crs": "EPSG:3857"})).unwrap();
+        let notices = s.notices_since(mark);
+        assert!(
+            !notices.iter().any(|n| n.loss() == Some(rustgis_data::loss::LossCode::ChangedPosition)),
+            "excluded lat=89 point must not produce a Web Mercator movement notice: {:?}",
+            notices.iter().map(|n| (&n.text, n.loss())).collect::<Vec<_>>()
+        );
+        // Clean/lossy contrast: including the lat=89 point produces ChangedPosition.
+        s.run("layer.definitionQuery", &json!({"layer": id, "where": "keep = 0"})).unwrap();
+        let out_lossy = dir.join("high_lat.fgb");
+        let mark = s.notice_mark();
+        s.run("share.exportLayer", &json!({"layer": id, "path": out_lossy.to_string_lossy(), "crs": "EPSG:3857"})).unwrap();
+        let notices = s.notices_since(mark);
+        assert!(
+            notices.iter().any(|n| n.loss() == Some(rustgis_data::loss::LossCode::ChangedPosition)),
+            "included lat=89 point must produce ChangedPosition: {:?}",
+            notices.iter().map(|n| (&n.text, n.loss())).collect::<Vec<_>>()
+        );
+
+        // Filtered extent check: an excluded out-of-range longitude (200, 10) must not trigger
+        // out-of-place notices on streamed formats, and all streamed in-memory formats succeed.
+        let mut pts2 = rustgis_data::Dataset::new(
+            "PtsExtent",
+            rustgis_data::GeometryType::Point,
+            vec![rustgis_data::Field::new("keep", rustgis_data::FieldType::Integer)],
+        );
+        pts2.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(0.0, 10.0))), vec![rustgis_data::Value::Int(1)]);
+        pts2.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(200.0, 10.0))), vec![rustgis_data::Value::Int(0)]);
+        let id2 = s.map_mut().add_dataset(pts2);
+        s.run("layer.definitionQuery", &json!({"layer": id2, "where": "keep = 1"})).unwrap();
+        for ext in ["fgb", "geojson", "kml", "gpx", "parquet", "gpkg", "csv"] {
+            let p = dir.join(format!("filtered.{ext}"));
+            let mark = s.notice_mark();
+            let res = s.run("share.exportLayer", &json!({"layer": id2, "path": p.to_string_lossy()})).unwrap();
+            assert_eq!(res["features"].as_u64(), Some(1), "{ext}: {res}");
+            let notices = s.notices_since(mark);
+            assert!(
+                !notices.iter().any(|n| n.text.contains("outside")),
+                "{ext}: excluded out-of-range point leaked into extent notice: {:?}",
+                notices.iter().map(|n| &n.text).collect::<Vec<_>>()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

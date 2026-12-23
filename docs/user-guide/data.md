@@ -27,9 +27,10 @@ Formats](data-formats.md).
 | DuckDB databases (`.duckdb`, `.ddb`) and SQL queries | Yes (desktop, when DuckDB is installed) | No |
 | GeoTIFF and cloud-optimised GeoTIFF (`.tif`, `.tiff`) | Yes | Yes |
 | ASCII grid (`.asc`, with an optional `.prj`) | Yes | No |
-| GRIB editions 1 and 2, simple packing and GRIB2's complex packing on latitude/longitude grids (`.grb`, `.grib`, `.grb2`, `.grib2`) | Yes | No |
+| GRIB editions 1 and 2, simple packing, GRIB2's complex packing and its CCSDS packing on latitude/longitude grids (`.grb`, `.grib`, `.grb2`, `.grib2`) | Yes | No |
 | SRTM height tiles (`.hgt`) and DTED (`.dt0`–`.dt2`) | Yes | No |
-| GrADS gridded binary (a `.ctl` descriptor and the data file it names) | Yes (by path on the desktop, command line and Python; by address) | By address (the same download path; not yet tried in a browser) |
+| Arc/Info binary grids (a folder with `hdr.adf`; integer cells, by path) | Yes (desktop, command line and Python) | No |
+| GrADS gridded binary (a `.ctl` descriptor and the data file it names) | Yes (by path on the desktop, command line and Python; by address, where `layer.addUrl` with `"bbox"` fetches only the data file's rows that hold the box, by range) | By address (the same download path; not yet tried in a browser) |
 | Unreferenced TIFF and PNG scans; JPEG with `"as": "scan"` | Yes | GeoTIFF after georeferencing |
 | PDF pages: GeoPDFs placed by their coordinates, other pages as scans; a page with PDF layers as a group of them | Yes (desktop, command line and Python) | GeoTIFF after georeferencing |
 | Through GDAL: JPEG 2000, ERDAS Imagine, NetCDF, HDF, ENVI, SAGA… | Yes (desktop, when GDAL is installed) | No |
@@ -53,6 +54,11 @@ A DXF drawing opens **Import DXF** when it is picked, dropped or double-clicked:
 coordinate system the drawing's coordinates are in (the map's, to start with; blank keeps them as
 they are) and whether its blocks (图块) are drawn. Drawings dropped together ask one after the
 other, so each keeps its own answers.
+
+If two files in a ZIP match the same Shapefile component, RustGIS stops the whole import.
+Give each Shapefile a distinct name, rename its sidecars to match and zip the files again.
+You can also put each set in a separate folder.
+
 A KML, KMZ, GPX, OpenStreetMap, DXF, LandXML or GeoRSS file, a zip of Shapefiles or a File
 Geodatabase that RustGIS reads itself, with layers of several geometry types, adds its polygons
 first and its points last, so its points are drawn on top, and a KML's ground overlays go under
@@ -102,10 +108,42 @@ members that do not resemble tables, including single-column `README.txt` docume
 skipped with a notice. Give `"crs"` when the archive's text tables use projected coordinates.
 A zipped File Geodatabase must be unzipped first: on the desktop, add the
 `.gdb` folder. The archive reader says this when it finds one, including beside readable files.
-An ArcGIS Pro package (a project package `.ppkx`, map package `.mpkx` or layer package `.lpkx`)
-is a 7z archive, and ArcMap's `.mpk` and `.lpk` are archives 7-Zip opens too. RustGIS doesn't read
-them yet: unpack the package, with 7-Zip for one, and add the data inside, such as its `.gdb` folder. Add Data, Open Project and the
-command line say this when given one.
+An ArcGIS Pro package (a project package `.ppkx`, map package `.mpkx` or layer package `.lpkx`),
+or ArcMap's `.mpk` or `.lpk`, is added as the data it holds. On the desktop and the command line,
+Add Data (and Open Project, the Browser pane and a drop) unpacks it to a folder of its own in the
+[packages folder](../installation.md#settings-data-and-cache-folders) (`RustGIS/Packages` among
+your documents; `RUSTGIS_PACKAGES_DIR` names another), on its read thread with progress and Cancel,
+and a second open reuses that folder. A different package of the same name goes to `Name (2)` and so on.
+It adds what is in the package's `commondata/` folder and in its newest version folder (`p30`
+over `p20`, `v107` over `v10`: ArcGIS keeps a copy of the data for each version it was saved for),
+and says which folder it took. When Add Data asks which layers to add, it lists each dataset by its
+path inside the package (`p30/chile.gdb`), and a layer of one holding several by that path and its
+own name (`p30/chile.gdb/roads`); `"layer"` takes those names, and `info.fileLayers` lists them.
+**Add** sends two or more datasets ticked as one request, so one Undo takes them all away, and the
+package is looked through and sized once for them (one ticked by itself isn't sized with the rest).
+A script names several with `"layers"` instead of `"layer"`
+(`"layers": ["p30/a.geojson", "p30/b.geojson"]`): one that isn't found or fails is said and the
+others are added, and Cancel adds none.
+`"name"` names the layer when one dataset is added; when several are, they keep their own names and
+a notice says so.
+What isn't data is left out and said once, with its
+[loss code](loss-codes.md): the package's project, maps and layers (`.aprx`, `.mapx`, `.lyrx`,
+`dropped.package-document`), which RustGIS doesn't read yet, so the layers are added with
+RustGIS's own symbols, and its toolboxes and styles (`dropped.package-item`). A QGIS style
+(`.qml`) beside a dataset or a text file inside a package isn't applied either, and is counted with
+them. One beside a file, with exactly its name (`roads.qml` beside `roads.shp`), is applied when
+that file is added by itself, from the folder the package was unpacked to; one beside a geodatabase
+(a folder) isn't, so apply it to its layers with Import QGIS Style. A QGIS style beside the package
+file itself (`Chile.qml` beside `Chile.ppkx`) is applied to every layer the package adds, read as
+Add Data reads one beside any file. Data the package holds outside those folders, or in folders nested
+too deep or that can't be read, is counted and said too (`dropped.package-data`), as are its text files (`.txt`, `.dat`) and
+an `.xml` that is neither a dataset's metadata nor a CityGML model: a text file may be a table or
+notes, which can't be told apart surely, so it isn't guessed. Add one by itself with `"layer"` and
+its path in the package (`p30/stations.txt`). A CityGML model named `.xml` is told by its root
+(read from the start of the file, not its name), and is listed and added like any other dataset, picked
+by its path (`p30/city.xml`). The browser has no folder to unpack to,
+and can't open a `.gdb` folder either: open the package in the desktop app, or convert its data
+to a format the browser reads (such as a GeoPackage) and add that.
 
 **Home › Add › Add Data › Delimited Text…** asks for a CSV or a spreadsheet first, then lists its columns to pick the x and y (or WKT)
 ones from, with the coordinate system (such as `EPSG:2263`) and the separator (changing it reads
@@ -576,7 +614,8 @@ RustGIS doesn't link to DuckDB: it runs `duckdb`, which writes the result as Geo
 cache folder (`~/.cache/rustgis/duckdb` on Linux, `~/Library/Caches/RustGIS/duckdb` on macOS,
 `%LOCALAPPDATA%\RustGIS\cache\duckdb` on Windows, or `RUSTGIS_DUCKDB_CACHE`), sorted along a
 Hilbert curve with a bounding-box covering, so large results stream like any large GeoParquet
-(below). DuckDB Spatial is installed the first time (a download from DuckDB's extension
+(below). The file says its coordinate system both in its `geo` metadata and on its geometry
+column's Parquet type, so other programs reading the cached file find it either way. DuckDB Spatial is installed the first time (a download from DuckDB's extension
 repository). A database table is converted once and reused until the file changes; a query runs
 afresh each time. Projects convert a table again if the cached result is gone, but never run a
 query when they open: run it again. A database is read on its own, shut out of other files and web
@@ -620,7 +659,12 @@ the rows stay saved. Saving that layer again is refused, since it would write th
 twice (its new rows as more new rows); Redo, or Discard PostGIS Edits, brings the layer back in step.
 
 Only what you changed is written: the columns whose values differ, and the geometry when it moved
-(converted back to the table's coordinate system, single or multi type and dimensions). A new row
+(converted back to the table's coordinate system and single or multi type). RustGIS keeps x and y
+only, so where the table holds heights or measures (Z or M), in a column declared with them or in
+the row's own geometry, an edited or new geometry would lose them or be given made-up ones: the
+save is refused and nothing is written. So is an edited geometry of a row loaded with only some of
+its parts, such as a collection of a point and a polygon, which the save would reduce to the parts
+loaded. Undo the shape edits to save the rest, or export the layer to a new table (`pg.exportLayer`) or file. A new row
 takes the value of its key field, else the table's default key (`serial`, identity), else its
 feature id, and its feature takes the key it was saved with. A new row's empty fields take their
 column's default, NULL when it has none. Fields the table has no column for
@@ -641,6 +685,47 @@ rustgis-cli run --cmd 'pg.connect={"host":"localhost","database":"gis","user":"p
 Connecting and adding a layer read the database, so the [AI Assistant](assistant.md) asks
 before it connects or adds a table, and asks every time before it saves edits. Plugins can't
 connect or save at all.
+
+### Exporting a layer to a new PostGIS table
+
+On the desktop, with a connection (`pg.connect`), `pg.exportLayer` writes a layer to a table that
+doesn't exist yet, as **Export Features** writes a new GeoPackage table. It takes the layer, the
+new `table`, a `schema` (default `public`) and `replace`:
+
+```sh
+rustgis-cli run --data permits.geojson \
+  --cmd 'pg.connect={"host":"localhost","database":"gis","user":"postgres"}' \
+  --cmd 'pg.exportLayer={"layer":"permits","table":"permits_2026","schema":"public"}'
+```
+
+- One transaction creates the table (an integer primary key `id`, generated by default as
+  identity; the layer's fields as `bigint`, `double precision`, `text`, `boolean`, `date` and
+  `timestamptz` columns; a geometry column `geom` of the layer's type (lines and polygons as `MultiLineString` and `MultiPolygon`) and SRID;
+  a layer of mixed geometry types gets a generic `geometry` column), writes the rows
+  and builds a GiST index on `geom`. A failure or Cancel before commit leaves nothing behind; if
+  the connection drops during commit, the export may have committed, so check the table. It runs
+  with progress and Cancel; building the index is one step that doesn't look at Cancel, followed
+  by a check before commit.
+- The layer's coordinates are written as the layer holds them, so its system needs an EPSG code
+  (it is refused otherwise: reproject the layer first). RustGIS keeps x and y only, so a layer
+  that had heights or measures says they weren't written. The layer's definition query applies,
+  and the notice says how many features it left out. A layer read in place is read whole first,
+  and refused when that wouldn't fit the memory planned for it: filter or clip it first.
+- A table name already taken is refused. With `"replace": true`, a table of that name that holds
+  a geometry (or geography) column is dropped and made again; a table without one, a view, a partitioned or
+  foreign table (each said for what it is), or a table that a view uses (the drop never cascades),
+  is left alone, and the export stops. The database needs the PostGIS extension, or the export
+  says so and stops. A layer can't replace the table it reads.
+- A field name PostgreSQL can't take as it is, a name with capitals or spaces, a reserved word
+  such as `Order`, one past 63 bytes, or one that is `id`, `geom` or a system column of the table
+  (`xmin`, `xmax`, `cmin`, `cmax`, `ctid`, `tableoid`), is changed (`order_`,
+  `pop_max`, `id_`), and one notice lists each change. A date-time with an offset keeps its
+  moment (a `timestamptz` holds it in UTC) and loses the offset, which the notice counts.
+- `pg.addLayer` loads the new table. Undo doesn't reach the database: the table stays until you
+  drop it.
+
+The [AI Assistant](assistant.md) asks every time before it exports to a database, and plugins
+can't. The browser doesn't connect to databases, so there is no export there.
 
 ### Editing GeoPackage tables
 
@@ -701,7 +786,9 @@ the simplified layers a publication layout's globe locator map keeps: they can't
 Geometry is converted back to the table's coordinate system and must match its declared family.
 Single-part columns reject multipart features; collection, curve and surface columns cannot
 receive geometry writes. Geometry writes that would lose existing Z/M dimensions, or insert
-geometry into a table requiring them, are refused; attribute-only edits can still be saved.
+geometry into a table requiring them, are refused, as are those to a row loaded with only some of
+its geometry's parts (a collection of a point and a polygon loads with the parts of its first type,
+with a notice); attribute-only edits can still be saved.
 Read-only files cannot be saved. These editing commands are desktop-only; normal GeoPackage
 reading remains available in the browser.
 
@@ -1015,7 +1102,7 @@ it geocodes, and plugins need the network permission.
 ## Read an area from a web file
 
 In **Home › Add › Add Data › From URL…**, enter the address of an indexed FlatGeobuf or a
-GeoParquet with a bbox covering. To load an ordinary vector layer for analysis or editing,
+GeoParquet with a bbox covering or row-group statistics that give each group's box (GeoParquet 2.0). To load an ordinary vector layer for analysis or editing,
 fill in **Area** with four comma-separated coordinates in the file's coordinate system.
 RustGIS fetches byte ranges from the server and keeps whole features whose bounds touch the box.
 Use a smaller box if the read exceeds its feature or memory limit. If the server cannot serve
@@ -1791,6 +1878,16 @@ spectral profiles and the tools that read its file all give the values in physic
 window of one (`"bbox"`) is scaled as well. A raster from a web service (Add Service Layer: a
 GeoTIFF answer or a WCS coverage) and a raster a geoprocessing tool, a GeoLibre tool or a plugin
 makes are scaled in the same way; `"scaled": false` on `service.add` keeps a service's stored values.
+On a raster layer already added, **Show Stored Values** and **Show Physical Units** (its menu, the
+Source tab of its properties, or the `raster.scaled` command) read it again the other way, and Undo
+switches back. The style's ranges, classes, mask and Z factor are not converted. Switching is refused
+when the source, read again, gives no scale or offset or, for a file kept in the project, a different
+one: an upload or zip member whose scale came from its sidecar, or a scaled window of a cloud-optimised GeoTIFF added with a `"bbox"`,
+which the project keeps already scaled. It is refused too when the file no longer has the bands the
+style draws, or the map can no longer show it (a local engineering drawing and a place on the globe
+never share a map), and in the web app for a raster read from its address as the map draws (a tiled
+file read in place, or one behind a sign-in or on S3), which can't be checked before it is replaced.
+A GeoPackage coverage's scale and offset are always applied.
 A dated series and a data cube's file, drawn as tile layers, keep their stored values and say so,
 unless `"scaled": true` on Add Data or `layer.addUrl` asks for physical units: the map then draws
 their values scaled, and their stretch and a `range` given with it are in those units. Tile layers
@@ -1868,8 +1965,10 @@ to be coarser than the file's original full-resolution cells to stay within the 
 including when an overview or every few pixels of the image were read. A GeoTIFF with no coordinate system whose
 coordinates fit in degrees is read as WGS 84 with a notice, as is one whose own projection can't be read
 (the notice says why); metres of a system that can't be read are refused. A GeoTIFF with a georeference but no
-coordinate system, or only a local one (`LOCAL_CS`, as an old scan georeferenced in a site grid has), is refused
-with what is wrong and the two ways out: give `"crs"` to `layer.addData` (or `layer.addDataBytes`), such as
+coordinate system, or only a local one in a unit other than metres (`LOCAL_CS`), is refused with what is wrong
+and the two ways out (a local one in metres, or naming no unit, as an old scan georeferenced in a site grid
+has, is read as a local engineering drawing in a map of its own: see
+[Coordinate systems](coordinates.md#local-engineering-drawings)): give `"crs"` to `layer.addData` (or `layer.addDataBytes`), such as
 `"crs": "EPSG:31255"`, and it is read in that system, with a notice, and kept with the layer when the project
 reopens (a RustGIS older than this refuses such a project by name); or open it with `"as": "scan"` and place it
 with **Georeference**. A `"crs"` given for a GeoTIFF that names its own usable system is set aside for the
@@ -2314,6 +2413,37 @@ light, which is said; a raster archive export refuses it then, as it does when c
 be worked out, rather than write the archive without them. In the browser they are worked out for rasters of at most 500,000 cells. A
 value outside 0 to 45 in a file written by hand is set to the nearest and said as it opens
 (`changed.repaired`). In a script, `"adapt": 30` sets it, and `null` or 0 removes it.
+
+**Z scaling**, on a Shaded Relief layer (`raster.symbology` `"zScaling": "adjusted"`), makes the sun's
+and the fill light use a Z factor that grows as the map zooms out, so the relief doesn't flatten: the
+Z factor plus the ground a drawn pixel covers, in metres, to the power `"zPower"` (0 to 2, default
+0.664) times `"zPixelFactor"` (0 to 1000, default 0.024), as ArcGIS Pro's Hillshade "Adjusted" scaling
+works. A pixel is never taken as less than one cell of the DEM. For a 30 m DEM that adds about 0.23 at
+full resolution, 2.4 at 1 km a pixel and 11 at 10 km. The cast shadows and the sky keep the Z factor
+as set, as their grids are worked out once over the whole raster. `"none"` or `null`, the default,
+lights with the Z factor at every scale; `zPower` and `zPixelFactor` are refused without `"adjusted"`,
+and a left-out number keeps the layer's. A relief preset keeps the setting, and a project that
+sets it needs `shaded-relief-z-scaling`. The Shaded Relief panel has no row for it yet.
+
+**Tones**, on a grey Shaded Relief layer (`raster.symbology` `"tones": {"shadow", "flat", "highlight"}`),
+choose the three greys of the relief as colors: the **flat** tone is flat ground (default white), the
+**shadow** tone is a slope turned from the sun (default the flat tone at a quarter of its light) and the
+**highlight** tone is the sun's brightest light (default white). In the open, flat ground draws the flat tone at any
+sun altitude, as the light on it is taken from the full sky; flat ground in a cast shadow, under a
+texture or with flat-area detail (`flats`) is drawn off it, as those move its light. The tones are mixed in linear light and
+given back as sRGB, so a black shadow and a white flat tone meet in the middle at the grey a camera would
+record. Rock is blended into the toned color by its share, after the light, so a slope that is fully rock is the rock color whatever its shading (on a ramp, rock is tinted before the light), and haze and the layer's brightness, contrast
+and gamma apply after, as they do to a grey relief. Tones make the relief grey, so they are refused beside
+a `"ramp"`, a `"sunColor"` or a `"shadowColor"`, which color it too, naming the one to clear: give
+`"tones": null` (or `false`) to go back to a ramp. A ramp or a light color given alone leaves the tones in place and
+is refused as well, so give `"tones": null` with it for it to take over; `layer.ramp`, a color scheme, takes the tones off
+itself, and so does another Symbology type. To put tones back on a relief with a light color, set `"sunColor": null` and
+`"shadowColor": null` in the same request. A color is an opaque `#RRGGBB`, black included; a
+color left out or `null` is its default, and a new object replaces the whole. Left out, the layer's tones
+are kept. A relief preset keeps them, and applied to a layer with a color ramp, which a preset leaves as
+it is, the tones are left out and that is said (`dropped.relief-color`). A file that sets tones beside a ramp or a light color is
+repaired as it opens (the tones are taken off, said as `changed.repaired`). A color ramp or a light color given with `"tones": null` to a toned relief takes the tones off, `layer.ramp` and another Symbology type do so without it, and tones given to a relief with a ramp or colored light take them off; each is said as `dropped.relief-color`. A project that sets tones needs
+`shaded-relief-tones`. In the Shaded Relief panel, **Tones** turns them on, with a color for the shadow, the flat ground and the highlight, and takes a color ramp or a colored light off when it does; unchecked, it takes the tones off.
 
 With **Resampling** set to bilinear, a Shaded Relief layer's light (its hillshade, cast shadows,
 sky visibility and fill light) and its rock tint are blended between the cells' centres, as its

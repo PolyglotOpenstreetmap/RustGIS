@@ -94,7 +94,8 @@ fn in_service(m: &Map, id: u32) -> bool {
     m.service_groups.iter().any(|g| g.children.iter().any(|c| c.layer == id))
 }
 
-fn name_of(p: &Value) -> Result<Option<String>, String> {
+/// The `name` a group or a service group is given, trimmed: text of 1 to 200 characters.
+pub(crate) fn name_of(p: &Value) -> Result<Option<String>, String> {
     if p.get("name").is_some_and(|v| !v.is_null() && !v.is_string()) {
         return Err("name must be text".into());
     }
@@ -293,7 +294,7 @@ fn remove(s: &mut Session, p: &Value) -> CmdResult {
     let mut gone = s.map().subgroups(id);
     gone.push(id);
     crate::cmd::layer::drop_layers(s, &layers);
-    s.map_mut().groups.retain(|g| !gone.contains(&g.id));
+    s.map_mut().remove_groups(&gone);
     if s.active_layer.is_some_and(|a| layers.contains(&a)) {
         s.active_layer = s.map().layers.first().map(|l| l.id);
     }

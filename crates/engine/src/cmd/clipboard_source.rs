@@ -2,7 +2,7 @@
 //! these on their worker (in bounded host turns in the browser) and insert the admitted rows.
 use super::{Session, ps};
 use rustgis_data::{
-    Dataset, Geometry, GeometryType, Value,
+    Dataset, Geometry, GeometryType, Value, ValueRef,
     io::PASTE_SCHEMA_BYTES_PER_FIELD,
     loss::Notes,
     raster::{Crs, Reprojection},
@@ -114,7 +114,11 @@ impl Seed {
         state.finish()
     }
 }
-pub(super) fn operations(from: Crs, own: Crs) -> Result<Vec<Reprojection>, String> {
+pub(crate) fn operations(from: Crs, own: Crs) -> Result<Vec<Reprojection>, String> {
+    // A local engineering drawing's features have no place on the globe, nor others in it (#1971).
+    if let Some(e) = from.engineering_mismatch(own) {
+        return Err(format!("Paste: {e}"));
+    }
     if from == own {
         Ok(Vec::new())
     } else if own == Crs::WebMercator && from != Crs::LonLat {
@@ -149,7 +153,7 @@ impl Preparing {
                 let mut bytes = std::mem::size_of::<rustgis_data::Feature>();
                 for value in row.values() {
                     bytes = bytes.saturating_add(std::mem::size_of::<Value>());
-                    if let Value::Text(t) = value {
+                    if let ValueRef::Text(t) = value {
                         bytes = bytes.saturating_add(t.len());
                     }
                 }
@@ -180,7 +184,7 @@ impl Preparing {
         rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
         let id = row.id();
         let mut geometry = row.geometry().cloned();
-        let attrs = row.values().cloned().collect();
+        let attrs = row.values().map(|v| v.to_value()).collect();
         let fits = geometry.as_ref().is_none_or(|g| self.pasted.want == GeometryType::None || g.kind() == self.pasted.want);
         if fits
             && !self.steps.is_empty()

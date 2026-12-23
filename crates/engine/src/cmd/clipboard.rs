@@ -13,6 +13,17 @@ use crate::{CmdResult, CommandSpec as C, Session};
 /// Largest GeoJSON text accepted by paste (64 MiB).
 const MAX_TEXT: usize = 64 << 20;
 
+/// Whether `id` pastes what was copied earlier in this session: copied layers or a symbology, or
+/// copied features when no `text` comes with it. Neither the crash journal nor a recorded task keeps
+/// that, so a replay would fail or paste whatever was copied since.
+pub fn pastes_session_clipboard(id: &str, p: &Value) -> bool {
+    match id {
+        "layer.paste" | "layer.pasteSymbology" => true,
+        "edit.paste" | "edit.pasteSpecial" => p.get("text").and_then(Value::as_str).is_none_or(|t| t.trim().is_empty()),
+        _ => false,
+    }
+}
+
 /// Features on the clipboard, with the schema of the layer they came from.
 #[derive(Clone, Debug)]
 pub struct Clipboard {
@@ -65,7 +76,7 @@ fn source(s: &Session) -> Option<u32> {
 }
 
 fn copy(s: &mut Session) -> CmdResult {
-    let id = source(s).ok_or("nothing is selected")?;
+    let id = source(s).ok_or_else(|| rustgis_data::error::ErrorCode::NothingSelected.message(super::NOTHING_SELECTED))?;
     let l = s.map().layer(id).ok_or("no such layer")?;
     let mut data = Dataset::new(l.name.clone(), l.geometry_type(), l.dataset.fields.clone());
     // The clipboard holds them as the layer does, in its system; its GeoJSON is in
@@ -74,15 +85,21 @@ fn copy(s: &mut Session) -> CmdResult {
     data.crs = l.dataset.crs;
     // What the import lost, Define Projection can't recover in a layer pasted from it either.
     data.crs_incomplete = l.dataset.crs_incomplete;
+    // And the vertical system of its heights.
+    data.crs_block = l.dataset.crs_block.clone();
     data.features =
         l.selection.iter().filter_map(|r| l.dataset.features.row(*r).map(rustgis_data::RowRef::to_feature)).collect::<Vec<_>>().into();
     let n = data.features.len();
     // A feature with a place that can't be given in longitude/latitude is in the text without its
-    // geometry, and said; the clipboard keeps it whole, as the layer holds it.
-    let (lonlat, unplaced) = data.in_lonlat_leaving_out()?;
-    // Its properties in the layer's order, which a `Json` made of it would sort (#4196).
-    let text = rustgis_data::io::to_geojson_text(&lonlat).map_err(|e| e.to_string())?;
-    drop(lonlat);
+    // geometry, and said; the clipboard keeps it whole, as the layer holds it. A local engineering
+    // drawing's text is in its own metres, named ENGINEERING, as pasting reads it back (#1971).
+    let (text, unplaced) = if data.coord_crs() == rustgis_data::raster::Crs::Engineering {
+        (rustgis_data::io::to_geojson_text(&data).map_err(|e| e.to_string())?, 0)
+    } else {
+        let (lonlat, unplaced) = data.in_lonlat_leaving_out()?;
+        // Its properties in the layer's order, which a `Json` made of it would sort (#4196).
+        (rustgis_data::io::to_geojson_text(&lonlat).map_err(|e| e.to_string())?, unplaced)
+    };
     let renamed = rustgis_data::io::geojson_names_note(&data, "Copied text");
     let layer = l.name.clone();
     s.clipboard = Some(Clipboard { data });
@@ -97,7 +114,7 @@ fn copy(s: &mut Session) -> CmdResult {
 }
 
 fn cut(s: &mut Session, _: &Value) -> CmdResult {
-    let id = source(s).ok_or("nothing is selected")?;
+    let id = source(s).ok_or_else(|| rustgis_data::error::ErrorCode::NothingSelected.message(super::NOTHING_SELECTED))?;
     let out = copy(s)?;
     let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
     let copied = std::mem::take(&mut l.selection);
@@ -168,7 +185,8 @@ fn held_source(s: &Session, p: &Value) -> Result<(u32, Dataset, rustgis_data::lo
     // the map. All converted before anything changes; one with a place the layer's system can't
     // hold is left out, counted and said, rather than the paste refused.
     let (from, own) = (src.coord_crs(), l.dataset.coord_crs());
-    // Into Web Mercator by way of longitude/latitude, where the latitudes it can't hold are found.
+    // Into Web Mercator by way of longitude/latitude, where the latitudes it can't hold are found;
+    // refused across the line between a local engineering drawing and the globe (#1971).
     let steps = super::clipboard_source::operations(from, own)?;
     let mut placed = Vec::with_capacity(src.features.len());
     if !steps.is_empty() {

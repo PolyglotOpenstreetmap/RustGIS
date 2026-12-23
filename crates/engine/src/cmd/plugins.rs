@@ -16,6 +16,8 @@ use crate::{CmdResult, CommandSpec as C, Session};
 
 #[path = "plugin_fetch.rs"]
 pub mod fetch;
+#[path = "plugin_geolibre.rs"]
+pub mod geolibre_runs;
 #[path = "plugin_summary.rs"]
 pub mod summary;
 
@@ -92,7 +94,11 @@ fn placed(s: &Session, decl: &rustgis_plugins::PanelDecl, given: &Value) -> (Val
     let mut out = given.clone();
     let map = s.map();
     let flat = Flat::of(&map.projection);
+    // A local engineering drawing's map: x and y are its metres, and the degrees a pick was read
+    // in name no place on the globe, so they are left out (#1971).
+    let engineering = map.projection == rustgis_map::Projection::Engineering;
     let crs = match (&map.projection, &flat) {
+        _ if engineering => "ENGINEERING".to_string(),
         (rustgis_map::Projection::Custom(code), Flat::Custom(_)) => match rustgis_map::projection::lookup(code) {
             Ok((_, label)) if label.starts_with("EPSG:") || label.starts_with("ESRI:") => label,
             Ok((proj4, _)) => proj4,
@@ -103,6 +109,14 @@ fn placed(s: &Session, decl: &rustgis_plugins::PanelDecl, given: &Value) -> (Val
     for d in decl.items.iter().filter(|d| d.kind == "pick") {
         let Some(v) = out.get_mut(d.key()).and_then(Value::as_object_mut) else { continue };
         let was: Vec<(&str, Value)> = ["x", "y", "extent", "crs"].into_iter().filter_map(|k| Some((k, v.remove(k)?))).collect();
+        // On a drawing's map, a pick given directly in local metres (with no geographic fields) is
+        // kept as given for `pick_value` to validate (#1971).
+        if engineering && !["lon", "lat", "bbox"].iter().any(|k| v.contains_key(*k)) {
+            for (k, value) in was {
+                v.insert(k.to_string(), value);
+            }
+            continue;
+        }
         let num = |v: Option<&Value>| v.and_then(Value::as_f64).filter(|x| x.is_finite());
         let mut add = Vec::new();
         if !map.body().is_earth() {
@@ -126,7 +140,8 @@ fn placed(s: &Session, decl: &rustgis_plugins::PanelDecl, given: &Value) -> (Val
         if !add.is_empty() {
             add.push(("crs", json!(crs)));
         }
-        if rustgis_plugins::panel::pick_value(d, &Value::Object(v.clone())).is_some_and(|p| !p.is_null()) {
+        let valid_geo = rustgis_plugins::panel::pick_value(d, &Value::Object(v.clone())).is_some_and(|p| !p.is_null());
+        if valid_geo {
             if add.is_empty() {
                 unplaced.push(d.key().to_string());
             }
@@ -136,7 +151,7 @@ fn placed(s: &Session, decl: &rustgis_plugins::PanelDecl, given: &Value) -> (Val
                 Some(b) if d.picks_box() => [b.get(1), b.get(3)].into_iter().filter_map(num).collect(),
                 _ => num(v.get("lat")).into_iter().collect(),
             };
-            if matches!(flat, Flat::Mercator) && !add.is_empty() && lats.iter().any(|l| l.abs() > crate::geom::MAX_LAT) {
+            if matches!(flat, Flat::Mercator) && !engineering && !add.is_empty() && lats.iter().any(|l| l.abs() > crate::geom::MAX_LAT) {
                 clamped.push(d.key().to_string());
             }
             let kept = |k: &str, a: &Value| add.iter().any(|(n, b)| *n == k && same_value(a, b));
@@ -145,8 +160,19 @@ fn placed(s: &Session, decl: &rustgis_plugins::PanelDecl, given: &Value) -> (Val
                 replaced.push(d.key().to_string());
             }
         }
-        for (k, value) in add {
-            v.insert(k.to_string(), value);
+        if engineering {
+            if valid_geo {
+                for k in ["lon", "lat", "bbox"] {
+                    v.remove(k);
+                }
+                for (k, value) in add {
+                    v.insert(k.to_string(), value);
+                }
+            }
+        } else {
+            for (k, value) in add {
+                v.insert(k.to_string(), value);
+            }
         }
     }
     let mut said = Vec::new();
@@ -455,7 +481,9 @@ fn layers_of(s: &Session) -> Value {
                     "geometry": format!("{:?}", l.dataset.geometry_type), "features": l.feature_count(),
                     "loaded": l.dataset.features.len(), "streamed": l.is_streamed(),
                     "selected": l.selection.len(), "active": Some(l.id) == active,
-                    "extent": super::project::bbox(l.extent()), "transparency": super::project::percent(l.transparency),
+                    // A local engineering drawing has no place on the globe to give a box of (#1971).
+                    "extent": (layer_crs(l) != Some(rustgis_data::raster::Crs::Engineering)).then(|| super::project::bbox(l.extent())),
+                    "transparency": super::project::percent(l.transparency),
                     "crs": layer_crs(l).map(crs_name),
                     "group": s.map().group_of(l.id).map(|g| g.name.as_str()),
                     "fields": l.dataset.fields.iter().map(|f| json!({"name": f.name, "type": format!("{:?}", f.ty)})).collect::<Vec<_>>(),
@@ -479,6 +507,9 @@ fn layer_crs(l: &rustgis_map::Layer) -> Option<rustgis_data::raster::Crs> {
 /// A system as `host.layers` names it: `EPSG:<code>`, else its WKT, else its PROJ definition, so a
 /// layer whose system is known is never given the `null` of a raster not yet read.
 fn crs_name(crs: rustgis_data::raster::Crs) -> String {
+    if crs == rustgis_data::raster::Crs::Engineering {
+        return "ENGINEERING".into();
+    }
     if crs.epsg() > 0 { format!("EPSG:{}", crs.epsg()) } else { rustgis_data::raster::wkt::to_wkt(crs).unwrap_or_else(|| crs.code()) }
 }
 
@@ -486,13 +517,14 @@ fn crs_name(crs: rustgis_data::raster::Crs) -> String {
 /// pick's map coordinates), or the projection's EPSG system. A projection with no EPSG code is
 /// refused before anything is registered: a plugin can set a `local:lon,lat` view per point, and
 /// each would otherwise add a system to the process-wide table. Not for another body's map.
-fn map_crs(m: &rustgis_map::Map) -> Result<rustgis_data::raster::Crs, String> {
+pub(crate) fn map_crs(m: &rustgis_map::Map) -> Result<rustgis_data::raster::Crs, String> {
     use rustgis_data::raster::Crs;
     if !m.body().is_earth() {
         return Err(format!("the map of {} has no coordinate system a plugin can be given", m.body().name));
     }
     match &m.projection {
         rustgis_map::Projection::Globe | rustgis_map::Projection::WebMercator => Ok(Crs::WebMercator),
+        rustgis_map::Projection::Engineering => Ok(Crs::Engineering),
         rustgis_map::Projection::Custom(code) => {
             let (_, label) = rustgis_map::projection::lookup(code)?;
             let epsg = label
@@ -505,40 +537,17 @@ fn map_crs(m: &rustgis_map::Map) -> Result<rustgis_data::raster::Crs, String> {
     }
 }
 
-/// The system `host.features` was asked for with `crs`: `None` for WGS 84 (absent, or named so),
-/// `"layer"` the layer's own, `"map"` the map's, else an EPSG code (`"EPSG:32637"` or `"32637"`).
-/// Never WKT or a PROJ string: reading one registers a system in the process-wide table, which
-/// any plugin (the request needs no permission) could fill, and the answer names an EPSG code
-/// anyway. Every refusal starts with `crs:`.
+/// The system `host.features` was asked for with `crs` ([`rustgis_data::asked_crs`]): `None` for
+/// WGS 84 (absent, or named so), `"layer"` the layer's own, `"map"` the map's, else an EPSG code
+/// (`"EPSG:32637"` or `"32637"`). Every refusal starts with `crs:`.
 fn asked_crs(m: &rustgis_map::Map, l: &rustgis_map::Layer, p: &Value) -> Result<Option<rustgis_data::raster::Crs>, String> {
-    use rustgis_data::raster::Crs;
-    let text = match p.get("crs") {
-        None | Some(Value::Null) => return Ok(None),
-        Some(Value::String(t)) => t.trim(),
-        Some(_) => return Err("crs: must be text: \"layer\", \"map\" or an EPSG code such as \"EPSG:32637\"".into()),
-    };
-    let crs = match text.to_ascii_lowercase().as_str() {
-        "" => return Ok(None),
-        "layer" => layer_crs(l).ok_or_else(|| format!("crs: {}'s coordinate system isn't known yet", l.name))?,
-        "map" => map_crs(m).map_err(|e| format!("crs: {e}"))?,
-        _ => {
-            let digits = text.get(..5).filter(|p| p.eq_ignore_ascii_case("epsg:")).map_or(text, |_| text.get(5..).unwrap_or("").trim());
-            match digits.parse::<u32>() {
-                Ok(code) if digits.chars().all(|c| c.is_ascii_digit()) => {
-                    Crs::from_epsg(code).ok_or_else(|| format!("crs: unknown coordinate system EPSG:{code}"))?
-                }
-                _ => {
-                    let shown: String = text.chars().take(40).collect();
-                    return Err(format!("crs: '{shown}' isn't \"layer\", \"map\" or an EPSG code such as \"EPSG:32637\""));
-                }
-            }
-        }
-    };
-    Ok((crs != Crs::LonLat).then_some(crs))
+    rustgis_data::asked_crs::Asked::parse(p.get("crs"))?.resolve(
+        &l.name,
+        l.dataset.coord_crs(),
+        || layer_crs(l).ok_or_else(|| format!("{}'s coordinate system isn't known yet", l.name)),
+        || map_crs(m),
+    )
 }
-
-/// How many features `host.features` reprojects between looks at Cancel.
-const CANCEL_EVERY: usize = 512;
 
 /// Answers a running plugin's requests.
 struct Bridge<'a> {
@@ -590,7 +599,7 @@ impl<'a> Bridge<'a> {
     /// command runs on the window's thread with no progress probe or Cancel, and a host request
     /// already running runs to its end: the plugin's run-time cap does not bound this work.
     /// Large layers can therefore hold the window; there is no feature or vertex size cap.
-    /// The loop checks a run's Cancel ([`rustgis_data::progress`]) every [`CANCEL_EVERY`] features
+    /// The loop checks a run's Cancel ([`rustgis_data::progress`]) every 512 features ([`rustgis_data::asked_crs::features_in`])
     /// only when the caller carries a progress probe; on the window thread that check is a no-op.
     fn features(&mut self, p: &Value) -> CmdResult {
         let id = self.s.layer_id(p)?;
@@ -598,97 +607,15 @@ impl<'a> Bridge<'a> {
         if l.is_raster() {
             return Err(format!("{} is a raster layer", l.name));
         }
-        let target = asked_crs(self.s.map(), l, p)?;
+        let target = match asked_crs(self.s.map(), l, p)? {
+            // A local engineering drawing always answers in its own metres (#1971).
+            None if l.dataset.coord_crs() == rustgis_data::raster::Crs::Engineering => Some(rustgis_data::raster::Crs::Engineering),
+            t => t,
+        };
         let limit = uint(p, "limit").and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX);
         let rows: Vec<usize> = if b(p, "selected") == Some(true) { l.selection.clone() } else { (0..l.dataset.features.len()).collect() };
-        // In longitude/latitude, which a response holds unless `crs` asks for another system,
-        // whatever system the layer holds its coordinates in; as the layer holds them when `crs`
-        // asks for that one, exactly, with no conversion there and back (#2032 C2e-5).
-        let own = target.is_some_and(|crs| l.dataset.coord_crs().to(crs).is_ok_and(|to| to.is_identity()));
-        let mut features = rustgis_data::Features::default();
-        // Made at the first feature with a geometry, once for the layer.
-        let mut conversion = None;
-        for r in rows.iter().take(limit).filter_map(|&i| l.dataset.features.row(i)) {
-            let n = features.len();
-            features.push_row(r.to_feature());
-            let Some(g) = r.geometry().filter(|_| !own) else { continue };
-            let failed = |e: String| format!("{}: feature {}: {e}", l.name, r.id());
-            let to = match &mut conversion {
-                Some(to) => &*to,
-                slot @ None => slot.insert(l.dataset.lonlat_conversion().map_err(failed)?),
-            };
-            if let std::borrow::Cow::Owned(g) = rustgis_data::Dataset::geometry_to_lonlat_by(to, g).map_err(failed)? {
-                features.set_geometry(n, Some(g));
-            }
-        }
-        // Its geometry is longitude/latitude, or the layer's own (above); `crs` stays the layer's,
-        // as the system it was read in, which `export_error` reads.
-        let mut ds = rustgis_data::Dataset {
-            name: l.name.clone(),
-            geometry_type: l.dataset.geometry_type,
-            fields: l.dataset.fields.clone(),
-            features,
-            source: None,
-            dbf_encoding: None,
-            crs: l.dataset.crs,
-            crs_incomplete: false,
-            zm_dropped: false,
-            windowed: false,
-            held_in: if own { l.dataset.coord_crs() } else { rustgis_data::raster::Crs::LonLat },
-            shown_in: None,
-        };
-        let mut member = None;
-        if let Some(crs) = target {
-            // Only a system `host.addLayer` can read back is named, so a round trip works.
-            if crs.epsg() == 0 {
-                return Err(format!("crs: {} isn't a coordinate system RustGIS can name in GeoJSON; use an EPSG code", crs.label()));
-            }
-            if crs.is_geocentric() {
-                return Err(format!(
-                    "crs: {} is geocentric; a response holds two coordinates per point, so it can't carry this system",
-                    crs.label()
-                ));
-            }
-            if let Some(e) = rustgis_data::export_error(&ds, crs) {
-                return Err(format!("crs: {e}"));
-            }
-            let t = crs.transformer().map_err(|e| format!("crs: {e}"))?;
-            let (mut failed, mut first) = (0usize, None);
-            // Web Mercator clamps a latitude past its limit, which would move the point unsaid.
-            let mercator = crs == rustgis_data::raster::Crs::WebMercator;
-            for n in 0..ds.features.len() {
-                if n % CANCEL_EVERY == 0 {
-                    rustgis_data::progress::check().map_err(|_| "crs: cancelled".to_string())?;
-                }
-                let Some(f) = ds.features.row(n) else { continue };
-                let Some(g) = f.geometry() else { continue };
-                let mut ok = true;
-                // As the layer holds it when that is the system asked for: refused only for a
-                // missing coordinate, as a conversion refuses one.
-                if mercator && !own {
-                    g.for_each_coord(|c| ok &= c.y.abs() <= rustgis_geom::MAX_LAT || !c.y.is_finite());
-                }
-                let projected =
-                    (ok && !own).then(|| g.map_coords(&|c| t.from_lonlat(c).unwrap_or(crate::geom::Coord::new(f64::NAN, f64::NAN))));
-                projected.as_ref().unwrap_or(g).for_each_coord(|c| ok &= c.is_finite());
-                if !ok {
-                    failed += 1;
-                    first.get_or_insert(f.id());
-                }
-                if let Some(g) = projected {
-                    ds.features.set_geometry(n, Some(g));
-                }
-            }
-            if failed > 0 {
-                return Err(format!(
-                    "crs: {failed} feature(s) of {} can't be placed in {} (the first is feature {}); nothing was returned",
-                    l.name,
-                    crs.label(),
-                    first.unwrap_or_default()
-                ));
-            }
-            member = Some(json!({"type": "name", "properties": {"name": format!("EPSG:{}", crs.epsg())}}));
-        }
+        let slice = rows.get(..limit.min(rows.len())).unwrap_or(&[]);
+        let (ds, member) = rustgis_data::asked_crs::features_in(&l.dataset, slice, target)?;
         let mut gj = rustgis_data::io::to_geojson(&ds);
         if let (Some(m), Some(o)) = (member, gj.as_object_mut()) {
             o.insert("crs".into(), m);
@@ -711,6 +638,22 @@ impl<'a> Bridge<'a> {
             }
             if self.counted.insert((l.instance_id(), names.finalize().into())) {
                 self.renames.add_geojson(&ds);
+            }
+        }
+        // GeoJSON doesn't say the polygons lie on the left of their rings (#1354): a layer the
+        // plugin returns reads its rings around a pole as their smaller side. Counted as held,
+        // before a system asked for moves them.
+        if l.dataset.polygon_on_left {
+            let rings: usize = slice.iter().filter_map(|&i| l.dataset.features.geometry(i)).map(|g| g.pole_loop_rings()).sum();
+            if rings > 0 {
+                self.s.notify_loss(
+                    rustgis_data::loss::LossCode::DroppedRingSide,
+                    format!(
+                        "host.features: the source of {} says its polygons lie on the left of their rings, which GeoJSON doesn't carry: {rings} ring(s) going around a pole read as their smaller side in a layer the plugin adds from them",
+                        l.name
+                    )
+                    .into(),
+                );
             }
         }
         Ok(gj)
@@ -746,11 +689,7 @@ impl<'a> Bridge<'a> {
         {
             return Err(format!("plugins can't use a saved web-service connection's login ('{id}')"));
         }
-        let spec = *self
-            .s
-            .registry
-            .get(id)
-            .ok_or_else(|| rustgis_data::error::ErrorCode::UnknownCommand.message(format!("unknown command '{id}'")))?;
+        let spec = *self.s.registry.get(id).ok_or_else(|| self.s.unknown_command(id))?;
         let label = spec.label;
         let (blocked, _, _) = self.s.conditions(&spec, params);
         if let Some(why) = blocked {
@@ -987,6 +926,12 @@ impl Session {
         // The downloads this call leaves to the app: its own, apart from a calling command's.
         let outer = self.call_requests.replace(Vec::new());
         let outer_summaries = std::mem::take(&mut self.call_summaries);
+        let outer_runs = std::mem::take(&mut self.call_geolibre_runs);
+        let outer_command = self.call_plugin_command.replace(id.to_string());
+        let outer_baseline = self.call_geolibre_baseline.take();
+        if geolibre_runs::leaves_runs(self) && self.leave_downloads {
+            self.call_geolibre_baseline = Some(geolibre_runs::CallBaseline::of(self));
+        }
         let mark = self.notice_mark();
         let res = self.guarded(label, mutates, |s| {
             let fetches = fetch::Calls::for_plugin(&plugin.manifest.id).leaving(s.leave_downloads).in_run(s.retry_run);
@@ -1045,6 +990,10 @@ impl Session {
         self.call_requests = outer;
         // The summaries this call left to read off the frame (#3183), read once it is kept.
         let summaries = std::mem::replace(&mut self.call_summaries, outer_summaries);
+        // And the GeoLibre runs it left to the app (#3890), queued once it is kept.
+        let runs = std::mem::replace(&mut self.call_geolibre_runs, outer_runs);
+        self.call_plugin_command = outer_command;
+        self.call_geolibre_baseline = outer_baseline;
         // A session's program this command found failed, and started again: the command line
         // has no poll, so this is where it hears of it.
         #[cfg(not(target_arch = "wasm32"))]
@@ -1052,6 +1001,7 @@ impl Session {
             self.say_session_ended(&plugin_name, ended);
         }
         if pending.is_empty() && requested.is_empty() {
+            self.leave_geolibre_runs(runs, id);
             // Suspended attempts restore their input state and run again. Publish its losses
             // only when this attempt is terminal, so a download retry cannot repeat them.
             for text in [refused.notice(), moved].into_iter().flatten() {
@@ -1063,8 +1013,9 @@ impl Session {
         // No JSON request can create a fresh User admission after the rollback.
         let suspended_keys: Vec<u64> = suspended.iter().map(|q| q.key).collect();
         let giving_up = self.retry_tries >= fetch::MAX_RETRIES;
-        if !giving_up {
-            self.restore_plugin_requests(suspended)?;
+        if !giving_up && let Err(e) = self.restore_plugin_requests(suspended) {
+            self.leave_geolibre_runs(runs, id);
+            return Err(e);
         }
         // A service's document is read here, once the run is kept: the app adds nothing for it,
         // and with no command waiting nothing would take it.
@@ -1091,6 +1042,7 @@ impl Session {
                 self.url_waits.read_summary(left, id);
             }
         }
+        self.leave_geolibre_runs(runs, id);
         res
     }
 
@@ -1294,7 +1246,12 @@ fn seen(s: &mut Session, view: &Value) -> Seen {
         }
     };
     let map = s.map();
-    let view = hash(&|h| view.to_string().hash(h));
+    let view = hash(&|h| {
+        view.to_string().hash(h);
+        if map.projection == rustgis_map::Projection::Engineering {
+            (map.camera.center.x.to_bits(), map.camera.center.y.to_bits()).hash(h);
+        }
+    });
     // The rest is a few numbers a layer: looked at every frame.
     let layers = hash(&|h| {
         (styled, s.active_layer).hash(h);
@@ -1326,8 +1283,9 @@ fn seen(s: &mut Session, view: &Value) -> Seen {
 /// The view as `host.view` answers it.
 fn view_of(s: &Session) -> Value {
     let c = &s.map().camera;
-    let center = c.center_lonlat();
-    json!({"center": [center.x, center.y], "scale": c.scale(), "projection": s.map().projection.code(), "bearing": c.bearing, "pitch": c.pitch})
+    // A local engineering drawing's map shows no place on the globe (#1971).
+    let center = (s.map().projection != rustgis_map::Projection::Engineering).then(|| c.center_lonlat()).map(|c| [c.x, c.y]);
+    json!({"center": center, "scale": s.map().scale(), "projection": s.map().projection.code(), "bearing": c.bearing, "pitch": c.pitch})
 }
 
 impl Session {
@@ -1535,6 +1493,56 @@ mod tests {
             assert_eq!(s.notices_since(mark).iter().filter(changed).count(), 1);
         }
         rustgis_plugins::unload("eng-rename");
+    }
+
+    /// A layer whose source says its polygons lie on the left of their rings, read by a plugin as
+    /// GeoJSON, which can't say so: its rings around a pole are said (#1354); not a layer without
+    /// the flag.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_plugin_reading_polygons_on_the_left_is_told_the_side_is_dropped() {
+        use rustgis_data::{Dataset, GeometryType};
+        let pkg = rustgis_plugins::Package::from_zip(&rustgis_plugins::testing::package("eng-left", &[])).unwrap();
+        rustgis_plugins::load(pkg, "test").unwrap();
+        let plugin = rustgis_plugins::get("eng-left").unwrap();
+        let mut s = Session::new(crate::Project::default());
+        for (name, left) in [("Plain", false), ("Left", true)] {
+            let mut ring: Vec<rustgis_geom::Coord> = [0.0, -90.0, 180.0, 90.0].iter().map(|x| rustgis_geom::Coord::new(*x, 80.0)).collect();
+            ring.push(rustgis_geom::Coord::new(0.0, 80.0));
+            let mut ds = Dataset::new(name, GeometryType::Polygon, vec![]);
+            ds.push(Some(rustgis_data::Geometry::Polygon(vec![vec![ring]])), vec![]);
+            ds.polygon_on_left = left;
+            crate::cmd::layer::add_dataset(&mut s, ds);
+        }
+        let dropped = |n: &&crate::Notice| n.loss() == Some(rustgis_data::loss::LossCode::DroppedRingSide);
+        let mark = s.notice_mark();
+        Between { s: &mut s, plugin: plugin.clone() }.call("host.features", &json!({"layer": "Plain"})).unwrap();
+        assert_eq!(s.notices_since(mark).iter().filter(dropped).count(), 0);
+        Between { s: &mut s, plugin }.call("host.features", &json!({"layer": "Left"})).unwrap();
+        let notes: Vec<_> = s.notices_since(mark).iter().filter(dropped).collect();
+        assert!(notes.len() == 1 && notes[0].text.contains("Left") && notes[0].text.contains("1 ring(s)"), "{notes:?}");
+        rustgis_plugins::unload("eng-left");
+    }
+
+    /// A plugin's local engineering drawing (#1971) is added to a map of its own and read back in
+    /// its own metres, named ENGINEERING; asked for in another system, it is refused.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn engineering_layers_reach_plugins_in_their_own_metres() {
+        let pkg = rustgis_plugins::Package::from_zip(&rustgis_plugins::testing::package("eng-engineering", &["edit"])).unwrap();
+        rustgis_plugins::load(pkg, "test").unwrap();
+        let plugin = rustgis_plugins::get("eng-engineering").unwrap();
+        let mut s = Session::new(crate::Project::default());
+        let fc = json!({"type": "FeatureCollection", "crs": {"type": "name", "properties": {"name": "ENGINEERING"}},
+            "features": [{"type": "Feature", "properties": {}, "geometry": {"type": "LineString", "coordinates": [[0, 0], [250.5, -40.25]]}}]});
+        Between { s: &mut s, plugin: plugin.clone() }.call("host.addLayer", &json!({"name": "Section", "geojson": fc})).unwrap();
+        assert_eq!(s.map().projection, rustgis_map::Projection::Engineering);
+        let back = Between { s: &mut s, plugin: plugin.clone() }.call("host.features", &json!({"layer": "Section"})).unwrap();
+        assert_eq!(back["crs"]["properties"]["name"], "ENGINEERING");
+        assert_eq!(back["features"][0]["geometry"]["coordinates"], json!([[0.0, 0.0], [250.5, -40.25]]));
+        let error = Between { s: &mut s, plugin }.call("host.features", &json!({"layer": "Section", "crs": "EPSG:4326"})).unwrap_err();
+        assert!(error.contains("local engineering system"), "{error}");
+        rustgis_plugins::unload("eng-engineering");
     }
 
     /// The declaration check sees a plugin's host call too (#2696): a command declared as not

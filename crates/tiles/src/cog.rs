@@ -184,6 +184,9 @@ pub(super) const REACH_CHANGED: &str = "the file's network reach changed while i
 #[derive(Default)]
 struct RemoteRevision {
     first: OnceLock<crate::cache::Validators>,
+    /// A GeoTIFF in a zip: where its octets lie in the archive ([`place_member`]), kept with its
+    /// header for as long as the header is.
+    member: OnceLock<Placed>,
     // Same-version headers share retirement, but retain their own reach and probe state.
     version: OnceLock<Arc<OnceLock<String>>>,
     validation: Mutex<Validation>,
@@ -232,6 +235,8 @@ impl LocalRevision {
 struct HeaderSource {
     #[cfg(not(target_arch = "wasm32"))]
     local: Option<LocalRevision>,
+    /// A GeoTIFF in a zip: where it was found in the archive ([`place_member`]).
+    member: Option<Placed>,
 }
 
 impl HeaderSource {
@@ -242,7 +247,7 @@ impl HeaderSource {
         } else {
             None
         };
-        Ok(Self { local })
+        Ok(Self { local, member: None })
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -273,7 +278,7 @@ pub fn local_revision_changed(error: &str) -> bool {
 }
 
 fn revision_changed(error: &str) -> bool {
-    error.ends_with(REMOTE_CHANGED) || local_revision_changed(error)
+    error.ends_with(REMOTE_CHANGED) || error.ends_with(MEMBER_CHANGED) || local_revision_changed(error)
 }
 
 fn refused(error: &str) -> bool {
@@ -618,7 +623,7 @@ impl Tiles {
         let visible = self.is_visible(key, header);
         match self.map.get_mut(key) {
             Some(TileState::Ready(b, _, used, reach, from))
-                if *from == header && *reach <= ceiling.min(crate::cache::ceiling_for(&key.0)) =>
+                if *from == header && reach.within(ceiling.narrow(crate::cache::ceiling_for(&key.0))) =>
             {
                 self.order.remove(&(visible, *used));
                 *used = now;
@@ -783,9 +788,10 @@ pub(crate) fn forget_files(urls: &std::collections::HashSet<String>) {
     if urls.is_empty() {
         return;
     }
-    infos().lock().unwrap_or_else(|e| e.into_inner()).retain(|u, s| !urls.contains(u) || matches!(s, State::Loading(..)));
-    raster::forget_failed_where(|u| urls.contains(u));
-    forget_files_in(&mut tiles().lock().unwrap_or_else(|e| e.into_inner()), |u| urls.contains(u));
+    let matches_url = |u: &str| urls.contains(u) || split_member(u).is_some_and(|(archive, _)| urls.contains(archive));
+    infos().lock().unwrap_or_else(|e| e.into_inner()).retain(|u, s| !matches_url(u) || matches!(s, State::Loading(..)));
+    raster::forget_failed_where(matches_url);
+    forget_files_in(&mut tiles().lock().unwrap_or_else(|e| e.into_inner()), matches_url);
 }
 
 /// Forgets the cached header and tiles of a local GeoTIFF explicitly being reloaded.
@@ -894,7 +900,7 @@ fn info_from(url: &str, source: HeaderSource) -> Result<Option<Arc<Info>>, Strin
     {
         let i = infos().lock().unwrap_or_else(|e| e.into_inner());
         match i.get(url) {
-            Some(State::Ready(info, reach)) if *reach <= crate::cache::ceiling_for(url) => {
+            Some(State::Ready(info, reach)) if reach.within(crate::cache::ceiling_for(url)) => {
                 let info = info.clone();
                 drop(i);
                 info.remote.check()?;
@@ -944,7 +950,7 @@ pub fn info_landed(url: &str) -> Option<Arc<Info>> {
     match infos().lock().unwrap_or_else(|e| e.into_inner()).get(url) {
         // Not one whose last probe was refused by the address policy: `info` gives that refusal.
         Some(State::Ready(info, reach))
-            if *reach <= crate::cache::ceiling_for(url)
+            if reach.within(crate::cache::ceiling_for(url))
                 && info.remote.validation.lock().unwrap_or_else(|e| e.into_inner()).refusal.is_none() =>
         {
             info.remote.check().ok().and_then(|()| drawn(info.clone(), look.cube).ok())
@@ -1037,7 +1043,7 @@ fn with_info_from(url: &str, ceiling: crate::address::Reach, source: HeaderSourc
     let wanted = source.clone();
     let then: InfoThen = Box::new(move |result| then(result.and_then(|info| wanted.check_info(&info).map(|()| info))));
     let then = caller_callback(then);
-    let started_reach = ceiling.min(crate::cache::ceiling_for(url));
+    let started_reach = ceiling.narrow(crate::cache::ceiling_for(url));
     if let Err(e) = crate::cache::check_still(&crate::cache::current_still()) {
         then(Err(e));
         return;
@@ -1057,7 +1063,7 @@ fn with_info_from(url: &str, ceiling: crate::address::Reach, source: HeaderSourc
     let next = crate::cache::change_cog_header(url, || {
         let mut i = infos().lock().unwrap_or_else(|e| e.into_inner());
         let next = match i.get_mut(url) {
-            Some(State::Ready(info, reach)) if *reach <= started_reach.min(crate::cache::ceiling_for(url)) => {
+            Some(State::Ready(info, reach)) if reach.within(started_reach.narrow(crate::cache::ceiling_for(url))) => {
                 return (Next::Ready(info.clone(), then), false);
             }
             Some(State::Loading(waiting, reach, _)) => {
@@ -1103,7 +1109,7 @@ fn with_info_from(url: &str, ceiling: crate::address::Reach, source: HeaderSourc
     });
     match next {
         Next::Ready(info, then) => {
-            revalidate(url, started_reach.min(info.reach), info, then);
+            revalidate(url, started_reach.narrow(info.reach), info, then);
             return;
         }
         Next::Failed(error, at, then) => {
@@ -1130,7 +1136,7 @@ fn with_info_from(url: &str, ceiling: crate::address::Reach, source: HeaderSourc
                 r.as_ref().err().is_some_and(|e| revision_changed(e) || !crate::cache::keep_failure(e, &crate::cache::current_still()));
             let (waiting, r, transient) = crate::cache::change_cog_header(&key, || {
                 let mut i = infos().lock().unwrap_or_else(|e| e.into_inner());
-                if started_reach > crate::cache::ceiling_for(&key) {
+                if !started_reach.within(crate::cache::ceiling_for(&key)) {
                     r = Err(REACH_CHANGED.into());
                     transient = true;
                 }
@@ -1249,7 +1255,7 @@ fn revalidate(url: &str, ceiling: crate::address::Reach, info: Arc<Info>, then: 
                 Validated::Retry
             } else if let Err(error) = crate::logins::check(&key) {
                 Validated::Done(Err(error.to_string()))
-            } else if ceiling > crate::cache::ceiling_for(&key) {
+            } else if !ceiling.within(crate::cache::ceiling_for(&key)) {
                 Validated::Done(Err(REACH_CHANGED.into()))
             } else if info.remote.check().is_err() {
                 Validated::Done(info.remote.check())
@@ -1284,6 +1290,128 @@ fn revalidate(url: &str, ceiling: crate::address::Reach, info: Arc<Info>, then: 
     );
 }
 
+/// Marks the address of a GeoTIFF stored in a zip, `<archive>#rustgis-member=<name>` (Add Data's
+/// `"layer"` with `"bbox"`): read by range from the archive's octets that hold it, once they are
+/// found ([`place_member`], #5084).
+pub const MEMBER: &str = "#rustgis-member=";
+
+/// What a read of a member says when the archive changed since the member was found in it.
+const MEMBER_CHANGED: &str = "the archive changed while the GeoTIFF in it was read: read it again";
+
+/// The address of the GeoTIFF `name` stored in the zip at `archive` ([`MEMBER`]).
+pub fn member_address(archive: &str, name: &str) -> String {
+    format!("{archive}{MEMBER}{name}")
+}
+
+/// The archive and the member's name a [`member_address`] gives.
+fn split_member(url: &str) -> Option<(&str, &str)> {
+    url.split_once(MEMBER).filter(|(archive, name)| !archive.is_empty() && !name.is_empty())
+}
+
+/// Where a member's octets lie in its archive, and the answer they were found in.
+#[derive(Clone)]
+struct Placed {
+    archive: String,
+    at: u64,
+    size: u64,
+    validators: crate::cache::Validators,
+}
+
+/// What a read past a member's last octet says: the octets after it are another member's.
+const PAST_MEMBER: &str = "past the end of the GeoTIFF in the archive";
+
+/// Whether an answer is of the file the first one was: matches [`RemoteRevision::observe`]'s
+/// validator rule (when the first answer had an ETag, a later answer must match it; otherwise
+/// Last-Modified when present).
+fn same_file(first: &crate::cache::Validators, now: &crate::cache::Validators) -> bool {
+    if first.etag.is_some() {
+        first.etag == now.etag
+    } else if first.last_modified.is_some() {
+        first.last_modified == now.last_modified
+    } else {
+        true
+    }
+}
+
+/// Finds where the GeoTIFF a [`member_address`] names lies in its zip, by range: the archive's
+/// last octets, its directory when they don't hold it, then the member's local header; its header
+/// keeps the place ([`RemoteRevision`]). Only one
+/// stored as it is can be read so ([`rustgis_data::zip_range::Directory::stored_geotiff`]): any
+/// other is refused, saying why, before any of its octets is fetched.
+fn place_member(url: String, ceiling: crate::address::Reach, done: Box<dyn FnOnce(Result<Placed, String>) + Send>) {
+    use rustgis_data::zip_range::{self, AfterTail, Directory};
+    let Some((archive, want)) = split_member(&url).map(|(a, w)| (a.to_string(), w.to_string())) else {
+        return done(Err("not a GeoTIFF in a zip".into()));
+    };
+    let asked = zip_range::TAIL;
+    let tail = format!("{archive}{}{asked}", crate::cache::TAIL);
+    crate::cache::fetch_counted_fetched(
+        tail,
+        ceiling,
+        Box::new(move |r| {
+            let tail = match r {
+                Ok(f) => f,
+                // Without ranges no window of a member can be read: the archive isn't downloaded.
+                Err(e) if e.ends_with(crate::cache::NO_RANGES) => return done(Err(format!("{e}: {WHOLE_MEMBER}"))),
+                Err(e) => return done(Err(e)),
+            };
+            let first = tail.validators;
+            let same = first.clone();
+            let get_archive = archive.clone();
+            // The member's local header, which says where its octets start.
+            let found = move |directory: Directory, done: Box<dyn FnOnce(Result<Placed, String>) + Send>| {
+                let stored = match directory.stored_geotiff(&want) {
+                    Ok(stored) => stored,
+                    Err(e) => return done(Err(e)),
+                };
+                let Some((first_byte, last)) = stored.header_range() else {
+                    return done(Err("a damaged local header".into()));
+                };
+                crate::cache::fetch_counted_fetched(
+                    format!("{archive}{RANGE}{first_byte}-{last}"),
+                    ceiling,
+                    Box::new(move |r| {
+                        let start = r
+                            .and_then(|f| if same_file(&first, &f.validators) { Ok(f.bytes) } else { Err(MEMBER_CHANGED.to_string()) })
+                            .and_then(|header| stored.data_start(&header).map_err(String::from));
+                        done(start.map(|at| Placed { archive, at, size: stored.size, validators: first }));
+                    }),
+                );
+            };
+            // A whole archive came: read as if just that much was asked for.
+            let after = match zip_range::after_tail(&tail.bytes, asked) {
+                AfterTail::Whole => zip_range::after_tail(&tail.bytes, tail.bytes.len() as u64),
+                after => after,
+            };
+            drop(tail.bytes);
+            match after {
+                AfterTail::Directory(directory) => found(directory, done),
+                AfterTail::Fetch { first: at, last, entries } if last.checked_sub(at).is_some_and(|span| span < MAX_BYTES as u64) => {
+                    crate::cache::fetch_counted_fetched(
+                        format!("{get_archive}{RANGE}{at}-{last}"),
+                        ceiling,
+                        Box::new(move |r| {
+                            let directory = r
+                                .and_then(|f| if same_file(&same, &f.validators) { Ok(f.bytes) } else { Err(MEMBER_CHANGED.to_string()) })
+                                .and_then(|bytes| Directory::parse(bytes, at, entries).map_err(String::from));
+                            match directory {
+                                Ok(directory) => found(directory, done),
+                                Err(e) => done(Err(e)),
+                            }
+                        }),
+                    );
+                }
+                AfterTail::Fetch { .. } => done(Err(format!("its directory is too large to read by range: {WHOLE_MEMBER}"))),
+                AfterTail::Unsupported(why) => done(Err(format!("the archive can't be read by range ({why}): {WHOLE_MEMBER}"))),
+                AfterTail::Whole => done(Err(format!("the archive can't be read by range (no end record): {WHOLE_MEMBER}"))),
+            }
+        }),
+    );
+}
+
+/// What a window of a member that can't be read by range is told to do instead.
+const WHOLE_MEMBER: &str = "leave out \"bbox\" to read the whole member";
+
 /// Reads `len` bytes at `at` of the file at `url`: by range from its web address, or from the
 /// file on this computer that a local path names ([`is_local_file`]).
 fn read(url: &str, at: u64, len: u64, ceiling: crate::address::Reach, remote: Arc<RemoteRevision>, done: Done) {
@@ -1295,6 +1423,22 @@ fn read(url: &str, at: u64, len: u64, ceiling: crate::address::Reach, remote: Ar
         done(Ok(Vec::new()));
         return;
     }
+    // A GeoTIFF stored in a zip: its octets are read from the archive's that hold them, never past
+    // its last ([`place_member`]).
+    let (source, at, len, archive) = match remote.member.get() {
+        Some(p) => {
+            let Some(left) = p.size.checked_sub(at).filter(|&left| left > 0) else {
+                done(Err(PAST_MEMBER.into()));
+                return;
+            };
+            (p.archive.clone(), p.at + at, len.min(left), Some(p.archive.clone()))
+        }
+        None if split_member(url).is_some() => {
+            done(Err("the GeoTIFF wasn't found in the archive: add it again".into()));
+            return;
+        }
+        None => (url.to_string(), at, len, None),
+    };
     if len > MAX_BYTES as u64 {
         done(Err(format!("{len} bytes is too large to read from a GeoTIFF")));
         return;
@@ -1303,7 +1447,7 @@ fn read(url: &str, at: u64, len: u64, ceiling: crate::address::Reach, remote: Ar
         done(Err("byte range overflows GeoTIFF offset".into()));
         return;
     };
-    if is_local_file(url) {
+    if is_local_file(&source) {
         if let Err(e) = local_read_allowed(url, ceiling) {
             done(Err(e));
             return;
@@ -1311,14 +1455,15 @@ fn read(url: &str, at: u64, len: u64, ceiling: crate::address::Reach, remote: Ar
         // Read on the fetch workers, as a web address's ranges are, never on the frame; its byte
         // ranges aren't kept in the byte cache, as the file is at hand (its decoded tiles are, as
         // a web address's).
-        crate::cache::fetch_local(format!("{url}{RANGE}{at}-{end}"), done);
+        crate::cache::fetch_local(format!("{source}{RANGE}{at}-{end}"), done);
         return;
     }
     let file = url.to_string();
     crate::cache::fetch_counted_fetched(
-        format!("{url}{RANGE}{at}-{end}"),
+        format!("{source}{RANGE}{at}-{end}"),
         ceiling,
         Box::new(move |r| {
+            let unchanged = remote.check().is_ok();
             let r = r.and_then(|f| remote.observe(f.validators).map(|()| f.bytes));
             if let Err(error) = &r
                 && refused(error)
@@ -1342,6 +1487,11 @@ fn read(url: &str, at: u64, len: u64, ceiling: crate::address::Reach, remote: Ar
                         retired.is_some_and(|i| i.remote.shares_version(&remote))
                     }
                 });
+                // A GeoTIFF in a zip: what was kept of the archive goes too, once, when its change
+                // is found, so the member is found again in the archive as it is now.
+                if unchanged && let Some(archive) = &archive {
+                    crate::cache::retire_cog(archive, || true);
+                }
             }
             done(r);
         }),
@@ -1387,9 +1537,23 @@ fn load(url: String, ceiling: crate::address::Reach, source: HeaderSource, done:
         }
         return read_header(url, HEAD, ceiling, source, done);
     }
-    if let Err(e) = crate::address::check_reach(&url, ceiling) {
+    let reach_target = split_member(&url).map_or(url.as_str(), |(archive, _)| archive);
+    let ceiling = ceiling.narrow(crate::cache::ceiling_for(reach_target));
+    if let Err(e) = crate::address::check_reach(reach_target, ceiling) {
         done(Err(e));
         return;
+    }
+    // A GeoTIFF stored in a zip: found in the archive first, then read as a file.
+    if split_member(&url).is_some() {
+        let u = url.clone();
+        return place_member(
+            url,
+            ceiling,
+            Box::new(move |r| match r {
+                Ok(placed) => read_header(u, HEAD, ceiling, HeaderSource { member: Some(placed), ..source }, done),
+                Err(e) => done(Err(e)),
+            }),
+        );
     }
     if named_tiff(&url) {
         return read_header(url, HEAD, ceiling, source, done);
@@ -1438,7 +1602,7 @@ fn read_header(
     len: u64,
     ceiling: crate::address::Reach,
     #[cfg(not(target_arch = "wasm32"))] source: HeaderSource,
-    #[cfg(target_arch = "wasm32")] _: HeaderSource,
+    #[cfg(target_arch = "wasm32")] source: HeaderSource,
     done: Box<dyn FnOnce(Result<Info, String>) + Send>,
 ) {
     #[cfg(not(target_arch = "wasm32"))]
@@ -1461,6 +1625,12 @@ fn read_header(
     };
     let u = url.clone();
     let remote = Arc::new(RemoteRevision::default());
+    // A GeoTIFF in a zip: its place, and the archive's answer it was found in, which every later
+    // one must match.
+    if let Some(placed) = &source.member {
+        let _ = remote.first.set(placed.validators.clone());
+        let _ = remote.member.set(placed.clone());
+    }
     let revision = remote.clone();
     read(
         &url,
@@ -1505,7 +1675,12 @@ fn read_header(
                         }),
                     );
                 }
-                step(u, Sparse::default().with(0, b), 0, ceiling, remote, None, done);
+                let have = Sparse::default().with(0, b);
+                let have = match remote.member.get() {
+                    Some(placed) => have.with_len(placed.size),
+                    None => have,
+                };
+                step(u, have, 0, ceiling, remote, None, done);
             }
             Ok(_) => done(Err(message_with_address(&u, "not a GeoTIFF"))),
             Err(e) => done(Err(message_with_address(&u, &e))),
@@ -2300,7 +2475,7 @@ fn fetch_all_with(get: GetTile, info: Arc<Info>, url: String, level: usize, want
 
 /// One tile of a level, decoded: from the tiles kept, or read.
 fn get_tile(info: Arc<Info>, url: String, level: usize, idx: u32, then: Box<dyn FnOnce(Result<Bands, String>) + Send>) {
-    let ceiling = info.reach.min(crate::cache::ceiling_for(&url));
+    let ceiling = info.reach.narrow(crate::cache::ceiling_for(&url));
     get_tile_at(info, url, level, idx, ceiling, then);
 }
 
@@ -2336,7 +2511,7 @@ fn get_tile_at(
     };
     let nb = info.layout.chunk_bands();
     let per_band = (l.tile_width as usize).saturating_mul(l.tile_height as usize);
-    let started_reach = ceiling.min(info.reach).min(crate::cache::ceiling_for(&url));
+    let started_reach = ceiling.narrow(info.reach).narrow(crate::cache::ceiling_for(&url));
     // Join only the same version, for remote replacements as for local ones (#2814).
     // A changed version waits for older I/O to finish, then requests its own tile.
     let header = info.id;
@@ -2431,7 +2606,7 @@ fn get_tile_at(
                 r = info.remote.check().and(r);
                 let superseded = is_local_file(&key.0)
                     && !matches!(infos().lock().unwrap_or_else(|e| e.into_inner()).get(&key.0), Some(State::Ready(i, _)) if Arc::ptr_eq(i, &info));
-                if started_reach > crate::cache::ceiling_for(&key.0) {
+                if !started_reach.within(crate::cache::ceiling_for(&key.0)) {
                     r = Err(REACH_CHANGED.into());
                 }
                 let old = match &r {
@@ -3394,7 +3569,7 @@ fn read_strips(
         wanted,
         chunks,
         runs,
-        ceiling: info.reach.min(crate::cache::ceiling_for(url)),
+        ceiling: info.reach.narrow(crate::cache::ceiling_for(url)),
         still: crate::cache::current_still(),
         stop,
         state: Mutex::new(StripState {
@@ -3470,7 +3645,7 @@ fn make_strip_requests(strip_read: &Arc<StripRead>) {
             }
             crate::cache::check_still(&strip_read.still)?;
             crate::logins::check(&strip_read.url).map_err(str::to_string)?;
-            if strip_read.ceiling > crate::cache::ceiling_for(&strip_read.url) {
+            if !strip_read.ceiling.within(crate::cache::ceiling_for(&strip_read.url)) {
                 return Err(REACH_CHANGED.into());
             }
             Ok(())
@@ -3525,7 +3700,7 @@ fn strip_request_answered(strip_read: &Arc<StripRead>, k: usize, r: Result<Vec<u
             return Err(e.clone());
         }
         // The address may reach less than when its strips were asked for: not used (#2592).
-        if strip_read.ceiling > crate::cache::ceiling_for(&strip_read.url) {
+        if !strip_read.ceiling.within(crate::cache::ceiling_for(&strip_read.url)) {
             return Err(REACH_CHANGED.into());
         }
         let bytes = match r {
@@ -6286,5 +6461,19 @@ mod tests {
         );
         let err = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap_err();
         assert!(err.contains("overflows"), "{err}");
+    }
+
+    #[test]
+    fn member_address_inherits_archive_public_ceiling_and_validator_rule() {
+        let _turn = crate::cache::turn();
+        let archive = "https://example.invalid/restricted-member-test.zip";
+        let member = member_address(archive, "folder/my scene.tif");
+        crate::cache::restrict_to_public(archive);
+        assert_eq!(crate::cache::ceiling_for(&member), crate::address::Reach::Public);
+
+        let with_etag = crate::cache::Validators { etag: Some("\"v1\"".into()), last_modified: None };
+        let empty = crate::cache::Validators::default();
+        assert!(!same_file(&with_etag, &empty));
+        assert!(same_file(&with_etag, &with_etag));
     }
 }

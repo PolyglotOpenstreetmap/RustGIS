@@ -1080,12 +1080,19 @@ impl SqlServerSource {
         {
             notes.push(note);
         }
-        let rows = conn.query(&format!("SELECT TOP (1) {g}.STSrid FROM {from} t WHERE {g} IS NOT NULL"), &[])?;
+        let base_srid = format!("SELECT TOP (1) {g}.STSrid FROM {from} t WHERE {g} IS NOT NULL");
+        let rows = if family.is_some() {
+            // Bounded like the other opening probes: when `families()` timed out on a large table
+            // and guessed all three families, an absent family falls back to the first non-null row.
+            match conn.query_within(&format!("{base_srid}{}", family_clause(&g, family)), &[], PROBE_TIMEOUT)? {
+                Some(rows) => rows,
+                None => conn.query(&base_srid, &[])?,
+            }
+        } else {
+            conn.query(&base_srid, &[])?
+        };
         let raw_srid =
             rows.first().and_then(|r| int_of(at(r, 0))).and_then(|n| u32::try_from(n).ok()).unwrap_or(if geography { 4326 } else { 0 });
-        if raw_srid != 0 {
-            notes.push(format!("the column doesn't fix a coordinate system: rows in one other than EPSG:{raw_srid} are left out"));
-        }
         let mut srid = raw_srid;
         if srid == 0
             && let Some(n) = reading.as_ref().and_then(|r| r.srid_fallback)
@@ -1177,7 +1184,9 @@ impl SqlServerSource {
             pushed: None,
         };
         src.info.indexed = src.has_index();
-        src.info.count = src.count_rows();
+        let estimate = src.row_estimate();
+        src.info.count = src.count_rows(estimate);
+        src.check_other_srid(estimate);
         if src.info.count != Some(0) {
             src.info.extent = src.measure();
             if src.info.extent.is_empty() {
@@ -1203,21 +1212,59 @@ impl SqlServerSource {
         self.conn.query("SELECT TOP (1) 1 FROM sys.spatial_indexes si JOIN sys.index_columns ic ON ic.object_id = si.object_id AND ic.index_id = si.index_id JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id WHERE si.object_id = OBJECT_ID(@P1) AND c.name = @P2", &[&self.table.sql_from(), &self.table.column]).ok().is_some_and(|r| !r.is_empty())
     }
 
-    fn count_rows(&self) -> Option<u64> {
+    /// The table's partition row count when rows are read from the table itself.
+    fn row_estimate(&self) -> Option<u64> {
         // The table's own row count stands for the rows read only when they are read from it: a
         // versioned class's table holds other versions' rows, or lacks the Default's edits.
         let own = self.from == self.table.sql_from();
-        let estimate = own
-            .then(|| {
-                self.conn
-                    .query(
-                        "SELECT SUM(p.rows) FROM sys.partitions p WHERE p.object_id = OBJECT_ID(@P1) AND p.index_id IN (0, 1)",
-                        &[&self.table.sql_from()],
-                    )
-                    .ok()
-                    .and_then(|r| first_count(&r))
-            })
-            .flatten();
+        own.then(|| {
+            self.conn
+                .query(
+                    "SELECT SUM(p.rows) FROM sys.partitions p WHERE p.object_id = OBJECT_ID(@P1) AND p.index_id IN (0, 1)",
+                    &[&self.table.sql_from()],
+                )
+                .ok()
+                .and_then(|r| first_count(&r))
+        })
+        .flatten()
+    }
+
+    /// Counts rows omitted only because their row-level SRID differs from the first geometry's
+    /// (including when the inferred SRID is 0, since [`Self::filter`] still enforces `STSrid = 0`),
+    /// within the same bound as the other opening probes. Large tables and tables whose row count
+    /// already timed out skip the scan; a completed zero is silent.
+    fn check_other_srid(&mut self, estimate: Option<u64>) {
+        let srid = i64::from(self.raw_srid);
+        if estimate.is_some_and(|n| n >= EXACT_COUNT_BELOW) {
+            self.info.notes.push(super::other_srid_unchecked_note(srid, super::OtherSridUnchecked::LargeTable));
+            return;
+        }
+        if self.info.count.is_none() {
+            self.info.notes.push(super::other_srid_unchecked_note(srid, super::OtherSridUnchecked::NoCount));
+            return;
+        }
+        let g = ident(&self.table.column);
+        let filter = format!("{g} IS NOT NULL AND {g}.STSrid <> {}{}", self.raw_srid, family_clause(&g, self.family));
+        let sql = format!("SELECT COUNT_BIG(*) FROM {} t WHERE {filter}", self.from);
+        match self.conn.query_within(&sql, &[], PROBE_TIMEOUT) {
+            Ok(Some(rows)) => match first_count(&rows) {
+                Some(rows) => {
+                    if let Some(note) = super::other_srid_note(srid, rows) {
+                        self.info.notes.push(note);
+                    }
+                }
+                None => self.info.notes.push(super::other_srid_unchecked_note(srid, super::OtherSridUnchecked::NoCount)),
+            },
+            Ok(None) => {
+                self.info.notes.push(super::other_srid_unchecked_note(srid, super::OtherSridUnchecked::TimedOut(PROBE_TIMEOUT)));
+            }
+            Err(e) => {
+                self.info.notes.push(super::other_srid_unchecked_note(srid, super::OtherSridUnchecked::Error(&e.to_string())));
+            }
+        }
+    }
+
+    fn count_rows(&self, estimate: Option<u64>) -> Option<u64> {
         match estimate {
             Some(n) if n >= EXACT_COUNT_BELOW => Some(n),
             _ => {
@@ -1280,11 +1327,13 @@ impl SqlServerSource {
     /// and the fields, in the order of the select, with the geometry's box in longitude/latitude
     /// (`None` for one with no place there, [`Reproject::read`]). `None` without an id or a
     /// geometry RustGIS reads. A value of a date field that isn't a date RustGIS holds is null, counted in `unread` ([`Batch::unread_dates`]).
-    fn row_feature(&self, r: &Row, unread: &mut Vec<usize>) -> Option<(Feature, Option<Extent>)> {
+    /// Last, whether the geometry kept only some of its parts ([`wkb::decode_parts`]).
+    fn row_feature(&self, r: &Row, unread: &mut Vec<usize>) -> Option<(Feature, Option<Extent>, bool)> {
         let id = id_of(at(r, 0))?;
-        let super::Placed { geometry, lonlat } = self.reproject.read(wkb::decode(bytes_of(at(r, 1))?)?)?;
+        let (geometry, part) = wkb::decode_parts(bytes_of(at(r, 1))?)?;
+        let super::Placed { geometry, lonlat } = self.reproject.read(geometry)?;
         let attrs = self.info.fields.iter().enumerate().map(|(k, f)| attr_of(f.ty, at(r, k + 2), unread, k)).collect();
-        Some((Feature { id, geometry: Some(geometry), attrs }, lonlat))
+        Some((Feature { id, geometry: Some(geometry), attrs }, lonlat, part))
     }
 
     /// Reads what a request asks for, each statement timing out after `timeout` seconds (else the
@@ -1335,32 +1384,29 @@ impl SqlServerSource {
             (matched, query(&sql)?)
         };
         out.matched = matched;
+        let mut part_kept = 0usize;
         for r in &rows {
             // Dates that aren't ones are counted in the rows kept.
             let mut unread = Vec::new();
-            let Some((f, lonlat)) = self.row_feature(r, &mut unread) else {
+            let Some((f, lonlat, part)) = self.row_feature(r, &mut unread) else {
                 out.skipped += 1;
                 continue;
             };
             // Kept as the table holds it, placed in longitude/latitude to compare with the view.
             if Reproject::within(lonlat.as_ref(), req.extent.as_ref()) {
                 super::add_unread_dates(&mut out.unread_dates, &unread);
+                part_kept += usize::from(part);
                 out.features.push(f);
             }
         }
         out.complete = stride(matched, limit) <= 1 && rows.len() as u64 >= matched;
+        out.notes.extend(super::part_kept_note(part_kept));
         Ok(out)
     }
 
-    /// [`FeatureSource::visit_chunks`], failing once the server has sent nothing for `idle`.
-    fn walk_chunks(
-        &self,
-        extent: Option<Extent>,
-        bytes: usize,
-        visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>,
-        idle: Duration,
-    ) -> Result<Batch> {
-        let mut chunks = super::chunk_memory::Chunker::new(bytes, visit)?;
+    /// Walks the table into `sink` (chunks, or a whole read that takes each type of a collection
+    /// as a row), failing once the server has sent nothing for `idle`.
+    fn walk_rows(&self, extent: Option<Extent>, mut sink: super::chunk_memory::ReadRows<'_>, idle: Duration) -> Result<Batch> {
         let req = Request { extent, limit: usize::MAX, own: None };
         let mut out = Batch { complete: true, ..Batch::default() };
         if self.reproject.is_lonlat()
@@ -1385,22 +1431,26 @@ impl SqlServerSource {
         };
         let bound = self.bound();
         let bound: Vec<&str> = bound.iter().map(String::as_str).collect();
+        let mut part_kept = 0usize;
         self.conn.walk(&sql, &bound, idle, |r| {
             out.matched += 1;
+            let body = bytes_of(at(&r, 1));
+            let held = super::split::check_server_wkb(&sink, body)?;
             let mut unread = Vec::new();
             match self.row_feature(&r, &mut unread) {
                 None => out.skipped += 1,
                 // Kept as the table holds it, placed in longitude/latitude to compare with the box.
-                Some((f, lonlat)) => {
+                Some((f, lonlat, part)) => {
                     if Reproject::within(lonlat.as_ref(), req.extent.as_ref()) {
                         super::add_unread_dates(&mut out.unread_dates, &unread);
-                        chunks.push(f)?;
+                        part_kept += usize::from(super::split::push(&mut sink, f, part, body, held)?);
                     }
                 }
             }
             crate::progress::step(1)
         })?;
-        chunks.flush()?;
+        sink.finish()?;
+        out.notes.extend(super::split::lost_note(&sink, part_kept));
         Ok(out)
     }
 }
@@ -1480,6 +1530,11 @@ impl FeatureSource for SqlServerSource {
         &self.info
     }
 
+    /// A `geography` column's polygons lie on the left of their rings, SQL Server's left-hand rule.
+    fn polygon_on_left(&self) -> bool {
+        self.geography
+    }
+
     fn numbers_rows(&self) -> bool {
         self.projection.numbered
     }
@@ -1522,7 +1577,30 @@ impl FeatureSource for SqlServerSource {
     /// stops the statement once it finds it closed. A wait on a lock is bounded by the session's
     /// lock timeout (30 seconds), as for any read.
     fn visit_chunks(&self, extent: Option<Extent>, bytes: usize, visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
-        self.walk_chunks(extent, bytes, visit, WALK_IDLE)
+        let chunks = super::chunk_memory::Chunker::new(bytes, visit)?;
+        self.walk_rows(extent, super::chunk_memory::ReadRows::Chunks(chunks), WALK_IDLE)
+    }
+
+    fn splits_kinds(&self) -> bool {
+        true
+    }
+
+    fn splits_in_one_read(&self) -> bool {
+        true
+    }
+
+    fn visit_every_kind(
+        &self,
+        check_workspace: &dyn Fn(usize) -> Result<()>,
+        workspace_left: &dyn Fn() -> usize,
+        split: &super::split::SplitProgress,
+        visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
+    ) -> Option<Result<Batch>> {
+        Some(self.walk_rows(
+            None,
+            super::chunk_memory::ReadRows::Whole { check_workspace, workspace_left: Some(workspace_left), visit, split: Some(split) },
+            WALK_IDLE,
+        ))
     }
 }
 
@@ -1978,6 +2056,40 @@ mod tests {
         assert!(tls("protocol version not supported").contains("protocol version"));
     }
 
+    #[test]
+    #[ignore = "needs a live SQL Server database with table creation rights in RUSTGIS_TEST_MSSQL"]
+    fn sqlserver_live_other_srids_are_counted_and_clean_tables_are_silent() {
+        let Ok(address) = std::env::var("RUSTGIS_TEST_MSSQL") else { return };
+        let super::super::duckdb::Database::Sqlserver(address) = super::super::duckdb::Database::parse(&address) else {
+            panic!("not a connection")
+        };
+        let conn = connect(&address, true).unwrap_or_else(|e| panic!("{e}"));
+        let run = |sql: &str| conn.query(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let name = format!("rustgis_srid_test_{}", std::process::id());
+        struct Dropped<'a>(&'a Conn, &'a str);
+        impl Drop for Dropped<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.query(&format!("DROP TABLE IF EXISTS dbo.{0}_mixed, dbo.{0}_clean", self.1), &[]);
+            }
+        }
+        let _dropped = Dropped(&conn, &name);
+        run(&format!("DROP TABLE IF EXISTS dbo.{name}_mixed, dbo.{name}_clean"));
+        run(&format!("CREATE TABLE dbo.{name}_mixed (id INT PRIMARY KEY, g geometry NOT NULL)"));
+        run(&format!("INSERT INTO dbo.{name}_mixed VALUES (1, geometry::Point(1, 2, 4326)), (2, geometry::Point(3, 4, 3857))"));
+        run(&format!("CREATE TABLE dbo.{name}_clean (id INT PRIMARY KEY, g geometry NOT NULL)"));
+        run(&format!("INSERT INTO dbo.{name}_clean VALUES (1, geometry::Point(1, 2, 4326)), (2, geometry::Point(3, 4, 4326))"));
+        let open = |suffix: &str| {
+            let table = find_table(&conn, &format!("{name}_{suffix}")).unwrap_or_else(|e| panic!("{e}"));
+            SqlServerSource::open(conn.clone(), table, Some(Family::Points), None).unwrap_or_else(|e| panic!("{e}"))
+        };
+        let mixed = open("mixed");
+        let losses: Vec<_> = mixed.info().notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedFeature)).collect();
+        assert_eq!(losses.len(), 1, "{:?}", mixed.info().notes);
+        assert!(losses[0].contains("1 row was left out") && losses[0].contains("EPSG:"), "{}", losses[0].text);
+        let clean = open("clean");
+        assert!(!clean.info().notes.iter().any(|n| n.contains("doesn't fix a coordinate system")), "{:?}", clean.info().notes);
+    }
+
     /// `RUSTGIS_TEST_MSSQL=… cargo test -- --ignored sqlserver_live_zm`: creates and drops two
     /// tables in the database.
     #[test]
@@ -2165,7 +2277,9 @@ mod tests {
         assert!(ended(&mut writer, walker), "session {walker} still waits on the lock");
         // With nothing to cancel it, a walk fails once the server has sent nothing for its bound.
         let walker = spid();
-        let idle = src.walk_chunks(None, 64 * 1024, &mut |_| Ok(()), Duration::from_secs(2));
+        let mut discard = |_| Ok(());
+        let chunks = super::super::chunk_memory::Chunker::new(64 * 1024, &mut discard).unwrap();
+        let idle = src.walk_rows(None, super::super::chunk_memory::ReadRows::Chunks(chunks), Duration::from_secs(2));
         assert!(matches!(&idle, Err(DataError::Format(m)) if m.contains("sent nothing for 2 seconds")), "{idle:?}");
         assert!(ended(&mut writer, walker), "session {walker} still waits on the lock");
         writer.run("ROLLBACK");

@@ -5,6 +5,7 @@
 //! [`Session::run`]. Programmatic calls never open dialogs.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub mod attention;
 pub mod box_edit;
 pub mod circle_edit;
 pub mod cmd;
@@ -14,6 +15,10 @@ mod construction;
 pub mod cooperative;
 pub mod durable;
 pub mod extensions;
+mod failure;
+#[cfg(not(target_arch = "wasm32"))]
+pub use failure::BackgroundStart;
+pub use failure::{StartedOn, given_file};
 pub mod geometry_calc;
 pub mod grids;
 pub mod image_grid;
@@ -55,6 +60,7 @@ mod tests;
 mod undo_memory;
 
 pub use project::Project;
+pub use project::capabilities::{commands_capabilities, unknown_capabilities};
 pub use rustgis_analysis as analysis;
 pub use rustgis_data as data;
 pub use rustgis_geom as geom;
@@ -77,6 +83,9 @@ pub struct UrlRequest {
     view: Option<[f64; 4]>,
 }
 impl UrlRequest {
+    pub fn key(&self) -> u64 {
+        self.key
+    }
     pub fn params(&self) -> &Value {
         &self.params
     }
@@ -92,7 +101,10 @@ pub const READ_BUDGET_KEY: &str = "whole_read_budget";
 /// The prefix for this version's whole-read cap preference.
 pub const READ_BUDGET_VERSION: &str = "v1:";
 
+/// What a command's handler returns.
 pub type CmdResult = Result<Value, String>;
+/// [`CmdResult`] with an error that says what is known of the failure ([`Session::run_detailed`]).
+pub type RunResult = Result<Value, rustgis_data::cmd_error::CmdError>;
 
 /// A download that landed read already: its layer, and what reading it skipped or noticed.
 pub(crate) type LandedRead = Box<(rustgis_data::Dataset, rustgis_data::ReadReport)>;
@@ -103,7 +115,7 @@ pub(crate) enum OffTheWindow {
     None,
     TableEdit { name: &'static str, handler: cmd::edit::TableHandler, read: Option<cmd::reads::ReadSpec> },
     Read(cmd::reads::ReadSpec),
-    Export { name: &'static str, start: cmd::exports::Start },
+    Export { name: &'static str, start: cmd::exports::Start, opens: Option<cmd::exports::Opens> },
     Raster { name: &'static str, start: cmd::workflows::Start },
 }
 
@@ -152,6 +164,14 @@ pub struct CommandSpec {
     pub run: policy::Handler,
     /// Reviewed reach, independently consumed by the engine policy.
     pub effects: policy::Effects,
+    /// Optional parameter-dependent effects declared by the command itself (#1316, #2642).
+    pub(crate) param_effects: Option<fn(&Value) -> policy::Effects>,
+    /// Whether an explicit `"path": null` means no output file (stay in memory) rather than a
+    /// place key reaching files (#1316, #2642).
+    pub(crate) null_path_in_memory: bool,
+    /// Optional predicate declaring when a `Files`-marked command stays inside the in-memory
+    /// project (e.g. `raster.mosaic` over in-memory layers with no output `path`) (#1316, #2642).
+    pub(crate) stays_in_project: Option<fn(&Session, &Value) -> bool>,
     /// Reviewed builtin durable-output roles. Extension parameters remain opaque.
     pub(crate) roles: Option<&'static [ParamRole]>,
     /// Pure executor-owned resolution for commands whose inputs exceed the common layer selector.
@@ -198,6 +218,9 @@ impl CommandSpec {
             enabled: always,
             run: policy::Handler::new(run),
             effects: policy::Effects::UNREVIEWED,
+            param_effects: None,
+            null_path_in_memory: false,
+            stays_in_project: None,
             roles: None,
             inputs: None,
             transition: None,
@@ -232,7 +255,17 @@ impl CommandSpec {
     }
     /// An export's progress label and the preparation function that captures its inputs.
     pub(crate) const fn export(mut self, name: &'static str, start: cmd::exports::Start) -> Self {
-        self.off_the_window = OffTheWindow::Export { name, start };
+        self.off_the_window = OffTheWindow::Export { name, start, opens: None };
+        self
+    }
+    /// What an export opens in the session before its preparation function reads it (a saved login
+    /// is read, as a request to it reads it): it needs the session to change, which `start` can't.
+    /// It runs where the export starts, on the command's own run and where the app starts it.
+    pub(crate) const fn opens(mut self, opens: cmd::exports::Opens) -> Self {
+        debug_assert!(matches!(self.off_the_window, OffTheWindow::Export { .. }), "opens follows export");
+        if let OffTheWindow::Export { name, start, .. } = self.off_the_window {
+            self.off_the_window = OffTheWindow::Export { name, start, opens: Some(opens) };
+        }
         self
     }
     /// A raster command's progress label and the preparation function that captures its inputs.
@@ -260,6 +293,21 @@ impl CommandSpec {
     /// Declares the effects reviewed for this command; omitted declarations fail closed.
     pub const fn effects(mut self, effects: policy::Effects) -> Self {
         self.effects = effects;
+        self
+    }
+    /// Declares parameter-dependent additive effects for this command (#1316, #2642).
+    pub(crate) const fn param_effects(mut self, f: fn(&Value) -> policy::Effects) -> Self {
+        self.param_effects = Some(f);
+        self
+    }
+    /// Declares that an explicit `"path": null` means no output file (stay in memory) (#1316, #2642).
+    pub(crate) const fn null_path_in_memory(mut self) -> Self {
+        self.null_path_in_memory = true;
+        self
+    }
+    /// Declares when a command that may reach files stays inside the in-memory project (#1316, #2642).
+    pub(crate) const fn stays_in_project(mut self, f: fn(&Session, &Value) -> bool) -> Self {
+        self.stays_in_project = Some(f);
         self
     }
     /// Declares builtin durable-output roles; an empty list uses reviewed common parameter rules.
@@ -498,6 +546,22 @@ pub(crate) fn ignored_keys(name: &str, unknown: Vec<&str>, known: &[&str]) -> Op
     Some(format!("{name} ignores {} (it reads {reads})", rustgis_analysis::quoted_keys(unknown)))
 }
 
+/// The keys of `params` that command `spec` doesn't read, with the keys it declares, or None
+/// when `params` isn't an object or `spec`'s parameters are free-form.
+fn unread_command_keys<'a>(spec: &CommandSpec, params: &'a Value) -> Option<(Vec<&'a str>, Vec<&'static str>)> {
+    let (Value::Object(given), Some(known)) = (params, spec.param_keys()) else { return None };
+    let unknown = given.keys().map(String::as_str).filter(|k| !known.contains(k)).collect();
+    Some((unknown, known))
+}
+
+/// The refusal of a model's call with keys `unknown` that `name` doesn't read: those keys and the
+/// parameters it reads (`reads`), so the model can correct itself in one call (decision D1 of the
+/// agent plan: run without them, a call could make part of a change that then needs Undo).
+pub(crate) fn unread_refusal_text(name: &str, unknown: Vec<&str>, reads: &str) -> String {
+    rustgis_data::error::ErrorCode::InvalidParameter
+        .message(format!("{name} doesn't read {}, so nothing was run; its parameters: {reads}", rustgis_analysis::quoted_keys(unknown)))
+}
+
 /// `s` cut to `n` characters, with `…` when cut.
 fn clip(s: &str, n: usize) -> String {
     if s.chars().count() > n { s.chars().take(n).chain(['…']).collect() } else { s.to_string() }
@@ -527,7 +591,7 @@ pub(crate) fn listed_text(v: Vec<notice_text::NoticeText>) -> notice_text::Notic
 }
 
 /// Layer names for a notice: the first [`NAMES_SAID`], each clipped, and how many more.
-fn names_said(names: &[String]) -> String {
+pub(crate) fn names_said(names: &[String]) -> String {
     let shown: Vec<String> = names.iter().take(NAMES_SAID).map(|n| clip(n, 80)).collect();
     match names.len().saturating_sub(NAMES_SAID) {
         0 => shown.join(", "),
@@ -537,14 +601,14 @@ fn names_said(names: &[String]) -> String {
 
 /// What a raster layer read in place holds for its statistics and tools, when it holds an
 /// overview of the image the map draws. A file on this computer (`tools_read_file`) is read again
-/// by each geoprocessing tool and each command that makes a raster in the background, at the
-/// finest level it can hold ([`crate::cmd::gp`], [`crate::cmd::workflows::Input`]).
+/// by each geoprocessing tool, Line Of Sight and each command that makes a raster in the
+/// background, at the finest level it can hold ([`crate::cmd::gp`], [`crate::cmd::workflows::Input`]).
 pub(crate) fn in_place_overview(d: &rustgis_data::raster::Raster, tools_read_file: bool) -> Option<String> {
     let (fw, fh) = d.overview?;
     let (w, h) = (d.width, d.height);
     Some(if tools_read_file {
         format!(
-            "read in place: the map draws its {fw} × {fh} pixels as it needs them, and geoprocessing tools and the commands that make a raster read the file (at the finest level they can hold, GeoLibre tools whole), while statistics, histograms, plugin tools, Build Mosaic, Train Deep Learning Model, Polygons to Raster's template grid and other raster commands read a {w} × {h} overview"
+            "read in place: the map draws its {fw} × {fh} pixels as it needs them, and geoprocessing tools, Line Of Sight (except in the app from a script, the Assistant or an attached agent) and the commands that make a raster read the file (at the finest level they can hold, GeoLibre tools whole), while statistics, histograms, the Profile pane, plugin tools, Build Mosaic, Train Deep Learning Model, Polygons to Raster's template grid and other raster commands read a {w} × {h} overview"
         )
     } else {
         format!(
@@ -745,12 +809,42 @@ pub struct Notice {
     /// The Shaded Reliefs whose landing it says (`Session::reliefs_landing` entries): a command
     /// that withdraws it records them again, to be said at the next look (#3837).
     reliefs: Vec<(u64, u32)>,
+    /// The troubleshooting history's record of it, once it is said (not while it is held).
+    record: Option<u64>,
+    /// The top-level command whose run said it, as the history's record names it.
+    command: Option<String>,
+    /// What is known of the failure it says, when it is a command's own error
+    /// ([`Session::run_detailed`]).
+    failed: Option<rustgis_data::cmd_error::Failed>,
 }
 
 impl Notice {
     /// The cause when this notice describes a classified data loss.
     pub fn loss(&self) -> Option<rustgis_data::loss::LossCode> {
         self.loss
+    }
+
+    /// Its entry in the troubleshooting history ([`rustgis_data::diagnostics::Record::id`]), where
+    /// the whole message stays: a short notification can lead there.
+    pub fn record(&self) -> Option<u64> {
+        self.record
+    }
+
+    /// The id of the top-level command whose run said it, if a command did.
+    pub fn command(&self) -> Option<&str> {
+        self.command.as_deref()
+    }
+
+    /// What is known of the failure it says, when it is the error a command run through
+    /// [`Session::run_detailed`] returned: what it left and what it was about.
+    pub fn failed(&self) -> Option<&rustgis_data::cmd_error::Failed> {
+        self.failed.as_ref()
+    }
+
+    /// This read failure has its own cue in the Needs attention badge. Keep the notice for History
+    /// and command clients, while the desktop and browser skip its transient notification.
+    pub fn is_source_attention(&self) -> bool {
+        matches!(self.localized, Some(notice_text::NoticeText::SourceAttention(_)))
     }
 
     /// Deferred interface text, or `None` for an ordinary notice whose text is already final.
@@ -775,6 +869,7 @@ const MAX_LOSS_NOTICE_KINDS: usize = 32;
 
 /// The file a project belongs to, which undo restores with it.
 #[derive(PartialEq, Eq)]
+#[cfg_attr(test, derive(Clone))]
 struct ProjectFiles {
     identity: u64,
     path: Option<PathBuf>,
@@ -818,10 +913,41 @@ pub(crate) fn bug(what: &str, payload: &(dyn std::any::Any + Send)) -> String {
     rustgis_data::incident::bug(what, payload)
 }
 
-/// What a command run worked on, as its parameters name it, for the messages it says: a layer, a
-/// table or an input by name, cut short. File paths are left out, as they can hold a login.
-fn run_target(params: &Value) -> Option<String> {
-    let name = ["layer", "table", "input", "map"].iter().find_map(|key| params.get(*key).and_then(Value::as_str))?;
+impl Session {
+    /// The tool a top-level command runs, by name, with the tool's own parameters: `gp.run`'s, or
+    /// the run on another thread that `gp.finish` lands (only when the current caller owns it).
+    fn run_tool(&self, command: &str, params: &Value) -> Option<(String, Value)> {
+        match command {
+            "gp.run" => {
+                let spec = params.get("tool").and_then(Value::as_str).and_then(crate::cmd::gp::resolve_tool)?;
+                Some((spec.name.to_string(), params.get("params").cloned().unwrap_or(Value::Null)))
+            }
+            "gp.finish" => {
+                let id = params.get("id").and_then(Value::as_u64)?;
+                self.pending
+                    .iter()
+                    .find(|run| run.id == id && self.same_owner(&run.continuation).is_ok())
+                    .map(|run| (run.tool.clone(), run.params.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// What a tool's inner parameters worked on, only while it names a layer in the map in view or
+    /// a table in the project, as a tool binds its input: otherwise the tool reads it as a file (some
+    /// accept an on-disk path in `input`), which a run's target never names, even when another map
+    /// has a layer of that name.
+    pub(crate) fn tool_run_target(&self, params: &Value) -> Option<String> {
+        let name = ["layer", "input"].iter().find_map(|key| params.get(*key).and_then(Value::as_str))?;
+        let name = name.trim();
+        if self.map().layer_by_name(name).is_none() && crate::project::find_table(&self.project.tables, name).is_none() {
+            return None;
+        }
+        format_run_target(name)
+    }
+}
+
+fn format_run_target(name: &str) -> Option<String> {
     let name = name.trim();
     if name.is_empty() {
         return None;
@@ -833,6 +959,13 @@ fn run_target(params: &Value) -> Option<String> {
         cut.push('…');
     }
     Some(cut)
+}
+
+/// What a command run worked on, as its parameters name it, for the messages it says: a layer, a
+/// table or an input by name, cut short. File paths are left out, as they can hold a login.
+fn run_target(params: &Value) -> Option<String> {
+    let name = ["layer", "table", "input", "map"].iter().find_map(|key| params.get(*key).and_then(Value::as_str))?;
+    format_run_target(name)
 }
 
 /// An undo or redo step: the project before it, the layout open then, its label, who made it,
@@ -894,18 +1027,21 @@ struct PutAside {
     /// the previous project mustn't land in the next one.
     pending: Vec<PendingRun>,
     file_outputs: Vec<cmd::gp::PendingFile>,
+    /// The DEMs its open left to be read after it showed (#4383): a block off one, dropped when it
+    /// lands after a rollback, is dropped as the open would have dropped it.
+    terrain_blocks_opening: std::collections::HashMap<u64, (u64, u64)>,
     #[cfg(feature = "geolibre")]
     started: Vec<(u64, rustgis_geolibre::Job, serde_json::Value, u64, policy::Continuation)>,
     plugin_runs: Vec<cmd::gp::StartedRun>,
     downloading: Vec<u64>,
-    downloaded: Vec<(u64, Vec<u8>)>,
+    downloaded: Vec<(u64, std::sync::Arc<Vec<u8>>)>,
     downloaded_reach: Vec<(u64, render::rustgis_tiles::address::Reach)>,
     url_requests: Vec<UrlRequest>,
     policy_work: policy::downloads::Work,
     landed_reads: Vec<(u64, LandedRead)>,
     landed_windows: Vec<(u64, cmd::layer::CogWindow)>,
     #[cfg(not(target_arch = "wasm32"))]
-    landed_pages: Vec<(u64, cmd::raster::DownloadRead)>,
+    landed_pages: Vec<(u64, cmd::raster::PreparedDownload)>,
     /// Its database layers opening off the frame: said as they land if it comes back.
     #[cfg(not(target_arch = "wasm32"))]
     opening_databases: Vec<cmd::connections::OpeningDatabase>,
@@ -922,6 +1058,8 @@ struct PutAside {
     raster_results: Vec<(u64, cmd::workflows::Made)>,
     raster_runs: Vec<(u64, policy::Continuation)>,
     edit_counts: std::collections::HashMap<u32, cmd::design::EditCounts>,
+    /// Deferred raster reads of the put-aside project: finalized only if the replacement commits.
+    abandoned_open_reads: Vec<project_log::LandedOpenInput>,
 }
 
 /// What the steps of one transaction did ([`Session::shared_step`]).
@@ -951,6 +1089,71 @@ struct Restored {
     layers: Vec<rustgis_map::LayerMark>,
 }
 
+/// A live PostGIS layer currently open in the session (loaded for editing or streamed), tracked
+/// in an `Arc<Mutex<...>>` so a background `pg.exportLayer` with `replace: true` can re-check
+/// right before `DROP TABLE` whether a layer was loaded from the target table while it ran.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub(crate) struct LivePostgisLayer {
+    pub(crate) instance_id: u64,
+    pub(crate) name: String,
+    pub(crate) origin: rustgis_map::source::PostgisOrigin,
+    pub(crate) server_id: Option<String>,
+    /// Live handle for streamed PostGIS layers so reconnect invalidation (`*slot = None`) is
+    /// observed immediately by background `pg.exportLayer` workers.
+    pub(crate) live_source: Option<std::sync::Arc<dyn rustgis_data::source::FeatureSource>>,
+    /// Non-`None` for temporary in-flight load reservations (`Session::reserve_live_postgis`).
+    pub(crate) reservation_id: Option<u64>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl LivePostgisLayer {
+    /// Current server identity, reading the live source handle when present so reconnect
+    /// invalidation is visible immediately without waiting for `sync_live_postgis`.
+    pub(crate) fn current_server_id(&self) -> Option<String> {
+        if let Some(src) = &self.live_source { src.postgis_server_id() } else { self.server_id.clone() }
+    }
+}
+
+/// RAII guard removing a temporary `live_postgis` reservation when a PostGIS load finishes or
+/// fails.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct LivePostgisReservation {
+    slot: std::sync::Arc<std::sync::Mutex<Vec<LivePostgisLayer>>>,
+    id: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl LivePostgisReservation {
+    /// Reserves a PostGIS table directly against a shared `live_postgis` slot (e.g. from a
+    /// background `add_database_ahead` worker before probing begins).
+    pub(crate) fn new(
+        slot: std::sync::Arc<std::sync::Mutex<Vec<LivePostgisLayer>>>,
+        name: String,
+        origin: rustgis_map::source::PostgisOrigin,
+        server_id: Option<String>,
+    ) -> Self {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(LivePostgisLayer {
+            instance_id: u64::MAX,
+            name,
+            origin,
+            server_id,
+            live_source: None,
+            reservation_id: Some(id),
+        });
+        Self { slot, id }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for LivePostgisReservation {
+    fn drop(&mut self) {
+        self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|e| e.reservation_id != Some(self.id));
+    }
+}
+
 pub struct Session {
     pub(crate) constructions: construction::Cache,
     policy: policy::State,
@@ -968,6 +1171,16 @@ pub struct Session {
     /// What was run in this session (#797), whatever project was open: kept in memory only, so
     /// a saved or shared project carries none of it.
     pub log: project_log::SessionLog,
+    /// Rasters a project's open read after it showed, landed, waiting to be added to its log entry
+    /// ([`Session::apply_landed_open_inputs`]).
+    pub(crate) landed_open_inputs: Vec<project_log::LandedOpenInput>,
+    /// The reads of that kind still to land, by the open and the file ([`Session::note_open_reads`]).
+    pub(crate) open_reads: std::collections::BTreeMap<(u64, String), project_log::OpenRead>,
+    /// Non-mark fingerprints already evicted past [`project_log::LOG_LIST_ITEMS`] for an open
+    /// generation while deferred reads for that open are still outstanding, so a shared sidecar
+    /// (e.g. `scene.wld` shared by `scene.tif` and `scene.tiff`) past the 100-item limit is
+    /// counted once in `inputs_omitted` (#4872). Empty for opens that stay within the limit.
+    pub(crate) open_read_seen: std::collections::BTreeMap<u64, std::collections::BTreeSet<rustgis_data::provenance::Fingerprint>>,
     /// Package this project was opened from, protected as an input without making it the save
     /// destination. Kept after Save As; cleared when a different project starts.
     opened_package: Option<PathBuf>,
@@ -1060,11 +1273,15 @@ pub struct Session {
     /// (`map.addTiles` with `"view": true`), or a PMTiles/MBTiles archive whose bounds it goes to, and the
     /// camera and owning map instance then: moved or switched since, the map stays.
     pub style_view: Option<(rustgis_map::TileLayer, Camera, u64)>,
-    /// Whether commands wait for in-place raster overviews and assigned point cloud opens.
+    /// Whether commands wait for in-place raster overviews, assigned point cloud opens and, as a
+    /// project or layer file opens, its saved conversions.
     /// The command line, Python and tests wait, with bounded waits on native targets.
     /// Desktop and browser sessions take the results as the map draws. Failed raster reads
     /// can retry through [`Session::read_in_place_again`].
     pub in_place_wait: bool,
+    /// Set by the app around the `raster.gcpRead` of a file the user picked: a system its text defines is that file's
+    /// and isn't counted as typed in a command. Not a parameter, which any caller could give.
+    pub picked_file_text: bool,
     /// [`Session::read_in_place_again`] has started a read since this was last cleared, from a
     /// command or a frame: a copy of the maps made before doesn't have it.
     pub in_place_retried: bool,
@@ -1159,6 +1376,9 @@ pub struct Session {
     cog_headers_seen: u64,
     /// Last loaded DEM and block extent validated for each live map; no pixel buffers retained.
     terrain_blocks_checked: std::collections::HashMap<u64, cmd::terrain_blocks::Checked>,
+    /// The maps whose saved block's DEM the last open left to be read after it showed, with the
+    /// DEM layer and its read (`cmd::terrain_blocks::opened_with_dems_unread`, #4383).
+    terrain_blocks_opening: std::collections::HashMap<u64, (u64, u64)>,
     /// Layer whose attribute table is open.
     pub table_layer: Option<u32>,
     /// The standalone table shown in the attribute table instead of a layer, by its id.
@@ -1169,6 +1389,14 @@ pub struct Session {
     /// The PostGIS database that layers loaded for editing work with (`pg.connect`): its
     /// connection, never with its password. Kept for the session, not in the project.
     pub postgis: Option<String>,
+    /// Server-side identity (`<system_identifier>:<datname>`) of the active [`Self::postgis`]
+    /// connection, when the server allows reading `pg_control_system()`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) postgis_server_id: Option<String>,
+    /// Live snapshot of PostGIS layers across every map in this session, shared with background
+    /// `pg.exportLayer` workers so `replace: true` re-checks active readers right before `DROP TABLE`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) live_postgis: std::sync::Arc<std::sync::Mutex<Vec<LivePostgisLayer>>>,
     /// Source layers' row versions that `pg.saveEdits` or `gpkg.saveEdits` saved over: a layer back on one
     /// (undone, or restored by a failed command, past a save) would write its edits again.
     /// Outside the project, so undo keeps it.
@@ -1180,6 +1408,18 @@ pub struct Session {
     /// neighbourhood. Not in the project. A script or model's copy (`workflows::ahead_on_copy`)
     /// takes it; other copies (a layout preview, a QGIS import) run no zoom to a point.
     point_scale: Option<f64>,
+    /// Where ArcGIS packages are unpacked ([`Session::set_packages_folder`]); `None` for the
+    /// default, the user's documents ([`rustgis_data::dirs::packages_dir`]).
+    packages_folder: Option<std::path::PathBuf>,
+    /// The unpacked packages whose left-out parts this session has said, so that adding their
+    /// layers one at a time (as the layer picker does) says them once: each by its folder and what
+    /// tells the package from another that takes the folder. The browser opens none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) packages_said: std::collections::HashSet<(std::path::PathBuf, String)>,
+    /// Leaves unpacking folders that couldn't be removed to another session to say
+    /// ([`Session::leave_packages_left_behind`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    leaves_left_behind: bool,
     /// Mensuration results (Imagery › Mensuration › Results).
     pub measurements: Vec<serde_json::Value>,
     /// The last topology check's errors (Edit › Error Inspector).
@@ -1236,6 +1476,8 @@ pub struct Session {
     undo_memory: undo_memory::Budget,
     /// Whole reads of layers read in place, kept for the tools that follow ([`cmd::kept_read`]).
     pub(crate) kept_read: cmd::kept_read::KeptRead,
+    /// What the latest Check Geometry of each layer found this session ([`attention::geometry`]).
+    pub geometry_checks: attention::geometry::GeometryChecks,
     /// History set aside for edits running in the background, and the project's state then
     /// ([`Session::remember_room`]).
     rooms: Vec<(undo_memory::AsideSlot, (u64, usize), usize, String)>,
@@ -1247,6 +1489,10 @@ pub struct Session {
     /// the command fails ([`PutAside`]); and how deep commands run within commands now.
     put_aside: Option<Box<PutAside>>,
     pub(crate) depth: u32,
+    /// The maps there when the outermost mutating transaction started, or when it replaced the
+    /// project: only one of them follows the first layer's coordinate system, not one a step inside
+    /// the transaction made ([`cmd::project::first_layer_watch`]).
+    pub(crate) first_layer_maps: Option<std::collections::HashSet<u64>>,
     /// Only the command's registered id, never its parameters. Nested commands restore this.
     pub(crate) diagnostic_source: Option<&'static str>,
     /// The top-level command running, as the messages it says remember it, and how many have run.
@@ -1294,9 +1540,17 @@ pub struct Session {
     /// A smaller limit than [`cmd::exports::MAX_DOWNLOAD_BYTES`] for a test to reach.
     #[cfg(test)]
     pub(crate) download_cap: Option<usize>,
+    /// Exercises the web app's GeoLibre runs left to the app by plugin commands
+    /// ([`cmd::plugins::geolibre_runs`]) and the assistant in native tests.
+    #[cfg(any(test, all(feature = "testing", debug_assertions)))]
+    pub(crate) geolibre_runs_left: bool,
     /// Asynchronous runs started and not yet complete: (id, job, resolved params, start time).
     #[cfg(feature = "geolibre")]
     pub(crate) started: Vec<(u64, rustgis_geolibre::Job, serde_json::Value, u64, policy::Continuation)>,
+    /// The staged input files asynchronous GeoLibre runners still hold. Weak references keep the
+    /// count independent of the open project and let a runner's last copy free its room.
+    #[cfg(feature = "geolibre")]
+    pub(crate) staged_geolibre_files: Vec<std::sync::Weak<Vec<(String, Vec<u8>)>>>,
     /// Plugin tool runs started and not yet complete (`gp::plugin_start`).
     pub(crate) plugin_runs: Vec<cmd::gp::StartedRun>,
     /// Plugins' panels, by plugin id: the widgets' values and what the plugin last said about
@@ -1312,7 +1566,7 @@ pub struct Session {
     /// Data downloads of this project under way (Home › Add › Add Data › From URL), by id.
     downloading: Vec<u64>,
     /// Downloads that landed, waiting for `layer.addDownload`.
-    pub(crate) downloaded: Vec<(u64, Vec<u8>)>,
+    pub(crate) downloaded: Vec<(u64, std::sync::Arc<Vec<u8>>)>,
     /// Where downloads connected, as the front end saw it ([`Session::download_read_at`]).
     pub(crate) downloaded_reach: Vec<(u64, render::rustgis_tiles::address::Reach)>,
     /// Downloads that landed already read (an ArcGIS layer's protocol buffer pages, joined),
@@ -1324,7 +1578,7 @@ pub struct Session {
     /// PDF pages the app drew off the frame from a download whose bytes landed with them, waiting
     /// for `layer.addDownload` too (#2336).
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) landed_pages: Vec<(u64, cmd::raster::DownloadRead)>,
+    pub(crate) landed_pages: Vec<(u64, cmd::raster::PreparedDownload)>,
     /// Downloads a command asked for where nothing may wait (the browser): the parameters of
     /// `layer.addUrl` calls, for the front end to fetch and add (see [`Session::take_url_requests`]).
     pub(crate) url_requests: Vec<UrlRequest>,
@@ -1336,6 +1590,8 @@ pub struct Session {
     /// Each command has its own: [`Session::guarded`] clears it on entry and puts the enclosing
     /// command's back on exit.
     request_only: bool,
+    /// What the outermost command has done so far ([`failure`]).
+    attempt: failure::Attempt,
     /// What the commands run as steps of the transaction running now did ([`Session::shared_step`]):
     /// the one account scripts, tasks and plugins decide their undo step from.
     pub(crate) shared_steps: StepTally,
@@ -1362,12 +1618,24 @@ pub struct Session {
     pub(crate) url_waits: cmd::plugins::fetch::UrlWaits,
     /// The number of the last download request ([`Session::request_url`]).
     next_request: u64,
+    /// Request numbers created or joined by [`Session::request_url`] while
+    /// [`Session::track_url_requests`] is active (`None` outside tracked calls so other
+    /// adapters never retain request history, #5114).
+    last_url_requests: Option<Vec<u64>>,
     /// The download requests of the plugin call running now (none outside one): each one's
     /// number, and what was asked.
     pub(crate) call_requests: Option<Vec<(u64, serde_json::Value)>>,
     /// The data cube summaries the plugin call running now left to read off the frame (#3183),
     /// until the call is kept to run again.
     pub(crate) call_summaries: Vec<cmd::plugins::summary::Left>,
+    /// The GeoLibre runs the plugin call running now left to the app in the web app (#3890), by
+    /// request number, with their tools' names, until the call is kept to run again.
+    pub(crate) call_geolibre_runs: Vec<(u64, cmd::gp::ExternalRun, String)>,
+    /// The plugin command running now, so a replacement does not count its own queued GeoLibre run.
+    pub(crate) call_plugin_command: Option<String>,
+    /// The map, layers and tables that existed when the plugin call running now started, so a
+    /// deferred GeoLibre run refuses inputs created in the same call before staging.
+    pub(crate) call_geolibre_baseline: Option<cmd::plugins::geolibre_runs::CallBaseline>,
     /// While a plugin command runs again for its downloads: what each one asked for, and what
     /// adding it answered, for its `layer.addUrl` to answer once.
     pub(crate) rerun_landed: Vec<(serde_json::Value, CmdResult, cmd::plugins::fetch::Added)>,
@@ -1453,6 +1721,10 @@ pub struct Session {
     /// Full-resolution spectral points read by a script worker, consumed without live file I/O.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) points_ahead: Option<cmd::imagery::PointsAhead>,
+    /// Trailing `layer.addSql` queries prepared by a script worker past its copy-ahead prefix,
+    /// consumed by line number when the live script reaches each line (#4846).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) sql_ahead: std::collections::VecDeque<(usize, cmd::layer::PreparedSql)>,
     /// Where the requests a copy of the session makes for a model's run ahead go
     /// ([`cmd::workflows::ahead_on_copy`]): the session's own Diagnostics, as when they're made
     /// there. Its notices stay its own: the run there says them.
@@ -1475,6 +1747,17 @@ pub struct Session {
     /// ([`rustgis_analysis::control::Control::stoppable`]). A program that calls it (an agent, a
     /// CI job) may wait with a timeout, so there they keep their caps.
     pub stoppable: bool,
+    /// Declared last so `project`, `undo`, `redo`, and `put_aside` drop before pruning dead
+    /// network-graph cache entries (#2640), without preventing partial moves out of `Session`.
+    _network_cache_purge: NetworkCachePurgeGuard,
+}
+
+struct NetworkCachePurgeGuard;
+
+impl Drop for NetworkCachePurgeGuard {
+    fn drop(&mut self) {
+        rustgis_analysis::network::purge_dead_cache();
+    }
 }
 
 /// The most `layer.addUrl` requests kept for the front end at a time.
@@ -1640,7 +1923,8 @@ fn forget_label_state_of_removed_features(before: &Project, after: &mut Project)
 
 /// Why command `label` can't edit streamed layer `layer`, refused up front or undone after.
 fn streamed_refusal(label: &str, layer: &str) -> String {
-    format!("{label}: {layer} is read in place from its file; Load All Features (layer.loadAll) to edit it")
+    let detail = format!("{label}: {layer} is read in place from its file; Load All Features (layer.loadAll) to edit it");
+    rustgis_data::error::ErrorCode::LayerReadInPlace.message(format!("Load all features in '{layer}' before editing it.\n\n{detail}"))
 }
 
 /// Commands that change a layer's features or fields, refused on streamed layers (whose features
@@ -1662,6 +1946,49 @@ pub(crate) fn edits_features(id: &str) -> bool {
 }
 
 impl Session {
+    /// Reserves a PostGIS table in `live_postgis` while it is being loaded, so a concurrent
+    /// background `pg.exportLayer` (`replace: true`) cannot drop the table before the new layer
+    /// lands in the map.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn reserve_live_postgis(
+        &self,
+        name: String,
+        origin: rustgis_map::source::PostgisOrigin,
+        server_id: Option<String>,
+    ) -> LivePostgisReservation {
+        LivePostgisReservation::new(self.live_postgis.clone(), name, origin, server_id)
+    }
+
+    /// Refreshes the shared snapshot of open PostGIS layers across every map in this session, for
+    /// background `pg.exportLayer` workers checking concurrent loads before `DROP TABLE`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn sync_live_postgis(&self) {
+        let mut live = Vec::new();
+        for map in &self.project.maps {
+            for layer in &map.layers {
+                let origin =
+                    layer.postgis.as_ref().map(|edit| &edit.origin).or_else(|| layer.source.as_ref().and_then(|src| src.postgis.as_ref()));
+                if let Some(origin) = origin {
+                    let live_source = layer.source.as_ref().and_then(rustgis_map::source::SourceLayer::source_handle);
+                    live.push(LivePostgisLayer {
+                        instance_id: layer.instance_id(),
+                        name: layer.name.clone(),
+                        origin: origin.clone(),
+                        server_id: if let Some(src) = layer.source.as_ref() {
+                            src.postgis_server_id()
+                        } else {
+                            layer.postgis_server_id.clone()
+                        },
+                        live_source,
+                        reservation_id: None,
+                    });
+                }
+            }
+        }
+        let mut guard = self.live_postgis.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        live.extend(guard.iter().filter(|e| e.reservation_id.is_some()).cloned());
+        *guard = live;
+    }
     /// Attributes replayed selection effects to their initiating script/model. Ordinary
     /// synchronous actions take a fresh admission, so later user intent wins over queued work.
     pub(crate) fn selection_epoch(&self) -> u64 {
@@ -1721,6 +2048,8 @@ impl Session {
         // cloud-optimised GeoTIFFs' overviews for raster layers read in place.
         render::rustgis_tiles::remote::install();
         map::raster::set_in_place_reader(render::rustgis_tiles::cog::raster::overview);
+        // A scan fitted to control points is warped again as its project opens.
+        cmd::imagery::register_georef();
         // A large tiled GeoTIFF on this computer is read in place too, on the desktop (#2761).
         #[cfg(not(target_arch = "wasm32"))]
         map::raster::set_tiled_probe(crate::cmd::raster::tiled_in_place);
@@ -1735,6 +2064,9 @@ impl Session {
             basemap_choices: 0,
             path: None,
             log: project_log::SessionLog::default(),
+            landed_open_inputs: Vec::new(),
+            open_reads: std::collections::BTreeMap::new(),
+            open_read_seen: std::collections::BTreeMap::new(),
             opened_package: None,
             file_identity: 0,
             state: 0,
@@ -1771,6 +2103,7 @@ impl Session {
             view_size: (1200.0, 720.0),
             style_view: None,
             in_place_wait: true,
+            picked_file_text: false,
             in_place_retried: false,
             on_window_thread: false,
             notices: Vec::new(),
@@ -1804,6 +2137,7 @@ impl Session {
             offers_grid_downloads: false,
             cog_headers_seen: 0,
             terrain_blocks_checked: Default::default(),
+            terrain_blocks_opening: Default::default(),
             table_layer: None,
             table_standalone: None,
             clipboard: None,
@@ -1835,17 +2169,28 @@ impl Session {
             measurements: Vec::new(),
             auto_cache: false,
             point_scale: None,
+            packages_folder: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            packages_said: std::collections::HashSet::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            leaves_left_behind: false,
             postgis: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            postgis_server_id: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            live_postgis: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             saved_over: Vec::new(),
             undo: Vec::new(),
             redo: Vec::new(),
             undo_memory: undo_memory::Budget::default(),
             kept_read: cmd::kept_read::KeptRead::default(),
+            geometry_checks: attention::geometry::GeometryChecks::default(),
             rooms: Vec::new(),
             merge: None,
             merged: None,
             put_aside: None,
             depth: 0,
+            first_layer_maps: None,
             diagnostic_source: None,
             run: None,
             runs: 0,
@@ -1873,6 +2218,8 @@ impl Session {
             next_pending: 0,
             #[cfg(feature = "geolibre")]
             started: Vec::new(),
+            #[cfg(feature = "geolibre")]
+            staged_geolibre_files: Vec::new(),
             plugin_runs: Vec::new(),
             plugin_panels: std::collections::BTreeMap::new(),
             panels_to_refresh: std::collections::BTreeSet::new(),
@@ -1891,7 +2238,10 @@ impl Session {
             queue_gp_files: false,
             #[cfg(test)]
             download_cap: None,
+            #[cfg(any(test, all(feature = "testing", debug_assertions)))]
+            geolibre_runs_left: false,
             request_only: false,
+            attempt: Default::default(),
             shared_steps: StepTally::default(),
             leave_downloads: false,
             cubes_with_callbacks: cfg!(target_arch = "wasm32"),
@@ -1901,8 +2251,12 @@ impl Session {
             plugin_retries: Vec::new(),
             url_waits: cmd::plugins::fetch::UrlWaits::default(),
             next_request: 0,
+            last_url_requests: None,
             call_requests: None,
             call_summaries: Vec::new(),
+            call_geolibre_runs: Vec::new(),
+            call_plugin_command: None,
+            call_geolibre_baseline: None,
             rerun_landed: Vec::new(),
             rerun_told: Vec::new(),
             rerun_said: Vec::new(),
@@ -1939,6 +2293,8 @@ impl Session {
             zones_ahead: None,
             #[cfg(not(target_arch = "wasm32"))]
             points_ahead: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            sql_ahead: std::collections::VecDeque::new(),
             requests_into: None,
             #[cfg(not(target_arch = "wasm32"))]
             import_opened: None,
@@ -1949,6 +2305,7 @@ impl Session {
             #[cfg(test)]
             zones_taken: 0,
             stoppable: false,
+            _network_cache_purge: NetworkCachePurgeGuard,
         };
         for notice in label_notices {
             session.say_read(notice);
@@ -1993,7 +2350,7 @@ impl Session {
     pub fn download_landed(&mut self, id: u64, bytes: Vec<u8>) -> bool {
         let landed = self.landed(id);
         if landed {
-            self.downloaded.push((id, bytes));
+            self.downloaded.push((id, bytes.into()));
         }
         landed
     }
@@ -2033,15 +2390,21 @@ impl Session {
         landed
     }
 
-    /// Hands over a PDF download's bytes with its page (or its PDF layers) drawn off the frame
-    /// ([`cmd::raster::read_download_shared_page`]), for `layer.addDownload {"id"}` as
-    /// [`Session::download_landed`] does.
+    /// Hands over downloaded bytes and their read from the worker to `layer.addDownload {"id"}`.
+    /// The name and parameters describe the worker's read. An open source can share the bytes.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn download_landed_page(&mut self, id: u64, bytes: Vec<u8>, page: cmd::raster::DownloadRead) -> bool {
+    pub fn download_landed_page(
+        &mut self,
+        id: u64,
+        bytes: impl Into<std::sync::Arc<Vec<u8>>>,
+        name: String,
+        params: &serde_json::Value,
+        page: cmd::raster::DownloadRead,
+    ) -> bool {
         let landed = self.landed(id);
         if landed {
-            self.downloaded.push((id, bytes));
-            self.landed_pages.push((id, page));
+            self.downloaded.push((id, bytes.into()));
+            self.landed_pages.push((id, cmd::raster::PreparedDownload::new(name, params, page)));
         }
         landed
     }
@@ -2110,6 +2473,14 @@ impl Session {
         self.cubes_with_callbacks = on;
     }
 
+    /// Tests in other crates: GeoLibre runs are left to the app's runner, as in the web app
+    /// (#3890). Only in a test build.
+    #[cfg(any(test, all(feature = "testing", debug_assertions)))]
+    #[doc(hidden)]
+    pub fn set_geolibre_runs_left(&mut self, on: bool) {
+        self.geolibre_runs_left = on;
+    }
+
     /// Runs a command as [`Session::run`] does, except that the downloads `layer.addUrl` would
     /// wait for (on the desktop) are left to the front end, as in the browser: the app runs the
     /// commands of plugins this way, so a plugin adding data by address doesn't freeze it. The
@@ -2117,6 +2488,12 @@ impl Session {
     /// defers vector area reads made directly on its session, including by the assistant.
     pub fn run_leaving_downloads(&mut self, id: &str, params: &serde_json::Value) -> CmdResult {
         self.with_deferred_downloads(|s| s.run(id, params))
+    }
+
+    /// [`Session::run_leaving_downloads`], its error kept with what is known of it as
+    /// [`Session::run_detailed`] keeps it: for a plugin's command the window runs.
+    pub fn run_detailed_leaving_downloads(&mut self, id: &str, params: &serde_json::Value) -> RunResult {
+        self.with_deferred_downloads(|s| s.run_detailed(id, params))
     }
 
     /// Restores the caller's download mode after a UI plugin invocation, including a failed one.
@@ -2281,13 +2658,23 @@ impl Session {
     }
 
     /// Drops what is kept only to draw again sooner, for a system short of memory (a phone says
-    /// so): the tile and drawing caches ([`render::release_memory`]), and the drawing copies of
-    /// the layers switched off. Each is made or fetched again when next wanted; layers, results
-    /// and Undo history are kept.
+    /// so): the tile and drawing caches ([`render::release_memory`]), the drawing copies of the
+    /// layers switched off, their merged features too, also where a snapshot shares them, and the
+    /// merged features Undo and Redo steps hold that no layer shown shares. Each is made or
+    /// fetched again when next wanted; layers, results and Undo history are kept.
     pub fn release_memory(&mut self) {
         crate::render::release_memory();
         for layer in self.project.maps.iter_mut().flat_map(|map| &mut map.layers).filter(|layer| !layer.visible) {
+            layer.release_merged();
             layer.clear_cache();
+        }
+        let shown: Vec<&rustgis_map::Layer> = self.project.maps.iter().flat_map(|map| &map.layers).filter(|layer| layer.visible).collect();
+        for step in self.undo.iter_mut().chain(self.redo.iter_mut()) {
+            for layer in step.0.maps.iter_mut().flat_map(|map| &mut map.layers) {
+                if !shown.iter().any(|live| live.shares_merged_with(layer)) {
+                    layer.release_merged();
+                }
+            }
         }
     }
 
@@ -2350,6 +2737,7 @@ impl Session {
             // Native sessions without a drawing loop recover their own failed overviews.
             // Named callers and sealed completions do not initiate unrelated maintenance.
             if native_maintenance && s.read_in_place_again() {
+                s.attempt.disturbed = true;
                 let settled = s.wait_in_place_reads();
                 return result.and_then(|value| settled.map(|()| value));
             }
@@ -2390,6 +2778,7 @@ impl Session {
         // A run of its own for a top-level command: its messages are grouped by it, and the pane can
         // undo back to before it.
         let previous_run = outermost.then(|| {
+            let tool = self.run_tool(id, params);
             self.runs = self.runs.wrapping_add(1);
             let run = rustgis_data::diagnostics::Run {
                 id: self.runs,
@@ -2398,7 +2787,8 @@ impl Session {
                 command: source.unwrap_or("unknown command").to_string(),
                 before: self.state,
                 after: None,
-                target: run_target(params),
+                target: run_target(params).or_else(|| tool.as_ref().and_then(|(_, inner)| self.tool_run_target(inner))),
+                tool: tool.map(|(name, _)| name),
             };
             let previous = self.run.replace(run);
             if let Some(on_run) = self.on_run.as_mut() {
@@ -2443,6 +2833,7 @@ impl Session {
                     render::rustgis_tiles::cache::forget(gone);
                 }
                 render::rustgis_tiles::mbtiles::close_unused(files.into_iter());
+                self.sync_live_postgis();
             }
             // Pixels the command read in place (a project, an import) say what they lost.
             if res.is_ok() {
@@ -2457,6 +2848,8 @@ impl Session {
             }
             // Reads kept of layers since removed, replaced or loaded go before what is held is counted.
             self.kept_read.retain_layers(&self.project);
+            // Check results are of the project they were made in: another one opened lets them go.
+            self.geometry_checks.follow(self.opened);
             // What the session holds now, for the limits that plan for what is left (#2431).
             self.undo_memory.publish(&self.project, &self.undo, &self.redo, self.state);
             // Then the reads kept that would lower what the next job plans for, against what is held now.
@@ -2562,22 +2955,16 @@ impl Session {
             return self.invoke(op, policy::Txn::Own);
         }
         let Some(&spec) = self.registry.get(id) else {
-            return Err(
-                rustgis_data::error::ErrorCode::UnknownCommand.message(format!("unknown command '{}'", project_log::log_identifier(id)))
-            );
+            return Err(self.unknown_command(id));
         };
         // A command of an extension that is off says so before anything else about it (before
         // its parameters are read or a layer is made active for its conditions).
         if let Some(why) = self.extensions.blocks(id) {
             return Err(why);
         }
-        // Keys the command does not read: said, so a script or an agent can correct itself.
-        if let (Value::Object(given), Some(known)) = (params, spec.param_keys()) {
-            let unknown = given.keys().map(String::as_str).filter(|k| !known.contains(k)).collect();
-            if let Some(said) = ignored_keys(id, unknown, &known) {
-                self.warn(said);
-            }
-        }
+        // Keys the command does not read: refused for a model, said to anyone else. A command a
+        // command runs gets the keys its code wrote, so they are said, whoever runs the first.
+        self.unread_keys(&spec, params, self.depth == 0)?;
         let active = self.active_layer;
         // History a cancelled background edit set aside comes back before Undo is judged.
         self.reclaim_rooms();
@@ -2586,7 +2973,7 @@ impl Session {
             return Err(self.condition_error(&spec, params, why));
         }
         let (mutates, label) = (spec.mutates, spec.label);
-        let target = if id == "edit.addPoint" { cmd::edit::point_target(self, params)? } else { named.or(active) };
+        let target = self.edit_preflight_target(&spec, params, named, active, table)?;
         // An edit of a table edits no layer: a streamed active layer doesn't stop it.
         if let Some(e) = self.streamed_edit(id, mutates, label, if table.is_some() { None } else { target }) {
             // Said, as a failure in `guarded` is: this returns before it (#468).
@@ -2618,12 +3005,72 @@ impl Session {
             self.retire_import_history(token);
         }
         // What was added, for the Data Sources pane's Recent list.
-        if res.is_ok()
-            && let Some(src) = sources::added_by(id, params)
+        if let Ok(result) = &res
+            && let Some(src) = sources::added_with_result(id, params, result)
         {
             self.note_source(src);
         }
         res
+    }
+
+    /// What command `spec` does with keys of `params` it doesn't read (#194). A call a model wrote
+    /// (the Assistant's or an MCP agent's, [`Session::policy_model_written`]) is refused, with the
+    /// command's parameters, when `asked` says the call is the one the caller made (not one a
+    /// command's own code makes); anyone else's runs without them, with a notice. A command whose
+    /// parameters are free-form reads any key.
+    pub(crate) fn unread_keys(&mut self, spec: &CommandSpec, params: &Value, asked: bool) -> Result<(), String> {
+        if asked && self.policy_model_written() {
+            return self.unread_refusal(spec.id, params).map_or(Ok(()), Err);
+        }
+        if let Some((unknown, known)) = unread_command_keys(spec, params)
+            && let Some(said) = ignored_keys(spec.id, unknown, &known)
+        {
+            self.warn(said);
+        }
+        Ok(())
+    }
+
+    /// Why a model's call of command `id` with `params` is refused for keys it doesn't read, or
+    /// None: `gp.run` and `gp.batch` also for the keys their tool doesn't read, and `script.run`
+    /// for its script's lines. A tool `resolve_published` can't find is unknown and fails when
+    /// `authorize_tool` or `gp.batch` resolves it, rather than running with a warning.
+    pub(crate) fn unread_refusal(&self, id: &str, params: &Value) -> Option<String> {
+        let spec = self.registry.get(id)?;
+        if let Some((unknown, _)) = unread_command_keys(spec, params)
+            && !unknown.is_empty()
+        {
+            return Some(unread_refusal_text(spec.id, unknown, &self.command_help(spec)));
+        }
+        if matches!(spec.id, "gp.run" | "gp.batch")
+            && let Some(tool) = params.get("tool").and_then(Value::as_str)
+            && let Some(resolved) = rustgis_analysis::resolve_published(tool)
+        {
+            return cmd::gp::unread_tool_refusal(resolved.spec(), params.get("params").unwrap_or(&Value::Null));
+        }
+        if spec.id == "script.run"
+            && let Some(script) = params.get("script").and_then(Value::as_str)
+        {
+            return self.unread_script_refusal(script);
+        }
+        None
+    }
+
+    /// Why a model's script is refused whole for any line whose command or tool doesn't read one
+    /// of its keys, naming that line; None when every line's keys are read or the script doesn't
+    /// parse (which the script parser or planner refuses itself).
+    pub(crate) fn unread_script_refusal(&self, script: &str) -> Option<String> {
+        let lines = cmd::workflows::script_commands(script).ok()?;
+        self.unread_script_lines_refusal(&lines)
+    }
+
+    /// [`Self::unread_script_refusal`] over already-parsed script lines.
+    pub(crate) fn unread_script_lines_refusal(&self, lines: &[(usize, String, Value)]) -> Option<String> {
+        for (n, id, params) in lines {
+            if let Some(why) = self.unread_refusal(id, params) {
+                return Some(rustgis_data::error::ErrorCode::with_context(&why, format!("line {n}: {}", project_log::log_identifier(id))));
+            }
+        }
+        None
     }
 
     /// Retires only this consumed reservation, preserving unrelated pending imports in history.
@@ -2645,8 +3092,8 @@ impl Session {
         self.conditions(&spec, params).0
     }
 
-    /// Preserve named-layer failures and classify shared selection conditions against their
-    /// resolved target. Raster loading and geometry prerequisites remain separate causes.
+    /// Preserve named-layer failures before classifying source-owned condition refusals.
+    /// Selection prompts indicate absence only when their resolved target is absent.
     pub(crate) fn condition_error(&self, spec: &CommandSpec, params: &Value, why: &str) -> String {
         let layer_params = if spec.id == "edit.applyShapeConversion" { params.get("preview").unwrap_or(params) } else { params };
         let table = cmd::table_given_as_layer(self, layer_params).is_some();
@@ -2689,6 +3136,12 @@ impl Session {
             })
         {
             rustgis_data::error::ErrorCode::WrongLayerType.message(detail)
+        } else if why == cmd::design::EDITING_DISABLED {
+            rustgis_data::error::ErrorCode::EditingDisabled.message(detail)
+        } else if why == cmd::pg::NOT_CONNECTED {
+            rustgis_data::error::ErrorCode::DatabaseNotConnected.message(detail)
+        } else if why == cmd::NOTHING_SELECTED {
+            rustgis_data::error::ErrorCode::NothingSelected.message(detail)
         } else {
             detail
         }
@@ -2722,6 +3175,56 @@ impl Session {
         }
     }
 
+    /// Resolves only existing edit contracts, never an Inputs dependency as a write target.
+    /// Selection-wide commands retain their existing active-layer preflight.
+    fn edit_preflight_target(
+        &self,
+        spec: &CommandSpec,
+        params: &Value,
+        named: Option<u32>,
+        active: Option<u32>,
+        table: Option<u32>,
+    ) -> Result<Option<u32>, String> {
+        if table.is_some() {
+            return Ok(None);
+        }
+        if spec.id == "edit.addPoint" {
+            return cmd::edit::point_target(self, params);
+        }
+        if spec.mutates && edits_features(spec.id) {
+            let p = if spec.id == "edit.applyShapeConversion" { params.get("preview").unwrap_or(params) } else { params };
+            if spec.param_keys().is_some_and(|keys| keys.contains(&"layer")) || spec.id == "edit.applyShapeConversion" {
+                // Scalar lookup errors must reach the caller, rather than guarding an unrelated default.
+                if matches!(p.get("layer"), Some(Value::String(_) | Value::Number(_))) {
+                    return self.layer_id(p).map(Some);
+                }
+            }
+        }
+        Ok(named.or(active))
+    }
+
+    /// Condition activation is temporary. Composites retain their historical top-level scalar
+    /// activation for execution; lists and nested previews keep the execution default.
+    fn composite_conditions(&mut self, spec: &CommandSpec, params: &Value) -> Result<(), String> {
+        let active = self.active_layer;
+        let named = self.named_condition_layer(spec, params);
+        self.active_layer = named.or(active);
+        let (blocked, table) = self.check_conditions(spec, params);
+        self.active_layer = active;
+        let blocked = blocked.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        if let Some(why) = blocked {
+            return Err(self.condition_error(spec, params, why));
+        }
+        let target = self.edit_preflight_target(spec, params, named, active, table)?;
+        if let Some(error) = self.streamed_edit(spec.id, spec.mutates, spec.label, target) {
+            return Err(error);
+        }
+        if matches!(params.get("layer"), Some(Value::String(_) | Value::Number(_))) {
+            self.active_layer = named.or(active);
+        }
+        Ok(())
+    }
+
     /// A single-layer owner can treat a non-scalar selector as its active/default layer.
     /// Native and admitted read conditions preserve that same reviewed target.
     fn condition_uses_default(&self, spec: &CommandSpec, params: &Value) -> bool {
@@ -2742,8 +3245,8 @@ impl Session {
         params: &Value,
     ) -> (std::thread::Result<Option<&'static str>>, Option<u32>) {
         let table = self.named_table(spec, params);
-        // Definition Query refuses a table named as its `layer` in its own words (a table has
-        // nowhere to keep one), so its condition lets that name through, even with no feature layer.
+        // Definition Query also accepts a standalone table named as its `layer`, so its condition
+        // lets that name through even with no feature layer.
         self.condition_table = table.or_else(|| {
             if spec.id != "layer.definitionQuery" {
                 return None;
@@ -2964,14 +3467,20 @@ impl Session {
         if self.depth > 0 {
             return;
         }
+        // A login a finished import held, ended here: the command that runs now didn't, but a
+        // failure of it can't say nothing outside the project changed.
         #[cfg(not(target_arch = "wasm32"))]
-        service_logins::reclaim_held(self);
+        if service_logins::reclaim_held(self) {
+            self.attempt.reach = self.attempt.reach.with(policy::Effect::Network);
+        }
         if self.rooms.is_empty() {
             return;
         }
         let (ended, running): (Vec<_>, Vec<_>) =
             std::mem::take(&mut self.rooms).into_iter().partition(|(slot, ..)| std::sync::Arc::strong_count(slot) == 1);
         self.rooms = running;
+        // History handed back is no part of what the command did, so its failure claims nothing.
+        self.attempt.disturbed |= !ended.is_empty();
         let mut restored = false;
         for (slot, stamp, count, name) in ended.into_iter().rev() {
             let aside = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
@@ -3059,6 +3568,20 @@ impl Session {
         // The layer chosen before the command comes back with the project when it fails.
         let open_layer = self.active_layer;
         let files = mutates.then(|| self.project_files());
+        // The outermost mutating transaction records the maps present when it started so maps made
+        // inside it (by an import, script or plugin) keep their projection when a later step sets
+        // the project's coordinate system; nested mutating guards save it in case they roll back a
+        // project replacement.
+        let outer_first_layer_maps = if mutates {
+            if self.depth == 0 {
+                self.first_layer_maps = Some(crate::cmd::project::map_ids(&self.project));
+                None
+            } else {
+                self.first_layer_maps.clone()
+            }
+        } else {
+            None
+        };
         self.depth += 1;
         self.restorable += u32::from(mutates);
         // Edit counts roll back with the project when a command fails part way.
@@ -3073,6 +3596,10 @@ impl Session {
         let mut retry_state = (self.plugin_retries.clone(), self.url_waits.clone());
         let file_outputs: Vec<_> = self.file_outputs.iter().map(|file| file.id).collect();
         let said = self.notices_given;
+        // The packages whose contents were said: one said during a command rolled back is said
+        // again by the next add, as its notice is withdrawn (#4159).
+        #[cfg(not(target_arch = "wasm32"))]
+        let packages_said = mutates.then(|| self.packages_said.clone());
         // The reliefs waiting to land, and those said as they landed: its own account, added to
         // the enclosing command's after it (#3837).
         let landing = mutates.then(|| self.reliefs_landing.clone());
@@ -3084,6 +3611,9 @@ impl Session {
         });
         self.shared_steps = outer_steps;
         self.depth = self.depth.saturating_sub(1);
+        if self.depth == 0 {
+            self.first_layer_maps = None;
+        }
         let said_now = std::mem::replace(&mut self.reliefs_said_now, outer_said);
         if self.depth > 0 {
             self.reliefs_said_now.extend(said_now.iter().copied());
@@ -3164,6 +3694,10 @@ impl Session {
                 self.state = self.new_state();
             }
             (Err(_), Some(snap)) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(packages_said) = packages_said {
+                    self.packages_said = packages_said;
+                }
                 // File exports report delivery failures as history, not as a successful map
                 // edit. Keep those failure records while rolling back the command's edits.
                 let history_from = snap.gp_history.len();
@@ -3188,7 +3722,12 @@ impl Session {
                     self.path = files.path;
                     self.opened_package = files.opened_package;
                 }
+                // What a project opened meanwhile left to land goes with it.
+                self.forget_open_reads_after(opened);
                 self.opened = opened;
+                if self.depth > 0 {
+                    self.first_layer_maps = outer_first_layer_maps;
+                }
                 self.constructions = construction_snapshot;
                 self.sync_policy_generation();
                 self.state = state;
@@ -3251,10 +3790,15 @@ impl Session {
             _ => {}
         }
         self.request_only = outer_request_only;
+        if self.depth == 0 {
+            self.attempt.rolled_back = res.is_err() && mutates;
+        }
         if res.is_err() {
             self.restore_url_request_checkpoint(requests);
             // The summaries it started stop: those before it are kept, and nothing waits for the others.
             let stopped = self.url_waits.stop_summaries_beside(&mut retry_state.1);
+            // So do the GeoLibre runs it left to the app: their staged files go.
+            self.drop_geolibre_runs_beside(&retry_state.1);
             (self.plugin_retries, self.url_waits) = retry_state;
             // Those asked for directly answered pending: their status rows go, and this says why.
             match stopped {
@@ -3281,10 +3825,17 @@ impl Session {
         }
         // The command, and those it ran, are done: a replaced project stays replaced.
         if self.depth == 0 {
-            if let Some(replaced) = self.put_aside.take() {
+            let had_replaced = if let Some(replaced) = self.put_aside.take() {
                 self.say_dropped_downloads(&replaced.file_outputs, "as another project replaced theirs first");
                 // Its summaries being read for plugin commands stop: their project won't come back.
                 replaced.url_waits.stop_every_summary();
+                self.finalize_abandoned_open_reads(replaced.opened, replaced.abandoned_open_reads);
+                true
+            } else {
+                false
+            };
+            if had_replaced {
+                rustgis_analysis::network::purge_dead_cache();
             }
             self.published_syncs.clear();
             // Frame maintenance and some policy adapters run a guard without command dispatch.
@@ -3317,6 +3868,16 @@ impl Session {
             return;
         }
         self.put_aside = Some(Box::new(self.take_project_state()));
+    }
+
+    /// Defers finalizing the outgoing project's open reads while it sits in [`PutAside`] so a
+    /// rollback leaves them intact; finalizes them immediately when the replacement cannot roll back.
+    pub(crate) fn defer_abandoned_open_reads(&mut self, opened: u64, gone: Vec<project_log::LandedOpenInput>) {
+        if let Some(aside) = self.put_aside.as_mut().filter(|a| a.opened == opened) {
+            aside.abandoned_open_reads = gone;
+        } else {
+            self.finalize_abandoned_open_reads(opened, gone);
+        }
     }
 
     /// Takes out what the project holds beside itself ([`PutAside`]), leaving what a project
@@ -3356,6 +3917,7 @@ impl Session {
             model_run: self.model_run.take(),
             pending: take(&mut self.pending),
             file_outputs: take(&mut self.file_outputs),
+            terrain_blocks_opening: take(&mut self.terrain_blocks_opening),
             #[cfg(feature = "geolibre")]
             started: take(&mut self.started),
             plugin_runs: take(&mut self.plugin_runs),
@@ -3381,6 +3943,7 @@ impl Session {
             raster_results: take(&mut self.raster_results),
             raster_runs: take(&mut self.raster_runs),
             edit_counts: take(&mut self.edit_counts),
+            abandoned_open_reads: Vec::new(),
         }
     }
 
@@ -3419,6 +3982,7 @@ impl Session {
             model_run,
             pending,
             file_outputs,
+            terrain_blocks_opening,
             #[cfg(feature = "geolibre")]
             started,
             plugin_runs,
@@ -3444,6 +4008,7 @@ impl Session {
             raster_results,
             raster_runs,
             edit_counts,
+            abandoned_open_reads: _,
         } = *a;
         self.constructions = constructions;
         (self.undo, self.redo, self.back, self.forward, self.last_camera) = (undo, redo, back, forward, last_camera);
@@ -3457,6 +4022,7 @@ impl Session {
         (self.path, self.model_run, self.style_view) = (path, model_run, style_view);
         self.opened_package = opened_package;
         self.file_identity = file_identity;
+        self.terrain_blocks_opening = terrain_blocks_opening;
         // The replacement's summaries being read for plugin commands stop: its project is gone.
         self.url_waits.stop_every_summary();
         (self.pending, self.plugin_runs, self.plugin_retries, self.url_waits) = (pending, plugin_runs, plugin_retries, url_waits);
@@ -3541,7 +4107,21 @@ impl Session {
             self.touch_all_geometry();
         }
         cmd::terrain_blocks::landed(self);
+        // A layer not drawn takes here a conversion made again for it off the frame, so what it
+        // lost or why it failed is said, and saved, without it being drawn (#4605). A failure is
+        // kept on its source, which says it below.
+        #[cfg(not(target_arch = "wasm32"))]
+        for layer in self.project.maps.iter_mut().flat_map(|map| &mut map.layers) {
+            if layer.source.as_ref().is_some_and(rustgis_map::source::SourceLayer::reconversion_landed)
+                && let Err(e) = layer.open_saved_source(false)
+            {
+                log::warn!("{}: {e}", layer.name);
+            }
+        }
         self.notice_landed_pixels();
+        // The frame that installed a raster a project's open read after it showed adds its files to
+        // that open's log entry.
+        self.apply_landed_open_inputs(true);
         cmd::raster::say_landed_reliefs(self);
         // From frames too: a system a frame first drew needs no command after it to be said.
         self.say_grid_notes_now_and_then();
@@ -3554,24 +4134,24 @@ impl Session {
         let mut landed = Vec::new();
         let mut dates: Vec<rustgis_data::loss::Note> = Vec::new();
         let mut not_utf8 = Vec::new();
-        let mut source_errors = Vec::new();
-        let mut source_error_count = 0;
+        let mut converted = Vec::new();
+        let mut source_errors = notice_text::SourceFailures::default();
+        let mut address_errors = notice_text::SourceFailures::default();
         for map in &mut self.project.maps {
             for layer in &mut map.layers {
-                // Only a source with a local file is said here; others keep their error for their own reports.
+                // Only a source with a local file, or converted from an address, is said here; others
+                // keep their error for their own reports.
                 if let Some(source) = &mut layer.source
                     && source.linked_file().is_some()
                     && let Some(error) = source.error_unsaid()
                     && let Some(path) = source.linked_file()
                 {
-                    source_error_count += 1;
-                    // Keep a moved folder's notice readable, marking every failure said.
-                    if source_errors.len() < 5 {
-                        source_errors.push(notice_text::NoticeText::format(
-                            "{name}: {path} ({error})",
-                            [("name", layer.name.clone().into()), ("path", path.to_string().into()), ("error", error.into())],
-                        ));
-                    }
+                    source_errors.push(&error, format!("{}: {path}", layer.name));
+                }
+                if let Some(source) = layer.source.as_mut().filter(|source| source.converted_from_address())
+                    && let Some(error) = source.error_unsaid()
+                {
+                    address_errors.push(&error, layer.name.clone());
                 }
                 // Values in date fields that weren't dates, once for a layer read in place.
                 let (unread, rounded) = layer.source.as_mut().map(|source| source.take_unread_dates()).unwrap_or_default();
@@ -3610,6 +4190,11 @@ impl Session {
                 for note in layer.source.as_mut().map(|source| source.take_read_notes()).unwrap_or_default() {
                     dates.push(note.prefixed(&layer.name));
                 }
+                // What a conversion made again as it opened off the frame lost (#4605).
+                let notes = layer.source.as_mut().map(|source| source.take_conversion_notes()).unwrap_or_default();
+                if !notes.is_empty() {
+                    converted.push((layer.name.clone(), notes));
+                }
                 if layer.source.as_mut().is_some_and(|source| source.take_display_news()) {
                     landed.push(&*layer);
                 }
@@ -3621,24 +4206,72 @@ impl Session {
         for note in dates {
             self.say(note);
         }
+        for note in cmd::project::conversion_notices(converted) {
+            self.say(note);
+        }
+        // A conversion made again off the frame that failed, its saved one shown instead (#5113).
+        cmd::project::say_conversion_fallbacks(self);
         for (loss, note) in not_utf8 {
             match loss {
                 Some(code) => self.notify_loss(code, note),
                 None => self.notify_text(note, false),
             }
         }
-        if let Some(message) = notice_text::NoticeText::source_errors(source_error_count, source_errors, source_error_count) {
-            self.notify_text(message, true);
+        for message in source_errors.notices(true).chain(address_errors.notices(false)) {
+            // The layers stay without their data, so `--strict` stops on it like the other kinds;
+            // Warning matches the other `dropped.unreadable-layer` notices because the project
+            // still opens and the affected layer is listed under Needs attention (#4792).
+            self.publish_text(
+                notice_text::NoticeText::SourceAttention(Box::new(message)),
+                rustgis_data::diagnostics::Severity::Warning,
+                Some(rustgis_data::loss::LossCode::DroppedUnreadableLayer),
+            );
         }
-        let (mut lost, mut held, mut failed, mut dropped) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut lost, mut held, mut dropped_failed, mut drawing_failed, mut dropped) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut preview_notices = Vec::new();
         let mut assumed_rgb = 0u32;
+        // A file read whole off the window failed among them: not said to be read in place.
+        let mut whole_dropped = false;
+        let mut whole_drawing = false;
+        // What the reads of a project's open observed as they landed, for its log entry.
+        let mut landed_inputs = Vec::new();
+        // Rasters whose file is read as the other kind than their map's (#1971).
+        let mut misplaced = Vec::new();
         for m in &mut self.project.maps {
+            let drawing = m.projection == rustgis_map::Projection::Engineering;
             for l in &mut m.layers {
                 let Some(rl) = &mut l.raster else { continue };
                 rl.poll_preview_hold();
+                // A read of the project's open that landed goes in its log, its pixels kept or not.
+                if let Some((read_id, landed)) = rl.take_landed_inputs()
+                    && let Some(path) = rl.path.clone()
+                {
+                    landed_inputs.push(project_log::LandedOpenInput::new(self.opened, read_id, path, landed));
+                }
+                // A file read again, however it landed (a project opened, a map imported, a read in
+                // the background, a reload), that is a local engineering drawing on a map with a
+                // place on the globe, or the other way round, isn't shown there: said, and left out
+                // of the map until it is added to one of its own. The project keeps it as saved.
+                if let Some(why) = cmd::navigate::raster_kind_refused(drawing, &l.name, rl) {
+                    rl.error = Some(why.clone());
+                    rl.kind_refused = true;
+                    // Said here, with its code, not again as a read that failed.
+                    let _ = rl.error_unsaid();
+                    rl.data = None;
+                    misplaced.push((l.name.clone(), why));
+                    continue;
+                }
                 if let Some(e) = rl.error_unsaid() {
-                    failed.push((l.name.clone(), e));
+                    // Tell apart rasters left out of the map (no drawing grid installed) from
+                    // those that still draw (e.g. a failed or cancelled preview overview) (#4792).
+                    if rl.drawing_grid().is_some() {
+                        whole_drawing |= !rl.reads_in_place();
+                        drawing_failed.push((l.name.clone(), e));
+                    } else {
+                        whole_dropped |= !rl.reads_in_place();
+                        dropped_failed.push((l.name.clone(), e));
+                    }
                 }
                 let dropped_here = rl.dropped_unsaid();
                 if !dropped_here.is_empty() {
@@ -3659,6 +4292,23 @@ impl Session {
                 if let Some(what) = in_place.then(|| in_place_overview(&d, tiled)).flatten() {
                     held.push((l.name.clone(), what));
                 }
+            }
+        }
+        match &misplaced[..] {
+            [] => {}
+            [(_, one)] => {
+                self.say(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedUnreadableLayer, one.clone()));
+            }
+            many => {
+                let names: Vec<String> = many.iter().map(|(n, _)| n.clone()).collect();
+                self.say(rustgis_data::loss::Note::loss(
+                    rustgis_data::loss::LossCode::DroppedUnreadableLayer,
+                    format!(
+                        "{} raster layers aren't shown because their files are the other kind than their map's: {}: add each to a map of its own",
+                        many.len(),
+                        names_said(&names)
+                    ),
+                ));
             }
         }
         // A cloud-optimised GeoTIFF drawn as a tile layer (a dated series, a data cube's file,
@@ -3736,13 +4386,31 @@ impl Session {
                 false,
             );
         }
-        match &failed[..] {
-            [] => {}
-            [(one, e)] => self.notify(format!("{}: couldn't be read in place: {e}", clip(one, 80)), true),
-            many => {
-                let names: Vec<String> = many.iter().map(|(n, _)| n.clone()).collect();
-                self.notify(format!("{} raster layers couldn't be read in place: {}", many.len(), names_said(&names)), true);
+        // Stashed, not added here: the open's own entry isn't written until its command ends.
+        self.landed_open_inputs.extend(landed_inputs);
+        let failure_text = |entries: &[(String, String)], whole: bool| -> Option<String> {
+            let how = if whole { "" } else { " in place" };
+            match entries {
+                [] => None,
+                [(one, e)] => Some(format!("{}: couldn't be read{how}: {e}", clip(one, 80))),
+                many => {
+                    let names: Vec<String> = many.iter().map(|(n, _)| n.clone()).collect();
+                    Some(format!("{} raster layers couldn't be read{how}: {}", many.len(), names_said(&names)))
+                }
             }
+        };
+        if let Some(text) = failure_text(&dropped_failed, whole_dropped) {
+            // Left out of the map (no drawing grid): Warning with `dropped.unreadable-layer`,
+            // kept off the transient toast because Needs attention lists the layer (#4792).
+            self.publish_text(
+                notice_text::NoticeText::SourceAttention(Box::new(text.into())),
+                rustgis_data::diagnostics::Severity::Warning,
+                Some(rustgis_data::loss::LossCode::DroppedUnreadableLayer),
+            );
+        }
+        if let Some(text) = failure_text(&drawing_failed, whole_drawing) {
+            // Still draws (e.g. failed or cancelled preview overview): uncoded toast as before (#4792).
+            self.notify(text, true);
         }
         match &held[..] {
             [] => {}
@@ -3759,6 +4427,11 @@ impl Session {
                 )
             }
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn notify_source_attention(&mut self, text: notice_text::NoticeText) {
+        self.notify_text(notice_text::NoticeText::SourceAttention(Box::new(text)), true);
     }
 
     /// Says once a session that native HTTPS trusts the bundled Mozilla roots, as a Linux or BSD
@@ -3788,9 +4461,10 @@ impl Session {
         }
     }
 
-    /// Installs point clouds whose assigned CRS requires an asynchronous reopen. Headless
-    /// sessions need their extents and counts immediately. Window sessions take the opens as
-    /// they draw. All pending point clouds share one deadline.
+    /// Installs point clouds and other pending local vector opens (such as FlatGeobuf date scans)
+    /// whose opening runs off the frame. Headless sessions need their extents, counts and opening
+    /// notes immediately; window sessions take the opens as they draw. All pending sources share
+    /// one deadline, reusing `rustgis_data::raster::IN_PLACE_WAIT` on purpose.
     fn wait_in_place_point_clouds(project: &mut Project, in_place_wait: bool) -> Result<Vec<String>, String> {
         #[cfg(not(target_arch = "wasm32"))]
         if in_place_wait {
@@ -3800,12 +4474,15 @@ impl Session {
             let mut warnings = Vec::new();
             let still = current_still();
             for l in project.maps.iter_mut().flat_map(|m| &mut m.layers) {
-                if let Some(src) = l.source.as_mut().filter(|src| src.reopens_assigned_point_cloud() && !src.is_open() && src.is_pending())
-                {
+                if let Some(src) = l.source.as_mut().filter(|src| {
+                    (src.reopens_assigned_point_cloud() && !src.is_open() && src.is_pending())
+                        || (src.local_opening() && !src.saved_conversion_opening())
+                }) {
+                    let point_cloud = src.reopens_assigned_point_cloud();
                     let result = src.wait_open_in_place(deadline.saturating_duration_since(web_time::Instant::now()));
                     // Revocation fails the command. An unreadable or timed-out layer is reported.
                     check_still(&still)?;
-                    if let Err(error) = result {
+                    if point_cloud && let Err(error) = result {
                         warnings.push(format!("{}: {error}", l.name));
                     }
                 }
@@ -4052,6 +4729,9 @@ impl Session {
                     coming.push(name);
                 }
             }
+            if !coming.is_empty() {
+                self.attempt.reach = self.attempt.reach.with(policy::Effect::Network);
+            }
             let tail = if !self.offers_grid_downloads {
                 String::new()
             } else if crate::grids::enabled() && !coming.is_empty() {
@@ -4248,6 +4928,26 @@ impl Session {
             self.warn(
                 "web addresses: RustGIS has recorded as many addresses that may reach only the internet as it can hold, so until it restarts an address it hasn't seen before is read only from the internet, not this computer or the local network",
             );
+        } else if render::rustgis_tiles::cache::take_public_only_spilled() {
+            self.warn(
+                "web addresses: RustGIS moved older internet-only restrictions into a compact filter to keep memory bounded; until restart, other paths on hosts with spilled templates (and rarely an unrelated local address) are held to the internet",
+            );
+        }
+        let dropped_named = render::rustgis_tiles::cache::take_named_templates_dropped();
+        if dropped_named > 0 {
+            self.notify_counted(
+                Some(rustgis_data::loss::LossCode::DroppedOverLimit),
+                "{n} older local tile template allowance(s) were dropped because the session limit was reached",
+                dropped_named,
+            );
+        }
+        let dropped_local = render::rustgis_tiles::cache::take_named_local_dropped();
+        if dropped_local > 0 {
+            self.notify_counted(
+                Some(rustgis_data::loss::LossCode::DroppedOverLimit),
+                "{n} older local web address allowance(s) were dropped because the session limit was reached",
+                dropped_local,
+            );
         }
     }
 
@@ -4378,10 +5078,7 @@ impl Session {
 
     /// Says a notice of what a read changed, as a loss when it has a code.
     pub(crate) fn say_read(&mut self, notice: project::ReadNotice) {
-        match notice.loss {
-            Some(code) => self.notify_loss(code, notice.text),
-            None => self.notify_text(notice.text, false),
-        }
+        self.publish_text(notice.text, notice.severity, notice.loss);
     }
 
     /// Redacts deferred translations as well as the English notice before retaining them.
@@ -4414,6 +5111,11 @@ impl Session {
     /// troubleshooting history can distinguish it from ordinary informational notices.
     pub fn warn(&mut self, text: impl Into<String>) {
         self.notice(text.into(), rustgis_data::diagnostics::Severity::Warning);
+    }
+
+    /// [`Session::warn`] with text a translated interface can show in its own language.
+    pub(crate) fn warn_text(&mut self, text: notice_text::NoticeText) {
+        self.publish_text(text, rustgis_data::diagnostics::Severity::Warning, None);
     }
 
     fn notice(&mut self, text: String, severity: rustgis_data::diagnostics::Severity) {
@@ -4573,7 +5275,18 @@ impl Session {
         let error = severity == rustgis_data::diagnostics::Severity::Error;
         if let Some(held) = &mut self.held_notices {
             // Every one: the queue cuts what it keeps when they are relayed, after it has counted them.
-            held.push(Notice { text: text.into_string(), error, localized, severity, written, loss, reliefs: Vec::new() });
+            held.push(Notice {
+                text: text.into_string(),
+                error,
+                localized,
+                severity,
+                written,
+                loss,
+                reliefs: Vec::new(),
+                record: None,
+                command: None,
+                failed: None,
+            });
             return;
         }
         let record = self.diagnostics.push_redacted(severity, source.unwrap_or("Application"), &text, loss, self.run.clone());
@@ -4582,7 +5295,19 @@ impl Session {
         if error && let Some(incident) = rustgis_data::incident::named(text.as_str()) {
             self.diagnostics.detail(record, Self::redacted(&incident.details()).as_str());
         }
-        self.notices.push(Notice { text: text.into_string(), error, localized, severity, written, loss, reliefs: Vec::new() });
+        let command = self.run.as_ref().map(|run| run.command.clone());
+        self.notices.push(Notice {
+            text: text.into_string(),
+            error,
+            localized,
+            severity,
+            written,
+            loss,
+            reliefs: Vec::new(),
+            record: Some(record),
+            command,
+            failed: None,
+        });
         self.notices_given += 1;
         if let Some(code) = loss {
             match self.losses_given.iter_mut().find(|(c, _)| *c == code) {
@@ -4758,7 +5483,9 @@ impl Session {
     /// Forgets undo/redo and extent history and marks the project clean (after new/open, or a
     /// front end setting up how the project starts): what [`PutAside`] holds, dropped.
     pub fn clear_history(&mut self) {
-        let replaced = self.take_project_state();
+        let mut replaced = self.take_project_state();
+        // So are the DEMs its open left to be read after it showed (#4383).
+        self.terrain_blocks_opening = std::mem::take(&mut replaced.terrain_blocks_opening);
         // The layers still opening are the project's own, which stays. The opens said without
         // their layer go with the history that could bring one back.
         #[cfg(not(target_arch = "wasm32"))]
@@ -4859,6 +5586,8 @@ impl Session {
 
     /// Restores the newest Undo snapshot, keeping the outgoing project's allocations for Redo.
     pub(crate) fn undo(&mut self) -> bool {
+        // A step moved inside a command that fails is somewhere else in the history after it.
+        self.attempt.disturbed = true;
         self.merged = None;
         let Some((p, saved, label, actor, state, mut files, trust, constructions, _)) = self.undo.pop() else { return false };
         let (open, was) = (self.open_layout_name(), self.active_layout);
@@ -4906,6 +5635,8 @@ impl Session {
 
     /// Restores the nearest Redo snapshot, keeping the outgoing project's allocations for Undo.
     pub(crate) fn redo(&mut self) -> bool {
+        // A step moved inside a command that fails is somewhere else in the history after it.
+        self.attempt.disturbed = true;
         self.merged = None;
         let Some((p, saved, label, actor, state, mut files, trust, constructions, _)) = self.redo.pop() else { return false };
         let (open, was) = (self.open_layout_name(), self.active_layout);
@@ -5437,6 +6168,48 @@ impl Session {
         Ok(())
     }
 
+    /// Sets where ArcGIS packages are unpacked, each to a folder of its own (Add Data of a `.ppkx`,
+    /// `.mpkx`, `.lpkx`, `.mpk` or `.lpk`); `None` for the default, `RustGIS/Packages` among the
+    /// user's documents. `RUSTGIS_PACKAGES_DIR`, when set, wins over both.
+    pub fn set_packages_folder(&mut self, folder: Option<std::path::PathBuf>) {
+        self.packages_folder = folder;
+    }
+
+    /// Where ArcGIS packages are unpacked now: `RUSTGIS_PACKAGES_DIR`, else the folder set
+    /// ([`Session::set_packages_folder`]), else the default; `None` when there is none (no
+    /// documents folder, or the browser).
+    pub fn packages_folder(&self) -> Option<std::path::PathBuf> {
+        // A test's own folder, whatever this computer's `RUSTGIS_PACKAGES_DIR` names.
+        #[cfg(test)]
+        if let Some(own) = &self.packages_folder {
+            return Some(own.clone());
+        }
+        let named = std::env::var_os(rustgis_data::dirs::PACKAGES_ENV).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+        named.or_else(|| self.packages_folder.clone()).or_else(rustgis_data::dirs::packages_dir)
+    }
+
+    /// Says the folders left from unpacking ArcGIS packages that couldn't be removed by any
+    /// thread since this was last called: an unpack on a read thread or in a picker's listing,
+    /// cancelled or failed, among them. Add Data and `info.fileLayers` of a package call it, and
+    /// the app as it draws, so they are said when no command lands. A session listing for another
+    /// ([`Session::leave_packages_left_behind`]) leaves them for that one.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn say_packages_left_behind(&mut self) {
+        if self.leaves_left_behind {
+            return;
+        }
+        let left = rustgis_data::package::take_unremoved();
+        cmd::packages::say_unremoved(self, &left);
+    }
+
+    /// Leaves the folders left from unpacking packages ([`Session::say_packages_left_behind`]) to
+    /// another session to say: for a session made to list a file's layers on a thread of its own,
+    /// whose notices nobody reads.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn leave_packages_left_behind(&mut self) {
+        self.leaves_left_behind = true;
+    }
+
     /// Whether `scale` is one [`Session::set_point_scale`] takes: a number from 1 to 1,000,000,000.
     pub fn point_scale_is_valid(scale: f64) -> bool {
         scale.is_finite() && (rustgis_map::REFERENCE_SCALES.0..=rustgis_map::REFERENCE_SCALES.1).contains(&scale)
@@ -5618,6 +6391,27 @@ fn take_cjk_scan_summary_for_session() -> Option<rustgis_render::fonts::CjkRootS
         return summary;
     }
     rustgis_render::fonts::take_cjk_scan_summary()
+}
+
+/// What a read says of the vertical coordinate systems in `read` (each dataset with its layer's or
+/// table's name) that this version can't use (`CrsBlock::unread`): their heights taken as in an
+/// unknown one, an `assumed.vertical-crs` loss, one notice with the count and the first names.
+pub(crate) fn vertical_unread_notice<'a>(
+    read: impl IntoIterator<Item = (&'a str, &'a rustgis_data::Dataset)>,
+) -> Option<(rustgis_data::loss::LossCode, notice_text::NoticeText)> {
+    use notice_text::NoticeText;
+    let names: Vec<NoticeText> = read
+        .into_iter()
+        .filter(|(_, ds)| ds.crs_block.as_ref().is_some_and(rustgis_data::crs_block::CrsBlock::unread))
+        .map(|(name, _)| format!("'{}'", project::short_name(name)).into())
+        .collect();
+    (!names.is_empty()).then(|| {
+        let text = NoticeText::format(
+            "{n} layer(s) or table(s) record a vertical coordinate system this version can't use, so their heights are taken as in an unknown one (the definition is kept and saved again unchanged): {names}",
+            [("n", names.len().to_string().into()), ("names", NoticeText::list_capped(names))],
+        );
+        (rustgis_data::loss::LossCode::AssumedVerticalCrs, text)
+    })
 }
 
 /// Coded repairs of the layers and styles retained by a read. Dropped strokes and changed

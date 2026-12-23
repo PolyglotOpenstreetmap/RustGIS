@@ -45,6 +45,52 @@ layer with no system of its own write in it ([Maps](maps.md#the-projects-coordin
 [Define Projection](data-formats.md#define-projection) keeps a layer's coordinate numbers and
 changes the system they are read in, so the layer moves to where those numbers belong.
 
+## Local engineering drawings
+
+A site plan, a building survey or a CAD drawing is often in a local engineering system: metres on
+a flat plane from an origin of the site's own, with no place on the globe. RustGIS reads such a
+layer in its own metres when its file says so: a WKT `LOCAL_CS` or `ENGCRS` with Cartesian axes in
+metres (a Shapefile's `.prj`, for one), a GeoTIFF's `LOCAL_CS` keys, a GeoPackage table in its
+undefined Cartesian system (srs_id -1), or a GeoJSON `crs` named `ENGINEERING`. Typing
+`ENGINEERING` as the coordinate system when you add a layer, or as the project's system, does the
+same (for a CityJSON or CityGML model in local metres that names no system, give it so). A local
+system that names no unit, and srs_id -1, are read in metres, and a notice with
+[`assumed.engineering-crs`](loss-codes.md#assumed.engineering-crs) says so; one in another unit,
+or with polar axes, or with axes pointing west or south, is refused.
+
+A drawing's file is read whole, never in place: a large GeoTIFF too. A GeoTIFF drawing by its web
+address is downloaded in the desktop app; in the browser, download it and add the file. A
+GeoPackage table in the undefined Cartesian system that an older RustGIS read as
+longitude/latitude and linked in place isn't opened in place again, and its edits held as
+longitude/latitude aren't saved to it: add the table again with Add Data. A raster whose file now
+reads as the other kind than its map (a drawing on a map with a place on the globe, or the other
+way round) isn't shown there, and repairing a layer's source to such a file is refused: add it to
+a map of its own.
+
+A drawing is never given a place on the globe:
+
+- It goes on a map of its own, drawn on plain paper in its metres, with no basemap, web tiles or
+  graticule. A georeferenced layer or web tiles added there go to another map, and the other way
+  round.
+- Lengths, areas and Calculate Geometry measure it on its plane, in metres. Tools that work in a
+  layer's own plane (buffers, overlays, clips and the like) run on it and their results stay in
+  its metres; tools that work on the globe, and a run that mixes a drawing with georeferenced
+  layers, are refused.
+- Exports keep its metres: GeoPackage, Shapefile, FlatGeobuf and CSV write it, and GeoTIFF a
+  raster drawing; GeoJSON, KML and GPX, which hold longitude/latitude, are refused, as are
+  GeoParquet (which needs an EPSG code) and web pages.
+- What answers in longitude/latitude has none to give on a drawing's map: its centre and a
+  drawing layer's extent are left out of the project's information (a layer gives its extent in
+  its own metres instead), and map links, bookmark files, Select by Radius, Neighborhood Explorer
+  and position conversion are refused there, as are Mensuration, Buffer Point, and placing a
+  raster there by longitude/latitude when georeferencing it. Profiles and Line Of Sight refuse a
+  raster drawing.
+- The status bar and the right-click menu read a drawing's map in its metres, `130.9 mE  -10.7 mN`,
+  whatever coordinate format is chosen, and name the system *Engineering (local metres)*. That
+  copied row doesn't read back in **Go To XY** or the search box, which take places on the globe.
+- **View › Projection › Engineering (local metres)** turns a map into a drawing's map, as adding a
+  drawing to an empty map does; a map holding layers with a place on the globe refuses it.
+
 ## Coordinate system definitions
 
 A system named by an EPSG or Esri code takes its definition from the catalog bundled with
@@ -121,18 +167,23 @@ projected system for the area, or add vertices first.
 Areas, lengths, perimeters and distances on the Earth are measured on the WGS 84 ellipsoid, by
 Karney's geodesic algorithms, through geographiclib-rs, a port of GeographicLib's. Measure, `$area`
 and `$length`, the attribute table's Calculate Geometry, Mensuration, Spatial Join's largest
-overlap and the network tools agree for the same feature. The Calculate Geometry Attributes tool
-does too, except for a ring that winds around a pole, which it measures as the smaller polar cap
-where the others measure the region the ring traces. A ring through both poles bounds no single
-region, so Calculate Geometry, Calculate Geometry Attributes and Spatial Join's largest overlap
-refuse it ([Analysis](analysis.md#geoprocessing-tools)).
+overlap and the network tools agree for the same feature, and so does the Calculate Geometry
+Attributes tool. A ring that loops around a pole without being cut at ±180° is measured as its
+smaller side, or the side on its left where the source says so. A ring through both poles that
+winds beyond one whole surface bounds no single region, and neither does a loop around a pole whose
+two sides are each within 1% of half the Earth, so Calculate Geometry, Calculate Geometry Attributes
+and Spatial Join's largest overlap refuse them ([Analysis](analysis.md#geoprocessing-tools)).
 
 The exceptions:
 
 - another body, such as the Moon or Mars, is measured on its sphere;
 - radius selections and the Neighborhood Explorer use a local Mercator distance;
-- the drawing tools' boxes, circles and traverses are in Web Mercator grid metres
-  ([Editing](editing.md));
+- the drawing tools' boxes and circles use the layer's supported projected grid, or for a
+  geographic layer the map's supported projected EPSG grid when it is not Web Mercator, or on a Web
+  Mercator or longitude/latitude map whose view is at most about 2,000 km wide (18° of longitude at
+  the equator, scaled by cos(latitude) up to 60° of longitude, within 80° S to 84° N) the WGS 84 UTM
+  zone around the centre of the view, before falling back to Web Mercator grid metres; traverses use
+  Web Mercator grid metres ([Editing](editing.md));
 - Tabulate Intersection's percentages and shares compare areas as the map draws them.
 
 ## Distances and tolerances
@@ -151,7 +202,13 @@ These are known limits. Where RustGIS can tell one applies, it says so:
 - **Heights and measures.** Z and M values of vector coordinates are dropped on import
   ([`dropped.zm`](loss-codes.md#dropped.zm)); city models keep heights as fields. There are no
   vertical or compound coordinate systems yet (a compound system is read by its horizontal part),
-  so heights that are kept carry no vertical datum.
+  so heights that are kept carry no vertical datum. A Shapefile or raster `.prj`, a GDAL
+  `.aux.xml`, a GeoPackage, FlatGeobuf, File Geodatabase, PDF, LAS or LAZ WKT record, or Zarr
+  store whose coordinate system gives heights says their vertical system isn't kept
+  ([`dropped.vertical-crs`](loss-codes.md#dropped.vertical-crs)), on another body than the Earth
+  too, where a vertical system written after the body's own (`…],VERTCS[…]`, as Esri writes it)
+  is refused instead, with the reason. Other readers don't say it yet, such as a GeoTIFF or LAS
+  vertical GeoKey, imported QGIS projects and a tool's coordinate system given as WKT.
 - **Coordinate epochs.** In a system that moves with the ground (ITRF, a WGS 84 realisation), the
   date the coordinates are valid at isn't kept, so positions are read as if the system didn't
   change over time. GeoParquet and GeoPackage files that give an epoch say so

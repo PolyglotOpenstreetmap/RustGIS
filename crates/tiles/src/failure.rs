@@ -41,6 +41,20 @@ pub enum Reason {
     Other,
 }
 
+impl Reason {
+    /// The network cause of a failure the native transport classified itself: a time limit or a
+    /// failed connection (#4972). A status, or anything else, has none; so has every failure an
+    /// installed fetcher (the browser's) gives, which is read back from its text.
+    pub fn transport(self) -> Option<rustgis_data::source::remote::Transport> {
+        use rustgis_data::source::remote::Transport;
+        match self {
+            Reason::Timeout => Some(Transport::Timeout),
+            Reason::Unreachable => Some(Transport::Unreachable),
+            Reason::Status(_) | Reason::Other => None,
+        }
+    }
+}
+
 /// A failed fetch, with what is known about it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Failure {
@@ -156,6 +170,31 @@ impl Failure {
             None => format!("{}: {excerpt}", self.message),
         };
         crate::logins::scrub_error(&text)
+    }
+
+    /// [`Failure::text`] as a whole download's error ends, for a caller that keeps only text: led by
+    /// the network code ([`Reason::transport`]) when the transport knows the cause (#4972), so a
+    /// caller adding its context with [`rustgis_data::error::ErrorCode::with_context`] keeps it
+    /// first. The rest of the text is unchanged.
+    pub fn coded_text(&self) -> String {
+        self.with_code(self.text())
+    }
+
+    /// [`Failure::message`] led by the network code as [`Failure::coded_text`] leads its text, for a
+    /// caller that keeps the bare message (no answer's excerpt): a project or document download, a
+    /// POST's error.
+    pub fn coded_message(&self) -> String {
+        self.with_code(self.message.clone())
+    }
+
+    /// `text`, this failure's words as its caller keeps them, led by the network code when the
+    /// transport knows the cause ([`Reason::transport`]) and the text has no code yet; unchanged
+    /// otherwise.
+    pub fn with_code(&self, text: String) -> String {
+        match self.reason.transport() {
+            Some(cause) if rustgis_data::error::ErrorCode::from_message(&text).is_none() => cause.code().message(text),
+            _ => text,
+        }
     }
 
     /// The firewall in front of the server, when its headers say so beyond doubt. It adds them to
@@ -363,6 +402,24 @@ fn entities(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failure's bare message, led by the network code only when the transport knows the cause
+    /// (#4972): a status keeps its message without the answer's excerpt, and a coded message isn't
+    /// coded twice.
+    #[test]
+    fn a_coded_message_leads_with_the_transport_code_only() {
+        // Other tests' logins redact words such as these process-wide: their turn is waited for.
+        let _turn = crate::cache::turn();
+        let unreachable = Failure::without_answer("", "io: Connection refused (os error 111)", Reason::Unreachable);
+        assert_eq!(unreachable.coded_message(), "[error.network-unreachable] io: Connection refused (os error 111)");
+        let timeout = Failure::without_answer("", "timeout: global", Reason::Timeout);
+        assert_eq!(timeout.coded_message(), "[error.network-timeout] timeout: global");
+        let refused = Failure::answered("", 400, &[], b"bad subset");
+        assert_eq!(refused.coded_message(), refused.message);
+        assert_eq!(Failure::new("", "Failed to fetch").coded_message(), "Failed to fetch");
+        let coded = Failure::without_answer("", "[error.network-timeout] timeout: global", Reason::Timeout);
+        assert_eq!(coded.coded_message(), "[error.network-timeout] timeout: global");
+    }
 
     #[test]
     fn inactive_runtime_bindings_are_removed_from_failure_fields() {

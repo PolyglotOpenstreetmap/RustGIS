@@ -1,7 +1,7 @@
 //! QGIS projects and layer styles: `project.importQgis` opens a `.qgs` (or `.qgz`) as a new map,
 //! with its layers, their order, visibility and styles, its coordinate system and its view;
 //! `style.importQgis` gives a layer a `.qml` style. Both say what they couldn't carry over
-//! (`rustgis_map::qgis::Report`).
+//! (`rustgis_map::qgis::Report`). `style.exportQgis` writes a feature layer's look as a `.qml`.
 
 use rustgis_data::loss::LossCode;
 use rustgis_geom::{Coord, Extent};
@@ -24,13 +24,16 @@ pub fn commands() -> Vec<C> {
         C::new("project.importQgis", "Import QGIS Project", "Project › Import", import_project).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved).with(crate::policy::Effect::Files).with(crate::policy::Effect::Network))
             .read_ahead("Import QGIS Project", true, prepare_import)
             .params(
-            r#"{"path"?: "*.qgs|*.qgz", "text"?: "a .qgs file's text", "data"?: "a .qgs or .qgz file, base64", "dir"?: "the folder its relative paths start from (default: the file's)"} → the map, the layers added, the print layouts added (`layouts`, when any) and notes on what wasn't carried over"#,
+            r#"{"path"?: "*.qgs|*.qgz", "text"?: "a .qgs file's text", "data"?: "a .qgs or .qgz file, base64", "dir"?: "the folder its relative paths start from (default: the file's)"} → the map, the layers added, the print layouts added (`layouts`, when any) and notes on what wasn't carried over; for Assistant, MCP and plugin calls, marker pictures named by file aren't read"#,
         ),
         C::new("style.importQgis", "Import QGIS Style", "Style › Styles", import_style).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).when(need_layer)
             .read_ahead("Import QGIS Style", false, |s, p, _| Ok(style_ahead(s, p).into()))
             .params(
-            r#"{"layer"?, "path"?: "*.qml", "text"?: "a .qml file's text", "data"?: "a .qml file, base64"} → notes on what wasn't carried over"#,
+            r#"{"layer"?, "path"?: "*.qml", "text"?: "a .qml file's text", "data"?: "a .qml file, base64"} → notes on what wasn't carried over; for Assistant, MCP and plugin calls, only marker pictures embedded in the style are read"#,
         ),
+        C::new("style.exportQgis", "Export QGIS Style", "Style › Styles", export_style).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).when(need_layer)
+            .view()
+            .params(r#"{"layer"?, "path": "*.qml"} → the file written, and notes on what the style couldn't hold"#),
     ]
 }
 
@@ -74,12 +77,18 @@ struct Parsed {
 }
 
 /// Reads and parses the project `p` names: one read of its file (at most [`MAX_FILE`] bytes, a
-/// `.qgz` unzipped) and one parse of its XML (within [`MAX_XML`]), its markers' images read.
-fn parse(p: &Value) -> Result<Parsed, String> {
+/// `.qgz` unzipped) and one parse of its XML (within [`MAX_XML`]), its markers' images read; only
+/// images embedded in their styles when `embedded_only`, with named files noted as not read.
+fn parse(p: &Value, embedded_only: bool) -> Result<Parsed, String> {
     let text = qgis_text(p)?;
     let dir = project_dir(p);
     let mut report = Report::default();
-    let project = qgis::read_project(&text, dir.as_deref().unwrap_or_default(), &mut marker_images(), &mut report)?;
+    let project = qgis::read_project(
+        &text,
+        dir.as_deref().unwrap_or_default(),
+        &mut marker_images(embedded_only.then_some(qgis::IMAGE_NOT_LISTED)),
+        &mut report,
+    )?;
     Ok(Parsed { project, report })
 }
 
@@ -98,13 +107,19 @@ fn file_dir(p: &Value) -> Option<String> {
 const MARKER_READ_BYTES: usize = if cfg!(test) { 1 << 10 } else { rustgis_map::symbology::MAX_PICTURES_BYTES };
 
 /// The importer's reader of raster image and SVG markers' images ([`qgis::ReadImage`]): [`marker_image`]
-/// within [`MARKER_READ_BYTES`] for the import. On the import's thread, as the rest of it is
+/// within [`MARKER_READ_BYTES`] for the import. With `embedded_only`, a picture named by file is
+/// not read and gives that reason. On the import's thread, as the rest of it is
 /// (`import_project` says why; `import_style` reads on a thread of its own in the desktop app,
 /// [`style_ahead`]): each read is one file of at most 1.5 MiB, only a regular file is opened (a
 /// pipe or a device would wait for a writer), and the bound caps them all. Each looks at Cancel.
-fn marker_images() -> impl FnMut(&str, Option<&qgis::SvgColours>) -> Result<(String, f32, bool), (&'static str, bool)> {
+fn marker_images(
+    embedded_only: Option<&'static str>,
+) -> impl FnMut(&str, Option<&qgis::SvgColours>) -> Result<(String, f32, bool), (&'static str, bool)> {
     let mut read = 0;
     move |source, colours| {
+        if let Some(reason) = embedded_only.filter(|_| !source.starts_with("base64:")) {
+            return Err((reason, false));
+        }
         // Under a Cancel (a style read on a thread of its own, a project imported by a script or model)
         // a Cancel stops the images here; the import notes each as skipped, so its caller looks at
         // Cancel again once the parse is done and gives the cancelled error. With none, nothing is asked.
@@ -199,7 +214,9 @@ fn read_file(path: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Imports a QGIS project as a new map. It adds layers one after another, each through the command
-/// that adds its kind, and later layers, groups and relations read those added before. In the
+/// that adds its kind, and later layers, groups and relations read those added before. For every
+/// caller but the user's own, only marker pictures embedded in its styles are read
+/// ([`style_pictures_embedded_only`]). In the
 /// desktop app its file is first read and parsed on a thread of its own, with Cancel ([`scan`]),
 /// the logins its services need are opened, and it then runs on a copy of the session, on a
 /// thread of its own, with progress (layers done of the project's) and Cancel ([`import_ahead`]),
@@ -232,9 +249,10 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
     let parsed: Option<Parsed> = None;
     // On the copy, its layouts keep their names: they are numbered where they land.
     let on_copy = parsed.is_some();
+    let embedded_only = style_pictures_embedded_only(s);
     let Parsed { mut project, mut report } = match parsed {
         Some(parsed) => parsed,
-        None => parse(p)?,
+        None => parse(p, embedded_only)?,
     };
     // A script or model runs this under its Cancel: one that came during the images was noted as a
     // skipped image, and no layer is added for a cancelled run.
@@ -252,23 +270,75 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
     // the saved view's coordinates are in no known system, so it isn't read.
     let mut projected = project.crs.is_some();
     if let Some(crs) = &project.crs {
+        let shown = crs_display(project.crs_authid.as_deref(), crs);
+        // A system given by its definition (WKT or PROJ, embedded for a `USER:…` code) becomes
+        // the map's projection only where a code names it (EPSG, ESRI, Web Mercator): a map's
+        // projection is saved as a code, and no code names a custom definition. Otherwise the
+        // map stays in Web Mercator, said as a loss, while its layers keep the system (#3527).
+        let definition = crs.contains('[') || crs.trim_start().starts_with('+');
         let code = match crs.as_str() {
-            "EPSG:3857" | "EPSG:900913" => "mercator",
+            "EPSG:3857" | "EPSG:900913" => Some("mercator".to_string()),
             // QGIS draws a project in degrees as plate carrée: longitude and latitude as x and y.
-            _ if degrees.is_some() => "equirectangular",
-            other => other,
+            _ if degrees.is_some() => Some("equirectangular".to_string()),
+            other if definition => map_code_of_definition(other),
+            other => Some(other.to_string()),
         };
-        match s.run_part("map.projection", &json!({"type": code})) {
+        let set = match code {
+            Some(code) => s.run_part("map.projection", &json!({"type": code})).map(|_| ()),
+            None => Err("a custom definition no projection code names".to_string()),
+        };
+        let fallback = match project.crs_fallback {
+            Some(qgis::CrsFallback::Legacy) => "the legacy ProjectCrs",
+            Some(qgis::CrsFallback::Canvas) | None => "the map canvas's system",
+        };
+        match set {
             Err(e) => {
                 projected = false;
-                report.approximated("", format!("the project's coordinate system {crs} ({e}), drawn in Web Mercator"));
+                // Web Mercator, as said, whatever projection a new map starts in.
+                let _ = s.run_part("map.projection", &json!({"type": "mercator"}));
+                let detail = match project.crs_error.as_deref() {
+                    Some(err) => {
+                        format!("the project's coordinate system ({err}) didn't read, and {fallback} {shown} ({e}), drawn in Web Mercator")
+                    }
+                    None => format!("the project's coordinate system {shown} ({e}), drawn in Web Mercator"),
+                };
+                report.lost("", NoteKind::Approximated, LossCode::ApproximatedMapProjection, detail);
+                // Still said: what has no system of its own (annotations, bookmarks) is placed
+                // from the project's.
+                report_crs_note(&mut report, "", "the project's coordinate system", &project.crs_notes);
             }
-            Ok(_) if degrees.is_some_and(|g| !g.wgs84 || !g.greenwich) => {
+            Ok(()) if degrees.is_some_and(|g| !g.wgs84 || !g.greenwich) => {
                 let meridian = if degrees.is_some_and(|g| !g.greenwich) { ", its longitudes taken as from Greenwich" } else { "" };
-                report.approximated("", format!("the project's coordinate system {crs}, drawn in Equirectangular on WGS 84{meridian}"));
+                let detail = match project.crs_error.as_deref() {
+                    Some(err) => format!(
+                        "the project's coordinate system ({err}) didn't read; {fallback} {shown} is drawn in Equirectangular on WGS 84{meridian}"
+                    ),
+                    None => format!("the project's coordinate system {shown}, drawn in Equirectangular on WGS 84{meridian}"),
+                };
+                report.lost("", NoteKind::Approximated, LossCode::ApproximatedMapProjection, detail);
+                report_crs_note(&mut report, "", "the project's coordinate system", &project.crs_notes);
             }
-            Ok(_) => {}
+            Ok(()) => {
+                if let Some(err) = project.crs_error.as_deref() {
+                    report.lost(
+                        "",
+                        NoteKind::Approximated,
+                        LossCode::ApproximatedMapProjection,
+                        format!("the project's coordinate system ({err}) didn't read; drawn in {fallback} {shown} instead"),
+                    );
+                }
+                report_crs_note(&mut report, "", "the project's coordinate system", &project.crs_notes);
+            }
         }
+    } else if let Some(err) = &project.crs_error {
+        let shown = project.crs_authid.as_deref().map_or_else(String::new, |a| format!(" {a}"));
+        let _ = s.run_part("map.projection", &json!({"type": "mercator"}));
+        report.lost(
+            "",
+            NoteKind::Approximated,
+            LossCode::ApproximatedMapProjection,
+            format!("the project's coordinate system{shown} ({err}), drawn in Web Mercator"),
+        );
     }
     // Bottom first, so each is added on top of the ones below it; the main annotation layer
     // over them all, as QGIS draws it.
@@ -360,7 +430,7 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
     note_texts_under_layers_above(&drawn, &mut report);
     add_groups(s, &project, &came_in, &mut report);
     add_relations(s, &project, &came_in, &mut report);
-    go_to_view(s, &project, degrees);
+    go_to_view(s, &project, degrees, projected);
     add_bookmarks(s, &project, &mut report);
     let layouts = add_layouts(s, &mut project, dir.as_deref(), &came_in, &mut pictures, &mut report, !on_copy)?;
     let notes: Vec<Value> = report.notes.iter().map(note_json).collect();
@@ -460,9 +530,13 @@ fn add_groups(s: &mut Session, project: &qgis::Project, came_in: &[CameIn], repo
         }
     }
     // Parents come before the groups in them, so no link should be dropped; said if one is.
-    let dropped = m.tidy_groups();
-    if dropped > 0 {
-        report.approximated("", format!("groups whose place in another couldn't be kept ({dropped}), put at the top level"));
+    let tidy = m.tidy_groups();
+    if tidy.parents > 0 {
+        report.approximated("", format!("groups whose place in another couldn't be kept ({}), put at the top level", tidy.parents));
+    }
+    if tidy.anchors > 0 {
+        report
+            .approximated("", format!("empty groups with an invalid position anchor ({}), moved to the end of their level", tidy.anchors));
     }
     for (name, group, faded) in outside {
         let opacity = if faded { " and the opacity of a group drawn as one holding it" } else { "" };
@@ -521,6 +595,9 @@ fn add_layer(
     // (not a raster, tiles, a layer left out or one lying flat). Tiles leave the active layer as
     // it was, perhaps a layer raised before: only one this added counts.
     let this = matches!(added, Ok(Some(_))) && s.active_layer != before;
+    if !(this && feature_layer(s, s.active_layer)) {
+        layer.style.not_pictured(&layer.name, report);
+    }
     if !(this && raised(s, s.active_layer)) {
         let features = this && feature_layer(s, s.active_layer);
         layer.style.left_flat(&layer.name, features, report);
@@ -530,7 +607,12 @@ fn add_layer(
         layer.style.not_heated(&layer.name, report);
         // A layer drawn as tiles takes no heat map: said, as its notes on one are taken back.
         if tile.is_some() && layer.style.heat.is_some() {
-            report.skipped(&layer.name, "its heat map renderer: the layer is drawn as tiles, which take none");
+            report.lost(
+                &layer.name,
+                NoteKind::Approximated,
+                LossCode::ApproximatedQgisImport,
+                "its heat map renderer: the layer is drawn as tiles, which take none",
+            );
         }
     } else {
         heat_hides_diagram(s, s.active_layer, &layer.name, report);
@@ -539,7 +621,12 @@ fn add_layer(
     if !(this && grouped(s, s.active_layer)) {
         layer.style.not_grouped(&layer.name, report);
         if let Some(what) = layer.style.grouping_renderer().filter(|_| tile.is_some()) {
-            report.skipped(&layer.name, format!("its {what} renderer: the layer is drawn as tiles, which take none"));
+            report.lost(
+                &layer.name,
+                NoteKind::Approximated,
+                LossCode::ApproximatedQgisImport,
+                format!("its {what} renderer: the layer is drawn as tiles, which take none"),
+            );
         }
     }
     added
@@ -613,14 +700,86 @@ fn add_styled_layer(
             if let Some(t) = table {
                 q["layer"] = json!(t);
             }
+            // For sources that have no CRS of their own (an ASCII grid or Shapefile with no `.prj`
+            // beside it, or a DXF), use the layer's embedded CRS from `maplayer/srs/spatialrefsys`.
+            // Never override a real `.prj` sidecar on an ASCII grid or Shapefile; DXF is exempt
+            // because the DXF reader never reads a `.prj` sidecar.
+            let file_path = std::path::Path::new(path);
+            let is_ascii = rustgis_data::raster::is_ascii_name(path);
+            let is_shp = path.to_ascii_lowercase().ends_with(".shp");
+            let is_dxf = rustgis_data::dxf::is_dxf_name(path);
+            // Desktop only: in the browser the files aren't read by path here, so a `.prj` beside
+            // one can't be seen, and the layer is added as before.
+            let needs_crs =
+                !cfg!(target_arch = "wasm32") && (is_dxf || ((is_ascii || is_shp) && !rustgis_data::raster::has_prj(file_path)));
+            let mut crs_notes_to_report: Option<(Vec<rustgis_data::loss::Note>, bool)> = None;
+            if needs_crs {
+                if let Some(layer_crs) = layer.crs.as_deref() {
+                    q["crs"] = json!(layer_crs);
+                    // `read_ascii` already reports datum losses from `crs` via `r.lost`; for a
+                    // Shapefile or DXF the definition's own note says them, WKT or PROJ. A vertical
+                    // system dropped is kept in the returned import report for a grid too (#4859);
+                    // when `crs` still names the heights (a custom compound WKT keeps its whole
+                    // text), `read_ascii` notifies the session, so record it as already notified in
+                    // `report` to avoid emitting a second session notice.
+                    crs_notes_to_report = Some(if is_ascii {
+                        let vertical = layer.crs_notes.iter().filter(|n| n.loss == Some(LossCode::DroppedVerticalCrs)).cloned().collect();
+                        let reader_notifies = rustgis_data::raster::wkt::vertical_note(layer_crs).is_some();
+                        (vertical, reader_notifies)
+                    } else {
+                        (layer.crs_notes.clone(), false)
+                    });
+                } else if let Some(err) = layer.crs_error.as_deref()
+                    && file_path.is_file()
+                {
+                    let shown = layer.crs_authid.as_deref().map_or_else(String::new, |a| format!(" {a}"));
+                    report.lost(
+                        name,
+                        NoteKind::Skipped,
+                        LossCode::DroppedFeature,
+                        format!("the layer: its coordinate system{shown} could not be used ({err})"),
+                    );
+                    return Ok(None);
+                }
+            }
             s.run_part("layer.addData", &q)?;
+            if let Some((notes, reader_notifies)) = crs_notes_to_report {
+                report_crs_note_with(report, name, "its coordinate system", &notes, reader_notifies);
+            }
         }
         Source::Csv { path, x, y, wkt, crs } => {
             let mut q = json!({"path": path, "name": name, "qgisStyle": false});
-            for (k, v) in [("x", x), ("y", y), ("wkt", wkt), ("crs", crs)] {
+            for (k, v) in [("x", x), ("y", y), ("wkt", wkt)] {
                 if let Some(v) = v {
                     q[k] = json!(v);
                 }
+            }
+            // Prefer a resolvable CRS from the datasource URI; otherwise fall back to the layer's
+            // embedded `<srs>` definition (e.g. when QGIS wrote `crs=USER:100001`).
+            // Desktop only, as for a Shapefile: in the browser the layer is added as before.
+            let embedded = !cfg!(target_arch = "wasm32");
+            let uri_crs = crs.as_deref().filter(|c| rustgis_data::raster::Crs::parse(c).is_ok());
+            if let Some(c) = uri_crs {
+                q["crs"] = json!(c);
+            } else if embedded && let Some(layer_crs) = layer.crs.as_deref() {
+                q["crs"] = json!(layer_crs);
+                // `read_delimited_bytes` does not report a WKT's missing datum shift; forward
+                // the definition's own note here, WKT or PROJ, as for Shapefile and DXF.
+                report_crs_note(report, name, "its coordinate system", &layer.crs_notes);
+            } else if embedded
+                && let Some(err) = layer.crs_error.as_deref()
+                && std::path::Path::new(path).is_file()
+            {
+                let shown = layer.crs_authid.as_deref().or(crs.as_deref()).map_or_else(String::new, |a| format!(" {a}"));
+                report.lost(
+                    name,
+                    NoteKind::Skipped,
+                    LossCode::DroppedFeature,
+                    format!("the layer: its coordinate system{shown} could not be used ({err})"),
+                );
+                return Ok(None);
+            } else if let Some(c) = crs.as_deref() {
+                q["crs"] = json!(c);
             }
             s.run_part("layer.addData", &q)?;
         }
@@ -751,14 +910,19 @@ fn add_styled_layer(
                 match rustgis_data::raster::crs::Crs::parse(c) {
                     // Empty, so held in its system at no cost: features drawn into it are kept
                     // there, as in a layer read from a file in it.
-                    Ok(c) => {
+                    Ok(parsed) => {
                         // Refused, it stays in longitude/latitude with no system of its own.
-                        if let Err(e) = ds.hold_as(c, Some(c)) {
-                            report.approximated(name, format!("held in longitude/latitude, not in {} ({e})", c.label()));
+                        if let Err(e) = ds.hold_as(parsed, Some(parsed)) {
+                            report.approximated(name, format!("held in longitude/latitude, not in {} ({e})", parsed.label()));
+                        } else if layer.crs.is_some() {
+                            report_crs_note(report, name, "its coordinate system", &layer.crs_notes);
                         }
                     }
                     Err(e) => report.skipped(name, format!("its coordinate system {c}, which RustGIS can't read ({e})")),
                 }
+            } else if let Some(err) = layer.crs_error.as_deref() {
+                let shown = layer.crs_authid.as_deref().map_or_else(String::new, |a| format!(" {a}"));
+                report.skipped(name, format!("its coordinate system{shown}, which RustGIS can't read ({err})"));
             }
             super::layer::add_dataset(s, ds);
             if *texts > 0 {
@@ -936,11 +1100,19 @@ fn add_styled_layer(
             report.skipped(name, why);
         }
         if layer.style.heat.is_some() {
-            report.skipped(name, "its heat map renderer, which draws only points");
+            report.lost(name, NoteKind::Approximated, LossCode::ApproximatedQgisImport, "its heat map renderer, which draws only points");
         }
         if let Some(what) = layer.style.grouping_renderer() {
-            report.skipped(name, format!("its {what} renderer, which groups only points"));
+            report.lost(
+                name,
+                NoteKind::Approximated,
+                LossCode::ApproximatedQgisImport,
+                format!("its {what} renderer, which groups only points"),
+            );
         }
+        // A raster draws as it did: a wrapper (or the two nested) is said as its twins above,
+        // as `apply_style_to` says a feature style on a raster.
+        raster_wrappers(&layer.style, name, report);
         layer.style.apply(l);
         return Ok(Some(added_name));
     }
@@ -966,6 +1138,7 @@ fn add_styled_layer(
     layer.style.check_extrusion(l, name, report);
     layer.style.check_heat(l, name, report);
     layer.style.check_grouping(l, name, report);
+    layer.style.check_merged(l, name, report);
     bind_time(l, name, layer.style.time.as_deref(), report);
     Ok(Some(added_name))
 }
@@ -1163,9 +1336,21 @@ fn add_annotations(
     report: &mut Report,
 ) -> Result<(String, Drawn), String> {
     let name = layer.name.as_str();
-    let crs = layer.crs.as_deref().or(project_crs);
+    layer.style.not_pictured(name, report);
+    let crs = match layer.crs.as_deref() {
+        Some(c) => Some(c),
+        // Its own system can't be read: the annotations aren't placed in the project's, and the
+        // note below says so.
+        None if layer.crs_error.is_some() => None,
+        None => project_crs,
+    };
     let transformer = match crs.map(|c| rustgis_data::raster::crs::Crs::parse(c).and_then(|c| c.transformer())) {
-        Some(Ok(t)) => Some(t),
+        Some(Ok(t)) => {
+            if layer.crs.is_some() {
+                report_crs_note(report, name, "its coordinate system", &layer.crs_notes);
+            }
+            Some(t)
+        }
         Some(Err(_)) if layer.annotations.is_empty() => None,
         Some(Err(e)) => {
             let what = if layer.annotations.len() == 1 {
@@ -1173,7 +1358,12 @@ fn add_annotations(
             } else {
                 format!("its {} annotations", layer.annotations.len())
             };
-            report.skipped(name, format!("{what}, in a coordinate system RustGIS can't read ({e})"));
+            report.lost(
+                name,
+                NoteKind::Skipped,
+                LossCode::DroppedFeature,
+                format!("{what}, in a coordinate system RustGIS can't read ({e})"),
+            );
             None
         }
         None if layer.annotations.is_empty() => None,
@@ -1183,7 +1373,20 @@ fn add_annotations(
             } else {
                 format!("its {} annotations", layer.annotations.len())
             };
-            report.skipped(name, format!("{what}, in a coordinate system neither the layer nor the project names"));
+            match layer.crs_error.as_deref() {
+                Some(err) => report.lost(
+                    name,
+                    NoteKind::Skipped,
+                    LossCode::DroppedFeature,
+                    format!("{what}, in a coordinate system RustGIS can't read ({err})"),
+                ),
+                None => report.lost(
+                    name,
+                    NoteKind::Skipped,
+                    LossCode::DroppedFeature,
+                    format!("{what}, in a coordinate system neither the layer nor the project names"),
+                ),
+            }
             None
         }
     };
@@ -1487,7 +1690,7 @@ fn add_layouts(
                 Some(Ok(b64)) => {
                     if let Some(e) = layout.element_mut(p.element) {
                         let source = (!p.source.starts_with("base64:")).then(|| p.source.clone());
-                        e.kind = rustgis_map::layout::ElementKind::Picture { image: b64, source };
+                        e.kind = rustgis_map::layout::ElementKind::picture(b64, source);
                         for note in &p.notes {
                             match picture_notes.iter_mut().find(|(n, _)| n == note) {
                                 Some((_, count)) => *count += 1,
@@ -1931,7 +2134,7 @@ fn frame_place(m: &rustgis_map::Map, t: &rustgis_data::raster::crs::Transformer,
         return None;
     }
     let center = flat.inverse(e.center())?;
-    let per = (flat.ground_per_unit(e.center()) * m.body().ratio()).max(1e-9);
+    let per = m.ground_per_unit(e.center()).max(1e-9);
     let scale = e.width() * per / (w_mm / 1000.0);
     scale.is_finite().then_some((center, scale))
 }
@@ -2190,6 +2393,24 @@ fn check_fields(
     if let Some(f) = field.filter(|f| l.dataset.field_index(f).is_none()) {
         report.approximated(name, format!("classes by the field {f}, which the layer hasn't: every feature draws as the rest"));
     }
+    // Its sizes (or a line's widths) by a field's range of values.
+    let sized = match &l.renderer {
+        rustgis_map::Renderer::Proportional { field, .. } => Some(field.clone()),
+        _ => l.size_by.as_ref().map(|by| by.field.clone()),
+    };
+    if let Some(f) = sized.filter(|f| l.dataset.field_index(f).is_none()) {
+        let what = if rustgis_map::symbol_by::SizeBy::sets_widths(l) { "widths" } else { "sizes" };
+        report.lost(
+            name,
+            NoteKind::Approximated,
+            LossCode::ApproximatedQgisImport,
+            format!("its {what} by the values of the field {f}, which the layer hasn't: drawn at its symbols' own"),
+        );
+        l.size_by = None;
+        if let rustgis_map::Renderer::Proportional { base, .. } = &l.renderer {
+            l.renderer = rustgis_map::Renderer::Single(*base);
+        }
+    }
     // The symbol's data-defined settings: an expression that doesn't read here (a QGIS function
     // or variable RustGIS lacks, a field the layer hasn't) is left out.
     let by = &mut l.symbol_by;
@@ -2361,10 +2582,11 @@ pub(crate) fn web_settings(s: &mut Session, added: &Value, before: Option<u32>, 
     }
 }
 
-/// Goes to the project's saved view, or to its layers when that view shows none of them.
-fn go_to_view(s: &mut Session, project: &qgis::Project, degrees: Option<Geographic>) {
+/// Goes to the project's saved view, or to its layers when that view shows none of them or cannot
+/// be read in the map's projection.
+fn go_to_view(s: &mut Session, project: &qgis::Project, degrees: Option<Geographic>, projected: bool) {
     let data = s.map().full_extent();
-    let saved = saved_view(s, project, degrees);
+    let saved = if projected { saved_view(s, project, degrees) } else { None };
     let target = match saved {
         Some(e) if !e.is_empty() && (data.is_empty() || e.intersects(&data)) => e,
         _ => data,
@@ -2760,6 +2982,58 @@ fn add_bookmarks(s: &mut Session, project: &qgis::Project, report: &mut Report) 
     }
 }
 
+/// The map projection code a coordinate system given by its definition (WKT or PROJ) is
+/// known by: Web Mercator, or an EPSG or ESRI code. `None` for a custom system, which no code
+/// names (a definition's title is not taken for a code), so the map's saved projection stays a
+/// code an older RustGIS reads too.
+fn map_code_of_definition(def: &str) -> Option<String> {
+    use rustgis_data::raster::{Crs, wkt};
+    match Crs::parse(def).ok()? {
+        Crs::WebMercator => Some("mercator".to_string()),
+        Crs::Engineering => Some(rustgis_map::Projection::Engineering.code().to_string()),
+        Crs::Epsg(n) => Some(format!("EPSG:{n}")),
+        Crs::Custom(_) => wkt::esri_code(def).map(|n| format!("ESRI:{n}")),
+        Crs::LonLat => None,
+    }
+}
+
+/// Short label for a resolved CRS in import notes: the original `<authid>` when present, else
+/// the parsed CRS's label (avoiding dumping full WKT strings into notes).
+fn crs_display(authid: Option<&str>, crs: &str) -> String {
+    if let Some(a) = authid {
+        return a.to_string();
+    }
+    if crs.contains('[')
+        && let Ok(parsed) = rustgis_data::raster::Crs::parse(crs)
+    {
+        return parsed.label();
+    }
+    crs.to_string()
+}
+
+/// Records the notes from resolving an embedded `<spatialrefsys>` definition (a datum or
+/// transformation approximated, a vertical system dropped) into `report`, each keeping its
+/// [`LossCode`] when it has one.
+fn report_crs_note(report: &mut Report, layer: &str, what: &str, notes: &[rustgis_data::loss::Note]) {
+    report_crs_note_with(report, layer, what, notes, false);
+}
+
+/// [`report_crs_note`], marking coded losses already notified to the session when `already_notified`.
+fn report_crs_note_with(report: &mut Report, layer: &str, what: &str, notes: &[rustgis_data::loss::Note], already_notified: bool) {
+    for note in notes {
+        let text = format!("{what}: {}", note.as_str());
+        match note.loss {
+            Some(code @ LossCode::DroppedVerticalCrs) if already_notified => {
+                report.lost_notified(layer, NoteKind::Skipped, code, text);
+            }
+            Some(code @ LossCode::DroppedVerticalCrs) => report.lost(layer, NoteKind::Skipped, code, text),
+            Some(code) if already_notified => report.lost_notified(layer, NoteKind::Approximated, code, text),
+            Some(code) => report.lost(layer, NoteKind::Approximated, code, text),
+            None => report.approximated(layer, text),
+        }
+    }
+}
+
 /// A coordinate system in degrees (EPSG:4326, ETRS89, NAD83, …), which QGIS draws as plate carrée.
 #[derive(Clone, Copy, Debug)]
 struct Geographic {
@@ -2771,10 +3045,32 @@ struct Geographic {
 
 impl Geographic {
     /// `None` for a coordinate system that isn't in degrees, or isn't known: an `EPSG:` code,
-    /// `OGC:CRS84`, or a PROJ string (a project QGIS saved without an authority code).
+    /// `OGC:CRS84`, WKT, or a PROJ string (a project QGIS saved without a known authority code).
     fn of(crs: &str) -> Option<Geographic> {
         if crs.eq_ignore_ascii_case("OGC:CRS84") {
             return Some(Geographic { wgs84: true, greenwich: true });
+        }
+        if crs.contains('[') {
+            let parsed = rustgis_data::raster::Crs::parse(crs).ok()?;
+            if !parsed.is_geographic() || (rustgis_data::raster::wkt::angle_unit_degrees(crs) - 1.0).abs() > 1e-6 {
+                return None;
+            }
+            if parsed == rustgis_data::raster::Crs::LonLat {
+                return Some(Geographic { wgs84: true, greenwich: true });
+            }
+            // The meridian from the parsed parameters, else the `+pm=` of its PROJ form; neither
+            // known: not taken as degrees (the view falls back as for other systems).
+            let pm = parsed.transformer().ok().and_then(|t| t.params().map(|p| p.prime_meridian));
+            let greenwich = match pm {
+                Some(pm) => pm.abs() < 1e-12,
+                None => greenwich_pm(&parsed.custom_def()?.proj4),
+            };
+            let wgs84 = !parsed.lacks_datum_shift()
+                && parsed.custom_def().is_some_and(|d| {
+                    let has = |p: &str| d.proj4.split_whitespace().any(|t| t == p);
+                    has("+datum=WGS84") || has("+datum=NAD83") || has("+towgs84=0,0,0,0,0,0,0") || has("+towgs84=0,0,0")
+                });
+            return Some(Geographic { wgs84, greenwich });
         }
         let def = if crs.trim_start().starts_with('+') {
             crs
@@ -2785,13 +3081,17 @@ impl Geographic {
         let has = |p: &str| def.split_whitespace().any(|t| t == p);
         ["+proj=longlat", "+proj=latlong", "+proj=lonlat", "+proj=latlon"].iter().any(|p| has(p)).then(|| Geographic {
             wgs84: has("+datum=WGS84") || has("+datum=NAD83") || has("+towgs84=0,0,0,0,0,0,0") || has("+towgs84=0,0,0"),
-            // `+pm=` names a meridian or gives its offset in degrees (`0`, `0.0`: Greenwich).
-            greenwich: def
-                .split_whitespace()
-                .filter_map(|t| t.strip_prefix("+pm="))
-                .all(|pm| pm.eq_ignore_ascii_case("greenwich") || pm.parse::<f64>().is_ok_and(|d| d == 0.0)),
+            greenwich: greenwich_pm(def),
         })
     }
+}
+
+/// A PROJ string's longitudes count from Greenwich: no `+pm=`, or one that names Greenwich or
+/// gives a zero offset in degrees (`0`, `0.0`).
+fn greenwich_pm(def: &str) -> bool {
+    def.split_whitespace()
+        .filter_map(|t| t.strip_prefix("+pm="))
+        .all(|pm| pm.eq_ignore_ascii_case("greenwich") || pm.parse::<f64>().is_ok_and(|d| d == 0.0))
 }
 
 fn note_json(n: &qgis::Note) -> Value {
@@ -2803,7 +3103,8 @@ fn note_json(n: &qgis::Note) -> Value {
 }
 
 /// The returned report serves CLI and Python callers; the app also needs every coalesced
-/// approximation and omission in its Messages pane. Report bounds and groups these notes.
+/// approximation and omission in its Messages pane. Report bounds and groups these notes,
+/// excluding counts already notified to the session by a layer reader.
 fn notify_report(s: &mut Session, report: &Report) {
     let bounded = |text: &str, limit| {
         let mut chars = text.chars();
@@ -2813,12 +3114,21 @@ fn notify_report(s: &mut Session, report: &Report) {
         }
         text
     };
+    let pending: Vec<(&qgis::Note, usize)> = report
+        .notes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, note)| {
+            let count = report.unnotified_count(i);
+            (count > 0).then_some((note, count))
+        })
+        .collect();
     // A notice is about one kind of note and one loss code, so a note that reports a loss never
     // shares a notice with a plain one (or with another code's): plain notes first, then each
     // code in the order its first note came.
     let mut groups: Vec<(NoteKind, Option<LossCode>)> = Vec::new();
     for kind in [NoteKind::Approximated, NoteKind::Skipped] {
-        for note in report.notes.iter().filter(|note| note.kind == kind) {
+        for (note, _) in pending.iter().filter(|(note, _)| note.kind == kind) {
             if !groups.contains(&(kind, note.loss)) {
                 groups.push((kind, note.loss));
             }
@@ -2830,8 +3140,8 @@ fn notify_report(s: &mut Session, report: &Report) {
         None => s.notify_text(text, false),
     };
     for (kind, loss) in groups {
-        let notes: Vec<_> = report.notes.iter().filter(|note| note.kind == kind && note.loss == loss).collect();
-        let Some(first) = notes.first() else { continue };
+        let notes: Vec<_> = pending.iter().filter(|(note, _)| note.kind == kind && note.loss == loss).collect();
+        let Some(&(first, first_count)) = notes.first() else { continue };
         if notes.len() == 1 {
             let template = match kind {
                 NoteKind::Approximated => "QGIS import, {layer}: {detail} (drawn differently; count {count})",
@@ -2845,7 +3155,7 @@ fn notify_report(s: &mut Session, report: &Report) {
                     [
                         ("layer", bounded(if first.layer.is_empty() { "project" } else { &first.layer }, 80).into()),
                         ("detail", bounded(&first.text, 320).into()),
-                        ("count", first.count.to_string().into()),
+                        ("count", first_count.to_string().into()),
                     ],
                 ),
             );
@@ -2853,17 +3163,17 @@ fn notify_report(s: &mut Session, report: &Report) {
         }
         // One notification per kind across layers. The command result retains the complete
         // report; the app gets a bounded sample and the total, including notes beyond the sample.
-        let count = notes.iter().fold(0usize, |count, note| count.saturating_add(note.count));
-        let layers = notes.iter().map(|note| &note.layer).collect::<std::collections::HashSet<_>>().len();
+        let count = notes.iter().fold(0usize, |count, (_, c)| count.saturating_add(*c));
+        let layers = notes.iter().map(|(note, _)| &note.layer).collect::<std::collections::HashSet<_>>().len();
         let mut samples = notes
             .iter()
             .take(8)
-            .map(|note| {
+            .map(|(note, c)| {
                 format!(
                     "{}: {} (count {})",
                     bounded(if note.layer.is_empty() { "project" } else { &note.layer }, 80),
                     bounded(&note.text, 320),
-                    note.count
+                    c
                 )
             })
             .collect::<Vec<_>>()
@@ -2890,12 +3200,15 @@ fn notify_report(s: &mut Session, report: &Report) {
 type StyleRead = Result<(qgis::Style, Report), String>;
 
 /// Reads and parses the style file `p` names (or gives) for the layer called `layer`: its raster
-/// and SVG image markers' relative files start from the style file's folder.
-fn read_style_file(p: &Value, layer: &str) -> StyleRead {
+/// and SVG image markers' relative files start from the style file's folder. Only images embedded
+/// in the style are read when `embedded_only`; one it names by file is noted, not read
+/// ([`qgis::IMAGE_NOT_LISTED`]).
+fn read_style_file_with(p: &Value, layer: &str, embedded_only: bool) -> StyleRead {
     let text = qgis_text(p)?;
     rustgis_data::progress::check().map_err(|e| e.to_string())?;
     let mut report = Report::default();
-    let style = qgis::read_style(&text, layer, &file_dir(p).unwrap_or_default(), &mut marker_images(), &mut report)?;
+    let mut read = marker_images(embedded_only.then_some(qgis::IMAGE_NOT_LISTED));
+    let style = qgis::read_style(&text, layer, &file_dir(p).unwrap_or_default(), &mut read, &mut report)?;
     // A Cancel that came during the images was noted as a skipped image: the read is cancelled.
     rustgis_data::progress::check().map_err(|e| e.to_string())?;
     Ok((style, report))
@@ -2931,8 +3244,13 @@ pub(crate) fn style_beside(path: &str) -> Option<std::path::PathBuf> {
     if !takes_style_beside(path) {
         return None;
     }
-    let qml = path.with_extension("qml");
+    let qml = style_path(path);
     (std::fs::metadata(path).is_ok_and(|m| m.is_file()) && std::fs::metadata(&qml).is_ok_and(|m| m.is_file())).then_some(qml)
+}
+
+/// Where [`style_beside`] looks for the style of the file at `path`: its base name with `.qml`.
+pub(crate) fn style_path(path: &std::path::Path) -> std::path::PathBuf {
+    path.with_extension("qml")
 }
 
 /// Whether a file of `path`'s kind takes a style beside it ([`style_beside`]): not an archive, a
@@ -2944,8 +3262,18 @@ pub(crate) fn takes_style_beside(path: &std::path::Path) -> bool {
 }
 
 /// Why a picture a style given with a file's contents names by its file isn't read: that style
-/// has no folder, and Add Data from contents reads no files.
+/// has no folder, and Add Data from contents reads no files. The picture is reported with
+/// [`LossCode::DroppedMarkerPicture`], for the user's own call and every other caller.
 const NOT_EMBEDDED: &str = "whose image is a file (a style given with a file's contents reads only images embedded in it)";
+
+/// Whether a QGIS style read for the call running in `s` reads only the images embedded in it:
+/// for every caller but the user's own (an Assistant, an agent, a plugin), whatever it was allowed
+/// or approved, since a picture the style names by file may be anywhere and isn't among the files
+/// its call lists. This covers the import commands and Add Data's style beside a file. Also true
+/// under an open guard, which only such callers get, so a read on a thread of its own keeps the rule.
+pub(crate) fn style_pictures_embedded_only(s: &Session) -> bool {
+    !s.policy_caller_is_user() || rustgis_data::open_guard::current().is_some()
+}
 
 /// Reads a style given as text with a file's contents (`"qgisStyleText"`, [`with_style_text`]) for
 /// the layer called `layer`: only images embedded in it (`base64:`) are read, within
@@ -2955,10 +3283,7 @@ fn read_style_text(text: &str, layer: &str) -> StyleRead {
         return Err("text is too large for a QGIS project or style".into());
     }
     rustgis_data::progress::check().map_err(|e| e.to_string())?;
-    let mut images = marker_images();
-    let mut embedded_only = |source: &str, colours: Option<&qgis::SvgColours>| {
-        if source.starts_with("base64:") { images(source, colours) } else { Err((NOT_EMBEDDED, false)) }
-    };
+    let mut embedded_only = marker_images(Some(NOT_EMBEDDED));
     let mut report = Report::default();
     let style = qgis::read_style(text, layer, "", &mut embedded_only, &mut report)?;
     rustgis_data::progress::check().map_err(|e| e.to_string())?;
@@ -3001,13 +3326,15 @@ pub(crate) fn with_style_text(s: &mut Session, p: &Value, add: impl FnOnce(&mut 
     Ok(result)
 }
 
-/// Reads the style beside `path` ([`style_beside`]), when there is one.
+/// Reads the style beside `path` ([`style_beside`]), when there is one: with only the images
+/// embedded in it when `embedded_only` ([`style_pictures_embedded_only`]), each one it names by
+/// file then noted as not read.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn read_style_beside(path: &str) -> Option<StyleBeside> {
+pub(crate) fn read_style_beside(path: &str, embedded_only: bool) -> Option<StyleBeside> {
     let qml = style_beside(path)?;
     let stem = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let file = qml.display().to_string();
-    let read = read_style_file(&json!({"path": &file}), &stem);
+    let read = read_style_file_with(&json!({"path": &file}), &stem, embedded_only);
     Some(StyleBeside { file, stem, read })
 }
 
@@ -3046,11 +3373,7 @@ pub(crate) fn apply_style_beside(s: &mut Session, beside: StyleBeside, layers: &
         let Some(name) = s.map().layer(id).map(|l| l.name.clone()) else { continue };
         // The notes made as it was read name the file's base name: each layer's own name here.
         let mut own = read_report.clone();
-        for note in &mut own.notes {
-            if note.layer == stem {
-                note.layer.clone_from(&name);
-            }
-        }
+        own.rename_layer(&stem, &name);
         // A raster the style doesn't fit is left as it was: its note says so, the notice doesn't
         // name it as styled.
         match apply_style(s, id, &name, &style, &mut own) {
@@ -3160,12 +3483,13 @@ impl ImportScan {
 
 /// Reads and parses the project an import of `p` imports, and finds the web addresses its layers
 /// name: the import's first part, which the desktop app runs on a thread of its own, with Cancel,
-/// before it opens their logins and starts the import ([`super::reads::scan_import`]). One read of
-/// the file and one parse, its markers' images read between them looking at Cancel; the import
-/// then reads its layers from the project as parsed here, without parsing it again.
+/// before it opens their logins and starts the import ([`super::reads::scan_import`]). Only the
+/// native UI calls this scan, so its project belongs to the user's own dispatch. One read of the
+/// file and one parse, its markers' images read between them looking at Cancel; the import then
+/// reads its layers from the project as parsed here, without parsing it again.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn scan(p: &Value) -> Result<ImportScan, String> {
-    let parsed = parse(p)?;
+    let parsed = parse(p, false)?;
     let addresses = parsed.project.layers.iter().filter_map(|l| web_address(&l.source)).map(str::to_string).collect();
     Ok(ImportScan { params: p.clone(), parsed, addresses, inputs: Vec::new() })
 }
@@ -3426,16 +3750,57 @@ fn land_import(s: &mut Session, ahead: ImportAhead) -> CmdResult {
 /// The read `style.importQgis` makes before it runs in the desktop app: on a thread of its own, with
 /// Cancel. A request that is wrong gives nothing, or its error: the command says why. It holds a
 /// copy of the command's own `text` or `data` (at most [`MAX_XML`] bytes or their base64) while it
-/// reads, none of the layer's.
+/// reads, none of the layer's. The caller's embedded-only rule is captured before the work moves
+/// to its thread.
 pub(crate) fn style_ahead(s: &Session, p: &Value) -> Option<super::reads::ReadWork> {
     let id = s.layer_id(p).ok()?;
     let layer = s.map().layer(id)?.name.clone();
     let p = p.clone();
-    Some(super::reads::ahead("Import QGIS Style", ahead_key(id), move || StyleAhead { read: read_style_file(&p, &layer), layer }))
+    let embedded_only = style_pictures_embedded_only(s);
+    Some(super::reads::ahead("Import QGIS Style", ahead_key(id), move || StyleAhead {
+        read: read_style_file_with(&p, &layer, embedded_only),
+        layer,
+    }))
 }
 
-/// Imports a QGIS style onto a layer. Its reads are made before it runs where the app can make
-/// them on a thread of its own ([`super::reads`]: the desktop app, with Cancel, no progress count;
+/// `style.exportQgis`: a feature layer's look written as a QGIS layer style (`.qml`), saying
+/// what the style couldn't hold, each with its loss code (#882 piece 14a). It runs on the thread
+/// that runs it, without Cancel: its work is one pass over the renderer's classes (not the
+/// layer's features), stopped at the room it may take and at the 64 MiB ([`MAX_XML`]) a style is
+/// read back at, so it is as short as writing a style file (`style.save`).
+fn export_style(s: &mut Session, p: &Value) -> CmdResult {
+    super::exports::file_command(s, "style.exportQgis", p, |s, out| {
+        let (_, bytes, notes) = style_file(s, p, out)?;
+        let listed: Vec<Value> = notes.iter().map(|n| json!({"text": n.text, "loss": n.loss.map(|c| c.spec().id)})).collect();
+        Ok(super::exports::Made { notes, ..super::exports::Made::new(bytes, json!({"path": out.path, "notes": listed})) })
+    })
+}
+
+/// The layer `p` names, its look as a QGIS layer style: its name, the file, and what the style
+/// couldn't hold, each note after the layer's name. For `style.exportQgis` and Save As's
+/// `qgisStyle` item; stopped as soon as it passes `out`'s room.
+pub(crate) fn style_file(
+    s: &Session,
+    p: &Value,
+    out: super::exports::Output<'_>,
+) -> Result<(String, Vec<u8>, rustgis_data::loss::Notes), String> {
+    let id = s.layer_id(p)?;
+    let layer = s.map().layer(id).ok_or("no such layer")?;
+    // Past MAX_XML, Import QGIS Style (this reader) wouldn't read it back.
+    let written = qgis::write_style_within(layer, out.most().min(MAX_XML))?.ok_or_else(|| {
+        if out.most() < MAX_XML {
+            out.refusal()
+        } else {
+            format!("the style would be larger than the {} MiB a QGIS style may be read at", MAX_XML >> 20)
+        }
+    })?;
+    let notes = written.notes.prefixed(&rustgis_data::loss::shown(&layer.name));
+    Ok((layer.name.clone(), written.text.into_bytes(), notes))
+}
+
+/// Imports a QGIS style onto a layer. For every caller but the user's own, only marker pictures
+/// embedded in the style are read ([`style_pictures_embedded_only`]). Its reads are made before it
+/// runs where the app can make them on a thread of its own ([`super::reads`]: the desktop app, with Cancel, no progress count;
 /// the style is applied only when they are done, so a cancelled import leaves the layer as it was);
 /// run anywhere else (the command line, a script, the browser) it reads here, on the thread that
 /// runs it. Its work is bounded by the style: one file of at most [`MAX_FILE`] bytes, its XML
@@ -3446,10 +3811,11 @@ fn import_style(s: &mut Session, p: &Value) -> CmdResult {
     let id = s.layer_id(p)?;
     let name = s.map().layer(id).map(|l| l.name.clone()).ok_or("no such layer")?;
     // The name is the only layer input `read_style` uses, so a style read for another name is read again by the user.
+    let embedded_only = style_pictures_embedded_only(s);
     let (style, mut report) = match super::reads::take::<StyleAhead>(s, &ahead_key(id)) {
         Some(a) if a.layer == name => a.read?,
         Some(_) => return Err("the layer was renamed while its style was read: import it again".into()),
-        None => read_style_file(p, &name)?,
+        None => read_style_file_with(p, &name, embedded_only)?,
     };
     apply_style(s, id, &name, &style, &mut report)?;
     notify_report(s, &report);
@@ -3461,6 +3827,13 @@ fn import_style(s: &mut Session, p: &Value) -> CmdResult {
 /// the rest onto a feature layer, each layer's opacity and scale range onto either.
 fn apply_style(s: &mut Session, id: u32, name: &str, style: &qgis::Style, report: &mut Report) -> Result<bool, String> {
     let applied = apply_style_to(s, id, name, style, report);
+    // Marker-picture losses are provisional until the destination is known. A raster never takes
+    // feature symbols, a graphics layer keeps each graphic's own and a failed apply takes nothing,
+    // so none of them lost the parsed pictures.
+    let graphics = s.map().layer(id).is_some_and(|l| l.graphics);
+    if !matches!(applied, Ok(true)) || graphics || !feature_layer(s, Some(id)) {
+        style.not_pictured(name, report);
+    }
     // A 2.5D renderer's notes on how the layer is raised stand only for a layer that was raised.
     if !raised(s, Some(id)) {
         style.left_flat(name, feature_layer(s, Some(id)), report);
@@ -3484,6 +3857,29 @@ fn heat_hides_diagram(s: &Session, id: Option<u32>, name: &str, report: &mut Rep
     }
 }
 
+/// A raster draws as it did: an inverted polygon or merged feature renderer (or the two nested)
+/// in its style is said, as on a layer of points. (One around a renderer that draws nothing is
+/// said already, as it is read.)
+fn raster_wrappers(style: &qgis::Style, name: &str, report: &mut Report) {
+    let around = style.renderer.is_some();
+    if (style.inverted && around) || style.inverted_around_merged {
+        report.lost(
+            name,
+            NoteKind::Approximated,
+            LossCode::ApproximatedPolygonsInverted,
+            "its inverted polygon renderer, which fills only around polygons",
+        );
+    }
+    if style.merged && around {
+        report.lost(
+            name,
+            NoteKind::Approximated,
+            LossCode::ApproximatedMergedFeatures,
+            "its merged feature renderer, which merges only lines and polygons",
+        );
+    }
+}
+
 /// [`apply_style`], before the 2.5D notes are settled.
 fn apply_style_to(s: &mut Session, id: u32, name: &str, style: &qgis::Style, report: &mut Report) -> Result<bool, String> {
     let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
@@ -3502,15 +3898,26 @@ fn apply_style_to(s: &mut Session, id: u32, name: &str, style: &qgis::Style, rep
                 );
             }
             if style.heat.is_some() {
-                report.skipped(name, "its heat map renderer, which draws only points");
+                report.lost(
+                    name,
+                    NoteKind::Approximated,
+                    LossCode::ApproximatedQgisImport,
+                    "its heat map renderer, which draws only points",
+                );
             } else if let Some(what) = style.grouping_renderer() {
-                report.skipped(name, format!("its {what} renderer, which groups only points"));
+                report.lost(
+                    name,
+                    NoteKind::Approximated,
+                    LossCode::ApproximatedQgisImport,
+                    format!("its {what} renderer, which groups only points"),
+                );
             } else if style.raster.is_none() && style.renderer.is_some() {
                 report.skipped(
                     name,
                     "a feature layer's symbols and labels, which a raster hasn't (only its opacity and scale range are taken)",
                 );
             }
+            raster_wrappers(style, name, report);
             style.apply(l);
         }
     } else {
@@ -3523,6 +3930,7 @@ fn apply_style_to(s: &mut Session, id: u32, name: &str, style: &qgis::Style, rep
         // How the layer drew its points, which the style's own of the same kind may replace
         // (said after `check_heat`).
         let before = l.aggregation.clone();
+        let merge_before = (l.merged, l.inverted);
         // Its renderer, or its own heat map, clusters or displacement, takes the place of the
         // layer's, as in QGIS: said.
         if let Some(text) = style.replaced_effect(l) {
@@ -3536,6 +3944,10 @@ fn apply_style_to(s: &mut Session, id: u32, name: &str, style: &qgis::Style, rep
         style.check_extrusion(l, name, report);
         style.check_heat(l, name, report);
         style.check_grouping(l, name, report);
+        style.check_merged(l, name, report);
+        if let Some(text) = style.own_merge_replaced(merge_before, l) {
+            report.approximated(name, text);
+        }
         // The layer's own settings of the same kind, replaced by the style's where they differ:
         // said.
         if let Some(text) = style.own_effect_replaced(before.as_ref(), l) {
@@ -3554,6 +3966,37 @@ fn apply_style_to(s: &mut Session, id: u32, name: &str, style: &qgis::Style, rep
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Picture losses parsed for a project layer belong only to that layer, even when another
+    /// layer has its name. A feature layer uses its circle approximation; layers that use no
+    /// feature symbols take their provisional losses back.
+    #[test]
+    fn a_projects_picture_losses_stay_with_the_same_named_layer_that_uses_them() {
+        let marker = r#"<renderer-v2 type="singleSymbol"><symbols><symbol type="marker" name="0"><layer class="SvgMarker"><Option type="Map"><Option name="name" value="/no/such/marker.svg"/></Option></layer></symbol></symbols></renderer-v2>"#;
+        let qgs = format!(
+            r#"<qgis><projectCrs><spatialrefsys><authid>EPSG:4326</authid></spatialrefsys></projectCrs>
+            <layer-tree-group><layer-tree-group checked="Qt::Checked" groupLayer="places-group" name="Places"/></layer-tree-group>
+            <projectlayers>
+            <maplayer type="vector" geometry="Point"><id>shown</id><layername>Places</layername><datasource>Point</datasource><provider>memory</provider>{marker}</maplayer>
+            <maplayer type="vector"><id>left-out</id><layername>Places</layername><datasource>anything</datasource><provider>not-supported</provider>{marker}</maplayer>
+            <maplayer type="raster"><id>tiles</id><layername>Places</layername><datasource>type=xyz&amp;url=https://tiles.example/%7Bz%7D/%7Bx%7D/%7By%7D.png</datasource><provider>wms</provider>{marker}</maplayer>
+            <maplayer type="annotation"><id>notes</id><layername>Places</layername>{marker}<items><item type="pointtext" text="note" x="1" y="2"/></items></maplayer>
+            <maplayer type="group"><id>places-group</id><layername>Places</layername>{marker}</maplayer>
+            </projectlayers>
+            <main-annotation-layer>{marker}<items><item type="pointtext" text="main note" x="3" y="4"/></items></main-annotation-layer>
+            </qgis>"#
+        );
+        let mut s = Session::new(crate::Project::default());
+        let answer = import_project(&mut s, &json!({"text": qgs})).unwrap();
+        let code = LossCode::DroppedMarkerPicture.spec().id;
+        let picture: Vec<_> = answer["notes"].as_array().unwrap().iter().filter(|note| note["loss"] == code).collect();
+        assert_eq!(picture.len(), 1, "{answer}");
+        assert_eq!(picture[0]["count"], 1, "{answer}");
+        assert_eq!(answer["layers"], json!(["Places", "Places", "Places (2)", "Annotations"]));
+        assert_eq!(s.map().layers.iter().filter(|l| l.graphics).count(), 2, "both annotation layers come in");
+        assert!(s.map().groups.iter().any(|g| g.name == "Places"), "the group comes in");
+        assert_eq!(s.losses_given().iter().filter(|(loss, _)| *loss == LossCode::DroppedMarkerPicture).count(), 1);
+    }
 
     /// A style beside a file of many tables names the first few layers in its notice and counts
     /// the rest.
@@ -3594,6 +4037,9 @@ mod tests {
                 provider: "wms".into(),
                 source: qgis::Source::Xyz { url: url.into(), zmin: Some(zmin), zmax, vector, style: None },
                 crs: None,
+                crs_authid: None,
+                crs_error: None,
+                crs_notes: Vec::new(),
                 kind: if vector { "vector" } else { "raster" }.into(),
                 vector: false,
                 visible: true,
@@ -3630,6 +4076,9 @@ mod tests {
             provider: "wms".into(),
             source: qgis::Source::Xyz { url: "https://e.org/{z}/{x}/{y}.png".into(), zmin: None, zmax: None, vector: false, style: None },
             crs: None,
+            crs_authid: None,
+            crs_error: None,
+            crs_notes: Vec::new(),
             kind: "raster".into(),
             vector: false,
             visible: true,
@@ -3644,7 +4093,8 @@ mod tests {
         add_layer(&mut s, &layer, false, None, &mut tile, &mut connections, &mut report).unwrap();
         assert!(tile.is_some());
         assert!(
-            report.notes.iter().any(|n| n.text == "its heat map renderer: the layer is drawn as tiles, which take none"),
+            report.notes.iter().any(|n| n.text == "its heat map renderer: the layer is drawn as tiles, which take none"
+                && n.loss == Some(LossCode::ApproximatedQgisImport)),
             "{:?}",
             report.notes
         );
@@ -3691,11 +4141,8 @@ mod tests {
         for i in 0..4 {
             let path = dir.join(format!("bad{i}.png"));
             std::fs::write(&path, vec![b'x'; 600]).unwrap();
-            let element = layout.add(
-                format!("Picture {i}"),
-                (1.0, 1.0, 5.0, 5.0),
-                rustgis_map::layout::ElementKind::Picture { image: String::new(), source: None },
-            );
+            let element =
+                layout.add(format!("Picture {i}"), (1.0, 1.0, 5.0, 5.0), rustgis_map::layout::ElementKind::picture(String::new(), None));
             list.push(qgis::LayoutPicture { element, source: path.display().to_string(), notes: Vec::new() });
         }
         project.layouts.push(qgis::ProjectLayout { layout, frames: Vec::new(), pictures: list, tables: Vec::new(), series: None });
@@ -3735,11 +4182,8 @@ mod tests {
         let turned = "pictures whose image is turned inside their box, drawn upright";
         for (source, comes_in) in [(png.display().to_string(), true), ("/home/someone/no/such/x.png".to_string(), false)] {
             let mut layout = rustgis_map::layout::Layout::new("P".to_string(), 210.0, 297.0);
-            let element = layout.add(
-                "Picture".to_string(),
-                (1.0, 1.0, 5.0, 5.0),
-                rustgis_map::layout::ElementKind::Picture { image: String::new(), source: None },
-            );
+            let element =
+                layout.add("Picture".to_string(), (1.0, 1.0, 5.0, 5.0), rustgis_map::layout::ElementKind::picture(String::new(), None));
             let mut project = qgis::Project::default();
             project.layouts.push(qgis::ProjectLayout {
                 layout,
@@ -3819,6 +4263,9 @@ mod tests {
             group: None,
             definition_query: None,
             crs: Some("EPSG:4326".into()),
+            crs_authid: None,
+            crs_error: None,
+            crs_notes: Vec::new(),
             source: qgis::Source::Other { provider: String::new() },
             style: qgis::Style::default(),
             annotations: vec![
@@ -3915,5 +4362,709 @@ mod tests {
         let added = s_rel.map().layer_by_name("UncPics").unwrap();
         assert_eq!(added.dataset.features.len(), 1, "{:?}", rel_report.notes);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Annotations dropped because no coordinate system places them are a coded loss
+    /// (`dropped.feature`), so `--strict`, Python and MCP see them; placed ones give none.
+    /// An annotation layer whose own `<srs>` can't be read never falls back to the project CRS.
+    #[test]
+    fn annotations_with_no_usable_system_are_a_coded_drop() {
+        let item = r#"<item type="pointtext" text="Hi" x="8" y="60"/>"#;
+        let drop_code = LossCode::DroppedFeature.spec().id;
+        let project_wgs84 = "<projectCrs><spatialrefsys><authid>EPSG:4326</authid></spatialrefsys></projectCrs>";
+        let bad_srs = "<srs><spatialrefsys><authid>USER:1</authid><wkt>NOT WKT[</wkt></spatialrefsys></srs>";
+        for (project_crs, srs, dropped, want_cant_read) in [
+            ("", "", true, false),
+            ("", bad_srs, true, true),
+            ("", "<srs><spatialrefsys><authid>EPSG:4326</authid></spatialrefsys></srs>", false, false),
+            (project_wgs84, bad_srs, true, true),
+            (project_wgs84, "", false, false),
+        ] {
+            let qgs = format!(
+                r#"<qgis>{project_crs}<projectlayers><maplayer type="annotation"><id>a</id><layername>N</layername>{srs}<items>{item}</items></maplayer></projectlayers></qgis>"#
+            );
+            let mut s = Session::new(crate::Project::default());
+            let out = s.run("project.importQgis", &json!({"text": qgs})).unwrap();
+            let note = out["notes"].as_array().unwrap().iter().find(|n| n["layer"] == "N" && n["loss"] == drop_code);
+            assert_eq!(note.is_some(), dropped, "{project_crs} {srs}: {out}");
+            if want_cant_read {
+                assert!(note.unwrap()["text"].as_str().unwrap().contains("can't read"), "{project_crs} {srs}: {out}");
+            }
+            let placed = s.map().layer_by_name("N").map_or(0, |l| l.dataset.features.len());
+            assert_eq!(placed, usize::from(!dropped), "{project_crs} {srs}: {out}");
+        }
+    }
+
+    /// Issue #3527: QGIS projects with QGIS-local (`USER:…`) or blank authority codes resolve
+    /// embedded `<wkt>` (preferred) or `<proj4>` definitions for layers without a standalone
+    /// `.prj`, preserving `TOWGS84`/`+towgs84` datum shifts and reporting unusable definitions or
+    /// missing datum shifts without ever overriding a real `.prj`. The map stays in Web Mercator
+    /// for a custom system (approximated.map-projection), so no new projection kind is saved.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn qgis_import_uses_embedded_custom_crs_for_layers_and_saves_no_new_projection() {
+        use base64::Engine;
+
+        const PULKOVO_WKT: &str = r#"PROJCS["Pulkovo 1942 / Custom GK7",GEOGCS["Pulkovo 1942",DATUM["Pulkovo_1942",SPHEROID["Krassowsky 1940",6378245,298.3],TOWGS84[23.57,-140.95,-79.8,0,0.35,0.79,-0.22]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",39],PARAMETER["scale_factor",1],PARAMETER["false_easting",7500000],PARAMETER["false_northing",-1000000],UNIT["metre",1]]"#;
+        const PULKOVO_PROJ4: &str = "+proj=tmerc +lat_0=0 +lon_0=39 +k=1 +x_0=7500000 +y_0=-1000000 +ellps=krass +towgs84=23.57,-140.95,-79.8,0,0.35,0.79,-0.22 +units=m +no_defs";
+        const UNSHIFTED_PROJ4: &str = "+proj=tmerc +lat_0=0 +lon_0=39 +k=1 +x_0=7500000 +y_0=-1000000 +ellps=krass +units=m +no_defs";
+        const UNSHIFTED_WKT: &str = r#"PROJCS["Custom Krass Unshifted",GEOGCS["Custom",DATUM["Custom_Unshifted",SPHEROID["Krassowsky 1940",6378245,298.3]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",39],PARAMETER["scale_factor",1],PARAMETER["false_easting",7500000],PARAMETER["false_northing",-1000000],UNIT["metre",1]]"#;
+
+        let dir = std::env::temp_dir().join(format!("rustgis-qgis-embedded-crs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Grid 1: no .prj sidecar, coordinates in custom Pulkovo 1942 / GK7 metres near 39°E, 55°N.
+        let asc_no_prj = dir.join("dem_custom.asc");
+        std::fs::write(
+            &asc_no_prj,
+            "ncols 3\nnrows 2\nxllcorner 7500000\nyllcorner 5096000\ncellsize 100\nNODATA_value -9999\n10 20 30\n40 -9999 60\n",
+        )
+        .unwrap();
+
+        // Grid 2: has its own real .prj (EPSG:32637, UTM 37N) near 39°E, 55°N.
+        let asc_with_prj = dir.join("dem_utm.asc");
+        std::fs::write(&asc_with_prj, "ncols 2\nnrows 2\nxllcorner 500000\nyllcorner 6095000\ncellsize 100\n1 2\n3 4\n").unwrap();
+        let utm37_wkt = rustgis_data::raster::wkt::to_wkt(rustgis_data::raster::Crs::Epsg(32637)).unwrap();
+        std::fs::write(dir.join("dem_utm.prj"), &utm37_wkt).unwrap();
+
+        let srs_both = format!(
+            "<spatialrefsys nativeFormat=\"Wkt\"><wkt>{PULKOVO_WKT}</wkt><proj4>{PULKOVO_PROJ4}</proj4><authid>USER:100001</authid></spatialrefsys>"
+        );
+        let srs_proj_only = format!(
+            "<spatialrefsys nativeFormat=\"Proj4\"><wkt></wkt><proj4>{PULKOVO_PROJ4}</proj4><authid>USER:100001</authid></spatialrefsys>"
+        );
+
+        let build_qgs = |project_srs: &str, layer_srs: &str, grid_rel: &str| {
+            format!(
+                r#"<qgis version="3.40.0"><title>Custom CRS</title>
+                <projectCrs>{project_srs}</projectCrs>
+                <projectlayers>
+                  <maplayer type="raster">
+                    <id>g1</id>
+                    <layername>CustomGrid</layername>
+                    <provider>gdal</provider>
+                    <datasource>{grid_rel}</datasource>
+                    <srs>{layer_srs}</srs>
+                  </maplayer>
+                </projectlayers></qgis>"#
+            )
+        };
+
+        // 1. Both <wkt> and <proj4> present with USER:100001: the ASCII grid without a .prj takes
+        //    the embedded system (its datum shift kept) and loads in place with its values; the
+        //    map, which no code can name the custom system for, stays in Web Mercator, said once
+        //    with approximated.map-projection (#3527, narrowed: no new projection kind is saved).
+        let qgs_both = build_qgs(&srs_both, &srs_both, "./dem_custom.asc");
+        let qgs_path = dir.join("custom_both.qgs");
+        std::fs::write(&qgs_path, &qgs_both).unwrap();
+        let mut s = Session::new(crate::Project::default());
+        let out = s.run("project.importQgis", &json!({"path": qgs_path.display().to_string()})).unwrap();
+        assert_eq!(out["layers"], json!(["CustomGrid"]), "{out}");
+        let notes = out["notes"].as_array().unwrap();
+        assert_eq!(notes.len(), 1, "only the map projection is said: {out}");
+        assert_eq!(notes[0]["layer"], "", "{out}");
+        assert_eq!(notes[0]["loss"], LossCode::ApproximatedMapProjection.spec().id, "{out}");
+        assert!(notes[0]["text"].as_str().unwrap().contains("USER:100001"), "{out}");
+        assert!(
+            !s.losses_given().iter().any(|(code, _)| *code == LossCode::ApproximatedDatum),
+            "TOWGS84 present must not report ApproximatedDatum: {:?}",
+            s.losses_given()
+        );
+        assert_eq!(s.map().projection, rustgis_map::Projection::WebMercator);
+        // Check loaded ASCII grid dimensions, values, nodata, and geographic position.
+        let layer = s.map().layer_by_name("CustomGrid").expect("CustomGrid loaded");
+        let raster = layer.raster.as_ref().unwrap().data.as_ref().unwrap();
+        assert_eq!((raster.width, raster.height), (3, 2));
+        assert_eq!(raster.value(0, 0, 0), Some(10.0));
+        assert_eq!(raster.value(0, 1, 0), Some(20.0));
+        assert_eq!(raster.value(0, 2, 0), Some(30.0));
+        assert_eq!(raster.value(0, 0, 1), Some(40.0));
+        assert_eq!(raster.value(0, 1, 1), None);
+        assert_eq!(raster.value(0, 2, 1), Some(60.0));
+        assert!(!raster.crs_assumed);
+        let custom_crs = raster.crs;
+        assert!(matches!(custom_crs, rustgis_data::raster::Crs::Custom(_)), "{custom_crs:?}");
+        let ext = layer.extent();
+        assert!((ext.min_x - 39.0).abs() < 0.05 && (ext.min_y - 55.0).abs() < 0.05, "grid extent should land near (39E, 55N): {ext:?}");
+
+        // Saved and reopened: the map's projection is saved as before (no new kind), and the
+        // layer keeps the embedded system.
+        let saved_path = dir.join("custom_both.rgis");
+        s.run("project.saveAs", &json!({"path": saved_path.display().to_string()})).unwrap();
+        let saved_text = std::fs::read_to_string(&saved_path).unwrap();
+        assert!(!saved_text.contains("\"crs:"), "no crs: projection code is saved");
+        let mut reopened = Session::new(crate::Project::default());
+        reopened.run("project.open", &json!({"path": saved_path.display().to_string()})).unwrap();
+        assert_eq!(reopened.map().projection, rustgis_map::Projection::WebMercator);
+        let back = reopened.map().layer_by_name("CustomGrid").expect("CustomGrid reopened");
+        let back_raster = back.raster.as_ref().unwrap().data.as_ref().unwrap();
+        assert_eq!(back_raster.crs, custom_crs);
+        let back_ext = back.extent();
+        assert!((back_ext.min_x - ext.min_x).abs() < 1e-9 && (back_ext.min_y - ext.min_y).abs() < 1e-9, "{back_ext:?} vs {ext:?}");
+
+        // 2. Twin route: .qgz zip archive (both via path and via base64 `data` + `dir`) behaves identically.
+        let qgz_bytes = rustgis_data::zip::write(&[("custom_both.qgs".to_string(), qgs_both.as_bytes().to_vec())]).unwrap();
+        let qgz_path = dir.join("custom_both.qgz");
+        std::fs::write(&qgz_path, &qgz_bytes).unwrap();
+        let mut s_qgz = Session::new(crate::Project::default());
+        let out_qgz = s_qgz.run("project.importQgis", &json!({"path": qgz_path.display().to_string()})).unwrap();
+        assert_eq!(out_qgz["layers"], json!(["CustomGrid"]), "{out_qgz}");
+        assert_eq!(s_qgz.map().projection, s.map().projection);
+        let qgz_b64 = base64::engine::general_purpose::STANDARD.encode(&qgz_bytes);
+        let mut s_data = Session::new(crate::Project::default());
+        let out_data = s_data.run("project.importQgis", &json!({"data": qgz_b64, "dir": dir.display().to_string()})).unwrap();
+        assert_eq!(out_data["layers"], json!(["CustomGrid"]), "{out_data}");
+        assert_eq!(s_data.map().projection, s.map().projection);
+
+        // 3. Only <proj4> present (no <wkt>): the grid lands where the WKT put it.
+        let qgs_proj = build_qgs(&srs_proj_only, &srs_proj_only, "./dem_custom.asc");
+        let mut s_proj = Session::new(crate::Project::default());
+        let out_proj = s_proj.run("project.importQgis", &json!({"text": qgs_proj, "dir": dir.display().to_string()})).unwrap();
+        assert_eq!(out_proj["layers"], json!(["CustomGrid"]), "{out_proj}");
+        assert!(!s_proj.losses_given().iter().any(|(code, _)| *code == LossCode::ApproximatedDatum), "{:?}", s_proj.losses_given());
+        let proj_ext = s_proj.map().layer_by_name("CustomGrid").unwrap().extent();
+        assert!((proj_ext.min_x - ext.min_x).abs() < 1e-6 && (proj_ext.min_y - ext.min_y).abs() < 1e-6, "{proj_ext:?} vs {ext:?}");
+
+        // 4. ASCII grid WITH its own .prj keeps the .prj's CRS even when maplayer/srs disagrees,
+        //    with no extra mismatch noise.
+        let qgs_keep_prj = build_qgs(&srs_both, &srs_both, "./dem_utm.asc");
+        let mut s_prj = Session::new(crate::Project::default());
+        let out_prj = s_prj.run("project.importQgis", &json!({"text": qgs_keep_prj, "dir": dir.display().to_string()})).unwrap();
+        assert_eq!(out_prj["layers"], json!(["CustomGrid"]), "{out_prj}");
+        assert!(
+            out_prj["notes"].as_array().unwrap().iter().all(|n| n["loss"] == LossCode::ApproximatedMapProjection.spec().id),
+            "no extra mismatch noise: {out_prj}"
+        );
+        let utm_layer = s_prj.map().layer_by_name("CustomGrid").unwrap();
+        let utm_raster = utm_layer.raster.as_ref().unwrap().data.as_ref().unwrap();
+        assert_eq!(utm_raster.crs, rustgis_data::raster::Crs::Epsg(32637));
+
+        // 5. Unusable definition (garbage WKT and proj4) -> map falls back to Web Mercator with
+        //    reason naming both definition kinds and parser errors; ASCII grid without .prj is
+        //    skipped with reason and DroppedFeature loss code; no panic.
+        let srs_bad = "<spatialrefsys><authid>USER:100009</authid><wkt>not valid wkt</wkt><proj4>not valid proj</proj4></spatialrefsys>";
+        let qgs_bad = build_qgs(srs_bad, srs_bad, "./dem_custom.asc");
+        let mut s_bad = Session::new(crate::Project::default());
+        let out_bad = s_bad.run("project.importQgis", &json!({"text": qgs_bad, "dir": dir.display().to_string()})).unwrap();
+        assert_eq!(s_bad.map().projection, rustgis_map::Projection::WebMercator);
+        assert!(s_bad.losses_given().iter().any(|(code, _)| *code == LossCode::ApproximatedMapProjection), "{:?}", s_bad.losses_given());
+        assert!(out_bad["layers"].as_array().unwrap().is_empty(), "layer should be skipped: {out_bad}");
+        let notes = out_bad["notes"].as_array().unwrap();
+        let proj_note = notes.iter().find(|n| n["layer"] == "").expect("project CRS fallback note");
+        let proj_text = proj_note["text"].as_str().unwrap();
+        assert!(
+            proj_text.contains("USER:100009") && proj_text.contains("WKT:") && proj_text.contains("PROJ:"),
+            "project note must name definition kinds and parser errors: {proj_text}"
+        );
+        let layer_note = notes.iter().find(|n| n["layer"] == "CustomGrid").expect("layer skip note");
+        let layer_text = layer_note["text"].as_str().unwrap();
+        assert!(
+            layer_text.contains("WKT:") && layer_text.contains("PROJ:"),
+            "layer note must name definition kinds and parser errors: {layer_text}"
+        );
+        assert_eq!(layer_note["kind"], "skipped");
+        assert_eq!(layer_note["loss"], LossCode::DroppedFeature.spec().id);
+
+        // 6. Never silent on missing datum shift: unshifted Krassowsky WKT and PROJ both emit
+        //    LossCode::ApproximatedDatum notices.
+        for (label, srs_unshifted) in [
+            ("wkt", format!("<spatialrefsys><wkt>{UNSHIFTED_WKT}</wkt><authid>USER:100010</authid></spatialrefsys>")),
+            ("proj4", format!("<spatialrefsys><proj4>{UNSHIFTED_PROJ4}</proj4><authid>USER:100011</authid></spatialrefsys>")),
+        ] {
+            let qgs_lossy = build_qgs(&srs_unshifted, &srs_unshifted, "./dem_custom.asc");
+            let mut s_lossy = Session::new(crate::Project::default());
+            let out_lossy = s_lossy.run("project.importQgis", &json!({"text": qgs_lossy, "dir": dir.display().to_string()})).unwrap();
+            assert_eq!(out_lossy["layers"], json!(["CustomGrid"]), "{label}: {out_lossy}");
+            assert!(
+                s_lossy.losses_given().iter().any(|(code, _)| *code == LossCode::ApproximatedDatum),
+                "{label}: unshifted custom ellipsoid must emit ApproximatedDatum: {:?}",
+                s_lossy.losses_given()
+            );
+        }
+
+        // 7. A DXF (which has no system of its own) takes a WKT embedded for it, and the WKT's
+        //    datum approximation is said both ways: with no TOWGS84, approximated.datum; with it, none.
+        std::fs::write(
+            dir.join("lines.dxf"),
+            "  0\nSECTION\n  2\nENTITIES\n  0\nLINE\n  8\nRoads\n 10\n7500000\n 20\n6096000\n 11\n7500100\n 21\n6096000\n  0\nENDSEC\n  0\nEOF\n",
+        )
+        .unwrap();
+        for (wkt, datum_noted) in [(UNSHIFTED_WKT, true), (PULKOVO_WKT, false)] {
+            let qgs_dxf = format!(
+                r#"<qgis version="3.40.0"><projectlayers><maplayer type="vector"><id>d</id><layername>Lines</layername><provider>ogr</provider>
+                <datasource>./lines.dxf</datasource><srs><spatialrefsys><wkt>{wkt}</wkt><authid>USER:100012</authid></spatialrefsys></srs></maplayer></projectlayers></qgis>"#
+            );
+            let mut s_dxf = Session::new(crate::Project::default());
+            let out_dxf = s_dxf.run("project.importQgis", &json!({"text": qgs_dxf, "dir": dir.display().to_string()})).unwrap();
+            assert_eq!(out_dxf["layers"], json!(["Lines"]), "{out_dxf}");
+            let datum = s_dxf.losses_given().iter().filter(|(code, _)| *code == LossCode::ApproximatedDatum).count();
+            assert_eq!(datum, usize::from(datum_noted), "{wkt}: {:?}", s_dxf.losses_given());
+        }
+
+        // 8. A CSV whose URI gives an unresolved `USER:…` code takes its embedded WKT, and the
+        //    WKT's datum approximation is said once (never twice) when unshifted and omitted when
+        //    shifted or given as an EPSG code.
+        std::fs::write(dir.join("points.csv"), "name,x,y\nA,7500000,6096000\n").unwrap();
+        for (srs, datum_noted) in [
+            (format!("<wkt>{UNSHIFTED_WKT}</wkt><authid>USER:100013</authid>"), true),
+            (format!("<wkt>{PULKOVO_WKT}</wkt><authid>USER:100013</authid>"), false),
+            ("<authid>EPSG:32637</authid>".to_string(), false),
+        ] {
+            let qgs_csv = format!(
+                r#"<qgis version="3.40.0"><projectlayers><maplayer type="vector"><id>c</id><layername>Points</layername><provider>delimitedtext</provider>
+                <datasource>file:./points.csv?type=csv&amp;xField=x&amp;yField=y&amp;crs=USER:100013</datasource><srs><spatialrefsys>{srs}</spatialrefsys></srs></maplayer></projectlayers></qgis>"#
+            );
+            let mut s_csv = Session::new(crate::Project::default());
+            let out_csv = s_csv.run("project.importQgis", &json!({"text": qgs_csv, "dir": dir.display().to_string()})).unwrap();
+            assert_eq!(out_csv["layers"], json!(["Points"]), "{out_csv}");
+            let datum = s_csv.losses_given().iter().filter(|(code, _)| *code == LossCode::ApproximatedDatum).count();
+            assert_eq!(datum, usize::from(datum_noted), "{srs}: {:?}", s_csv.losses_given());
+            let datum_notes = out_csv["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|n| n["layer"] == "Points" && n["loss"] == LossCode::ApproximatedDatum.spec().id)
+                .count();
+            assert_eq!(datum_notes, usize::from(datum_noted), "{srs}: {out_csv}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #4859: a layer's or the project's embedded WKT naming a vertical system for heights
+    /// is imported as its horizontal system, with one `dropped.vertical-crs` notice per system: for
+    /// an ASCII grid without a `.prj`, a DXF, annotation layers (including `main-annotation-layer`),
+    /// and a custom compound system whose kept text still names the heights (reported in `out["notes"]`
+    /// without duplicating the session notice). A system without heights gives none.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn qgis_import_says_an_embedded_vertical_system_is_dropped() {
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TempDir(std::env::temp_dir().join(format!("rustgis-qgis-vertical-crs-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let dir = &dir.0;
+        std::fs::write(dir.join("dem.asc"), "ncols 2\nnrows 2\nxllcorner 500000\nyllcorner 5000000\ncellsize 100\n1 2\n3 4\n").unwrap();
+        std::fs::write(
+            dir.join("lines.dxf"),
+            "  0\nSECTION\n  2\nENTITIES\n  0\nLINE\n  8\nRoads\n 10\n500000\n 20\n5000000\n 11\n500100\n 21\n5000000\n  0\nENDSEC\n  0\nEOF\n",
+        )
+        .unwrap();
+
+        let utm = rustgis_data::raster::wkt::to_wkt(rustgis_data::raster::Crs::Epsg(32631)).unwrap();
+        let vert_cs = r#"VERT_CS["NAVD88 height",VERT_DATUM["North American Vertical Datum 1988",2005],UNIT["metre",1],AXIS["Up",UP]]"#;
+        let custom = r#"PROJCS["Custom TM",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",3.5],PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",500000],PARAMETER["false_northing",0],UNIT["metre",1]]"#;
+        let custom_compound = format!(r#"COMPD_CS["Custom + NAVD88 height",{custom},{vert_cs}]"#);
+        let vertical = LossCode::DroppedVerticalCrs.spec().id;
+        for (wkt, said) in [
+            (format!(r#"COMPD_CS["UTM 31N + NAVD88 height",{utm},{vert_cs}]"#), true),
+            (format!("{utm},{vert_cs}"), true),
+            (custom_compound.clone(), true),
+            (utm.clone(), false),
+            (custom.to_string(), false),
+        ] {
+            let srs = format!("<srs><spatialrefsys><authid>USER:100001</authid><wkt>{wkt}</wkt></spatialrefsys></srs>");
+            let qgs = format!(
+                r#"<qgis version="3.40.0"><projectCrs><spatialrefsys><authid>USER:100000</authid><wkt>{wkt}</wkt></spatialrefsys></projectCrs><projectlayers>
+                <maplayer type="raster"><id>g</id><layername>Grid</layername><provider>gdal</provider><datasource>./dem.asc</datasource>{srs}</maplayer>
+                <maplayer type="vector"><id>d</id><layername>Lines</layername><provider>ogr</provider><datasource>./lines.dxf</datasource>{srs}</maplayer>
+                <maplayer type="annotation"><id>a</id><layername>Notes</layername>{srs}<items><item type="pointtext" text="note" x="500000" y="5000000"/></items></maplayer>
+                </projectlayers><main-annotation-layer>{srs}<items><item type="pointtext" text="main" x="500000" y="5000000"/></items></main-annotation-layer></qgis>"#
+            );
+            let mut s = Session::new(crate::Project::default());
+            let out = s.run("project.importQgis", &json!({"text": qgs, "dir": dir.display().to_string()})).unwrap();
+            assert_eq!(out["layers"], json!(["Notes", "Lines", "Grid", "Annotations"]), "{out}");
+            let notes = out["notes"].as_array().unwrap();
+            for layer in ["", "Grid", "Lines", "Notes", "Annotations"] {
+                let n = notes.iter().filter(|n| n["layer"] == layer && n["loss"] == vertical).count();
+                assert_eq!(n, usize::from(said), "{layer} {wkt}: {out}");
+            }
+            let given = s.losses_given().iter().any(|(code, _)| *code == LossCode::DroppedVerticalCrs);
+            assert_eq!(given, said, "{wkt}: {:?}", s.losses_given());
+        }
+
+        // A lone ASCII grid with a custom compound WKT keeps its returned `Grid` note without
+        // emitting a duplicate session notice (the grid reader already notified the session).
+        let lone_qgs = format!(
+            r#"<qgis version="3.40.0"><projectCrs><spatialrefsys><authid>EPSG:32631</authid></spatialrefsys></projectCrs><projectlayers>
+            <maplayer type="raster"><id>g</id><layername>Grid</layername><provider>gdal</provider><datasource>./dem.asc</datasource>
+            <srs><spatialrefsys><authid>USER:100001</authid><wkt>{custom_compound}</wkt></spatialrefsys></srs></maplayer>
+            </projectlayers></qgis>"#
+        );
+        let mut s = Session::new(crate::Project::default());
+        let out = s.run("project.importQgis", &json!({"text": lone_qgs, "dir": dir.display().to_string()})).unwrap();
+        let grid_notes = out["notes"].as_array().unwrap().iter().filter(|n| n["layer"] == "Grid" && n["loss"] == vertical).count();
+        assert_eq!(grid_notes, 1, "{out}");
+        let session_count = s.losses_given().iter().find(|(code, _)| *code == LossCode::DroppedVerticalCrs).map_or(0, |(_, n)| *n);
+        assert_eq!(session_count, 1, "must not duplicate session notice: {:?}", s.losses_given());
+    }
+
+    /// An embedded project WKT carrying a known ESRI authority (`AUTHORITY["ESRI",n]` in WKT1 or
+    /// `ID["ESRI",n]` in WKT2) sets the map projection to `ESRI:n` with no
+    /// `approximated.map-projection` notice; an unknown ESRI code or a modified shift still falls
+    /// back to Web Mercator with `approximated.map-projection`.
+    #[test]
+    fn qgis_import_accepts_embedded_wkt_esri_identity_for_map_projection() {
+        const ESRI_102033_WKT1: &str = r#"PROJCS["South_America_Albers_Equal_Area_Conic",GEOGCS["GCS_South_American_1969",DATUM["D_South_American_1969",SPHEROID["GRS_1967_Truncated",6378160,298.25]],PRIMEM["Greenwich",0],UNIT["Degree",0.017453292519943295]],PROJECTION["Albers"],PARAMETER["False_Easting",0],PARAMETER["False_Northing",0],PARAMETER["central_meridian",-60],PARAMETER["Standard_Parallel_1",-5],PARAMETER["Standard_Parallel_2",-42],PARAMETER["latitude_of_origin",-32],UNIT["Meter",1],AUTHORITY["ESRI","102033"]]"#;
+        const ESRI_54030_WKT2: &str = r#"PROJCRS["World_Robinson",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]]],CONVERSION["World_Robinson",METHOD["Robinson"],PARAMETER["Longitude of natural origin",0,ANGLEUNIT["degree",0.0174532925199433]],PARAMETER["False easting",0,LENGTHUNIT["metre",1]],PARAMETER["False northing",0,LENGTHUNIT["metre",1]]],CS[Cartesian,2],AXIS["(E)",east,ORDER[1],LENGTHUNIT["metre",1]],AXIS["(N)",north,ORDER[2],LENGTHUNIT["metre",1]],ID["ESRI",54030]]"#;
+        const ESRI_UNKNOWN_WKT1: &str = r#"PROJCS["Custom_Albers",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Albers_Conic_Equal_Area"],PARAMETER["latitude_of_origin",-32],PARAMETER["central_meridian",-60],PARAMETER["standard_parallel_1",-5],PARAMETER["standard_parallel_2",-42],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1],AUTHORITY["ESRI","999999"]]"#;
+        const ESRI_SHIFTED_WKT1: &str = r#"PROJCS["South_America_Albers_Equal_Area_Conic",GEOGCS["GCS_South_American_1969",DATUM["D_South_American_1969",SPHEROID["GRS_1967_Truncated",6378160,298.25],TOWGS84[500,500,500,0,0,0,0]],PRIMEM["Greenwich",0],UNIT["Degree",0.017453292519943295]],PROJECTION["Albers"],PARAMETER["False_Easting",0],PARAMETER["False_Northing",0],PARAMETER["central_meridian",-60],PARAMETER["Standard_Parallel_1",-5],PARAMETER["Standard_Parallel_2",-42],PARAMETER["latitude_of_origin",-32],UNIT["Meter",1],AUTHORITY["ESRI","102033"]]"#;
+        let esri_54030_shifted_lon =
+            ESRI_54030_WKT2.replace(r#"PARAMETER["Longitude of natural origin",0,"#, r#"PARAMETER["Longitude of natural origin",30,"#);
+
+        assert_eq!(map_code_of_definition(ESRI_102033_WKT1).as_deref(), Some("ESRI:102033"));
+        assert_eq!(map_code_of_definition(ESRI_54030_WKT2).as_deref(), Some("ESRI:54030"));
+        assert_eq!(map_code_of_definition(&esri_54030_shifted_lon), None);
+        assert_eq!(map_code_of_definition(ESRI_UNKNOWN_WKT1), None);
+        assert_eq!(map_code_of_definition(ESRI_SHIFTED_WKT1), None);
+
+        for (label, wkt, expected_code) in [
+            ("wkt1-102033", ESRI_102033_WKT1, Some("ESRI:102033")),
+            ("wkt2-54030", ESRI_54030_WKT2, Some("ESRI:54030")),
+            ("wkt2-54030-lon30", esri_54030_shifted_lon.as_str(), None),
+            ("unknown-esri", ESRI_UNKNOWN_WKT1, None),
+            ("shifted-esri", ESRI_SHIFTED_WKT1, None),
+        ] {
+            let qgs = format!(
+                r#"<qgis version="3.40.0"><projectCrs><spatialrefsys><authid>USER:100020</authid><wkt>{wkt}</wkt></spatialrefsys></projectCrs><projectlayers/></qgis>"#
+            );
+            let mut s = Session::new(crate::Project::default());
+            let out = s.run("project.importQgis", &json!({"text": qgs})).unwrap();
+            let map_proj_loss = s.losses_given().iter().any(|(code, _)| *code == LossCode::ApproximatedMapProjection);
+            match expected_code {
+                Some(code) => {
+                    assert_eq!(s.map().projection, rustgis_map::Projection::Custom(code.to_string()), "{label}: {out}");
+                    assert!(!map_proj_loss, "{label} should not emit ApproximatedMapProjection: {out}");
+                }
+                None => {
+                    assert_eq!(s.map().projection, rustgis_map::Projection::WebMercator, "{label}: {out}");
+                    assert!(map_proj_loss, "{label} should emit ApproximatedMapProjection: {out}");
+                }
+            }
+        }
+    }
+
+    /// The same view, up to the rounding of a projection round trip.
+    fn same_view(a: &rustgis_map::Camera, b: &rustgis_map::Camera) -> bool {
+        (a.center.x - b.center.x).abs() < 1e-6 && (a.center.y - b.center.y).abs() < 1e-6 && a.res == b.res
+    }
+
+    /// A geographic WKT whose prime meridian is Paris isn't read as degrees from Greenwich.
+    #[test]
+    fn geographic_wkt_with_paris_meridian_is_not_greenwich() {
+        const PARIS_WKT: &str = r#"GEOGCS["NTF (Paris)",DATUM["Nouvelle_Triangulation_Francaise_Paris",SPHEROID["Clarke 1880 (IGN)",6378249.2,293.4660212936269]],PRIMEM["Paris",2.33722917],UNIT["degree",0.0174532925199433]]"#;
+        assert!(Geographic::of(PARIS_WKT).is_some_and(|g| !g.greenwich));
+    }
+
+    /// Geographic WKT whose angular unit isn't degrees (grads, radians) must not take the degrees
+    /// shortcut: its saved extent isn't treated as degrees, while a degree-based WKT still is.
+    #[test]
+    fn geographic_wkt_in_non_degree_units_skips_degrees_shortcut() {
+        const GRADS_WKT: &str = r#"GEOGCS["WGS 84 (grads)",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["grad",0.015707963267948967]]"#;
+        const RADIANS_WKT: &str = r#"GEOGCS["WGS 84 (radians)",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["radian",1]]"#;
+        const DEGREES_WKT: &str = r#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]"#;
+
+        assert!(Geographic::of(GRADS_WKT).is_none());
+        assert!(Geographic::of(RADIANS_WKT).is_none());
+        assert!(Geographic::of(DEGREES_WKT).is_some_and(|g| g.wgs84 && g.greenwich));
+
+        let qgs = |wkt: &str| {
+            format!(
+                r#"<qgis version="3.40.0"><projectCrs><spatialrefsys><authid>USER:100030</authid><wkt>{wkt}</wkt></spatialrefsys></projectCrs><mapcanvas><extent><xmin>0</xmin><ymin>40</ymin><xmax>10</xmax><ymax>50</ymax></extent></mapcanvas><projectlayers/></qgis>"#
+            )
+        };
+
+        let mut s_grads = Session::new(crate::Project::default());
+        let out_grads = s_grads.run("project.importQgis", &json!({"text": qgs(GRADS_WKT)})).unwrap();
+        assert_eq!(s_grads.map().projection, rustgis_map::Projection::WebMercator, "{out_grads}");
+        assert!(
+            s_grads.losses_given().iter().any(|(code, _)| *code == LossCode::ApproximatedMapProjection),
+            "grads WKT should fall back from degrees shortcut: {out_grads}"
+        );
+        // Saved view is not used when the project's system falls back (no layers -> default camera).
+        assert!(
+            same_view(&s_grads.map().camera, &Session::new(crate::Project::default()).map().camera),
+            "grads saved view must not be applied when the map falls back to Web Mercator"
+        );
+
+        let mut s_deg = Session::new(crate::Project::default());
+        s_deg.run("project.importQgis", &json!({"text": qgs(DEGREES_WKT)})).unwrap();
+        assert_eq!(s_deg.map().projection, rustgis_map::Projection::Custom("equirectangular".to_string()));
+        let deg_proj = qgis::Project { extent: Some([0.0, 40.0, 10.0, 50.0]), ..Default::default() };
+        let deg_view = saved_view(&s_deg, &deg_proj, Geographic::of(DEGREES_WKT));
+        assert_eq!(deg_view, Some(Extent::new(0.0, 40.0, 10.0, 50.0)));
+        let center = s_deg.map().to_lonlat(s_deg.map().camera.center).unwrap();
+        assert!((center.x - 5.0).abs() < 0.5 && (center.y - 45.0).abs() < 0.5, "degree saved view should centre near (5, 45): {center:?}");
+    }
+
+    /// When a QGIS project's CRS falls back to Web Mercator (custom definition no code names, or
+    /// an unreadable definition), its `mapcanvas` extent is in project coordinates and must not be
+    /// interpreted as Web Mercator metres: the view falls back to the layers' extent (or the
+    /// default camera when there are no layers).
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn qgis_import_skips_saved_view_when_project_crs_falls_back() {
+        const PULKOVO_WKT: &str = r#"PROJCS["Pulkovo 1942 / Custom GK7",GEOGCS["Pulkovo 1942",DATUM["Pulkovo_1942",SPHEROID["Krassowsky 1940",6378245,298.3],TOWGS84[23.57,-140.95,-79.8,0,0.35,0.79,-0.22]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",39],PARAMETER["scale_factor",1],PARAMETER["false_easting",7500000],PARAMETER["false_northing",-1000000],UNIT["metre",1]]"#;
+
+        let dir = std::env::temp_dir().join(format!("rustgis-qgis-fallback-view-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Layer spanning [35°E..75°E, 45°N..56°N] (centred at 55°E, 50.5°N). Its extent overlaps
+        // (~67.4°E, ~48.0°N), which is where the Pulkovo GK7 mapcanvas box [7.5e6, 6.095e6]..
+        // [7.51e6, 6.105e6] would wrongly land if read as Web Mercator metres.
+        std::fs::write(
+            dir.join("region.geojson"),
+            r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Polygon","coordinates":[[[35,45],[75,45],[75,56],[35,56],[35,45]]]},"properties":{"name":"Region"}}]}"#,
+        )
+        .unwrap();
+
+        let extent_xml =
+            "<mapcanvas><extent><xmin>7500000</xmin><ymin>6095000</ymin><xmax>7510000</xmax><ymax>6105000</ymax></extent></mapcanvas>";
+        let layer_xml = r#"<projectlayers><maplayer type="vector"><id>r1</id><layername>Region</layername><provider>ogr</provider><datasource>./region.geojson</datasource></maplayer></projectlayers>"#;
+
+        let custom_srs = format!("<spatialrefsys><authid>USER:100001</authid><wkt>{PULKOVO_WKT}</wkt></spatialrefsys>");
+        let invalid_srs = "<spatialrefsys><authid>USER:100009</authid><wkt>not valid wkt</wkt></spatialrefsys>";
+
+        for (label, srs) in [("custom-fallback", custom_srs.as_str()), ("crs-error-fallback", invalid_srs)] {
+            let qgs = format!(r#"<qgis version="3.40.0"><projectCrs>{srs}</projectCrs>{extent_xml}{layer_xml}</qgis>"#);
+            let mut s = Session::new(crate::Project::default());
+            let out = s.run("project.importQgis", &json!({"text": qgs, "dir": dir.display().to_string()})).unwrap();
+            assert_eq!(out["layers"], json!(["Region"]), "{label}: {out}");
+            assert_eq!(s.map().projection, rustgis_map::Projection::WebMercator, "{label}: {out}");
+            assert!(
+                s.losses_given().iter().any(|(code, _)| *code == LossCode::ApproximatedMapProjection),
+                "{label}: expected ApproximatedMapProjection: {out}"
+            );
+            let imported_camera = s.map().camera;
+            let center = s.map().to_lonlat(imported_camera.center).unwrap();
+            assert!(
+                (center.x - 55.0).abs() < 0.5 && (center.y - 50.5).abs() < 1.0,
+                "{label}: view should fall back to layers (~55E, 50.5N), not saved extent in Web Mercator: {center:?}"
+            );
+            let full = s.map().full_extent();
+            s.zoom_to(&full);
+            assert_eq!(imported_camera, s.map().camera, "{label}: camera should match full layer extent");
+
+            // With no layers, the saved extent is still skipped (camera stays at default).
+            let qgs_empty = format!(r#"<qgis version="3.40.0"><projectCrs>{srs}</projectCrs>{extent_xml}<projectlayers/></qgis>"#);
+            let mut s_empty = Session::new(crate::Project::default());
+            s_empty.run("project.importQgis", &json!({"text": qgs_empty})).unwrap();
+            assert!(
+                same_view(&s_empty.map().camera, &Session::new(crate::Project::default()).map().camera),
+                "{label} (empty): camera should stay default"
+            );
+        }
+
+        // Control: when the project CRS actually is Web Mercator, the same saved extent IS used
+        // (confirming it intersects the layer and would have hijacked the view above).
+        let qgs_merc = format!(
+            r#"<qgis version="3.40.0"><projectCrs><spatialrefsys><authid>EPSG:3857</authid></spatialrefsys></projectCrs>{extent_xml}{layer_xml}</qgis>"#
+        );
+        let mut s_merc = Session::new(crate::Project::default());
+        s_merc.run("project.importQgis", &json!({"text": qgs_merc, "dir": dir.display().to_string()})).unwrap();
+        let merc_center = s_merc.map().to_lonlat(s_merc.map().camera.center).unwrap();
+        assert!(
+            (merc_center.x - 67.42).abs() < 0.2 && (merc_center.y - 47.97).abs() < 0.2,
+            "EPSG:3857 project should use saved extent near (67.4E, 48.0N): {merc_center:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Shapefiles without a `.prj` sidecar take the layer's embedded CRS definition from
+    /// `maplayer/srs/spatialrefsys`, reporting exactly one `approximated.datum` note when
+    /// `TOWGS84` is absent and none when `TOWGS84` is present; a Shapefile with its own `.prj`
+    /// keeps that sidecar CRS instead of taking the embedded one.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn qgis_import_uses_embedded_crs_for_shapefile_without_prj() {
+        use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Attr};
+
+        const PULKOVO_WKT: &str = r#"PROJCS["Pulkovo 1942 / Custom GK7",GEOGCS["Pulkovo 1942",DATUM["Pulkovo_1942",SPHEROID["Krassowsky 1940",6378245,298.3],TOWGS84[23.57,-140.95,-79.8,0,0.35,0.79,-0.22]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",39],PARAMETER["scale_factor",1],PARAMETER["false_easting",7500000],PARAMETER["false_northing",-1000000],UNIT["metre",1]]"#;
+        const UNSHIFTED_WKT: &str = r#"PROJCS["Custom Krass Unshifted",GEOGCS["Custom",DATUM["Custom_Unshifted",SPHEROID["Krassowsky 1940",6378245,298.3]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",39],PARAMETER["scale_factor",1],PARAMETER["false_easting",7500000],PARAMETER["false_northing",-1000000],UNIT["metre",1]]"#;
+
+        let dir = std::env::temp_dir().join(format!("rustgis-qgis-shp-crs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let pulkovo_crs = rustgis_data::raster::Crs::parse(PULKOVO_WKT).unwrap();
+        let pulkovo_pt = rustgis_data::raster::Crs::LonLat.to(pulkovo_crs).unwrap().point(Coord::new(39.0, 55.0)).unwrap();
+
+        // Shapefile 1: no `.prj` sidecar, coordinates in Pulkovo 1942 / GK7 metres near 39°E, 55°N.
+        let shp_no_prj = dir.join("sites_custom.shp");
+        let mut ds_custom = Dataset::new("sites_custom", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        ds_custom.push(Some(Geometry::Point(pulkovo_pt)), vec![Attr::Text("A".into())]);
+        rustgis_data::io::write_path(&ds_custom, &shp_no_prj).unwrap();
+        let _ = std::fs::remove_file(shp_no_prj.with_extension("prj"));
+        assert!(!rustgis_data::raster::has_prj(&shp_no_prj));
+
+        // Shapefile 2: has its own `.prj` sidecar (EPSG:32637, UTM 37N) near 39°E, 55°N.
+        let shp_with_prj = dir.join("sites_utm.shp");
+        let mut ds_utm = Dataset::new("sites_utm", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        ds_utm.push(Some(Geometry::Point(Coord::new(39.0, 55.0))), vec![Attr::Text("B".into())]);
+        rustgis_data::io::write_path_in(&ds_utm, &shp_with_prj, rustgis_data::raster::Crs::Epsg(32637)).unwrap();
+        assert!(rustgis_data::raster::has_prj(&shp_with_prj));
+
+        let build_qgs = |shp_rel: &str, wkt: &str| {
+            format!(
+                r#"<qgis version="3.40.0"><projectlayers><maplayer type="vector"><id>s1</id><layername>Sites</layername><provider>ogr</provider>
+                <datasource>{shp_rel}</datasource><srs><spatialrefsys><wkt>{wkt}</wkt><authid>USER:100014</authid></spatialrefsys></srs></maplayer></projectlayers></qgis>"#
+            )
+        };
+
+        // 1 & 2. Shapefile without `.prj`: unshifted WKT emits exactly one `approximated.datum`
+        //        note; WKT with `TOWGS84` emits none.
+        for (label, wkt, datum_noted) in [("unshifted", UNSHIFTED_WKT, true), ("shifted", PULKOVO_WKT, false)] {
+            let mut s = Session::new(crate::Project::default());
+            let out = s
+                .run("project.importQgis", &json!({"text": build_qgs("./sites_custom.shp", wkt), "dir": dir.display().to_string()}))
+                .unwrap();
+            assert_eq!(out["layers"], json!(["Sites"]), "{label}: {out}");
+            let datum = s.losses_given().iter().filter(|(code, _)| *code == LossCode::ApproximatedDatum).count();
+            assert_eq!(datum, usize::from(datum_noted), "{label}: {:?}", s.losses_given());
+            let datum_notes = out["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|n| n["layer"] == "Sites" && n["loss"] == LossCode::ApproximatedDatum.spec().id)
+                .count();
+            assert_eq!(datum_notes, usize::from(datum_noted), "{label}: {out}");
+            let layer = s.map().layer_by_name("Sites").expect("Sites loaded");
+            assert!(matches!(layer.dataset.crs, Some(rustgis_data::raster::Crs::Custom(_))), "{label}: {:?}", layer.dataset.crs);
+            let ext = layer.extent();
+            assert!((ext.min_x - 39.0).abs() < 0.05 && (ext.min_y - 55.0).abs() < 0.05, "{label}: expected near (39E, 55N): {ext:?}");
+        }
+
+        // 3. Shapefile WITH its own `.prj` keeps its `.prj` system (EPSG:32637) and ignores the
+        //    embedded WKT, emitting no `approximated.datum` note.
+        let mut s_prj = Session::new(crate::Project::default());
+        let out_prj = s_prj
+            .run("project.importQgis", &json!({"text": build_qgs("./sites_utm.shp", UNSHIFTED_WKT), "dir": dir.display().to_string()}))
+            .unwrap();
+        assert_eq!(out_prj["layers"], json!(["Sites"]), "{out_prj}");
+        assert!(out_prj["notes"].as_array().unwrap().is_empty(), "expected no notes when .prj is kept: {out_prj}");
+        assert!(
+            !s_prj.losses_given().iter().any(|(code, _)| *code == LossCode::ApproximatedDatum),
+            "kept .prj must not emit ApproximatedDatum: {:?}",
+            s_prj.losses_given()
+        );
+        let utm_layer = s_prj.map().layer_by_name("Sites").expect("Sites loaded");
+        assert_eq!(utm_layer.dataset.crs, Some(rustgis_data::raster::Crs::Epsg(32637)));
+        let utm_ext = utm_layer.extent();
+        assert!((utm_ext.min_x - 39.0).abs() < 0.05 && (utm_ext.min_y - 55.0).abs() < 0.05, "expected near (39E, 55N): {utm_ext:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// When `<projectCrs>` holds an unreadable definition and `mapcanvas/destinationsrs` holds a
+    /// usable system (EPSG:3857), the project imports in the canvas's system and emits exactly one
+    /// `approximated.map-projection` notice naming the substitution; with no `<projectCrs>`, the
+    /// canvas's system is used silently.
+    #[test]
+    fn qgis_import_reports_unreadable_project_crs_substituted_by_canvas_crs() {
+        let qgs = r#"<qgis version="3.40.0">
+            <projectCrs><spatialrefsys><authid>USER:100009</authid><wkt>not valid wkt</wkt></spatialrefsys></projectCrs>
+            <mapcanvas><destinationsrs><spatialrefsys><authid>EPSG:3857</authid></spatialrefsys></destinationsrs></mapcanvas>
+            <projectlayers/>
+        </qgis>"#;
+        let mut s = Session::new(crate::Project::default());
+        let out = s.run("project.importQgis", &json!({"text": qgs})).unwrap();
+        assert_eq!(s.map().projection, rustgis_map::Projection::WebMercator, "{out}");
+        let notes = out["notes"].as_array().unwrap();
+        assert_eq!(notes.len(), 1, "expected one substitution notice: {out}");
+        assert_eq!(notes[0]["layer"], "", "{out}");
+        assert_eq!(notes[0]["loss"], LossCode::ApproximatedMapProjection.spec().id, "{out}");
+        let text = notes[0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("USER:100009") && text.contains("WKT:") && text.contains("EPSG:3857") && text.contains("map canvas"),
+            "notice should name failed projectCrs and canvas substitution: {text}"
+        );
+        let losses: Vec<_> = s.losses_given().iter().filter(|(c, _)| *c == LossCode::ApproximatedMapProjection).collect();
+        assert_eq!(losses.len(), 1, "{losses:?}");
+
+        // Clean control: without `<projectCrs>` (QGIS 2 style), `destinationsrs` is used silently.
+        let clean = r#"<qgis version="2.18.0">
+            <mapcanvas><destinationsrs><spatialrefsys><authid>EPSG:3857</authid></spatialrefsys></destinationsrs></mapcanvas>
+            <projectlayers/>
+        </qgis>"#;
+        let mut s_clean = Session::new(crate::Project::default());
+        let out_clean = s_clean.run("project.importQgis", &json!({"text": clean})).unwrap();
+        assert_eq!(s_clean.map().projection, rustgis_map::Projection::WebMercator, "{out_clean}");
+        assert!(out_clean["notes"].as_array().unwrap().is_empty(), "expected no notice without failed projectCrs: {out_clean}");
+        assert!(s_clean.losses_given().is_empty(), "{:?}", s_clean.losses_given());
+    }
+
+    /// When `<projectCrs>` holds an unreadable definition and `mapcanvas/destinationsrs` holds no
+    /// usable system, a usable legacy `properties/SpatialRefSys/ProjectCrs` stands in with exactly
+    /// one `approximated.map-projection` notice naming the substitution; with no legacy element
+    /// either, the project falls back to Web Mercator with one notice; with no `<projectCrs>`, the
+    /// legacy system is used silently.
+    #[test]
+    fn qgis_import_reports_unreadable_project_crs_substituted_by_legacy_crs() {
+        for canvas_xml in [
+            "",
+            "<mapcanvas><destinationsrs><spatialrefsys><authid>USER:100010</authid><wkt>bad canvas wkt</wkt></spatialrefsys></destinationsrs></mapcanvas>",
+        ] {
+            let qgs = format!(
+                r#"<qgis version="3.40.0">
+                <projectCrs><spatialrefsys><authid>USER:100009</authid><wkt>not valid wkt</wkt></spatialrefsys></projectCrs>
+                {canvas_xml}
+                <properties><SpatialRefSys><ProjectCrs type="QString">EPSG:32633</ProjectCrs></SpatialRefSys></properties>
+                <projectlayers/>
+            </qgis>"#
+            );
+            let mut s = Session::new(crate::Project::default());
+            let out = s.run("project.importQgis", &json!({"text": qgs})).unwrap();
+            assert_eq!(s.map().projection, rustgis_map::Projection::Custom("EPSG:32633".into()), "{out}");
+            let notes = out["notes"].as_array().unwrap();
+            assert_eq!(notes.len(), 1, "expected one substitution notice: {out}");
+            assert_eq!(notes[0]["layer"], "", "{out}");
+            assert_eq!(notes[0]["loss"], LossCode::ApproximatedMapProjection.spec().id, "{out}");
+            let text = notes[0]["text"].as_str().unwrap();
+            assert!(
+                text.contains("USER:100009") && text.contains("WKT:") && text.contains("EPSG:32633") && text.contains("legacy ProjectCrs"),
+                "notice should name failed projectCrs and legacy substitution: {text}"
+            );
+            let losses: Vec<_> = s.losses_given().iter().filter(|(c, _)| *c == LossCode::ApproximatedMapProjection).collect();
+            assert_eq!(losses.len(), 1, "{losses:?}");
+        }
+
+        // Clean control: without `<projectCrs>` or canvas CRS, legacy `ProjectCrs` is used silently.
+        let clean = r#"<qgis version="2.18.0">
+            <properties><SpatialRefSys><ProjectCrs type="QString">EPSG:32633</ProjectCrs></SpatialRefSys></properties>
+            <projectlayers/>
+        </qgis>"#;
+        let mut s_clean = Session::new(crate::Project::default());
+        let out_clean = s_clean.run("project.importQgis", &json!({"text": clean})).unwrap();
+        assert_eq!(s_clean.map().projection, rustgis_map::Projection::Custom("EPSG:32633".into()), "{out_clean}");
+        assert!(out_clean["notes"].as_array().unwrap().is_empty(), "expected no notice without failed projectCrs: {out_clean}");
+        assert!(s_clean.losses_given().is_empty(), "{:?}", s_clean.losses_given());
+
+        // Without any usable legacy element either, falls back to Web Mercator with one notice as before.
+        let no_legacy = r#"<qgis version="3.40.0">
+            <projectCrs><spatialrefsys><authid>USER:100009</authid><wkt>not valid wkt</wkt></spatialrefsys></projectCrs>
+            <projectlayers/>
+        </qgis>"#;
+        let mut s_none = Session::new(crate::Project::default());
+        let out_none = s_none.run("project.importQgis", &json!({"text": no_legacy})).unwrap();
+        assert_eq!(s_none.map().projection, rustgis_map::Projection::WebMercator, "{out_none}");
+        let notes = out_none["notes"].as_array().unwrap();
+        assert_eq!(notes.len(), 1, "expected one Web Mercator fallback notice: {out_none}");
+        assert_eq!(notes[0]["layer"], "", "{out_none}");
+        assert_eq!(notes[0]["loss"], LossCode::ApproximatedMapProjection.spec().id, "{out_none}");
+        let text = notes[0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("USER:100009") && text.contains("WKT:") && text.contains("Web Mercator"),
+            "notice should name failed projectCrs and Web Mercator fallback: {text}"
+        );
+        let losses: Vec<_> = s_none.losses_given().iter().filter(|(c, _)| *c == LossCode::ApproximatedMapProjection).collect();
+        assert_eq!(losses.len(), 1, "{losses:?}");
     }
 }

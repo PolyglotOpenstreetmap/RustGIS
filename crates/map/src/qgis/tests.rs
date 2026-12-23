@@ -356,6 +356,35 @@ fn a_note_past_many_past_the_cap_can_be_withdrawn() {
     assert_eq!(closing(&merged).map(|c| c.1), Some(1), "under its old layer it isn't found");
     merged.forget("print layouts", NoteKind::Skipped, "provisional");
     assert_eq!(closing(&merged), None, "the closing note goes with its last note");
+    // A style remembers its own picture loss even past the cap, and withdraws that occurrence,
+    // including after renaming from its file's base name to the layer's name.
+    let mut pictures = Report::default();
+    for i in 0..MAX_NOTES {
+        pictures.approximated("other", format!("note {i}"));
+    }
+    let loss = rustgis_data::loss::LossCode::DroppedMarkerPicture;
+    let twice = format!("{0}{0}", svg_marker("missing.svg", ""));
+    let style = read_style(&marker_qml("1", &twice), "stem", &mut pictures).unwrap();
+    assert!(pictures.images.is_empty(), "temporary image cache is cleared after parsing");
+    assert_eq!(style.picture_notes.values().copied().collect::<Vec<_>>(), [2], "kept once, with its count");
+    assert!(pictures.notes.iter().any(|n| n.loss == Some(loss)));
+    pictures.rename_layer("stem", "places");
+    style.not_pictured("places", &mut pictures);
+    assert!(!pictures.notes.iter().any(|n| n.loss == Some(loss)), "{:?}", pictures.notes.last());
+    // When the same note appears both past the cap and (after a withdrawal frees a slot) in the
+    // listed notes, withdrawing a style's count removes the listed entry and the remainder from past.
+    let mut split = Report::default();
+    for i in 0..MAX_NOTES {
+        split.approximated("other", format!("note {i}"));
+    }
+    let first = read_style(&marker_qml("1", &twice), "places", &mut split).unwrap();
+    // Free two slots (the closing note plus one listed note drop `notes.len()` below `MAX_NOTES`).
+    split.forget("other", NoteKind::Approximated, "note 0");
+    split.forget("other", NoteKind::Approximated, "note 1");
+    let second = read_style(&marker_qml("1", &svg_marker("missing.svg", "")), "places", &mut split).unwrap();
+    first.not_pictured("places", &mut split);
+    second.not_pictured("places", &mut split);
+    assert!(!split.notes.iter().any(|n| n.loss == Some(loss)), "{:?}", split.notes.last());
     // A report that never reached the cap has no closing note, and withdrawing changes nothing.
     let mut few = Report::default();
     few.approximated("a", "provisional");
@@ -414,7 +443,8 @@ fn merged_categories_and_dashes_carry_over() {
     let values: Vec<&str> = classes.iter().map(|c| c.0.as_str()).collect();
     assert_eq!(values, ["a", "c", "d"], "both values of the merged category, not \"all others\"");
     let listed: Vec<String> = s.renderer.as_ref().unwrap().legend().into_iter().map(|e| e.label).collect();
-    assert_eq!(listed, ["a", "c or d", crate::symbology::OTHER_VALUES], "one legend row for the merged category");
+    // (The rest keeps the label the style gives it.)
+    assert_eq!(listed, ["a", "c or d", "other"], "one legend row for the merged category");
     assert_eq!((classes[1].1.stroke, classes[2].1.stroke), (Rgba::rgb(20, 0, 0), Rgba::rgb(20, 0, 0)));
     assert_eq!(other.stroke, Rgba::rgb(30, 0, 0));
     assert_eq!(class_labels.get("c").map(String::as_str), Some("c or d"));
@@ -1449,6 +1479,8 @@ fn raster_renderers_read_as_rustgis_raster_styles() {
             sun_color: None,
             shadow_color: None,
             adapt: 0.0,
+            z_adjust: None,
+            tones: None,
         }
     );
     assert!(report.notes.iter().any(|n| n.text.contains("saturation")));
@@ -1896,7 +1928,7 @@ fn every_corpus_file_reads() {
     };
     // Pin the corpus sizes so a regeneration cannot silently drop fixtures.
     let styles = files("generated/qml", &["qml"]);
-    assert_eq!(styles.len(), 137, "style corpus changed: {styles:?}");
+    assert_eq!(styles.len(), 143, "style corpus changed: {styles:?}");
     // Raster image markers' files are found from the style's folder and the project's.
     let mut read = |source: &str, _: Option<&SvgColours>| {
         use base64::Engine;
@@ -1911,6 +1943,11 @@ fn every_corpus_file_reads() {
         let dir = path.parent().unwrap().to_string_lossy().to_string();
         let mut report = Report::default();
         super::read_style(&text, "layer", &dir, &mut read, &mut report).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        // A note coded as drawn otherwise is of that kind, so the import's summary counts it as
+        // the log does.
+        for n in report.notes.iter().filter(|n| n.loss.is_some_and(|c| c.spec().kind == rustgis_data::loss::LossKind::Approximated)) {
+            assert_eq!(n.kind, NoteKind::Approximated, "{}: {n:?}", path.display());
+        }
         // By the file's name: the checkout's own folders may contain anything.
         let name = path.file_name().unwrap().to_string_lossy();
         if name.starts_with("symbol-raster-marker-") {
@@ -2544,13 +2581,6 @@ fn svg_markers_draw_their_file_read_once_from_the_style_folder() {
 
 #[test]
 fn svg_markers_rustgis_cant_draw_are_circles_in_their_colour_and_say_why() {
-    let circle = |file: &str, dir: &str, read: &mut super::ReadImage| {
-        let mut report = Report::default();
-        let s = super::read_style(&marker_qml("1", &svg_marker(file, "")), "Pins", dir, read, &mut report).unwrap();
-        let Some(Renderer::Single(sym)) = &s.renderer else { panic!("{:?}", s.renderer) };
-        assert_eq!((sym.marker, sym.fill), (Marker::Circle, Rgba::rgb(30, 150, 60)), "{file}");
-        report.notes.iter().map(|n| n.text.clone()).collect::<Vec<_>>()
-    };
     let unopened = |_: &str, _: Option<&SvgColours>| Err((super::IMAGE_UNOPENED, false));
     for (file, dir, note) in [
         ("", "/styles", "SVG markers with no image, drawn as circles"),
@@ -2574,13 +2604,25 @@ fn svg_markers_rustgis_cant_draw_are_circles_in_their_colour_and_say_why() {
         ("arrows/Arrow_01.svg", "/styles", SVG_LIBRARY),
         ("/gone/a.svg", "/styles", "SVG markers whose image file doesn't open, drawn as circles"),
     ] {
-        assert_eq!(circle(file, dir, &mut { unopened }), [note], "{file}");
+        let mut report = Report::default();
+        let s = super::read_style(&marker_qml("1", &svg_marker(file, "")), "Pins", dir, &mut { unopened }, &mut report).unwrap();
+        let Some(Renderer::Single(sym)) = &s.renderer else { panic!("{:?}", s.renderer) };
+        assert_eq!((sym.marker, sym.fill), (Marker::Circle, Rgba::rgb(30, 150, 60)), "{file}");
+        assert_eq!(report.notes.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(), [note], "{file}");
+        assert_eq!(report.notes[0].loss, (!file.is_empty()).then_some(rustgis_data::loss::LossCode::DroppedMarkerPicture), "{file}");
     }
     // What the check refuses is said in its words.
     let refused = |_: &str, _: Option<&SvgColours>| Err(("whose image has more pixels than 2048 × 2048", false));
+    let mut report = Report::default();
+    let s = super::read_style(&marker_qml("1", &svg_marker("a.svg", "")), "Pins", "/styles", &mut { refused }, &mut report).unwrap();
+    let Some(Renderer::Single(sym)) = &s.renderer else { panic!("{:?}", s.renderer) };
+    assert_eq!((sym.marker, sym.fill), (Marker::Circle, Rgba::rgb(30, 150, 60)));
     assert_eq!(
-        circle("a.svg", "/styles", &mut { refused }),
-        ["SVG markers whose image has more pixels than 2048 × 2048, drawn as circles"]
+        report.notes.iter().map(|n| (n.text.as_str(), n.loss)).collect::<Vec<_>>(),
+        [(
+            "SVG markers whose image has more pixels than 2048 × 2048, drawn as circles",
+            Some(rustgis_data::loss::LossCode::DroppedMarkerPicture)
+        )]
     );
 }
 
@@ -2880,6 +2922,7 @@ fn raster_image_markers_read_a_file_address_as_the_file_it_names() {
         report.notes.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(),
         ["raster image markers whose image is a relative file name with `://` in it, which RustGIS doesn't read, drawn as circles"]
     );
+    assert_eq!(report.notes[0].loss, Some(rustgis_data::loss::LossCode::DroppedMarkerPicture));
     // A relative name that starts with a separator isn't joined to a project at a drive's root into a share
     // (`.//host/share` from `/` is `//host/share`), though a project that is itself on a share reads its own.
     for (file, dir, refused) in [
@@ -2901,6 +2944,7 @@ fn raster_image_markers_read_a_file_address_as_the_file_it_names() {
                 ["raster image markers whose image is on a network share, which RustGIS doesn't open, drawn as circles"],
                 "{file} from {dir}"
             );
+            assert_eq!(report.notes[0].loss, Some(rustgis_data::loss::LossCode::DroppedMarkerPicture));
         } else {
             assert_eq!(sym.marker, Marker::Picture(crate::symbology::Picture::new("QUJD")), "{file} from {dir}");
             assert_eq!(asked.borrow().len(), 1, "{file} from {dir}");
@@ -2964,6 +3008,7 @@ fn a_raster_image_from_an_expression_is_noted_as_one_not_as_no_image() {
     let notes: Vec<&str> = report.notes.iter().map(|n| n.text.as_str()).collect();
     assert!(notes.contains(&from), "{notes:?}");
     assert!(!notes.iter().any(|n| n.contains("no image")), "{notes:?}");
+    assert!(report.notes.iter().all(|n| n.text != from || n.loss.is_none()), "{:?}", report.notes);
     // Along a line, the same.
     let line = format!(
         r#"<qgis version="4.2.3"><renderer-v2 type="singleSymbol"><symbols><symbol type="line" name="0" alpha="1">
@@ -2986,6 +3031,17 @@ fn a_raster_image_from_an_expression_is_noted_as_one_not_as_no_image() {
     let mut report = Report::default();
     super::read_style(&marker_qml("1", &raster_marker("", "")), "Pins", "", &mut read, &mut report).unwrap();
     assert_eq!(report.notes.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(), ["raster image markers with no image, drawn as circles"]);
+    assert_eq!(report.notes[0].loss, None);
+
+    // An empty embedded value names no image either. Its words come from the reader, but its
+    // value, not those words, keeps the note plain.
+    let mut report = Report::default();
+    let mut empty = |_: &str, _: Option<&SvgColours>| Err(("with no image", false));
+    super::read_style(&marker_qml("1", &raster_marker("base64:", "")), "Pins", "", &mut empty, &mut report).unwrap();
+    assert_eq!(
+        report.notes.iter().map(|n| (n.text.as_str(), n.loss)).collect::<Vec<_>>(),
+        [("raster image markers with no image, drawn as circles", None)]
+    );
 }
 
 #[test]
@@ -3040,6 +3096,7 @@ fn raster_image_markers_that_cant_be_drawn_are_circles_saying_why() {
         let Some(Renderer::Single(sym)) = &s.renderer else { panic!() };
         assert_eq!(sym.marker, Marker::Circle, "{file}");
         assert_eq!(report.notes.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(), [note], "{file}");
+        assert_eq!(report.notes[0].loss, (!file.is_empty()).then_some(rustgis_data::loss::LossCode::DroppedMarkerPicture), "{file}");
     }
     assert_eq!(asked, ["/data/gone.png"], "neither a web address, a network share nor a relative path without a folder is looked for");
 
@@ -3064,6 +3121,73 @@ fn raster_image_markers_that_cant_be_drawn_are_circles_saying_why() {
     let mut report = Report::default();
     super::read_style(&qml, "Pins", "", &mut read, &mut report).unwrap();
     assert_eq!((asked, report.notes.len()), (1, 0), "{:?}", report.notes);
+}
+
+/// The picture past the number one import reads is a circle under the same coded loss as every
+/// other unread named marker picture. A caller-specific refusal keeps its narrower code.
+#[test]
+fn unread_named_marker_pictures_have_their_loss_code_past_the_import_limit_too() {
+    let mut symbols = String::new();
+    for i in 0..crate::symbology::MAX_PICTURES {
+        symbols.push_str(&format!(
+            r#"<symbol type="marker" name="unused-{i}" alpha="1">{}</symbol>"#,
+            raster_marker(&format!("/data/picture-{i}.png"), "")
+        ));
+    }
+    symbols.push_str(&format!(
+        r#"<symbol type="marker" name="shown" alpha="1">{}</symbol>"#,
+        raster_marker("/data/picture-past-the-limit.png", "")
+    ));
+    let qml = format!(
+        r#"<qgis version="4.2.3"><renderer-v2 type="categorizedSymbol" attr="kind"><categories><category value="shown" symbol="shown" render="true"/></categories><symbols>{symbols}</symbols></renderer-v2></qgis>"#
+    );
+    let mut read = |_: &str, _: Option<&SvgColours>| Ok(("QUJD".to_string(), 1.0, false));
+    let mut report = Report::default();
+    let style = super::read_style(&qml, "Pins", "/styles", &mut read, &mut report).unwrap();
+    let Some(Renderer::Unique { classes, .. }) = style.renderer else { panic!("a categorized renderer") };
+    assert_eq!(classes.len(), 1);
+    assert_eq!(classes[0].1.marker, Marker::Circle);
+    assert_eq!(
+        report.notes.iter().map(|n| (n.text.as_str(), n.count, n.loss)).collect::<Vec<_>>(),
+        [(
+            "raster image markers past the images an import reads, drawn as circles",
+            1,
+            Some(rustgis_data::loss::LossCode::DroppedMarkerPicture)
+        )]
+    );
+
+    // One SVG in red, read before the limit, is still drawn where it is named in another spelling
+    // after a layer past the limit named that spelling in other colours.
+    let pin = |file: &str, outline: &str| svg_marker(file, &format!(r#"<Option name="outline_color" value="{outline}"/>"#));
+    let mut symbols = format!(r#"<symbol type="marker" name="first" alpha="1">{}</symbol>"#, pin("./pin.svg", "200,0,0,255"));
+    for i in 1..crate::symbology::MAX_PICTURES {
+        symbols.push_str(&format!(
+            r#"<symbol type="marker" name="unused-{i}" alpha="1">{}</symbol>"#,
+            raster_marker(&format!("/data/picture-{i}.png"), "")
+        ));
+    }
+    for (name, outline) in [("blue", "0,0,200,255"), ("red", "200,0,0,255")] {
+        symbols.push_str(&format!(r#"<symbol type="marker" name="{name}" alpha="1">{}</symbol>"#, pin("pin.svg", outline)));
+    }
+    let qml = format!(
+        r#"<qgis version="4.2.3"><renderer-v2 type="categorizedSymbol" attr="kind"><categories><category value="blue" symbol="blue" render="true"/><category value="red" symbol="red" render="true"/></categories><symbols>{symbols}</symbols></renderer-v2></qgis>"#
+    );
+    let mut report = Report::default();
+    // One picture for all: what is kept counts for the whole run of these tests.
+    let mut read = |_: &str, colours: Option<&SvgColours>| Ok(("QUJD".to_string(), 1.0, colours.is_some()));
+    let style = super::read_style(&qml, "Pins", "/styles", &mut read, &mut report).unwrap();
+    let Some(Renderer::Unique { classes, .. }) = style.renderer else { panic!("a categorized renderer") };
+    assert_eq!(classes[0].1.marker, Marker::Circle, "blue is past the limit");
+    assert!(matches!(classes[1].1.marker, Marker::Picture(_)), "red was read before it");
+
+    let mut not_listed = |_: &str, _: Option<&SvgColours>| Err((super::IMAGE_NOT_LISTED, false));
+    let mut report = Report::default();
+    let style =
+        super::read_style(&marker_qml("1", &raster_marker("/data/picture.png", "")), "Pins", "/styles", &mut not_listed, &mut report)
+            .unwrap();
+    let Some(Renderer::Single(symbol)) = style.renderer else { panic!("a single symbol") };
+    assert_eq!(symbol.marker, Marker::Circle);
+    assert_eq!(report.notes[0].loss, Some(rustgis_data::loss::LossCode::DroppedStylePicture));
 }
 
 /// Gradient and shapeburst fills carry over: their two colours (or their ramp's, with its stops,
@@ -3203,6 +3327,19 @@ fn label_expressions_and_data_defined_label_settings_carry_over() {
         read(&qml("MM", &[dd("Size", "2 + 1"), dd("Rotation", "&quot;deg&quot;"), dd("Show", "1"), dd("Family", "'Arial'")].concat()));
     assert_eq!((c.by.size.as_deref(), c.by.angle.as_deref()), (Some("(2 + 1) * 2.834646"), Some(r#"-("deg")"#)));
     assert!(report.notes.iter().any(|n| n.text.contains("data-defined label settings (Family, Show)")), "{:?}", report.notes);
+    // A size through an assistant scales as QGIS's; a curve drawn by hand in it is said, a straight one not.
+    for (y, bent) in [("0,0.2,1", true), ("0,0.5,1", false)] {
+        let assisted = format!(
+            r#"<Option name="Size" type="Map"><Option name="active" type="bool" value="true"/><Option name="field" value="v"/><Option name="type" type="int" value="2"/>
+            <Option name="transformer" type="Map"><Option name="d" type="Map"><Option name="exponent" value="2"/><Option name="minValue" value="0"/><Option name="maxValue" value="10"/>
+            <Option name="minOutput" value="5"/><Option name="maxOutput" value="20"/><Option name="nullOutput" value="7"/>
+            <Option name="curve" type="Map"><Option name="x" value="0,0.5,1"/><Option name="y" value="{y}"/></Option></Option><Option name="t" type="int" value="0"/></Option></Option>"#
+        );
+        let (c, report) = read(&qml("Point", &assisted));
+        assert_eq!(c.by.size.as_deref(), Some(r#"CASE WHEN ("v") IS NULL THEN 7 ELSE scale_exp("v", 0, 10, 5, 20, 2) END"#));
+        let curves: Vec<_> = report.notes.iter().filter(|n| n.text.contains("curves drawn by hand")).map(|n| n.loss).collect();
+        assert_eq!(curves, if bent { vec![Some(rustgis_data::loss::LossCode::ApproximatedQgisImport)] } else { vec![] });
+    }
     // Past twelve names, how many more.
     let many: String = (1..=14).map(|i| dd(&format!("Unknown{i:02}"), "1")).collect();
     let (_, report) = read(&qml("Point", &many));
@@ -4039,6 +4176,9 @@ fn diagrams_carry_over_as_pie_diagrams() {
     ] {
         assert!(said(&report, part), "{part}: {:?}", report.notes);
     }
+    // The categories past the cap are a coded loss (#4599).
+    let past = report.notes.iter().find(|n| n.text.contains("diagram categories past")).and_then(|n| n.loss);
+    assert_eq!(past, Some(rustgis_data::loss::LossCode::DroppedOverLimit), "{:?}", report.notes);
     // Switched off: none, and nothing to say.
     let (d, report) = style(&qml(r##"<DiagramCategory enabled="0"><attribute field="a" color="#ff0000"/></DiagramCategory>"##, ""));
     assert!(d.is_none() && report.notes.is_empty(), "{:?}", report.notes);
@@ -5201,19 +5341,49 @@ fn a_two_and_a_half_d_renderer_is_an_extrusion() {
         ]
     );
     // Features whose height is no number lie flat, counted; numbers alone say nothing.
+    let square = || {
+        Some(rustgis_data::Geometry::Polygon(vec![vec![vec![
+            rustgis_geom::Coord::new(0.0, 0.0),
+            rustgis_geom::Coord::new(1.0, 0.0),
+            rustgis_geom::Coord::new(1.0, 1.0),
+            rustgis_geom::Coord::new(0.0, 0.0),
+        ]]]))
+    };
     let mut l = polygons_in(Crs::Epsg(2056));
     for v in [rustgis_data::Value::Int(4), rustgis_data::Value::Null, rustgis_data::Value::Text("tall".into())] {
-        l.dataset.push(None, vec![rustgis_data::Value::Text("a".into()), v]);
+        l.dataset.push(square(), vec![rustgis_data::Value::Text("a".into()), v]);
     }
     s.apply(&mut l);
     let mut report = Report::default();
     s.check_extrusion(&mut l, "polygons", &mut report);
     assert!(l.extrusion.is_some());
     assert_eq!(texts(&report), ["the 2.5D height of 2 of 3 features, whose `value` is no number above 0: drawn flat"]);
+    // A loss of how the layer is drawn, so `--strict` sees it.
+    assert_eq!(report.notes[0].loss, Some(rustgis_data::loss::LossCode::ApproximatedQgisImport));
+    // A feature without a geometry draws nothing: not counted.
+    let mut bare = l.clone();
+    bare.dataset.push(None, vec![rustgis_data::Value::Text("d".into()), rustgis_data::Value::Null]);
+    let mut report = Report::default();
+    s.check_extrusion(&mut bare, "polygons", &mut report);
+    assert_eq!(texts(&report), ["the 2.5D height of 2 of 4 features, whose `value` is no number above 0: drawn flat"]);
     l.dataset.features.truncate_rows(1);
     let mut report = Report::default();
     s.check_extrusion(&mut l, "polygons", &mut report);
     assert!(report.notes.is_empty(), "{:?}", report.notes);
+    // With a height for rows whose field holds no number, only numbers of 0 or less lie flat.
+    let mut fallback = s.clone();
+    if let Some(Some(x)) = fallback.extrusion.as_mut() {
+        x.height = 4.0;
+    }
+    l.dataset.push(square(), vec![rustgis_data::Value::Text("b".into()), rustgis_data::Value::Null]);
+    let mut report = Report::default();
+    fallback.check_extrusion(&mut l, "polygons", &mut report);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    l.dataset.push(square(), vec![rustgis_data::Value::Text("c".into()), rustgis_data::Value::Int(-2)]);
+    let mut report = Report::default();
+    fallback.check_extrusion(&mut l, "polygons", &mut report);
+    assert_eq!(texts(&report), ["the 2.5D height of 1 of 3 features, whose `value` is a number of 0 or less: drawn flat"]);
+    l.dataset.features.truncate_rows(1);
     // A layer read in place holds only its view's rows: said, without a count. Its source not
     // open yet (none here), its units are taken as metres, said.
     l.dataset.features.truncate_rows(0);
@@ -5358,7 +5528,10 @@ fn a_heat_map_renderer_is_a_heat_map() {
     let h = s.heat.clone().unwrap();
     assert!((h.radius - 8.0 * 96.0 / 25.4).abs() < 1e-9 && !h.metres, "{h:?}");
     assert_eq!((h.weight.as_deref(), h.max), (Some("value"), None));
-    assert_eq!(ramp_at(&h, 0.0), Rgba::new(255, 255, 178, 0));
+    // At 0 the opacity the ramp reaches just past it, which RustGIS's fade takes down to clear
+    // there, as QGIS's ramp rises from clear (no density at all is drawn by neither).
+    assert_eq!(ramp_at(&h, 0.0), Rgba::new(255, 255, 178, 104));
+    assert_eq!(crate::effects::heat_colour(&h.ramp, 0.0).a(), 0);
     assert_eq!(ramp_at(&h, 0.5), Rgba::rgb(253, 141, 60));
     assert_eq!(ramp_at(&h, 1.0), Rgba::rgb(189, 0, 38));
     let t = texts(&report);
@@ -5790,6 +5963,15 @@ fn point_cluster_and_displacement_renderers_are_read() {
     let t = texts(&report);
     assert!(t.iter().any(|t| t.contains("point displacement distance in map units, taken as QGIS's default 3 mm")), "{t:?}");
     assert!(t.iter().any(|t| t.contains("centre symbol's square shape, drawn as a circle")), "{t:?}");
+    // Losses of how the layer is drawn, so `--strict` sees them.
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.text.contains("drawn as a circle") && n.loss == Some(rustgis_data::loss::LossCode::ApproximatedQgisImport)),
+        "{:?}",
+        report.notes
+    );
     // A centre outline dashed and 0.5 mm wide: drawn solid and half a point wide, noted; a clear
     // centre symbol keeps its place and draws nothing, as in QGIS, unnoted.
     let text = std::fs::read_to_string(dir.join("renderer-pointDisplacement.qml")).unwrap();
@@ -6325,6 +6507,163 @@ fn a_file_that_is_not_qgis_says_its_root_whole() {
     }
 }
 
+/// Issue #3527: `projectCrs` and `maplayer/srs` resolve embedded `<wkt>` (preferred) or `<proj4>`
+/// when `<authid>` is QGIS-local (`USER:…`), blank, or unknown, and report parser errors when
+/// neither works.
+#[test]
+fn embedded_crs_prefers_wkt_falls_back_to_proj4_and_reports_errors() {
+    const WKT: &str = r#"PROJCS["Custom GK7",GEOGCS["Pulkovo 1942",DATUM["Pulkovo_1942",SPHEROID["Krassowsky 1940",6378245,298.3],TOWGS84[23.57,-140.95,-79.8,0,0.35,0.79,-0.22]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",39],PARAMETER["scale_factor",1],PARAMETER["false_easting",7500000],PARAMETER["false_northing",-1000000],UNIT["metre",1]]"#;
+    const PROJ: &str = "+proj=tmerc +lat_0=0 +lon_0=39 +k=1 +x_0=7500000 +y_0=-1000000 +ellps=krass +towgs84=23.57,-140.95,-79.8,0,0.35,0.79,-0.22 +units=m +no_defs";
+    const REORDERED_PROJ: &str = "+lat_0=0 +lon_0=39 +proj=tmerc +k=1 +x_0=7500000 +y_0=-1000000 +ellps=krass +towgs84=23.57,-140.95,-79.8,0,0.35,0.79,-0.22 +units=m +no_defs";
+    const UNSHIFTED_PROJ: &str = "+proj=tmerc +lat_0=0 +lon_0=39 +k=1 +x_0=7500000 +y_0=-1000000 +ellps=krass +units=m +no_defs";
+
+    let qgs = format!(
+        r#"<qgis>
+        <projectCrs><spatialrefsys><authid>USER:100001</authid><wkt>{WKT}</wkt><proj4>{PROJ}</proj4></spatialrefsys></projectCrs>
+        <projectlayers>
+          <maplayer type="raster"><id>l1</id><layername>ProjOnly</layername><provider>gdal</provider><datasource>a.asc</datasource>
+            <srs><spatialrefsys><authid></authid><wkt></wkt><proj4>{REORDERED_PROJ}</proj4></spatialrefsys></srs>
+          </maplayer>
+          <maplayer type="raster"><id>l2</id><layername>BadWktGoodProj</layername><provider>gdal</provider><datasource>b.asc</datasource>
+            <srs><spatialrefsys><authid>USER:100002</authid><wkt>garbage</wkt><proj4>{PROJ}</proj4></spatialrefsys></srs>
+          </maplayer>
+          <maplayer type="raster"><id>l3</id><layername>Unusable</layername><provider>gdal</provider><datasource>c.asc</datasource>
+            <srs><spatialrefsys><authid>USER:100003</authid><wkt>bad wkt</wkt><proj4>bad proj</proj4></spatialrefsys></srs>
+          </maplayer>
+          <maplayer type="raster"><id>l4</id><layername>Unshifted</layername><provider>gdal</provider><datasource>d.asc</datasource>
+            <srs><spatialrefsys><authid>USER:100004</authid><proj4>{UNSHIFTED_PROJ}</proj4></spatialrefsys></srs>
+          </maplayer>
+        </projectlayers></qgis>"#
+    );
+    let mut report = Report::default();
+    let project = read_project(&qgs, "", &mut report).unwrap();
+    // Map prefers WKT over PROJ4 and retains authid for notes.
+    assert!(project.crs.as_deref().is_some_and(|c| c.contains("PROJCS[\"Custom GK7\"")), "{:?}", project.crs);
+    assert_eq!(project.crs_authid.as_deref(), Some("USER:100001"));
+    assert_eq!(project.crs_error, None);
+    assert!(project.crs_notes.is_empty(), "{:?}", project.crs_notes);
+
+    // Blank authid + reordered PROJ4 resolves cleanly.
+    let l1 = &project.layers[0];
+    assert!(l1.crs.as_deref().is_some_and(|c| c.starts_with("+proj=tmerc")));
+    assert_eq!(l1.crs_authid, None);
+    assert_eq!(l1.crs_error, None);
+    assert!(l1.crs_notes.is_empty(), "{:?}", l1.crs_notes);
+
+    // Garbage WKT falls back to valid PROJ4.
+    let l2 = &project.layers[1];
+    assert!(l2.crs.as_deref().is_some_and(|c| c.starts_with("+proj=tmerc")));
+    assert_eq!(l2.crs_error, None);
+
+    // Garbage WKT + garbage PROJ4 reports both definition kinds and parser errors.
+    let l3 = &project.layers[2];
+    assert_eq!(l3.crs, None);
+    let err = l3.crs_error.as_deref().expect("error reported");
+    assert!(err.contains("WKT:") && err.contains("PROJ:"), "{err}");
+
+    // Unshifted non-WGS84 ellipsoid carries LossCode::ApproximatedDatum.
+    let l4 = &project.layers[3];
+    assert!(l4.crs.is_some());
+    assert_eq!(l4.crs_notes.iter().map(|n| n.loss).collect::<Vec<_>>(), vec![Some(LossCode::ApproximatedDatum)]);
+}
+
+/// Issue #4859: an embedded WKT naming a vertical system for heights, a compound system's or one
+/// written after the horizontal system, is read as its horizontal system with a
+/// `dropped.vertical-crs` note beside any other (also on an accepted `<authid>` and on another
+/// body's compound system); a system without one gives no such note.
+#[test]
+fn embedded_crs_says_its_vertical_system_is_dropped() {
+    use rustgis_data::raster::{Crs, wkt::to_wkt};
+    let utm = to_wkt(Crs::Epsg(32631)).unwrap();
+    let vert_cs = r#"VERT_CS["NAVD88 height",VERT_DATUM["North American Vertical Datum 1988",2005],UNIT["metre",1],AXIS["Up",UP]]"#;
+    let unshifted = r#"GEOGCS["g",DATUM["Unheard_Of",SPHEROID["Clarke 1880",6378249.145,293.465]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]"#;
+    let mars = r#"GEOGCS["Mars_2015_Ocentric",DATUM["D_Mars_2015",SPHEROID["Mars_2015",3396190.0,0]],PRIMEM["Reference_Meridian",0.0],UNIT["Degree",0.0174532925199433]]"#;
+    let srs = |authid: &str, wkt: &str| format!("<srs><spatialrefsys><authid>{authid}</authid><wkt>{wkt}</wkt></spatialrefsys></srs>");
+    let layers = [
+        ("USER:100001", format!(r#"COMPD_CS["UTM 31N + NAVD88 height",{utm},{vert_cs}]"#)),
+        ("USER:100001", format!("{utm},{vert_cs}")),
+        ("USER:100001", format!(r#"COMPD_CS["g + NAVD88 height",{unshifted},{vert_cs}]"#)),
+        ("USER:100001", utm.clone()),
+        ("EPSG:32631", format!(r#"COMPD_CS["UTM 31N + NAVD88 height",{utm},{vert_cs}]"#)),
+        ("EPSG:32631", utm.clone()),
+        ("USER:100002", format!(r#"COMPD_CS["Mars + NAVD88 height",{mars},{vert_cs}]"#)),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, (authid, wkt))| {
+        format!(r#"<maplayer type="raster"><id>l{i}</id><layername>L{i}</layername><provider>gdal</provider><datasource>{i}.asc</datasource>{}</maplayer>"#, srs(authid, wkt))
+    })
+    .collect::<String>();
+    let qgs = format!(
+        r#"<qgis><projectCrs><spatialrefsys><authid>USER:100000</authid><wkt>COMPD_CS["c",{utm},{vert_cs}]</wkt></spatialrefsys></projectCrs><projectlayers>{layers}</projectlayers></qgis>"#
+    );
+    let mut report = Report::default();
+    let project = read_project(&qgs, "", &mut report).unwrap();
+    let codes = |notes: &[rustgis_data::loss::Note]| notes.iter().map(|n| n.loss).collect::<Vec<_>>();
+    let vertical = Some(LossCode::DroppedVerticalCrs);
+    assert_eq!(codes(&project.crs_notes), vec![vertical], "{:?}", project.crs_notes);
+    assert!(project.crs_notes.iter().all(|n| n.contains("('NAVD88 height')")), "{:?}", project.crs_notes);
+    let [compound, trailing, custom, clean, authid_compound, authid_clean, planetary] = &project.layers[..] else {
+        panic!("{:?}", project.layers)
+    };
+    // The horizontal system is kept, read as before.
+    for l in [compound, trailing, clean, authid_compound, authid_clean] {
+        assert_eq!(l.crs.as_deref(), Some("EPSG:32631"), "{}", l.name);
+        assert_eq!(l.crs_error, None, "{}", l.name);
+    }
+    assert_eq!(codes(&compound.crs_notes), vec![vertical]);
+    // Written after the horizontal system it was refused before, falling back to nothing.
+    assert_eq!(codes(&trailing.crs_notes), vec![vertical]);
+    // Beside another loss, each keeps its own code.
+    assert_eq!(codes(&custom.crs_notes), vec![Some(LossCode::ApproximatedDatum), vertical]);
+    assert!(clean.crs_notes.is_empty(), "{:?}", clean.crs_notes);
+    // An accepted authid with a compound WKT still notes the dropped vertical system; clean none.
+    assert_eq!(codes(&authid_compound.crs_notes), vec![vertical], "{:?}", authid_compound.crs_notes);
+    assert!(authid_clean.crs_notes.is_empty(), "{:?}", authid_clean.crs_notes);
+    // Another body's compound system keeps its single vertical note without duplicating the body note.
+    assert!(planetary.crs.is_some() && planetary.crs_error.is_none(), "{planetary:?}");
+    assert_eq!(codes(&planetary.crs_notes), vec![vertical], "{:?}", planetary.crs_notes);
+
+    // When `<wkt>` fails to build a transformer (or parse) and `<proj4>` succeeds as fallback,
+    // any vertical system named in `<wkt>` is still reported.
+    let bad_proj = r#"PROJCS["Unsupported",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Not_A_Real_Projection"],UNIT["metre",1]]"#;
+    let fallback_qgs = format!(
+        r#"<qgis><projectlayers><maplayer type="raster"><id>fb</id><layername>Fallback</layername><provider>gdal</provider><datasource>fb.asc</datasource>
+        <srs><spatialrefsys><authid>USER:100003</authid><wkt>COMPD_CS["Bad + NAVD88",{bad_proj},{vert_cs}]</wkt><proj4>+proj=tmerc +lat_0=0 +lon_0=3 +k=0.9996 +x_0=500000 +y_0=0 +datum=WGS84 +units=m +no_defs</proj4></spatialrefsys></srs></maplayer></projectlayers></qgis>"#
+    );
+    let mut fb_report = Report::default();
+    let fb_project = read_project(&fallback_qgs, "", &mut fb_report).unwrap();
+    let fb = &fb_project.layers[0];
+    assert!(fb.crs.as_deref().is_some_and(|c| c.starts_with("+proj=tmerc")), "{fb:?}");
+    assert_eq!(fb.crs_error, None);
+    assert_eq!(codes(&fb.crs_notes), vec![vertical], "{:?}", fb.crs_notes);
+}
+
+#[test]
+fn report_lost_notified_deduplicates_listed_and_overflow_entries() {
+    let mut report = Report::default();
+    report.lost_notified("Grid", NoteKind::Skipped, LossCode::DroppedVerticalCrs, "dropped");
+    assert_eq!(report.notes.len(), 1);
+    assert_eq!(report.notes[0].count, 1);
+    assert_eq!(report.unnotified_count(0), 0);
+
+    // Fill the report to its cap, then add one already-notified overflow loss and one unnotified
+    // overflow loss of the same kind and code: both go into the closing entry, whose text updates,
+    // while `unnotified_count` excludes only the already-notified one.
+    for i in 1..MAX_NOTES {
+        report.approximated("Fill", format!("note {i}"));
+    }
+    report.lost_notified("GridOverflow", NoteKind::Skipped, LossCode::DroppedVerticalCrs, "dropped 1");
+    let closing = report.notes.len() - 1;
+    assert_eq!(report.notes[closing].layer, "");
+    assert_eq!(report.notes[closing].count, 1);
+    assert_eq!(report.unnotified_count(closing), 0);
+
+    report.lost("OtherOverflow", NoteKind::Skipped, LossCode::DroppedVerticalCrs, "dropped 2");
+    assert_eq!(report.notes[closing].count, 2);
+    assert_eq!(report.unnotified_count(closing), 1);
+}
+
 #[test]
 fn rule_values_past_the_classes_kept_are_noted() {
     // 3,000 rules of two values each: 6,000 values, past the 4,096 classes kept.
@@ -6520,4 +6859,361 @@ fn a_shadow_left_out_is_said_only_to_be_left_out() {
         "a shadow or glow drawn without its symbols (no Source effect with it), drawn with them".to_string(),
     );
     assert_eq!(read("", &no_source).1, [without]);
+}
+
+/// QGIS's inverted polygon and merged feature renderers (written by QGIS 4.4.0) become Fill
+/// outside and Merge features, drawn by the renderer inside them; "Merge polygons before
+/// rendering" merges too, a merged feature renderer around an inverted one fills outside the
+/// merged polygons, and an inverted one around a merged one draws nothing, as QGIS draws them. A
+/// layer that can't take them draws with the renderer inside, said.
+#[test]
+fn inverted_polygon_and_merged_feature_renderers_fill_outside_and_merge() {
+    use rustgis_data::GeometryType as G;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/qgis/generated/qml");
+    let read = |name: &str, layer: &str| {
+        let mut report = Report::default();
+        let s = read_style(&std::fs::read_to_string(dir.join(format!("renderer-{name}.qml"))).unwrap(), layer, &mut report).unwrap();
+        (s, report)
+    };
+    let texts = |r: &Report| r.notes.iter().map(|n| n.text.clone()).collect::<Vec<_>>();
+    use rustgis_data::loss::LossCode::{ApproximatedMergedFeatures as Merged, ApproximatedPolygonsInverted as Inverted};
+    let codes = |r: &Report| r.notes.iter().map(|n| n.loss).collect::<Vec<_>>();
+    let layer_of = |kind: G| crate::Layer::new(1, rustgis_data::Dataset::new("p", kind, Vec::new()));
+    for (name, merged, inverted) in [
+        ("invertedPolygonRenderer", false, true),
+        ("invertedPolygonRenderer-merged-first", false, true),
+        ("invertedPolygonRenderer-categorizedSymbol", false, true),
+        ("mergedFeatureRenderer", true, false),
+        ("mergedFeatureRenderer-categorizedSymbol", true, false),
+        ("mergedFeatureRenderer-invertedPolygonRenderer", true, true),
+    ] {
+        let (s, report) = read(name, "polygons");
+        assert_eq!((s.merged, s.inverted), (merged, inverted), "{name}");
+        assert!(report.notes.is_empty(), "{name}: {:?}", report.notes);
+        assert_eq!(s.merged_first, name.ends_with("merged-first"), "{name}");
+        let mut l = layer_of(G::Polygon);
+        s.apply(&mut l);
+        assert_eq!((l.merged, l.inverted), (merged || s.merged_first, inverted), "{name}");
+        let classes = matches!(s.renderer, Some(crate::Renderer::Unique { .. }));
+        assert_eq!(classes, name.ends_with("categorizedSymbol"), "{name}: {:?}", s.renderer);
+        let mut report = Report::default();
+        s.check_merged(&l, "polygons", &mut report);
+        assert!(report.notes.is_empty(), "{name}: {:?}", report.notes);
+    }
+
+    // Lines merge, and aren't filled outside: said.
+    let (s, report) = read("mergedFeatureRenderer-lines", "lines");
+    assert!(s.merged && !s.inverted && report.notes.is_empty(), "{:?}", report.notes);
+    let mut lines = layer_of(G::Polyline);
+    s.apply(&mut lines);
+    assert!(lines.merged);
+    let (s, _) = read("invertedPolygonRenderer-merged-first", "lines");
+    let mut lines = layer_of(G::Polyline);
+    s.apply(&mut lines);
+    assert!(!lines.inverted && !lines.merged, "its merge goes with the fill");
+    let mut report = Report::default();
+    s.check_merged(&lines, "lines", &mut report);
+    assert_eq!(
+        texts(&report),
+        ["its inverted polygon renderer (its polygons merged first), which fills only around polygons: drawn by the renderer inside it"]
+    );
+    assert_eq!(codes(&report), [Some(Inverted)]);
+    // Points merge nothing.
+    let (s, _) = read("mergedFeatureRenderer", "points");
+    let mut points = layer_of(G::Point);
+    s.apply(&mut points);
+    assert!(!points.merged);
+    let mut report = Report::default();
+    s.check_merged(&points, "points", &mut report);
+    assert_eq!(texts(&report), ["its merged feature renderer, which merges only lines and polygons: drawn by the renderer inside it"]);
+    assert_eq!(codes(&report), [Some(Merged)]);
+    // A graphics layer takes neither.
+    let (s, _) = read("mergedFeatureRenderer-invertedPolygonRenderer", "polygons");
+    let mut graphics = layer_of(G::Polygon);
+    graphics.graphics = true;
+    s.apply(&mut graphics);
+    assert!(!graphics.merged && !graphics.inverted);
+    let mut report = Report::default();
+    s.check_merged(&graphics, "graphics", &mut report);
+    assert_eq!(codes(&report), [Some(Inverted), Some(Merged)], "{:?}", report.notes);
+    assert!(report.notes.iter().all(|n| n.text.ends_with(": each graphic keeps its own symbol")), "{:?}", report.notes);
+
+    // Kept on a layer styled feature by feature, drawn apart: said with its loss code.
+    let mut l = layer_of(G::Polygon);
+    s.apply(&mut l);
+    l.extrusion = Some(crate::effects::Extrusion { height: 8.0, ..Default::default() });
+    let mut report = Report::default();
+    s.check_merged(&l, "polygons", &mut report);
+    assert!(l.merged && l.inverted);
+    assert_eq!(codes(&report), [Some(Inverted), Some(Merged)]);
+    assert!(report.notes.iter().all(|n| n.text.contains("an extruded layer stands each feature up")), "{:?}", report.notes);
+    assert!(report.notes[1].text.starts_with("its merged feature renderer, kept, its features drawn apart"), "{:?}", report.notes);
+    // Merged by "Merge polygons before rendering" alone: said as that, not as a merged feature renderer.
+    let (s, _) = read("invertedPolygonRenderer-merged-first", "polygons");
+    let mut l = layer_of(G::Polygon);
+    s.apply(&mut l);
+    l.extrusion = Some(crate::effects::Extrusion { height: 8.0, ..Default::default() });
+    let mut report = Report::default();
+    s.check_merged(&l, "polygons", &mut report);
+    assert_eq!(codes(&report), [Some(Inverted), Some(Merged)]);
+    assert!(
+        report.notes[1].text.starts_with("its inverted polygon renderer's Merge polygons before rendering, kept, its polygons drawn apart"),
+        "{:?}",
+        report.notes
+    );
+
+    // An inverted polygon renderer around a merged feature renderer draws nothing, as in QGIS.
+    let (s, report) = read("invertedPolygonRenderer-mergedFeatureRenderer", "polygons");
+    assert!(s.draws_nothing && !s.merged && !s.inverted && !s.merged_first);
+    assert!(report.notes.is_empty(), "said where applied: {:?}", report.notes);
+    let mut l = layer_of(G::Polygon);
+    s.apply(&mut l);
+    let mut report = Report::default();
+    s.check_merged(&l, "polygons", &mut report);
+    assert_eq!(
+        texts(&report),
+        ["its merged feature renderer inside an inverted polygon renderer, which QGIS draws as nothing: nor does RustGIS"]
+    );
+    // The layer's own expressions don't paint it either.
+    assert_eq!(s.symbol_by, Some(crate::symbol_by::SymbolBy::default()));
+    // A graphics layer keeps drawing each graphic's own symbol: said so.
+    let mut graphics = layer_of(G::Polygon);
+    graphics.graphics = true;
+    s.apply(&mut graphics);
+    let mut report = Report::default();
+    s.check_merged(&graphics, "graphics", &mut report);
+    assert_eq!(
+        texts(&report),
+        ["its merged feature renderer inside an inverted polygon renderer, which QGIS draws as nothing: each graphic keeps its own symbol"]
+    );
+    assert_eq!(codes(&report), [Some(Inverted)]);
+
+    // A style without either replaces a layer's merge and fill, as QGIS's renderer replaces them.
+    let (s, _) = read("singleSymbol", "polygons");
+    let mut l = layer_of(G::Polygon);
+    (l.merged, l.inverted) = (true, true);
+    s.apply(&mut l);
+    assert!(!l.merged && !l.inverted);
+    assert_eq!(
+        s.own_merge_replaced((true, true), &l).as_deref(),
+        Some("the layer's Merge features and Fill outside, turned off: the style's renderer has neither")
+    );
+    assert_eq!(s.own_merge_replaced((false, false), &l), None);
+
+    // A wrapper with no renderer inside it draws as the layer did, said.
+    let mut report = Report::default();
+    let s = read_style(r#"<qgis><renderer-v2 type="invertedPolygonRenderer" preprocessing="0"/></qgis>"#, "polygons", &mut report).unwrap();
+    assert!(s.renderer.is_none() && !s.inverted);
+    assert_eq!(texts(&report), ["its inverted polygon renderer, which has no renderer inside it to draw with"]);
+    assert_eq!(codes(&report), [Some(Inverted)]);
+    let mut report = Report::default();
+    let s = read_style(r#"<qgis><renderer-v2 type="mergedFeatureRenderer"/></qgis>"#, "polygons", &mut report).unwrap();
+    assert!(s.renderer.is_none() && !s.merged);
+    assert_eq!(texts(&report), ["its merged feature renderer, which has no renderer inside it to draw with"]);
+    assert_eq!(codes(&report), [Some(Merged)]);
+    // One whose renderer inside reads as none (a single symbol without its symbol): said too.
+    let mut report = Report::default();
+    let xml = r#"<qgis><renderer-v2 type="invertedPolygonRenderer"><renderer-v2 type="singleSymbol"/></renderer-v2></qgis>"#;
+    let s = read_style(xml, "polygons", &mut report).unwrap();
+    assert!(s.renderer.is_none());
+    assert_eq!(texts(&report), ["its inverted polygon renderer, whose renderer inside it has nothing to draw with"]);
+    assert_eq!(codes(&report), [Some(Inverted)]);
+    // Around a heat map, the heat map is drawn: said as that.
+    let mut report = Report::default();
+    let xml = r#"<qgis><renderer-v2 type="mergedFeatureRenderer"><renderer-v2 type="heatmapRenderer" radius="10"/></renderer-v2></qgis>"#;
+    let s = read_style(xml, "points", &mut report).unwrap();
+    assert!(s.heat.is_some(), "{:?}", report.notes);
+    let said = texts(&report);
+    assert!(said.iter().any(|t| t == "its merged feature renderer, around a heat map renderer: the heat map drawn without it"), "{said:?}");
+}
+
+/// Label rules past the first 64 a QGIS style holds are left out as a coded loss, so `--strict`,
+/// Python and MCP see it; a style within the cap says nothing of it (#4599).
+#[test]
+fn label_rules_past_the_cap_are_a_coded_loss() {
+    let qml = |n: usize| {
+        let rules: String = (0..n)
+            .map(|i| format!(r#"<rule key="r{i}" filter="&quot;kind&quot; = 'k{i}'" description="Rule {i}"><settings><text-style fieldName="name" fontSize="9"/></settings></rule>"#))
+            .collect();
+        format!(
+            r#"<qgis version="3.40.0" labelsEnabled="1"><labeling type="rule-based"><rules key="root">{rules}</rules></labeling></qgis>"#
+        )
+    };
+    let past = |n: usize| {
+        let mut report = Report::default();
+        read_style(&qml(n), "points", &mut report).unwrap();
+        report.notes.iter().filter(|n| n.text.contains("label rules past")).map(|n| (n.text.clone(), n.loss)).collect::<Vec<_>>()
+    };
+    assert_eq!(past(65), [("label rules past the first 64".to_string(), Some(rustgis_data::loss::LossCode::DroppedOverLimit))]);
+    assert_eq!(past(64), []);
+    // Rules past the 256 read or nested more than 32 deep are also coded `dropped.over-limit`;
+    // within 32 deep gives none.
+    let nested = |depth: usize| {
+        let deep = format!(
+            r#"{}<rule key="leaf"><settings><text-style fieldName="name" fontSize="9"/></settings></rule>{}"#,
+            r#"<rule key="n">"#.repeat(depth),
+            "</rule>".repeat(depth),
+        );
+        let xml = format!(
+            r#"<qgis version="3.40.0" labelsEnabled="1"><labeling type="rule-based"><rules key="root">{deep}</rules></labeling></qgis>"#
+        );
+        let mut report = Report::default();
+        read_style(&xml, "points", &mut report).unwrap();
+        report.notes.iter().filter(|n| n.text.contains("nested more than 32 deep")).map(|n| (n.text.clone(), n.loss)).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        nested(33),
+        [(
+            "1 of its label rules, past the 256 RustGIS reads or nested more than 32 deep".to_string(),
+            Some(rustgis_data::loss::LossCode::DroppedOverLimit),
+        )]
+    );
+    assert_eq!(nested(32), []);
+}
+
+/// QGIS's size and number assistants scale a field's or an expression's values as QGIS 4.4.0's
+/// `QgsSizeScaleTransformer` and `QgsGenericNumericTransformer` do, rather than drawing the values
+/// themselves: as a size by the field's range where RustGIS sizes alike, else as an expression.
+#[test]
+fn an_assistants_scaling_carries_over() {
+    use crate::symbol_by::{SizeBy, SizeScaling};
+    let number = |k: &str, v: &str| format!(r#"<Option name="{k}" type="double" value="{v}"/>"#);
+    let range = |none: &str, exponent: &str, kind: &str, more: &str| {
+        let numbers: String =
+            [("exponent", exponent), ("maxSize", "11"), ("maxValue", "110"), ("minSize", "1"), ("minValue", "10"), ("nullSize", none)]
+                .iter()
+                .map(|(k, v)| number(k, v))
+                .collect();
+        format!(
+            r#"<Option name="transformer" type="Map"><Option name="d" type="Map">{numbers}{more}<Option name="scaleType" type="int" value="{kind}"/></Option><Option name="t" type="int" value="1"/></Option>"#
+        )
+    };
+    let field = r#"<Option name="field" type="QString" value="pop"/><Option name="type" type="int" value="2"/>"#;
+    let expression = r#"<Option name="expression" type="QString" value="&quot;pop&quot; * 2"/><Option name="type" type="int" value="3"/>"#;
+    let read = |kind: &str, name: &str, source: &str, assistant: &str| {
+        let (class, settings) = match kind {
+            "line" => (
+                "SimpleLine",
+                r#"<Option name="line_color" value="9,9,9,255"/><Option name="line_width" value="3"/><Option name="line_width_unit" value="MM"/>"#,
+            ),
+            _ => ("SimpleMarker", r#"<Option name="size" value="3"/><Option name="size_unit" value="MM"/>"#),
+        };
+        let text = format!(
+            r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol"><symbols><symbol type="{kind}" name="0" alpha="1"><layer class="{class}" enabled="1">
+            <Option type="Map">{settings}</Option><data_defined_properties><Option type="Map"><Option name="properties" type="Map">
+            <Option name="{name}" type="Map"><Option name="active" type="bool" value="true"/>{source}{assistant}</Option>
+            </Option></Option></data_defined_properties></layer></symbol></symbols></renderer-v2></qgis>"#
+        );
+        let mut report = Report::default();
+        let style = read_style(&text, "points", &mut report).unwrap();
+        let g = if kind == "line" { rustgis_data::GeometryType::Polyline } else { rustgis_data::GeometryType::Point };
+        let mut ds = rustgis_data::Dataset::new("points", g, vec![rustgis_data::Field::new("pop", rustgis_data::FieldType::Double)]);
+        for v in [Some(5.0), Some(35.0), Some(60.0), Some(200.0), None] {
+            ds.push(None, vec![v.map_or(rustgis_data::Value::Null, rustgis_data::Value::Float)]);
+        }
+        let mut l = crate::Layer::new(1, ds);
+        style.apply(&mut l);
+        (l, report)
+    };
+    let mm = |l: &crate::Layer| -> Vec<f64> {
+        let s = l.styler(None);
+        let line = l.geometry_type() == rustgis_data::GeometryType::Polyline;
+        (0..5).map(|r| s.symbol(r)).map(|s| f64::from(if line { s.stroke_width } else { s.size }) * 25.4 / 96.0).collect()
+    };
+    let close = |got: &[f64], want: &[f64]| {
+        assert!(got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-4), "{got:?} not {want:?}");
+    };
+    // By area, a feature of no value at the marker's own size: Proportional Symbols.
+    let (l, report) = read("marker", "size", field, &range("3", "0.5", "1", ""));
+    assert!(
+        matches!(&l.renderer, crate::Renderer::Proportional { field, .. } if field == "pop") && l.symbol_by.is_empty(),
+        "{:?}",
+        l.renderer
+    );
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    close(&mm(&l), &[1.0, 6.0, 8.071_067_8, 11.0, 3.0]);
+    // Another size for no value, Flannery's curve, an exponent of its own and an expression.
+    let (l, _) = read("marker", "size", field, &range("0", "0.5", "1", ""));
+    close(&mm(&l), &[1.0, 6.0, 8.071_067_8, 11.0, 0.0]);
+    let (l, _) = read("marker", "size", field, &range("3", "0.57", "2", ""));
+    close(&mm(&l), &[1.0, 5.537_595_8, 7.736_167_9, 11.0, 3.0]);
+    let (l, _) = read("marker", "size", field, &range("3", "0.7", "3", ""));
+    close(&mm(&l), &[1.0, 4.789_291_4, 7.155_722_1, 11.0, 3.0]);
+    // Scaling by area or Flannery's takes the exponent written, 1 when none is; a linear one doesn't.
+    for (kind, exponent, sizes) in
+        [("1", "2", [1.0, 1.625, 3.5, 11.0, 3.0]), ("2", "0.5", [1.0, 6.0, 8.071_067_8, 11.0, 3.0]), ("0", "2", [1.0, 3.5, 6.0, 11.0, 3.0])]
+    {
+        close(&mm(&read("marker", "size", field, &range("3", exponent, kind, "")).0), &sizes);
+    }
+    let bare = range("3", "0.5", "1", "").replace(&number("exponent", "0.5"), "");
+    close(&mm(&read("marker", "size", field, &bare).0), &[1.0, 3.5, 6.0, 11.0, 3.0]);
+    let (l, report) = read("marker", "size", expression, &range("3", "1", "0", ""));
+    assert!(matches!(l.renderer, crate::Renderer::Single(_)) && report.notes.is_empty(), "{:?}", report.notes);
+    close(&mm(&l), &[1.0, 7.0, 11.0, 11.0, 3.0]);
+    // A line's widths.
+    let (l, report) = read("line", "outlineWidth", field, &range("3", "1", "0", ""));
+    assert_eq!(
+        l.size_by.as_ref().map(|s: &SizeBy| (s.field.as_str(), s.min, s.max, s.scaling)),
+        Some(("pop", 10.0, 110.0, SizeScaling::Radius))
+    );
+    assert!(l.symbol_by.is_empty() && report.notes.is_empty(), "{:?}", report.notes);
+    close(&mm(&l), &[1.0, 3.5, 6.0, 11.0, 3.0]);
+    // A curve drawn by hand isn't followed: said. A straight one is no curve.
+    let curve = |y: &str| {
+        format!(
+            r#"<Option name="curve" type="Map"><Option name="x" type="QString" value="0,0.5,1"/><Option name="y" type="QString" value="{y}"/></Option>"#
+        )
+    };
+    let (l, report) = read("marker", "size", field, &range("3", "0.5", "1", &curve("0,0.2,1")));
+    close(&mm(&l), &[1.0, 6.0, 8.071_067_8, 11.0, 3.0]);
+    assert!(report.notes.iter().any(|n| n.text.contains("curves drawn by hand")), "{:?}", report.notes);
+    let (l, report) = read("marker", "size", field, &range("3", "0.5", "1", &curve("0,0.5,1")));
+    assert!(matches!(l.renderer, crate::Renderer::Proportional { .. }) && report.notes.is_empty(), "{:?}", report.notes);
+    // A field's name too long for a layer's size by field comes in as the expression.
+    let long = field.replace("pop", &"p".repeat(257));
+    let (l, _) = read("marker", "size", &long, &range("3", "0.5", "1", ""));
+    assert!(matches!(l.renderer, crate::Renderer::Single(_)) && l.symbol_by.size.is_some(), "{:?}", l.renderer);
+    // On the diagonal but short of its ends, QGIS bends the values past them; of one point it doesn't.
+    for (x, y, bent) in [
+        ("0.2,0.8", "0.2,0.8", true),
+        ("0,0.8", "0,0.8", true),
+        ("0,1", "0,1", false),
+        ("0.5", "0.2", false),
+        ("0.5", "0.2,0.6,0.7", false),
+        ("0,1", "0.5", false),
+        ("", "", false),
+    ] {
+        let curve = curve("Y").replace("0,0.5,1", x).replace('Y', y);
+        let (_, report) = read("marker", "size", field, &range("3", "0.5", "1", &curve));
+        assert_eq!(report.notes.iter().any(|n| n.text.contains("curves drawn by hand")), bent, "{x:?} {y:?}: {:?}", report.notes);
+    }
+    // No range: every value at the first size.
+    let (l, _) = read("marker", "size", field, &range("3", "1", "0", "").replace(r#"value="110""#, r#"value="10""#));
+    close(&mm(&l), &[1.0, 1.0, 1.0, 1.0, 3.0]);
+    // Whatever its exponent, and for a range as narrow as QGIS takes for none.
+    for max in ["10", "5", "10.0000000000000004"] {
+        let (l, _) = read("marker", "size", field, &range("0", "-1", "3", "").replace(r#"value="110""#, &format!(r#"value="{max}""#)));
+        close(&mm(&l), &[1.0, 1.0, 1.0, 1.0, 0.0]);
+    }
+    // A value that isn't a number keeps the marker's own size; only a null takes the assistant's.
+    let mixed = r#"<Option name="expression" type="QString" value="CASE WHEN &quot;pop&quot; = 35 THEN 'abc' ELSE &quot;pop&quot; END"/><Option name="type" type="int" value="3"/>"#;
+    let (l, _) = read("marker", "size", mixed, &range("0", "0.57", "2", ""));
+    close(&mm(&l), &[1.0, 3.0, 7.736_167_9, 11.0, 0.0]);
+    // An angle's assistant turns by the scaled value, not by the field.
+    let turned: String =
+        [("exponent", "2"), ("maxOutput", "50"), ("maxValue", "10"), ("minOutput", "5"), ("minValue", "0"), ("nullOutput", "7")]
+            .iter()
+            .map(|(k, v)| number(k, v))
+            .collect();
+    let turned = format!(
+        r#"<Option name="transformer" type="Map"><Option name="d" type="Map">{turned}</Option><Option name="t" type="int" value="0"/></Option>"#
+    );
+    let (l, report) = read("marker", "angle", field, &turned);
+    assert!(l.marker_rotation.is_none() && report.notes.is_empty(), "{:?}", report.notes);
+    let s = l.styler(None);
+    close(&[0, 1, 4].map(|r| f64::from(s.marker_turn(r))), &[16.25, 50.0, 7.0]);
+    // A colour ramp's isn't read: said, not drawn by the field's own values.
+    let ramp = r#"<Option name="transformer" type="Map"><Option name="d" type="Map"/><Option name="t" type="int" value="2"/></Option>"#;
+    let (l, report) = read("marker", "fillColor", field, ramp);
+    assert!(l.symbol_by.is_empty() && report.notes.iter().any(|n| n.text.contains("data-defined symbol settings")), "{:?}", report.notes);
 }

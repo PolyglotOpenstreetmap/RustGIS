@@ -117,7 +117,7 @@ fn elements(
         let _ = writeln!(s, r#"<g id="element-{}" inkscape:label="{}" inkscape:groupmode="layer">"#, e.id, esc(&e.name));
         // Its soft shadow first (#3458), under its background and itself: a picture, worked out
         // at the page's resolution up to 300 dpi, as a PDF page keeps it.
-        shadow(&mut s, layout, e, dpi, defs)?;
+        shadow(&mut s, (layout, &*maps), e, dpi, defs)?;
         // Its background next, as a shape of its own (#2257): the content drawn as a picture
         // below leaves it out (`draw_page` draws backgrounds only on the whole page).
         background(&mut s, (layout, &*maps), e, ppp * PT_PER_MM);
@@ -136,6 +136,7 @@ fn elements(
                 bold,
                 italic,
                 align,
+                justify,
                 letter_spacing,
                 font,
                 font_name,
@@ -156,10 +157,11 @@ fn elements(
                     _ => None,
                 });
                 let style = crate::layout::text_style(*bold, *italic, *font, font_name.as_deref(), *align, *letter_spacing)
-                    .with_block(*valign, *line_spacing);
+                    .with_block(*valign, *line_spacing)
+                    .justified(*justify);
                 // Its tokens filled in, then its case, then, wrapped, the lines the page breaks it
-                // into (#2346), each its own line ([`crate::layout::drawn_text`]).
-                let text = crate::layout::drawn_text(expand(t, layout, info, first), *case, *wrap, w, *size, style);
+                // into (#2346), each its own line, and those it spreads ([`crate::layout::drawn_lines`]).
+                let (text, spread) = crate::layout::drawn_lines(expand(t, layout, info, first), *case, *wrap, w, *size, style);
                 // As the page draws it: the size in points, the block at the top, middle or bottom
                 // of the box (from the top when taller than it), lines 1.25 em times the line
                 // spacing apart, the first baseline 0.6 of the size below the block's top, lines
@@ -167,17 +169,23 @@ fn elements(
                 let em = size.clamp(2.0, 400.0) * 1.33 / PT_PER_MM;
                 let ls = f64::from(style.line_spacing);
                 let top = y + crate::layout::text_shift(style.valign, h, em, &text, ls);
-                let (anchor, tx) = match align {
+                let (anchor, tx) = match style.align {
                     TextAlign::Left => ("start", x),
                     TextAlign::Center => ("middle", x + w / 2.0),
                     TextAlign::Right => ("end", x + w),
                 };
-                let lines: Vec<(f64, &str)> = text
+                // A spread line (#5198) a word at a time, each where the page draws it, so it stays
+                // text with its spaces: `None` for a line drawn whole.
+                let lines: Vec<(f64, &str, Option<Vec<(&str, f64)>>)> = text
                     .lines()
                     .take(200)
                     .enumerate()
-                    .map(|(i, l)| (top + em * (0.6 + 1.25 * ls * i as f64), l))
-                    .take_while(|(ly, _)| *ly <= y + h + em)
+                    .map(|(i, l)| (i, top + em * (0.6 + 1.25 * ls * i as f64), l))
+                    .take_while(|(_, ly, _)| *ly <= y + h + em)
+                    .map(|(i, ly, l)| {
+                        let pieces = spread.get(i).filter(|s| **s).and_then(|_| crate::layout::spread_pieces_mm(l, w, *size, style));
+                        (ly, l, pieces)
+                    })
                     .collect();
                 // A named family first (#762), quoted as CSS has it (its own backslashes and
                 // quotes escaped), then the generic one, for a viewer without it.
@@ -206,10 +214,20 @@ fn elements(
                     }
                     s.push('>');
                     match lines.as_slice() {
-                        [(_, only)] => s.push_str(&esc(only)),
+                        [(_, only, None)] => s.push_str(&esc(only)),
                         many => {
-                            for (ly, l) in many {
-                                let _ = write!(s, r#"<tspan x="{}" y="{}">{}</tspan>"#, num(tx), num(*ly), esc(l));
+                            for (ly, l, pieces) in many {
+                                match pieces {
+                                    Some(pieces) => {
+                                        for (k, (piece, pen)) in pieces.iter().enumerate() {
+                                            let down = if k == 0 { format!(r#" y="{}""#, num(*ly)) } else { String::new() };
+                                            let _ = write!(s, r#"<tspan x="{}"{down}>{}</tspan>"#, num(x + pen), esc(piece));
+                                        }
+                                    }
+                                    None => {
+                                        let _ = write!(s, r#"<tspan x="{}" y="{}">{}</tspan>"#, num(tx), num(*ly), esc(l));
+                                    }
+                                }
                             }
                         }
                     }
@@ -316,6 +334,7 @@ fn elements(
                         if turned.is_some() {
                             s.push_str("</g>\n");
                         }
+                        background_over(&mut s, (layout, &*maps), e, ppp * PT_PER_MM);
                         s.push_str("</g>\n");
                         continue;
                     }
@@ -330,6 +349,7 @@ fn elements(
         if turned.is_some() {
             s.push_str("</g>\n");
         }
+        background_over(&mut s, (layout, &*maps), e, ppp * PT_PER_MM);
         s.push_str("</g>\n");
     }
     defs.fits(s.len())?;
@@ -451,14 +471,20 @@ fn stroke(color: rustgis_map::Rgba, width: f64, dash: Option<&rustgis_map::symbo
 /// [`crate::layout::element_shadow`] casts, turned with a turned element, worked out at the page's
 /// resolution at `dpi`, up to [`crate::layout::SHADOW_RECORDED_K`]. Nothing when it has none; past
 /// what memory allows it is left out, and that is said. `None` once the document passes its limit.
-fn shadow(s: &mut String, layout: &Layout, e: &rustgis_map::layout::Element, dpi: f64, defs: &vectors::Defs) -> Option<()> {
-    if !e.shadow.is_some_and(|_| e.kind.casts_shadow()) {
+fn shadow(
+    s: &mut String,
+    (layout, maps): (&Layout, &[Map]),
+    e: &rustgis_map::layout::Element,
+    dpi: f64,
+    defs: &vectors::Defs,
+) -> Option<()> {
+    if !e.shadow.is_some_and(|_| e.casts_shadow()) {
         return Some(());
     }
     let (w, h, k) = page_geometry(layout, dpi);
     let sk = k.min(crate::layout::SHADOW_RECORDED_K);
     let page = tiny_skia::IntRect::from_xywh(0, 0, w, h)?;
-    match crate::layout::element_shadow(e, sk, (page, k)) {
+    match crate::layout::element_shadow((layout, maps), e, sk, (page, k)) {
         crate::shadow::Cast::Shadow { pixmap, x, y } => {
             let png = defs.picture_base64(&pixmap, s.len())?;
             let _ = writeln!(
@@ -484,9 +510,17 @@ fn shadow(s: &mut String, layout: &Layout, e: &rustgis_map::layout::Element, dpi
 /// rounded as the page rounds them (at most half the shorter side), turned with a turned text.
 /// A scale bar's follows what it draws, measured at `k` pixels a millimetre as the page draws it
 /// ([`crate::layout::drawn_background_box`]).
+/// A picture cut to a shape (#5200) has its background along its shape, as the page draws it
+/// ([`crate::layout::picture_background_shape`]): its fill here, under the image, and its outline
+/// over the image ([`background_over`]).
 fn background(s: &mut String, (layout, maps): (&Layout, &[Map]), e: &rustgis_map::layout::Element, k: f64) {
     let Some(b) = e.background else { return };
     let (x, y, w, h) = crate::layout::drawn_background_box(layout, maps, e, k);
+    if let Some(shape) = picture_background_tag(e, (x, y, w, h)) {
+        let _ = write!(s, r#"{shape}{} stroke="none""#, paint("fill", b.fill));
+        turned_shape(s, e);
+        return;
+    }
     let _ = write!(
         s,
         r#"<rect x="{}" y="{}" width="{}" height="{}" rx="{}"{}{}"#,
@@ -498,6 +532,40 @@ fn background(s: &mut String, (layout, maps): (&Layout, &[Map]), e: &rustgis_map
         paint("fill", b.fill),
         stroke(b.outline, b.width, None)
     );
+    turned_shape(s, e);
+}
+
+/// The outline of the background of a picture cut to a shape (#5200), along its shape over the
+/// image; nothing for any other element, or without an outline.
+fn background_over(s: &mut String, (layout, maps): (&Layout, &[Map]), e: &rustgis_map::layout::Element, k: f64) {
+    let Some(b) = e.background.filter(|b| b.width > 0.0) else { return };
+    let (x, y, w, h) = crate::layout::drawn_background_box(layout, maps, e, k);
+    if let Some(shape) = picture_background_tag(e, (x, y, w, h)) {
+        let _ = write!(s, r#"{shape} fill="none"{}"#, stroke(b.outline, b.width, None));
+        turned_shape(s, e);
+    }
+}
+
+/// The start of the SVG shape a picture cut to a shape (#5200) gives its background, whose box
+/// grown by its padding is (`x`, `y`, `w`, `h`), in millimetres: its clip grown by the padding;
+/// none for any other element.
+fn picture_background_tag(e: &rustgis_map::layout::Element, (x, y, w, h): (f64, f64, f64, f64)) -> Option<String> {
+    use rustgis_map::layout::PictureClip;
+    let (clip, radius) = e.kind.picture_clip()?;
+    let (cx, cy) = (num(x + w / 2.0), num(y + h / 2.0));
+    Some(match clip {
+        PictureClip::Rectangle => return None,
+        PictureClip::Circle => format!(r#"<ellipse cx="{cx}" cy="{cy}" rx="{0}" ry="{0}""#, num(w.min(h) / 2.0)),
+        PictureClip::Ellipse => format!(r#"<ellipse cx="{cx}" cy="{cy}" rx="{}" ry="{}""#, num(w / 2.0), num(h / 2.0)),
+        PictureClip::Rounded => {
+            let rx = crate::layout::picture_background_corner(e, radius).min(w.min(h) / 2.0).max(0.0);
+            format!(r#"<rect x="{}" y="{}" width="{}" height="{}" rx="{}""#, num(x), num(y), num(w), num(h), num(rx))
+        }
+    })
+}
+
+/// Ends a background's shape, turned with its element.
+fn turned_shape(s: &mut String, e: &rustgis_map::layout::Element) {
     if e.rotation() != 0.0 {
         let _ = write!(s, r#" transform="rotate({} {} {})""#, num(e.rotation()), num(e.x + e.w / 2.0), num(e.y + e.h / 2.0));
     }
@@ -641,6 +709,8 @@ mod tests {
                 show_layer_names: rustgis_map::layout::LayerNames::Shown,
                 class_labels: Default::default(),
                 hidden_classes: Default::default(),
+                headings: Default::default(),
+                patches: Default::default(),
                 show_counts: Default::default(),
                 subtitle: Default::default(),
                 sizes: Default::default(),
@@ -701,6 +771,8 @@ mod tests {
                 show_layer_names: rustgis_map::layout::LayerNames::Shown,
                 class_labels: Default::default(),
                 hidden_classes: Default::default(),
+                headings: Default::default(),
+                patches: Default::default(),
                 show_counts: Default::default(),
                 subtitle: Default::default(),
                 sizes: Default::default(),
@@ -821,6 +893,18 @@ mod tests {
             ("colorbar in a tiny box", 0.0, (40.0, 30.0, 4.0, 4.0), serde_json::json!({"Colorbar": {"frame": 1}})),
             ("legend", 0.0, tall, serde_json::json!({"Legend": {"frame": 1, "title": "Legend"}})),
             ("colorbar", 0.0, tall, serde_json::json!({"Colorbar": {"frame": 1}})),
+            (
+                "bivariate key in a tiny box",
+                0.0,
+                (40.0, 30.0, 4.0, 4.0),
+                serde_json::json!({"Bivariate": {"frame": 1, "layer": "Two", "x_title": "Income", "y_title": "Forest"}}),
+            ),
+            (
+                "bivariate key",
+                0.0,
+                tall,
+                serde_json::json!({"Bivariate": {"frame": 1, "layer": "Two", "x_title": "Income of the households", "y_title": "Forest", "text_size": 20.0}}),
+            ),
             ("picture", 0.0, tall, serde_json::json!({"Picture": {"image": ""}})),
         ];
         let info = PageInfo::default();
@@ -828,6 +912,10 @@ mod tests {
         let mut leaks = Vec::new();
         for (what, turn, rect, kind) in cases {
             let (mut layout, mut maps, frame) = page();
+            if what.starts_with("bivariate") {
+                maps = vec![crate::layout::tests::bivariate::nine()];
+                maps[0].name = "Map".into();
+            }
             let map = layout.element_mut(frame).unwrap();
             map.visible = false;
             if let ElementKind::MapFrame { bearing, .. } = &mut map.kind {
@@ -919,7 +1007,7 @@ mod tests {
     #[test]
     fn cropped_images_use_their_actual_pixel_bounds() {
         let (mut layout, mut maps, _) = page();
-        let id = layout.add("Picture", (-5.3, 70.2, 20.7, 20.0), ElementKind::Picture { image: String::new(), source: None });
+        let id = layout.add("Picture", (-5.3, 70.2, 20.7, 20.0), ElementKind::picture(String::new(), None));
         let info = PageInfo::default();
         let (pm, bounds) = render_element(&layout, id, &mut maps, 36.0, (&info, &Default::default()), &mut None).unwrap().unwrap();
         let [x, y, w, h] = bounds;
@@ -1085,6 +1173,7 @@ mod tests {
             spacing: 0.0,
             valign: rustgis_map::layout::TextVAlign::Top,
             line_spacing: 1.0,
+            justify: false,
         };
         let lines = crate::layout::wrapped(note, 40.0, 12.0, style);
         let wrapped = svg(true);

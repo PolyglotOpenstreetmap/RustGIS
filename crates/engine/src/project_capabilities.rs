@@ -4,9 +4,10 @@
 use rustgis_map::{Layer, Map, raster::RasterRenderer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use super::{FORMAT, ModelGraph, ModelNodeKind, ModelStep, Project};
 use crate::cmd::exports::Output;
@@ -63,10 +64,21 @@ impl Project {
         if !required.contains(&super::NATIVE_COORDINATES) && self.tables.iter().any(|t| held_natively(&t.dataset)) {
             required.push(super::NATIVE_COORDINATES);
         }
+        if !required.contains(&super::CRS_BLOCK) && self.tables.iter().any(|t| has_crs_block(&t.dataset)) {
+            required.push(super::CRS_BLOCK);
+        }
+        if !required.contains(&super::POLYGON_ON_LEFT) && self.tables.iter().any(|t| t.dataset.polygon_on_left) {
+            required.push(super::POLYGON_ON_LEFT);
+        }
         if !required.contains(&super::DBF_ENCODING) && self.tables.iter().any(|t| t.dataset.dbf_encoding.is_some()) {
             required.push(super::DBF_ENCODING);
         }
-        if self.coordinate_system.is_some() || self.crs_from_first_layer {
+        if !required.contains(&super::TABLE_DEFINITION_QUERY)
+            && self.tables.iter().any(|t| t.definition_query.as_deref().is_some_and(|q| !q.trim().is_empty()))
+        {
+            required.push(super::TABLE_DEFINITION_QUERY);
+        }
+        if self.coordinate_system.is_some() {
             required.push(super::PROJECT_CRS);
         }
         if self.saved_open_layout().is_some() {
@@ -83,21 +95,28 @@ impl Project {
         // One walk over the saved commands for every check: a notebook's lines are parsed on each
         // walk, and a walk for each check made saving a 10,000-line notebook take 0.7 s. The walk
         // doesn't depend on the check, so this finds what a walk for each would.
+        let inline = InlineWalkGuard::enter(reads);
         let found = RefCell::new(vec![false; COMMAND_CAPABILITIES.len()]);
         // And what a project, model, task or notebook that a saved step opens from its text requires
         // (#3462, #3476).
         let opened = RefCell::new(Vec::new());
         self.uses_commands(&|id: &str, params: &Value| {
-            for (hit, &(_, uses)) in found.borrow_mut().iter_mut().zip(COMMAND_CAPABILITIES) {
-                *hit = *hit || uses(id, params);
+            {
+                let mut hits = found.borrow_mut();
+                for (hit, &(_, uses)) in hits.iter_mut().zip(COMMAND_CAPABILITIES) {
+                    *hit = *hit || uses(id, params);
+                }
             }
+            inline.sync_and_clear(reads);
             collect_opened_project(&opened, reads, depth, id, params);
+            inline.sync_remaining_from(reads);
             false
         });
         let commands: Vec<&'static str> =
             COMMAND_CAPABILITIES.iter().zip(found.into_inner()).filter_map(|(&(name, _), hit)| hit.then_some(name)).collect();
         required.extend(commands.into_iter().filter(|name| !required.contains(name)).collect::<Vec<_>>());
         merge_opened(&mut required, opened);
+        inline.finish(reads, &mut required);
         let export_order = &command_uses_table_export_order;
         if self
             .tasks
@@ -126,6 +145,10 @@ impl Project {
                 required.push(name);
             }
         }
+        // A colorbar of a vector layer's classes (#5197), which an older reader draws empty.
+        if !required.contains(&COLORBAR_CLASSES) && colorbars_of_classes(&self.layouts, &self.maps) {
+            required.push(COLORBAR_CLASSES);
+        }
         // A presentation's map page draws its title over its map frame, where a layer statistic is
         // filled in (#2853); the title of a page with no map frame is drawn as written.
         if !required.contains(&"layout-text-statistics") && self.presentations.iter().any(presentation_uses_text_statistics) {
@@ -134,8 +157,14 @@ impl Project {
         // A coordinate system whose PROJ definition, which an older reader reads, doesn't place
         // points as its WKT does (angles in grads, a datum transformation the definition can't
         // hold).
-        if project_needs_wkt(self) && !required.contains(&"crs-wkt") {
+        if project_any_saved_crs(self, rustgis_data::raster::Crs::needs_wkt) && !required.contains(&"crs-wkt") {
             required.push("crs-wkt");
+        }
+        // A local engineering drawing (#1971), which an older reader would put on the globe.
+        let engineering = self.maps.iter().chain(self.offline_areas.iter().map(|a| &a.data)).any(uses_engineering)
+            || project_any_saved_crs(self, |c| c == rustgis_data::raster::Crs::Engineering);
+        if engineering && !required.contains(&super::ENGINEERING_CRS) {
+            required.push(super::ENGINEERING_CRS);
         }
         required
     }
@@ -155,30 +184,25 @@ impl Project {
     }
 }
 
+/// Capabilities required to run `steps` (command + params pairs), such as keyboard shortcut
+/// bindings saved to a shortcut file or preferences (#2642).
+pub fn commands_capabilities<'a>(steps: impl IntoIterator<Item = (&'a str, &'a Value)>) -> Vec<&'static str> {
+    commands_capabilities_at(steps, 0, &OpenedReads::default())
+}
+
+/// Capabilities in `requires` that this build of RustGIS does not know (#2642).
+pub fn unknown_capabilities<'a>(requires: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+    requires.into_iter().filter(|cap| !super::CAPABILITIES.contains(cap)).collect()
+}
+
 /// What a task saved on its own needs: what a project saves for its tasks' steps (a `model.run`
 /// given its graph inline, and a script line, included), in the order its list has them.
 pub(crate) fn task_capabilities(steps: &[super::TaskStep]) -> Vec<&'static str> {
-    let steps: Vec<&super::TaskStep> = steps.iter().filter(|s| read_as_task_step(&s.command)).collect();
-    let mut required: Vec<&'static str> = COMMAND_CAPABILITIES
-        .iter()
-        .filter_map(|&(name, uses)| steps.iter().any(|s| command_uses(&uses, &s.command, &s.params)).then_some(name))
-        .collect();
-    if steps.iter().any(|s| command_uses(&command_uses_table_export_order, &s.command, &s.params)) {
-        required.push("table-export-order");
-    }
-    let (opened, reads) = (RefCell::new(Vec::new()), OpenedReads::default());
-    for step in steps {
-        command_uses(
-            &|id: &str, params: &Value| {
-                collect_opened_project(&opened, &reads, 0, id, params);
-                false
-            },
-            &step.command,
-            &step.params,
-        );
-    }
-    merge_opened(&mut required, opened);
-    required
+    commands_capabilities_at(
+        steps.iter().filter(|s| read_as_task_step(&s.command)).map(|s| (s.command.as_str(), &s.params)),
+        0,
+        &OpenedReads::default(),
+    )
 }
 
 /// What saved styles use that an older reader would apply without: what a project requires for
@@ -214,8 +238,15 @@ fn style_capabilities(styles: &[super::StyleItem]) -> Vec<&'static str> {
         (labels().any(|c| c.overrun.is_some()), "label-overrun"),
         // And repel (#4528).
         (labels().any(|c| c.repel.is_some()), "label-repel"),
+        // And its `breaks`, whatever it is: a reader with repel alone would save the class without it,
+        // and a later one would read the default.
+        (labels().any(|c| c.repel.is_some()), "label-repel-breaks"),
         // And a callout line starting at fields (#4558).
         (labels().any(|c| c.callout_from.is_some()), "label-callout-from"),
+        // And a priority (#4826).
+        (labels().any(ranks_labels), "label-priority"),
+        // And how a callout's line is drawn (#4825).
+        (labels().any(draws_callouts_anew), "label-callout-line"),
     ]
     .into_iter()
     .filter_map(|(used, name)| used.then_some(name))
@@ -292,13 +323,13 @@ fn opened_capabilities(kind: Opened, text: &str, depth: usize, reads: &OpenedRea
         Opened::Model => serde_json::from_str::<Value>(text)
             .ok()
             .filter(|file| crate::model::check_file(file).is_ok())
-            .map(|file| commands_capabilities(std::iter::once(("model.new".to_string(), file)), depth, reads))
+            .map(|file| commands_capabilities_at(std::iter::once(("model.new".to_string(), file)), depth, reads))
             .unwrap_or_default(),
         Opened::Task => crate::project::check_format(text, "task")
             .and_then(|()| serde_json::from_str::<super::Task>(text).map_err(|e| e.to_string()))
             .map(|task| {
                 let steps = task.steps.into_iter().filter(|step| read_as_task_step(&step.command));
-                commands_capabilities(steps.map(|step| (step.command, step.params)), depth, reads)
+                commands_capabilities_at(steps.map(|step| (step.command, step.params)), depth, reads)
             })
             .unwrap_or_default(),
         Opened::Notebook => crate::cmd::notebook::parse(text, "Notebook")
@@ -311,7 +342,7 @@ fn opened_capabilities(kind: Opened, text: &str, depth: usize, reads: &OpenedRea
                     .filter(|cell| cell.kind == crate::cmd::notebook::CellKind::Code)
                     .flat_map(|cell| cell.source.lines().take(crate::cmd::workflows::MAX_SCRIPT_LINES))
                     .filter_map(|line| crate::script_line(line)?.ok());
-                commands_capabilities(lines, depth, reads)
+                commands_capabilities_at(lines, depth, reads)
             })
             .unwrap_or_default(),
         Opened::Styles => style_file_items(text).map(|styles| style_capabilities(&styles)).unwrap_or_default(),
@@ -331,45 +362,375 @@ fn opened_capabilities(kind: Opened, text: &str, depth: usize, reads: &OpenedRea
 /// neither. A damaged group file, which the commands refuse, requires nothing.
 fn layer_text_requires(text: &str) -> Option<Vec<&'static str>> {
     if crate::cmd::group_file::holds_group(text) {
-        return Some(crate::cmd::group_file::layers_in(text).map(|layers| group_file_requires(&layers)).unwrap_or_default());
+        return Some(
+            crate::cmd::group_file::groups_and_layers_in(text)
+                .map(|(groups, layers)| group_file_requires(&groups, &layers))
+                .unwrap_or_default(),
+        );
     }
-    serde_json::from_str::<Layer>(text).ok().map(|layer| layer_file_requires(&layer))
+    crate::project::parsed::<Layer>(text, "layer file").ok()?.ok().map(|layer| layer_file_requires(&layer))
 }
 
 /// What the map file or else the project in `text` requires, as `map.import` reads them.
 fn map_text_requires(text: &str, depth: usize, reads: &OpenedReads) -> Vec<&'static str> {
-    match serde_json::from_str::<Map>(text) {
-        Ok(map) => map_file_requires(&map),
-        Err(_) => opened_capabilities(Opened::Project, text, depth, reads),
+    match crate::project::parsed::<Map>(text, "map file") {
+        Ok(Ok(map)) => map_file_requires(&map),
+        // Too large: refused by the command too, so it requires nothing.
+        Err(_) => Vec::new(),
+        Ok(Err(_)) => opened_capabilities(Opened::Project, text, depth, reads),
     }
 }
 
-/// What `commands` require, with what the documents they open require, `depth` levels down. One
-/// command is held at a time and parsed once, not once for each check, and a capability already
-/// found isn't asked for again.
-fn commands_capabilities(commands: impl Iterator<Item = (String, Value)>, depth: usize, reads: &OpenedReads) -> Vec<&'static str> {
-    let mut required: Vec<&'static str> = Vec::new();
+/// Shared capability walk for command sequences (shortcuts, tasks, opened models/tasks/notebooks).
+/// Evaluates one step at a time across predicates so inline documents are decoded at most once
+/// within `reads`'s byte budget, and returns capabilities in canonical order without duplicates.
+fn commands_capabilities_at<S: AsRef<str>, V: Borrow<Value>>(
+    commands: impl IntoIterator<Item = (S, V)>,
+    depth: usize,
+    reads: &OpenedReads,
+) -> Vec<&'static str> {
+    let inline = InlineWalkGuard::enter(reads);
+    let mut found = vec![false; COMMAND_CAPABILITIES.len()];
+    let mut export_order = false;
     let opened = RefCell::new(Vec::new());
     for (id, params) in commands {
-        for &(name, uses) in COMMAND_CAPABILITIES {
-            if !required.contains(&name) && command_uses(&uses, &id, &params) {
-                required.push(name);
-            }
-        }
-        if !required.contains(&"table-export-order") && command_uses(&command_uses_table_export_order, &id, &params) {
-            required.push("table-export-order");
-        }
-        command_uses(
-            &|id: &str, params: &Value| {
-                collect_opened_project(&opened, reads, depth, id, params);
-                false
-            },
-            &id,
-            &params,
-        );
+        eval_command_step(&mut found, &mut export_order, &opened, reads, &inline, depth, 0, id.as_ref(), params.borrow());
+    }
+    let mut required: Vec<&'static str> =
+        COMMAND_CAPABILITIES.iter().zip(found).filter_map(|(&(name, _), hit)| hit.then_some(name)).collect();
+    if export_order && !required.contains(&"table-export-order") {
+        required.push("table-export-order");
     }
     merge_opened(&mut required, opened);
+    inline.finish(reads, &mut required);
     required
+}
+
+/// Cache key in [`OpenedReads`] and precomputed data digest for a command whose only capability
+/// predicates inspect inline `data`.
+fn inline_data_cache_key<'a>(id: &str, params: &'a Value) -> Option<(String, String, &'a str)> {
+    let data = match id {
+        "report.existingTemplate" if crate::cmd::ps(params, "layout").is_none() => crate::cmd::ps(params, "data")?,
+        "presentation.import" => crate::cmd::ps(params, "data")?,
+        _ => return None,
+    };
+    let digest = rustgis_plugins::package::sha256_hex(data.as_bytes());
+    Some((format!("InlineData:{id}:{digest}"), digest, data))
+}
+
+/// Evaluates one command step, unwrapping `script.run` lines so each step's inline documents stay
+/// decoded across all predicates and are dropped immediately once the step finishes.
+#[expect(clippy::too_many_arguments, reason = "internal recursive walker sharing walk state")]
+fn eval_command_step(
+    found: &mut [bool],
+    export_order: &mut bool,
+    opened: &RefCell<Vec<&'static str>>,
+    reads: &OpenedReads,
+    inline: &InlineWalkGuard,
+    depth: usize,
+    script_depth: usize,
+    id: &str,
+    params: &Value,
+) {
+    if id == "script.run" {
+        if let Some(script) = params.get("script").and_then(Value::as_str) {
+            if script_depth >= MAX_OPENED_DEPTH {
+                inline.mark_exhausted();
+            } else {
+                for line in script.lines().take(crate::cmd::workflows::MAX_SCRIPT_LINES) {
+                    if let Some(Ok((line_id, line_params))) = crate::script_line(line) {
+                        eval_command_step(found, export_order, opened, reads, inline, depth, script_depth + 1, &line_id, &line_params);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if let Some((cache_key, digest, data)) = inline_data_cache_key(id, params) {
+        let cached = reads.read.borrow().get(&depth).and_then(|digests| digests.get(&cache_key)).cloned();
+        if let Some(names) = cached {
+            for name in names {
+                if let Some(idx) = COMMAND_CAPABILITIES.iter().position(|&(cap, _)| cap == name)
+                    && let Some(slot) = found.get_mut(idx)
+                {
+                    *slot = true;
+                }
+            }
+            return;
+        }
+        inline.set_step_digest(data.as_ptr() as usize, data.len(), digest);
+        let mut step_names = Vec::new();
+        for (hit, &(name, uses)) in found.iter_mut().zip(COMMAND_CAPABILITIES) {
+            if uses(id, params) {
+                *hit = true;
+                step_names.push(name);
+            }
+        }
+        let exhausted = inline.exhausted();
+        inline.sync_and_clear(reads);
+        if !exhausted {
+            reads.read.borrow_mut().entry(depth).or_default().insert(cache_key, step_names);
+        }
+        return;
+    }
+    for (hit, &(_, uses)) in found.iter_mut().zip(COMMAND_CAPABILITIES) {
+        if !*hit && command_uses(&uses, id, params) {
+            *hit = true;
+        }
+    }
+    if !*export_order && command_uses(&command_uses_table_export_order, id, params) {
+        *export_order = true;
+    }
+    inline.sync_and_clear(reads);
+    command_uses(
+        &|id: &str, params: &Value| {
+            collect_opened_project(opened, reads, depth, id, params);
+            false
+        },
+        id,
+        params,
+    );
+    inline.sync_remaining_from(reads);
+}
+
+/// Decoded inline document cached for the current step inside a capability walk.
+struct CachedInline {
+    text: Option<Rc<str>>,
+    layout: Option<Option<Rc<rustgis_map::layout::Layout>>>,
+}
+
+/// Scoped per-walk budget and per-step decode cache for inline `data` documents inspected by
+/// capability predicates (`report.existingTemplate`, `layout.import`, `presentation.import`).
+struct InlineWalkState {
+    budget: u64,
+    bytes_spent: u64,
+    exhausted: bool,
+    /// Precomputed digest for the currently borrowed step's `data` slice (cleared before the step
+    /// returns so the address/length pair can never alias a later allocation).
+    step_digest: Option<(usize, usize, String)>,
+    step_cache: HashMap<String, CachedInline>,
+}
+
+impl InlineWalkState {
+    fn new(budget: u64) -> Self {
+        Self { budget, bytes_spent: 0, exhausted: false, step_digest: None, step_cache: HashMap::new() }
+    }
+}
+
+thread_local! {
+    static INLINE_WALK: RefCell<Option<InlineWalkState>> = const { RefCell::new(None) };
+    #[cfg(test)]
+    static INLINE_DECODE_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Installs an [`InlineWalkState`] for the lifetime of a capability walk and restores any enclosing
+/// walk state on drop.
+struct InlineWalkGuard {
+    prev: Option<InlineWalkState>,
+    finished: bool,
+}
+
+impl InlineWalkGuard {
+    fn enter(reads: &OpenedReads) -> Self {
+        let remaining = reads.budget.saturating_sub(reads.bytes.get());
+        let prev = INLINE_WALK.with(|cell| cell.borrow_mut().replace(InlineWalkState::new(remaining)));
+        Self { prev, finished: false }
+    }
+
+    fn set_step_digest(&self, ptr: usize, len: usize, digest: String) {
+        INLINE_WALK.with(|cell| {
+            if let Some(state) = cell.borrow_mut().as_mut() {
+                state.step_digest = Some((ptr, len, digest));
+            }
+        });
+    }
+
+    fn sync_and_clear(&self, reads: &OpenedReads) {
+        INLINE_WALK.with(|cell| {
+            if let Some(state) = cell.borrow_mut().as_mut() {
+                reads.bytes.set(reads.bytes.get().saturating_add(state.bytes_spent));
+                state.bytes_spent = 0;
+                state.step_digest = None;
+                state.step_cache.clear();
+                state.budget = reads.budget.saturating_sub(reads.bytes.get());
+            }
+        });
+    }
+
+    fn sync_remaining_from(&self, reads: &OpenedReads) {
+        INLINE_WALK.with(|cell| {
+            if let Some(state) = cell.borrow_mut().as_mut() {
+                state.budget = reads.budget.saturating_sub(reads.bytes.get());
+            }
+        });
+    }
+
+    fn mark_exhausted(&self) {
+        INLINE_WALK.with(|cell| {
+            if let Some(state) = cell.borrow_mut().as_mut() {
+                state.exhausted = true;
+            }
+        });
+    }
+
+    fn exhausted(&self) -> bool {
+        INLINE_WALK.with(|cell| cell.borrow().as_ref().is_some_and(|state| state.exhausted))
+    }
+
+    fn finish(mut self, reads: &OpenedReads, required: &mut Vec<&'static str>) {
+        self.finished = true;
+        let current = INLINE_WALK.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let current = slot.take();
+            *slot = self.prev.take();
+            current
+        });
+        if let Some(state) = current {
+            reads.bytes.set(reads.bytes.get().saturating_add(state.bytes_spent));
+            if state.exhausted {
+                for &name in super::CAPABILITIES {
+                    if !required.contains(&name) {
+                        required.push(name);
+                    }
+                }
+            }
+            INLINE_WALK.with(|cell| {
+                if let Some(parent) = cell.borrow_mut().as_mut() {
+                    parent.budget = reads.budget.saturating_sub(reads.bytes.get());
+                    parent.exhausted |= state.exhausted;
+                }
+            });
+        }
+    }
+}
+
+impl Drop for InlineWalkGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            INLINE_WALK.with(|cell| {
+                *cell.borrow_mut() = self.prev.take();
+            });
+        }
+    }
+}
+
+/// Borrowed, owned, or walk-cached inline document text.
+enum InlineText<'a> {
+    Borrowed(&'a str),
+    Owned(String),
+    Shared(Rc<str>),
+}
+
+impl<'a> InlineText<'a> {
+    fn from_cow(cow: Cow<'a, str>) -> Self {
+        match cow {
+            Cow::Borrowed(s) => Self::Borrowed(s),
+            Cow::Owned(s) => Self::Owned(s),
+        }
+    }
+}
+
+impl std::ops::Deref for InlineText<'_> {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Owned(s) => s,
+            Self::Shared(s) => s,
+        }
+    }
+}
+
+/// Decodes inline `data` at most once per step within the active walk budget, or borrows `text`.
+fn walk_inline_text(params: &Value) -> Option<(Option<String>, InlineText<'_>)> {
+    if let Some(data) = crate::cmd::ps(params, "data") {
+        let active = INLINE_WALK.with(|cell| cell.borrow().is_some());
+        if !active {
+            return crate::cmd::items::inline_text(params).ok().flatten().map(|t| (None, InlineText::from_cow(t)));
+        }
+        let slice_key = (data.as_ptr() as usize, data.len());
+        let digest = INLINE_WALK
+            .with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .and_then(|state| state.step_digest.as_ref())
+                    .filter(|(ptr, len, _)| (*ptr, *len) == slice_key)
+                    .map(|(_, _, d)| d.clone())
+            })
+            .unwrap_or_else(|| rustgis_plugins::package::sha256_hex(data.as_bytes()));
+        enum Lookup {
+            Hit(Option<Rc<str>>),
+            Decode { exhausted: bool, remaining: u64 },
+        }
+        let lookup = INLINE_WALK.with(|cell| {
+            let borrow = cell.borrow();
+            let Some(state) = borrow.as_ref() else {
+                return Lookup::Decode { exhausted: false, remaining: 0 };
+            };
+            if let Some(entry) = state.step_cache.get(&digest) {
+                return Lookup::Hit(entry.text.clone());
+            }
+            Lookup::Decode { exhausted: state.exhausted, remaining: state.budget.saturating_sub(state.bytes_spent) }
+        });
+        let (exhausted, remaining) = match lookup {
+            Lookup::Hit(text) => return text.map(|rc| (Some(digest), InlineText::Shared(rc))),
+            Lookup::Decode { exhausted, remaining } => (exhausted, remaining),
+        };
+        if exhausted || remaining == 0 || data.trim().len() as u64 > remaining.div_ceil(3).saturating_mul(4) {
+            INLINE_WALK.with(|cell| {
+                if let Some(state) = cell.borrow_mut().as_mut() {
+                    state.exhausted = true;
+                    state.step_cache.insert(digest, CachedInline { text: None, layout: None });
+                }
+            });
+            return None;
+        }
+        #[cfg(test)]
+        INLINE_DECODE_COUNT.with(|c| c.set(c.get().saturating_add(1)));
+        match crate::cmd::items::inline_text_within_counted(params, remaining, usize::try_from(remaining).unwrap_or(usize::MAX)) {
+            Ok(Some((text, inflated_bytes))) => {
+                let rc: Rc<str> = Rc::from(text.as_ref());
+                let accepted = INLINE_WALK.with(|cell| {
+                    let mut borrow = cell.borrow_mut();
+                    let Some(state) = borrow.as_mut() else {
+                        return true;
+                    };
+                    state.bytes_spent = state.bytes_spent.saturating_add(inflated_bytes);
+                    if state.bytes_spent > state.budget {
+                        state.exhausted = true;
+                        state.step_cache.insert(digest.clone(), CachedInline { text: None, layout: None });
+                        false
+                    } else {
+                        state.step_cache.insert(digest.clone(), CachedInline { text: Some(Rc::clone(&rc)), layout: None });
+                        true
+                    }
+                });
+                accepted.then_some((Some(digest), InlineText::Shared(rc)))
+            }
+            Ok(None) => {
+                INLINE_WALK.with(|cell| {
+                    if let Some(state) = cell.borrow_mut().as_mut() {
+                        state.step_cache.insert(digest, CachedInline { text: None, layout: None });
+                    }
+                });
+                None
+            }
+            Err(err) => {
+                INLINE_WALK.with(|cell| {
+                    if let Some(state) = cell.borrow_mut().as_mut() {
+                        if matches!(err, crate::cmd::items::InlineTextError::Budget(_)) {
+                            state.exhausted = true;
+                        }
+                        state.step_cache.insert(digest, CachedInline { text: None, layout: None });
+                    }
+                });
+                None
+            }
+        }
+    } else {
+        crate::cmd::items::inline_text(params).ok().flatten().map(|t| (None, InlineText::from_cow(t)))
+    }
 }
 
 /// Adds to `found` what the document that a step opens from its text requires (#3462, #3476,
@@ -438,9 +799,9 @@ fn collect_opened_project(found: &RefCell<Vec<&'static str>>, reads: &OpenedRead
         _ => return,
     };
     let Some(source) = source else { return };
-    // A source longer than the whole budget (as base64, a third more for a `data`) is known to
-    // require everything, and isn't hashed.
-    let longest = if tag == "data" { (reads.budget / 3).saturating_mul(4) } else { reads.budget };
+    // A source longer than the whole budget (as base64, a third more rounded up for padding on a
+    // `data`) is known to require everything, and isn't hashed.
+    let longest = if tag == "data" { reads.budget.div_ceil(3).saturating_mul(4) } else { reads.budget };
     let names: Vec<&'static str> = if depth >= MAX_OPENED_DEPTH || source.len() as u64 > longest {
         super::CAPABILITIES.to_vec()
     } else {
@@ -450,24 +811,27 @@ fn collect_opened_project(found: &RefCell<Vec<&'static str>>, reads: &OpenedRead
         let cached = reads.read.borrow().get(&depth).and_then(|digests| digests.get(&digest)).cloned();
         cached.unwrap_or_else(|| {
             let budget = reads.budget;
-            let spent = reads.bytes.get() >= budget;
-            // A template that can't be decoded (too large for the budget, not base64, a zip this
-            // build refuses) is not told apart by what the computer would say: it requires
+            let remaining = budget.saturating_sub(reads.bytes.get());
+            let spent = remaining == 0;
+            // A template that can't be decoded (too large for the remaining budget, not base64, a
+            // zip this build refuses) is not told apart by what the computer would say: it requires
             // everything, as past the budget. What a project requires can't depend on the computer.
-            let text = if spent {
+            let decoded = if spent {
                 None
             } else if tag == "data" {
-                crate::cmd::items::inline_text_within(params, budget, usize::try_from(budget).unwrap_or(usize::MAX)).ok().flatten()
+                crate::cmd::items::inline_text_within_counted(params, remaining, usize::try_from(remaining).unwrap_or(usize::MAX))
+                    .ok()
+                    .flatten()
             } else {
-                Some(Cow::Borrowed(source))
+                Some((Cow::Borrowed(source), source.len() as u64))
             };
-            let undecoded = !spent && tag == "data" && text.is_none();
-            let bytes = reads.bytes.get().saturating_add(text.as_ref().map_or(0, |t| t.len() as u64));
+            let undecoded = !spent && tag == "data" && decoded.is_none();
+            let bytes = reads.bytes.get().saturating_add(decoded.as_ref().map_or(0, |(_, len)| *len));
             reads.bytes.set(bytes);
             let names = if spent || undecoded || bytes > budget {
                 super::CAPABILITIES.to_vec()
             } else {
-                text.map(|text| opened_capabilities(kind, &text, depth + 1, reads)).unwrap_or_default()
+                decoded.map(|(text, _)| opened_capabilities(kind, &text, depth + 1, reads)).unwrap_or_default()
             };
             reads.read.borrow_mut().entry(depth).or_default().insert(digest, names.clone());
             names
@@ -495,7 +859,9 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("ascii-grid-crs", command_uses_ascii_crs),
     ("geotiff-crs", command_gives_geotiff_crs),
     ("slope-percent", command_uses_percent_slope),
+    ("terrain-method", command_uses_terrain_method),
     ("layer-credit", command_sets_layer_credit),
+    (super::ATTENTION_EXCLUSIONS, command_uses_attention_exclusions),
     ("tabulate-intersection-unit", command_uses_tabulate_unit),
     ("tabulate-intersection-empty-zones", command_uses_tabulate_empty_zones),
     ("layout-element-background", command_uses_element_background),
@@ -504,9 +870,11 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("graticule-mgrs", command_draws_mgrs_graticule),
     ("graticule-on-top", command_puts_graticule_on_top),
     ("graticule-color", command_colors_graticule),
+    ("snapping-modes", command_sets_snapping_modes),
     ("layout-element-ink", command_uses_element_ink),
     ("layout-element-wrap", command_uses_element_wrap),
     ("layout-text-block", command_uses_text_block),
+    ("layout-text-justify", command_justifies_text),
     ("layout-chart-data", command_uses_chart_data),
     ("layout-chart-look", command_uses_chart_look),
     ("layout-chart-classes", command_uses_chart_classes),
@@ -515,6 +883,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-chart-outline", command_uses_chart_outline),
     ("layout-chart-treemap", command_uses_chart_treemap),
     ("layout-chart-percent", command_uses_chart_percent),
+    ("layout-chart-range", command_uses_chart_range),
     ("layout-table-look", command_uses_table_look),
     ("layout-table-rows", command_uses_table_rows),
     ("layout-table-in-frame", command_uses_table_in_frame),
@@ -539,10 +908,14 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-frame-border", command_uses_frame_border),
     ("layout-section", command_uses_section),
     ("layout-profile", command_uses_profile),
+    ("layout-bivariate", command_uses_bivariate),
+    ("layout-bivariate-shares", command_uses_bivariate_shares),
     ("layout-text-size", command_uses_text_size),
     ("layout-legend-fit", command_uses_legend_fit),
     ("layout-legend-class-labels", command_uses_legend_class_labels),
     ("layout-legend-hidden-classes", command_uses_legend_hidden_classes),
+    ("layout-legend-headings", command_uses_legend_headings),
+    ("layout-legend-patches", command_uses_legend_patches),
     ("layout-legend-counts", command_uses_legend_counts),
     ("layout-legend-subtitle", command_uses_legend_subtitle),
     ("layout-legend-patch-size", command_uses_legend_patch_size),
@@ -557,6 +930,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-map-graticule", command_hides_graticule),
     ("layout-extent-fill", command_fills_extents),
     ("layout-frame-layer-shape", command_shapes_frames_by_layer),
+    ("layout-frame-shape-buffer", command_buffers_frame_shapes),
     ("layout-legend-order", command_uses_legend_order),
     ("layout-legend-column-breaks", command_uses_legend_column_breaks),
     ("layout-legend-one-row", command_uses_legend_one_row),
@@ -564,12 +938,16 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     (super::DBF_ENCODING, command_uses_dbf_encoding),
     (super::LIDAR_CRS_OVERRIDE, command_uses_lidar_crs_override),
     (super::PARQUET_COLUMNS, command_uses_parquet_columns),
+    (super::PARQUET_CRS_OVERRIDE, command_uses_parquet_crs_override),
+    (super::PARQUET_GEOMETRY_COLUMN, command_uses_parquet_geometry_column),
     ("layout-scale-bar-details", command_uses_scale_bar_details),
     ("dggs-system", command_uses_dggs_system),
     ("label-weight", command_weighs_labels),
     ("label-obstacles", command_sets_obstacles),
     (super::HEAT_MAP, command_draws_heat_map),
     (super::POINT_CLUSTERS, command_draws_clusters),
+    (super::FEATURES_MERGED, command_merges_features),
+    (super::POLYGONS_INVERTED, command_inverts_polygons),
     (super::POINT_DISPLACEMENT, command_displaces),
     (super::DISPLACEMENT_CENTRE_OUTLINE, command_outlines_centre),
     ("label-clearance", command_clears_labels),
@@ -578,13 +956,20 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("label-shrink", command_shrinks_labels),
     ("label-overrun", command_overruns_labels),
     ("label-repel", command_repels_labels),
+    ("label-repel-breaks", command_repels_labels),
+    ("label-priority", command_ranks_labels),
+    ("label-callout-line", command_underlines_labels),
     ("layer-raster-mask", command_masks_by_raster),
     ("layer-shadow", command_casts_shadow),
     (super::FILL_LEVELS, command_sets_fill_levels),
     (super::LINE_ARROWS, command_draws_arrows),
     ("layer-glow", command_casts_glow),
+    ("layer-tone", command_sets_tone),
     ("tile-resampling", command_resamples_tiles),
+    ("tile-mask", command_masks_tiles),
     ("raster-scaled", command_scales_tiles),
+    ("scan-exif", command_imports_jpeg),
+    ("scan-fit", command_keeps_scan_fit),
     ("tile-style-file", command_adds_style_file),
     ("layout-page-color", command_colours_the_page),
     ("layout-day-first-date", command_dates_day_first),
@@ -602,6 +987,8 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("shaded-relief-light-color", command_colours_light),
     ("raster-tone-curve", command_sets_tone_curve),
     ("shaded-relief-adapt", command_sets_adapt),
+    ("shaded-relief-z-scaling", command_sets_z_adjust),
+    ("shaded-relief-tones", command_sets_tones),
     ("raster-relief-preset", command_uses_relief_preset),
     ("shaded-relief-texture", command_sets_texture),
     ("layout-publication-crs", command_gives_publication_crs),
@@ -609,7 +996,20 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("raster-classify-manual", command_classes_raster_by_hand),
     ("layout-element-shadow", command_shadows_element),
     ("layout-ellipse-shadow", command_shadows_ellipse),
+    (super::FRAME_PICTURE_TEXT_SHADOW, command_shadows_frame_picture_text),
+    (super::TABLE_DEFINITION_QUERY, command_sets_table_definition_query),
+    ("layout-picture-clip", command_clips_picture),
 ];
+
+/// A saved `layer.definitionQuery` targeting a standalone table via `"table"` (#4075): an older
+/// reader ignores `"table"` and applies the query to the active layer instead.
+fn command_sets_table_definition_query(id: &str, params: &Value) -> bool {
+    match id {
+        "layer.definitionQuery" => params.get("table").is_some_and(|t| !t.is_null()),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_table_definition_query)),
+        _ => false,
+    }
+}
 
 /// An older reader ignores an ASCII import's explicit system. An extensionless/unknown URL can
 /// serve an ASCII grid, so a saved URL import with a CRS needs support unless its format is known.
@@ -640,6 +1040,38 @@ fn command_uses_ascii_crs(id: &str, params: &Value) -> bool {
         crate::cmd::layer::url_may_be_ascii(name)
     } else {
         rustgis_data::raster::is_ascii_name(name)
+    }
+}
+
+/// An older reader would replay a JPEG scan or a ground overlay in file
+/// order. Check names without opening linked files or decoding task payloads.
+fn command_imports_jpeg(id: &str, params: &Value) -> bool {
+    use crate::cmd::ps;
+    // Only uploads have fixed contents. Never open a path or fetch a URL
+    // while saving a task. At replay the decoder checks the bytes, so a
+    // linked PNG may be a JPEG and a linked KML may be a KMZ.
+    let may_start_with =
+        |prefix: &str| id != "layer.addDataBytes" || ps(params, "data").is_some_and(|d| d.trim_start().starts_with(prefix));
+    let picture = |name: &str| {
+        let lower = name.to_ascii_lowercase();
+        if rustgis_data::photo::is_photo_name(name) || lower.ends_with(".png") {
+            return may_start_with("/9j/"); // FF D8 FF, base64
+        }
+        // Picking a vector layer excludes ground overlays. A plain KML
+        // upload has no neighbouring pictures. A KMZ can supply its own.
+        if ps(params, "layer").is_some_and(|l| !l.trim().is_empty()) {
+            return false;
+        }
+        lower.ends_with(".kmz") || (lower.ends_with(".kml") && may_start_with("UEsD")) // PK 03, base64
+    };
+    match id {
+        "script.run" => ps(params, "script").is_some_and(|s| script_uses(s, command_imports_jpeg)),
+        "layer.addData" => ps(params, "path").is_some_and(picture),
+        "layer.addDataBytes" => ps(params, "fileName").and_then(crate::cmd::raster::bytes_file_name).is_some_and(picture),
+        "layer.addUrl" | "layer.addDownload" => {
+            ps(params, "url").and_then(|url| crate::cmd::layer::url_file_name(url.trim(), &[]).ok()).is_some_and(|name| picture(&name))
+        }
+        _ => false,
     }
 }
 
@@ -694,6 +1126,18 @@ fn command_colours_light(id: &str, params: &Value) -> bool {
     }
 }
 
+/// A saved `attention.exclude`, `attention.include`, `attention.exclusions`, or
+/// `attention.features` with `"excluded": true`: an older reader has no such command or ignores
+/// `"excluded"`, so tasks or scripts holding them require `attention-exclusions`.
+fn command_uses_attention_exclusions(id: &str, params: &Value) -> bool {
+    match id {
+        "attention.exclude" | "attention.include" | "attention.exclusions" => true,
+        "attention.features" => params.get("excluded").and_then(Value::as_bool) == Some(true),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_attention_exclusions)),
+        _ => false,
+    }
+}
+
 /// A saved `raster.curve` or `raster.saveCurve` step (#3148), whatever it sets: an older reader has
 /// no such command, so the step would fail where it runs.
 fn command_sets_tone_curve(id: &str, params: &Value) -> bool {
@@ -721,6 +1165,38 @@ fn command_sets_adapt(id: &str, params: &Value) -> bool {
             .and_then(|s| crate::cmd::f(s, "adapt"))
             .is_some_and(|v| crate::cmd::raster::relief_adapt(Some(v)).is_ok_and(|a| a > 0.0)),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_adapt)),
+        _ => false,
+    }
+}
+
+/// A saved `raster.symbology` that adjusts a Shaded Relief's Z factor to the scale (#4000): an
+/// older reader runs it without the key, saying nothing, so the relief would flatten as the map
+/// zooms out. Read as the command reads it (`"zScaling": "adjusted"`, in any case); `null`, `"none"`
+/// and a refused value ask for none, which an older reader draws. A recorded `raster.reliefPreset`
+/// step's settings are read the same way.
+fn command_sets_z_adjust(id: &str, params: &Value) -> bool {
+    let adjusted = |p: &Value| p.get("zScaling").and_then(Value::as_str).is_some_and(|t| t.trim().eq_ignore_ascii_case("adjusted"));
+    match id {
+        "raster.symbology" => crate::cmd::raster::symbology_is_relief(params) && adjusted(params),
+        "raster.reliefPreset" => params.get("settings").is_some_and(adjusted),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_z_adjust)),
+        _ => false,
+    }
+}
+
+/// A saved `raster.symbology` that gives a Shaded Relief tones (#3997): an older reader runs it
+/// without the key, saying nothing, so the relief would be drawn in a ramp or white light. Read as
+/// the command reads it: an object of colours asks for tones, while `null`, `false`, a refused
+/// value and another renderer ask for none. A recorded `raster.reliefPreset` step's settings are
+/// read the same way.
+fn command_sets_tones(id: &str, params: &Value) -> bool {
+    let tones = |p: &Value| crate::cmd::raster::relief_tones(p, None).is_ok_and(|t| t.is_some());
+    match id {
+        "raster.symbology" => crate::cmd::raster::symbology_is_relief(params) && tones(params),
+        // A preset passes over a tone's key this version doesn't know and applies the rest, so
+        // any object of tones asks for them, as the preset reads it.
+        "raster.reliefPreset" => params.get("settings").and_then(|s| s.get("tones")).is_some_and(Value::is_object),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_tones)),
         _ => false,
     }
 }
@@ -929,12 +1405,32 @@ fn command_casts_shadow(id: &str, params: &Value) -> bool {
     }
 }
 
+/// A saved `raster.georeference` that keeps its scan's fit (`keepSource`): an older reader has no
+/// such parameter, so the step would warp the scan for good where it runs.
+fn command_keeps_scan_fit(id: &str, params: &Value) -> bool {
+    match id {
+        "raster.georeference" => params.get("keepSource").and_then(Value::as_bool) == Some(true),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_keeps_scan_fit)),
+        _ => false,
+    }
+}
+
 /// A saved `layer.glow` step, whatever it sets (a glow or none): an older reader has no such
 /// command, so the step would fail where it runs (#3734).
 fn command_casts_glow(id: &str, params: &Value) -> bool {
     match id {
         "layer.glow" => true,
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_casts_glow)),
+        _ => false,
+    }
+}
+
+/// A saved `layer.tone` step, whatever it sets (a tone or none): an older reader has no such
+/// command, so the step would fail where it runs (#5200).
+fn command_sets_tone(id: &str, params: &Value) -> bool {
+    match id {
+        "layer.tone" => true,
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_tone)),
         _ => false,
     }
 }
@@ -982,11 +1478,34 @@ fn command_stacks_labels(id: &str, params: &Value) -> bool {
 }
 
 /// A saved `labels.placement` that moves a class's crowded labels apart (#4528): an older reader
-/// runs it without the key, and places them one at a time.
+/// runs it without the key, and places them one at a time, or without its `breaks`.
 fn command_repels_labels(id: &str, params: &Value) -> bool {
     match id {
         "labels.placement" => params.get("repel").is_some_and(|r| r.is_object() || r.as_bool() == Some(true)),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_repels_labels)),
+        _ => false,
+    }
+}
+
+/// A saved `labels.placement` that underlines the names with a line back to their feature (#4825): an
+/// older reader runs it without the key, and draws their lines to the letters.
+fn command_underlines_labels(id: &str, params: &Value) -> bool {
+    match id {
+        "labels.placement" => params.get("lineStyle").and_then(Value::as_str) == Some("underline"),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_underlines_labels)),
+        _ => false,
+    }
+}
+
+/// A saved `labels.placement` that ranks a class's labels by a field or an expression, or turns the
+/// order round (#4826): an older reader runs it without the key, and places them in the rows' order.
+fn command_ranks_labels(id: &str, params: &Value) -> bool {
+    match id {
+        "labels.placement" => {
+            params.get("priorityField").and_then(Value::as_str).is_some_and(|t| !t.trim().is_empty())
+                || params.get("priorityReversed").and_then(Value::as_bool) == Some(true)
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_ranks_labels)),
         _ => false,
     }
 }
@@ -1032,6 +1551,17 @@ fn command_resamples_tiles(id: &str, params: &Value) -> bool {
             crate::cmd::tiles::resampling(params).ok().flatten() == Some(rustgis_map::raster::Resampling::Nearest)
         }
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_resamples_tiles)),
+        _ => false,
+    }
+}
+
+/// A saved `map.setTiles`, `map.addTiles` or `service.add` masking a tile layer by a polygon layer
+/// (#2530): an older reader runs it without the key, saying nothing, so the layer would draw whole.
+/// Null or "" is what an older reader keeps.
+fn command_masks_tiles(id: &str, params: &Value) -> bool {
+    match id {
+        "map.setTiles" | "map.addTiles" | "service.add" => params.get("mask").and_then(Value::as_str).is_some_and(|n| !n.trim().is_empty()),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_masks_tiles)),
         _ => false,
     }
 }
@@ -1113,9 +1643,8 @@ fn command_uses_text_statistics(id: &str, params: &Value) -> bool {
         "presentation.mapPage" | "presentation.updatePage" => params.get("title").is_some_and(holds_statistic),
         // A layout file, read as each of these commands reads its own (`imported_layout_text`).
         "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &STATISTIC_KEYS, text_statistics),
-        "presentation.import" => crate::cmd::items::inline_text(params)
-            .ok()
-            .flatten()
+        "presentation.import" => walk_inline_text(params)
+            .map(|(_, t)| t)
             .filter(|t| STATISTIC_KEYS.iter().any(|key| t.contains(key)) || may_hide_a_key(t))
             .and_then(|t| serde_json::from_str::<rustgis_map::presentation::Presentation>(&t).ok())
             .is_some_and(|p| presentation_uses_text_statistics(&p)),
@@ -1206,6 +1735,16 @@ fn command_colors_graticule(id: &str, params: &Value) -> bool {
     match id {
         "map.graticule" => params.get("color").is_some(),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_colors_graticule)),
+        _ => false,
+    }
+}
+
+/// A saved `edit.snapping` that sets a target beyond vertex, edge and end (#4876): an older reader
+/// ignores the key, and without `on` it toggles snapping, so any value needs it.
+fn command_sets_snapping_modes(id: &str, params: &Value) -> bool {
+    match id {
+        "edit.snapping" => ["midpoint", "intersection", "center", "quadrant", "geometricCenter"].iter().any(|k| params.get(k).is_some()),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_snapping_modes)),
         _ => false,
     }
 }
@@ -1314,6 +1853,45 @@ fn command_uses_legend_hidden_classes(id: &str, params: &Value) -> bool {
 /// Whether a layout element is a legend that leaves a class out.
 fn legend_hides_classes(e: &rustgis_map::layout::Element) -> bool {
     e.kind.legend_hides_classes()
+}
+
+/// A layout command that gives a legend headings (#5196): an older reader ignores `headings`, and a
+/// legend saved with them, listing its rows without their blocks. `null` and an empty list only
+/// take them off.
+fn command_uses_legend_headings(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => params.get("headings").and_then(Value::as_array).is_some_and(|h| !h.is_empty()),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"headings\""], legend_has_headings),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_headings)),
+        _ => false,
+    }
+}
+
+/// Whether a layout element is a legend with headings.
+fn legend_has_headings(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.legend_has_headings()
+}
+
+/// A layout command that gives a legend's layer or class a patch of its own (#3735): an older reader
+/// ignores `patches`, and a legend saved with them, drawing the symbols. `null` and an empty object
+/// only give the symbols back, as does a layer's or class's `null` or `{}`.
+fn command_uses_legend_patches(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => params.get("patches").and_then(Value::as_object).is_some_and(|layers| {
+            layers
+                .values()
+                .filter_map(Value::as_object)
+                .any(|o| o.values().any(|v| !v.is_null() && v.as_object().is_none_or(|c| !c.is_empty())))
+        }),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"patches\""], legend_has_patches),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_patches)),
+        _ => false,
+    }
+}
+
+/// Whether a layout element is a legend with a patch of its own.
+fn legend_has_patches(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.legend_has_patches()
 }
 
 /// A layout command that gives a legend its own order of layers (#3279): an older reader ignores
@@ -1552,6 +2130,29 @@ fn frame_layer_shape_features(e: &rustgis_map::layout::Element) -> bool {
     matches!(e.kind, rustgis_map::layout::ElementKind::MapFrame { shape: rustgis_map::layout::FrameShape::Layer { .. }, .. })
 }
 
+/// A layout command that shapes a map frame by a layer's polygons with a buffer round them (#3457):
+/// a reader that takes the shape but not its `buffer` ignores it, in the command and in a frame
+/// saved with it, drawing the polygons' own outline. None, or one the command refuses, leaves
+/// nothing to ignore. A layout is read through for its shape's `"Layer"`, as a shape's values can be
+/// given in order, without the key `buffer`.
+fn command_buffers_frame_shapes(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addFrame" | "layout.update" => crate::cmd::layout::frame_shape(params).is_ok_and(|shape| buffered_shape(&shape)),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"Layer\""], frame_shape_buffer_features),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_buffers_frame_shapes)),
+        _ => false,
+    }
+}
+
+/// Whether a layout element is a map frame shaped by a layer's polygons with a buffer round them.
+fn frame_shape_buffer_features(e: &rustgis_map::layout::Element) -> bool {
+    matches!(&e.kind, rustgis_map::layout::ElementKind::MapFrame { shape, .. } if buffered_shape(shape))
+}
+
+fn buffered_shape(shape: &rustgis_map::layout::FrameShape) -> bool {
+    matches!(shape, rustgis_map::layout::FrameShape::Layer { buffer, .. } if *buffer != 0.0)
+}
+
 /// A layout command that nests a legend's sizes (#3347): an older reader ignores `sizes`, and a
 /// legend saved with it, drawing rows. `"rows"` and `null` ask for what it draws.
 fn command_uses_legend_nested_sizes(id: &str, params: &Value) -> bool {
@@ -1626,7 +2227,8 @@ fn command_uses_section(id: &str, params: &Value) -> bool {
 }
 
 /// The keys of `layout.update` only a profile reads (#2863 part 2), besides a `section` given as a
-/// name, which a map frame takes as an object.
+/// name, which a map frame takes as an object. A chart drawn as a range takes `min` too (#5314):
+/// an update doesn't say which it changes, and a reader that knows the range knows the profile.
 const PROFILE_ONLY_KEYS: &[&str] = &["band", "side", "gap", "thickness", "unit", "lineColor", "lineWidth", "guides", "min"];
 
 /// A layout command that adds, changes or brings in a profile beside a map frame (#2863 part 2): an
@@ -1646,6 +2248,40 @@ fn command_uses_profile(id: &str, params: &Value) -> bool {
     }
 }
 
+/// Whether an element is a bivariate key that writes its cells' shares (#5197).
+fn has_bivariate_shares(e: &rustgis_map::layout::Element) -> bool {
+    matches!(&e.kind, rustgis_map::layout::ElementKind::Bivariate(key) if key.shares)
+}
+
+/// A layout command that gives a bivariate key's `shares` (#5197), or brings in one that writes
+/// them: an older reader refuses `shares` on a key, or draws the key without them.
+fn command_uses_bivariate_shares(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => params.get("shares").is_some_and(|v| !v.is_null()),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"shares\""], has_bivariate_shares),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_bivariate_shares)),
+        _ => false,
+    }
+}
+
+/// Whether an element is the key of a layer drawn by two variables (#5197).
+fn is_bivariate(e: &rustgis_map::layout::Element) -> bool {
+    matches!(e.kind, rustgis_map::layout::ElementKind::Bivariate(_))
+}
+
+/// A layout command that adds, changes or brings in a bivariate key (#5197): an older reader
+/// refuses the kind `bivariate` of `layout.addElement`, ignores the keys of `layout.update` only
+/// such a key reads, and refuses the kind `Bivariate` of a layout file.
+fn command_uses_bivariate(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" => params.get("kind").and_then(Value::as_str) == Some("bivariate"),
+        "layout.update" => crate::cmd::layout::BIVARIATE_ONLY_KEYS.iter().any(|k| params.get(*k).is_some()),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"Bivariate\""], is_bivariate),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_bivariate)),
+        _ => false,
+    }
+}
+
 /// A `layout.page` command that gives the page a colour other than white (#2855), read as the
 /// command reads it: an older reader ignores `color` and opens the page white. An imported layout
 /// file that has one needs it too.
@@ -1653,9 +2289,9 @@ fn command_colours_the_page(id: &str, params: &Value) -> bool {
     match id {
         "layout.page" => crate::cmd::opaque_color(params, "color")
             .is_ok_and(|c| c.flatten().is_some_and(|c| c != rustgis_map::Rgba::rgb(0xFF, 0xFF, 0xFF))),
-        "layout.import" | "report.existingTemplate" => imported_layout(id, params, &["\"paper\""]).is_some_and(|mut l| {
-            l.clamp();
-            l.paper.is_some()
+        "layout.import" | "report.existingTemplate" => imported_layout(id, params, &["\"paper\""]).is_some_and(|l| {
+            let white = rustgis_map::Rgba::rgb(255, 255, 255);
+            l.paper.map(|c| white.lerp(c.with_alpha(255), f64::from(c.a()) / 255.0)).is_some_and(|c| c != white)
         }),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_colours_the_page)),
         _ => false,
@@ -1812,6 +2448,42 @@ fn command_uses_text_block(id: &str, params: &Value) -> bool {
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_text_block)),
         _ => false,
     }
+}
+
+/// Whether a layout element is a justified text (#5198): an older reader would ignore `justify`
+/// and draw its lines at the left, unspread, and save it again without it.
+fn justifies(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.text_justifies()
+}
+
+/// A layout command that justifies a text (#5198): `"align": "justify"`, in any case, which an
+/// older reader refuses as an unknown alignment; any other alignment, or `null`, keeps a text as an
+/// older reader draws it. The key is read here alone, so `"justify"` given to a kind that refuses
+/// it counts too: an over-count that asks for the capability sooner, never a missing one.
+fn command_justifies_text(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => {
+            params.get("align").and_then(Value::as_str).is_some_and(|a| a.trim().eq_ignore_ascii_case("justify"))
+        }
+        // A text written as a list (`{"Text": ["…", 9, …, true]}`), which serde reads too, names
+        // none of its fields, so a layout that may hold one is read whatever its keys.
+        "layout.import" | "report.existingTemplate" => {
+            imported_layout_if(id, params, |text| text.contains("\"justify\"") || may_hold_listed_text(text))
+                .is_some_and(|l| l.elements.iter().any(justifies))
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_justifies_text)),
+        _ => false,
+    }
+}
+
+/// Whether a layout's text may hold a text element written as a list of its fields' values in
+/// order, `"Text": [`, which reads as one written with their names (#5198).
+fn may_hold_listed_text(text: &str) -> bool {
+    text.match_indices("\"Text\"").any(|(i, key)| {
+        text.get(i + key.len()..)
+            .and_then(|rest| rest.trim_start().strip_prefix(':'))
+            .is_some_and(|rest| rest.trim_start().starts_with('['))
+    })
 }
 
 /// Whether a layout element is a chart grouped, ordered, cut or gathered as an older reader's
@@ -2056,6 +2728,41 @@ fn command_uses_chart_form(
         "layout.update" => given(),
         "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"form\""], charts),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, itself)),
+        _ => false,
+    }
+}
+
+fn charts_range(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.chart_uses_range()
+}
+
+/// A layout command that draws a chart as a range, or gives a chart a range's second field, end
+/// colours or names, minimum or order by difference (#5314): an older reader ignores the keys, draws its bars and saves it again without
+/// them. `"bars"`, `""`, `"auto"` and null keep a chart as an older reader draws it; only a chart
+/// takes the keys, so a `layout.update` is read by them alone, but for `min`, which a profile takes
+/// too: there it is a range's only beside one of the others, or on a chart its project already
+/// requires it for.
+fn command_uses_chart_range(id: &str, params: &Value) -> bool {
+    use rustgis_map::layout::ChartOrder;
+    let given = || {
+        command_uses_chart_form(rustgis_map::layout::ChartForm::Range, charts_range, command_uses_chart_range, id, params)
+            || params.get("field2").and_then(Value::as_str).is_some_and(|f| !f.trim().is_empty())
+            || params.get("order").and_then(Value::as_str).and_then(ChartOrder::from_code) == Some(ChartOrder::Difference)
+            || ["endColors", "endNames"].iter().any(|k| params.get(*k).is_some_and(|c| !c.is_null()))
+    };
+    match id {
+        "layout.addElement" => {
+            params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("chart"))
+                && (given() || params.get("min").is_some_and(Value::is_number))
+        }
+        "layout.update" => given(),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(
+            id,
+            params,
+            &["\"form\"", "\"field2\"", "\"end_colors\"", "\"end_names\"", "\"min\"", "\"order\""],
+            charts_range,
+        ),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_chart_range)),
         _ => false,
     }
 }
@@ -2426,12 +3133,34 @@ fn command_anchors_element(id: &str, params: &Value) -> bool {
 /// Whether a command gives a layout element a soft shadow (#3458): an older reader draws it without.
 fn command_shadows_element(id: &str, params: &Value) -> bool {
     match id {
-        "layout.update" => params.get("shadow").is_some_and(Value::is_object),
-        // Only a kind that casts one keeps it: on another the read drops it (`Layout::clamp`).
+        "layout.update" | "layout.addElement" => params.get("shadow").is_some_and(Value::is_object),
+        // Only an element that casts one keeps it: on another the read drops it (`Layout::clamp`).
         "layout.import" | "report.existingTemplate" => {
-            imported_layout_uses(id, params, &["\"shadow\""], |e| e.shadow.is_some() && e.kind.casts_shadow())
+            imported_layout_uses(id, params, &["\"shadow\""], |e| e.shadow.is_some() && e.casts_shadow())
         }
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_shadows_element)),
+        _ => false,
+    }
+}
+
+/// Whether a layout element is a picture cut to a shape (#5200), or one that keeps a rounded
+/// clip's radius while it is a rectangle: an older reader would draw it whole in its box and save
+/// it again without its shape or its radius.
+fn clipped_pictures(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.picture_clip().is_some_and(|(clip, radius)| clip != rustgis_map::layout::PictureClip::Rectangle || radius > 0.0)
+}
+
+/// Whether a command cuts a picture to a shape (#5200): a `clip` given to `layout.addElement` or
+/// `layout.update` (only a picture takes one; an older reader may not refuse it) other than
+/// "rectangle" alone, which draws as before, or a layout brought in with a cut picture.
+fn command_clips_picture(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => params.get("clip").filter(|v| !v.is_null()).is_some_and(|clip| {
+            let rectangle = clip.as_str().is_some_and(|c| c.trim().eq_ignore_ascii_case("rectangle"));
+            !rectangle || params.get("radius").is_some_and(|r| !r.is_null())
+        }),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"clip\"", "\"radius\""], clipped_pictures),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_clips_picture)),
         _ => false,
     }
 }
@@ -2447,8 +3176,35 @@ fn ellipse_shadow(e: &rustgis_map::layout::Element) -> bool {
 /// it there, saying so, rather than dropping it.
 fn command_shadows_ellipse(id: &str, params: &Value) -> bool {
     match id {
+        "layout.addElement" => {
+            params.get("shadow").is_some_and(Value::is_object)
+                && params.get("kind").and_then(Value::as_str).is_some_and(|k| matches!(k, "ellipse" | "circle"))
+        }
         "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"shadow\""], ellipse_shadow),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_shadows_ellipse)),
+        _ => false,
+    }
+}
+
+/// Whether a layout element is a map frame, a picture or a text with a background, with a soft
+/// shadow (#3458): a reader whose rectangles and ellipses alone cast one would drop it.
+fn frame_picture_text_shadow(e: &rustgis_map::layout::Element) -> bool {
+    e.shadow.is_some()
+        && e.casts_shadow()
+        && !matches!(e.kind, rustgis_map::layout::ElementKind::Rectangle { .. } | rustgis_map::layout::ElementKind::Ellipse { .. })
+}
+
+/// Whether a command gives a shadow to a map frame, a picture or a text with a background (#3458).
+/// A saved `layout.update` can't tell the kind, and needs none: a reader whose rectangles and
+/// ellipses alone cast one refuses it there, saying so, rather than dropping it.
+fn command_shadows_frame_picture_text(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" => {
+            params.get("shadow").is_some_and(Value::is_object)
+                && params.get("kind").and_then(Value::as_str).is_some_and(|k| matches!(k, "picture" | "text" | "dynamicText"))
+        }
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"shadow\""], frame_picture_text_shadow),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_shadows_frame_picture_text)),
         _ => false,
     }
 }
@@ -2589,38 +3345,83 @@ fn imported_layout_uses(id: &str, params: &Value, keys: &[&str], uses: fn(&rustg
 }
 
 /// The layout the command `id` carries inline, read only when its text names one of `keys` (or
-/// escapes, which could hide one). One the command refuses is no layout.
-fn imported_layout(id: &str, params: &Value, keys: &[&str]) -> Option<rustgis_map::layout::Layout> {
-    imported_layout_text(id, params)
-        // Both commands refuse a larger layout file, so it needs nothing.
-        .filter(|t| t.len() as u64 <= crate::cmd::layout::MAX_LAYOUT)
-        .filter(|t| keys.iter().any(|key| t.contains(key)) || may_hide_a_key(t))
-        .and_then(|t| serde_json::from_str::<rustgis_map::layout::Layout>(&t).ok())
+/// escapes, which could hide one). One the command refuses is no layout. During a capability walk,
+/// both decoded inline `data` and the parsed layout are shared across predicates and bounded by
+/// `OpenedReads`.
+fn imported_layout(id: &str, params: &Value, keys: &[&str]) -> Option<Rc<rustgis_map::layout::Layout>> {
+    imported_layout_if(id, params, |text| keys.iter().any(|key| text.contains(key)))
 }
 
-/// The layout text the command `id` imports, read as that command reads it (#3496). `data` is
-/// decoded for each check, rather than keeping it: only a step that carries it pays, and only on
-/// a save.
-fn imported_layout_text<'a>(id: &str, params: &'a Value) -> Option<Cow<'a, str>> {
+/// [`imported_layout`], read when `named` finds what the feature needs in its text.
+fn imported_layout_if(id: &str, params: &Value, named: impl Fn(&str) -> bool) -> Option<Rc<rustgis_map::layout::Layout>> {
+    let (cache_key, text) = imported_layout_text(id, params)?;
+    if text.len() as u64 > crate::cmd::layout::MAX_LAYOUT {
+        return None;
+    }
+    if !(named(&text) || may_hide_a_key(&text)) {
+        return None;
+    }
+    if let Some(ref digest) = cache_key
+        && let Some(cached) = INLINE_WALK
+            .with(|cell| cell.borrow().as_ref().and_then(|state| state.step_cache.get(digest)).and_then(|entry| entry.layout.clone()))
+    {
+        return cached;
+    }
+    let parsed = serde_json::from_str::<rustgis_map::layout::Layout>(&text).ok().map(Rc::new);
+    if let Some(digest) = cache_key {
+        INLINE_WALK.with(|cell| {
+            if let Some(state) = cell.borrow_mut().as_mut()
+                && let Some(entry) = state.step_cache.get_mut(&digest)
+            {
+                entry.layout = Some(parsed.clone());
+            }
+        });
+    }
+    parsed
+}
+
+/// The layout text the command `id` imports, read as that command reads it (#3496). Inside a
+/// capability walk, inline `data` is decoded once per step and charged against `OpenedReads`.
+fn imported_layout_text<'a>(id: &str, params: &'a Value) -> Option<(Option<String>, InlineText<'a>)> {
     match id {
         // Import Layout reads `text` only, never `data`; a `path` names a file this doesn't open.
-        "layout.import" => crate::cmd::ps(params, "text").map(Cow::Borrowed),
+        "layout.import" => crate::cmd::ps(params, "text").map(|t| (None, InlineText::Borrowed(t))),
         // Existing Template adds a layout it is given by name, reading no file.
         "report.existingTemplate" if crate::cmd::ps(params, "layout").is_some() => None,
-        _ => crate::cmd::items::inline_text(params).ok().flatten(),
+        _ => walk_inline_text(params),
     }
 }
 
 /// Require only executable payloads being saved: graph files omit steps, web tools omit graphs.
 pub(crate) fn model_capabilities(steps: &[ModelStep], graph: Option<&ModelGraph>) -> Vec<&'static str> {
-    let mut required: Vec<&'static str> =
-        COMMAND_CAPABILITIES.iter().filter_map(|&(name, uses)| model_uses(steps, graph, &uses).then_some(name)).collect();
-    let (opened, reads) = (RefCell::new(Vec::new()), OpenedReads::default());
-    model_uses(steps, graph, &|id: &str, params: &Value| {
+    let reads = OpenedReads::default();
+    let inline = InlineWalkGuard::enter(&reads);
+    let mut found = vec![false; COMMAND_CAPABILITIES.len()];
+    let opened = RefCell::new(Vec::new());
+    let mut check = |id: &str, params: &Value| {
+        for (hit, &(_, uses)) in found.iter_mut().zip(COMMAND_CAPABILITIES) {
+            if !*hit && uses(id, params) {
+                *hit = true;
+            }
+        }
+        inline.sync_and_clear(&reads);
         collect_opened_project(&opened, &reads, 0, id, params);
-        false
-    });
+        inline.sync_remaining_from(&reads);
+    };
+    for step in steps {
+        check(&step.tool, &step.params);
+    }
+    if let Some(graph) = graph {
+        for node in &graph.nodes {
+            if node.kind == ModelNodeKind::Tool {
+                check(node.tool.as_deref().unwrap_or(""), &node.params);
+            }
+        }
+    }
+    let mut required: Vec<&'static str> =
+        COMMAND_CAPABILITIES.iter().zip(found).filter_map(|(&(name, _), hit)| hit.then_some(name)).collect();
     merge_opened(&mut required, opened);
+    inline.finish(&reads, &mut required);
     required
 }
 
@@ -2641,6 +3442,23 @@ fn command_uses_percent_slope(id: &str, params: &serde_json::Value) -> bool {
         "raster.functionChain" => params.get("steps").and_then(serde_json::Value::as_array).is_some_and(|steps| steps.iter().any(percent)),
         "script.run" => {
             params.get("script").and_then(serde_json::Value::as_str).is_some_and(|s| script_uses(s, command_uses_percent_slope))
+        }
+        _ => false,
+    }
+}
+
+/// A saved `raster.function` or `raster.functionChain` terrain step with `"method": "ground"`
+/// (#4255): an older reader ignores `method` and computes planar cell sizes.
+fn command_uses_terrain_method(id: &str, params: &serde_json::Value) -> bool {
+    let ground = |p: &serde_json::Value| {
+        matches!(p.get("function").and_then(serde_json::Value::as_str), Some("slope" | "aspect" | "hillshade"))
+            && p.get("method").and_then(serde_json::Value::as_str).is_some_and(|m| m.eq_ignore_ascii_case("ground"))
+    };
+    match id {
+        "raster.function" => ground(params),
+        "raster.functionChain" => params.get("steps").and_then(serde_json::Value::as_array).is_some_and(|steps| steps.iter().any(ground)),
+        "script.run" => {
+            params.get("script").and_then(serde_json::Value::as_str).is_some_and(|s| script_uses(s, command_uses_terrain_method))
         }
         _ => false,
     }
@@ -2930,6 +3748,12 @@ fn colours_light(layer: &Layer) -> bool {
     })
 }
 
+/// Whether a layer gives its Shaded Relief tones (#3997): an older reader would draw it with its
+/// ramp or in white light and save the layer again without them.
+fn sets_tones(layer: &Layer) -> bool {
+    layer.raster.as_ref().is_some_and(|r| matches!(&r.style.renderer, RasterRenderer::ShadedRelief { tones: Some(_), .. }))
+}
+
 /// Whether a raster layer has a tone curve (#3148): an older reader would draw it without and save
 /// the layer again without the curve.
 fn sets_tone_curve(layer: &Layer) -> bool {
@@ -2940,6 +3764,12 @@ fn sets_tone_curve(layer: &Layer) -> bool {
 /// light it from one azimuth and save the layer again without the setting.
 fn sets_adapt(layer: &Layer) -> bool {
     layer.raster.as_ref().is_some_and(|r| matches!(&r.style.renderer, RasterRenderer::ShadedRelief { adapt, .. } if *adapt != 0.0))
+}
+
+/// Whether a layer adjusts its Shaded Relief's Z factor to the scale (#4000): an older reader would
+/// light it with the one Z factor and save the layer again without the setting.
+fn sets_z_adjust(layer: &Layer) -> bool {
+    layer.raster.as_ref().is_some_and(|r| matches!(&r.style.renderer, RasterRenderer::ShadedRelief { z_adjust: Some(_), .. }))
 }
 
 /// Whether a layer generalises its Shaded Relief (#3145): an older reader would light every
@@ -2971,6 +3801,18 @@ fn raster_scaled(layer: &Layer) -> bool {
     layer.raster.as_ref().is_some_and(|r| r.scaled && r.data.as_ref().is_none_or(|d| d.in_physical_units))
 }
 
+/// Whether a scan keeps the control points it was fitted to (`raster.georeference` with
+/// `keepSource`): an older reader would read its file as laid over the view and save it so,
+/// dropping the fit.
+fn scan_fit(layer: &Layer) -> bool {
+    layer.raster.as_ref().is_some_and(|r| r.georef.is_some())
+}
+
+/// An older reader would draw the stored JPEG pixels in a box chosen for the turned ones.
+fn scan_exif(layer: &Layer) -> bool {
+    layer.raster.as_ref().is_some_and(|r| r.scan_exif.is_some())
+}
+
 /// Whether a cloud-optimised GeoTIFF's tile layer draws its values in physical units (#3955), at
 /// any of its dates: an older reader would take its address's look for part of the address, and
 /// draw the file with its own look.
@@ -2997,6 +3839,12 @@ fn grib_rows(layer: &Layer) -> bool {
 /// system (one with no features too, such as a template's layers).
 fn held_natively(ds: &rustgis_data::Dataset) -> bool {
     !ds.windowed && ds.coord_crs() != rustgis_data::raster::Crs::LonLat
+}
+
+/// Whether a dataset is saved with a coordinate system block (`Dataset::crs_block`), a window
+/// onto a source too, which an older reader would save again without.
+fn has_crs_block(ds: &rustgis_data::Dataset) -> bool {
+    ds.crs_block.is_some()
 }
 
 /// Whether a layer's labels follow a guide line layer (#2262): an older reader would drop the
@@ -3036,9 +3884,22 @@ fn stacks_labels(layer: &Layer) -> bool {
 }
 
 /// Whether a layer's label classes move their crowded labels apart (#4528): an older reader would
-/// drop the setting, and place them one at a time.
+/// drop the setting, and place them one at a time. One with repel but not its `breaks` would drop
+/// that, whatever it is, and a later one would read the default in the file it saves.
 fn repels_labels(layer: &Layer) -> bool {
     layer.labels.in_order().any(|c| c.repel.is_some())
+}
+
+/// Whether a label class underlines the names with a line back to their feature, or starts its
+/// annotations' lines at a dot (#4825): an older reader would draw and save them without.
+fn draws_callouts_anew(class: &rustgis_map::LabelClass) -> bool {
+    !class.line_style.is_simple() || class.callout_dot
+}
+
+/// Whether a label class ranks its own labels (#4826): an older reader would drop the setting, and
+/// place and save them in the rows' order.
+fn ranks_labels(class: &rustgis_map::LabelClass) -> bool {
+    class.priority.is_some()
 }
 
 /// Whether a layer's label classes have an overrun (#4442).
@@ -3078,6 +3939,25 @@ fn has_dbf_encoding(layer: &Layer) -> bool {
     layer.dataset.dbf_encoding.is_some() || layer.source.as_ref().is_some_and(|s| s.dbf_encoding.is_some())
 }
 
+/// A `layer.invertPolygons` that fills outside a layer's polygons (#882 piece 8d), in a model or
+/// script too.
+fn command_inverts_polygons(id: &str, params: &Value) -> bool {
+    match id {
+        "layer.invertPolygons" => params.get("on").and_then(Value::as_bool) != Some(false),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_inverts_polygons)),
+        _ => false,
+    }
+}
+
+/// A `layer.mergeFeatures` that merges a layer's features (#882 piece 8d), in a model or script too.
+fn command_merges_features(id: &str, params: &Value) -> bool {
+    match id {
+        "layer.mergeFeatures" => params.get("on").and_then(Value::as_bool) != Some(false),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_merges_features)),
+        _ => false,
+    }
+}
+
 /// A saved `layer.aggregation` that draws clusters (#882 piece 8c): an older reader refuses the
 /// shape, so the command would fail there.
 fn command_draws_clusters(id: &str, params: &Value) -> bool {
@@ -3114,6 +3994,12 @@ fn command_outlines_centre(id: &str, params: &Value) -> bool {
 /// unused. A mapping kept unused here too (a layer of graphics) draws alike in both.
 fn sizes_lines(layer: &Layer) -> bool {
     layer.size_by.is_some() && rustgis_map::symbol_by::SizeBy::applies_to(layer) && rustgis_map::symbol_by::SizeBy::sets_widths(layer)
+}
+
+/// A GrADS descriptor's layer whose cells equal to `UNDEF` are kept as values (#3888): an older
+/// reader would read them as no data and save the layer again without the choice.
+fn grads_undef_kept(layer: &Layer) -> bool {
+    layer.raster.as_ref().is_some_and(|r| r.undef_kept)
 }
 
 /// A GeoTIFF layer given its system (#4500), which an older reader would ignore.
@@ -3167,6 +4053,17 @@ fn has_parquet_columns(layer: &Layer) -> bool {
     layer.source.as_ref().is_some_and(|source| !source.columns.is_empty())
 }
 
+fn has_parquet_crs_override(layer: &Layer) -> bool {
+    layer.source.as_ref().is_some_and(|source| source.parquet_crs.is_some())
+}
+
+/// A GeoParquet read in place at a geometry column it names, by its path or its uploaded file.
+fn has_parquet_geometry_column(layer: &Layer) -> bool {
+    layer.source.as_ref().is_some_and(|source| {
+        source.table.is_some() && source.path.as_deref().or(source.file_name.as_deref()).is_some_and(crate::cmd::layer::is_parquet_name)
+    })
+}
+
 /// The capabilities a layer needs, in [`map_capabilities`]'s order.
 fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
     [
@@ -3181,11 +4078,15 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (colours_light(layer), "shaded-relief-light-color"),
         (sets_tone_curve(layer), "raster-tone-curve"),
         (sets_adapt(layer), "shaded-relief-adapt"),
+        (sets_z_adjust(layer), "shaded-relief-z-scaling"),
+        (sets_tones(layer), "shaded-relief-tones"),
         (sets_texture(layer), "shaded-relief-texture"),
         (layer.size_by.is_some(), super::SIZE_BY_CAPABILITY),
         (sizes_lines(layer), super::LINE_WIDTH_BY_CAPABILITY),
         (heat_map(layer), super::HEAT_MAP),
         (clusters(layer), super::POINT_CLUSTERS),
+        (layer.merged, super::FEATURES_MERGED),
+        (layer.inverted, super::POLYGONS_INVERTED),
         (displaced(layer), super::POINT_DISPLACEMENT),
         (outlines_centre(layer), super::DISPLACEMENT_CENTRE_OUTLINE),
         (layer.has_picture_markers(), "picture-markers"),
@@ -3198,9 +4099,15 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (layer.shadow.is_some(), "layer-shadow"),
         // An outer glow (#3734): an older reader would draw the layer without it and save it so.
         (layer.glow.is_some(), "layer-glow"),
+        // Its own tone (#5200): an older reader would draw it in its own colours and save it so.
+        (layer.tone.is_some(), "layer-tone"),
         // A credit of its own: an older reader would show the file's, or none, and save it so.
         (layer.credit.is_some(), "layer-credit"),
+        // Exclusions from Needs attention: an older reader would drop them on saving.
+        (!layer.exclusions.is_empty(), super::ATTENTION_EXCLUSIONS),
         (raster_scaled(layer), "raster-scaled"),
+        (scan_exif(layer), "scan-exif"),
+        (scan_fit(layer), "scan-fit"),
         (keeps_class_order(&layer.renderer), UNIQUE_KEEP_ORDER),
         (layer.renderer.has_off(), super::CLASSES_OFF),
         (layer.keeps_fill_levels(), super::FILL_LEVELS),
@@ -3215,13 +4122,21 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (shrinks_labels(layer), "label-shrink"),
         (overruns_labels(layer), "label-overrun"),
         (repels_labels(layer), "label-repel"),
+        (repels_labels(layer), "label-repel-breaks"),
         (callouts_from_fields(layer), "label-callout-from"),
+        (layer.labels.in_order().any(ranks_labels), "label-priority"),
+        (layer.labels.in_order().any(draws_callouts_anew), "label-callout-line"),
         (held_natively(&layer.dataset), super::NATIVE_COORDINATES),
+        (has_crs_block(&layer.dataset), super::CRS_BLOCK),
+        (layer.dataset.polygon_on_left, super::POLYGON_ON_LEFT),
         (has_dbf_encoding(layer), super::DBF_ENCODING),
         (has_lidar_crs_override(layer), super::LIDAR_CRS_OVERRIDE),
         (has_parquet_columns(layer), super::PARQUET_COLUMNS),
+        (has_parquet_crs_override(layer), super::PARQUET_CRS_OVERRIDE),
+        (has_parquet_geometry_column(layer), super::PARQUET_GEOMETRY_COLUMN),
         (ascii_grid_crs(layer), "ascii-grid-crs"),
         (geotiff_crs(layer), "geotiff-crs"),
+        (grads_undef_kept(layer), "grads-undef-kept"),
     ]
     .into_iter()
     .filter_map(|(used, name)| used.then_some(name))
@@ -3249,11 +4164,15 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     ) = (false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false);
     let (mut polygon, mut svg, mut raster_mask, mut class_order, mut shared, mut credit) = (false, false, false, false, false, false);
     let mut scaled = false;
+    let mut oriented = false;
+    let mut fitted = false;
+    let mut exclusions = false;
+    let mut snap_modes = false;
     let mut classes_off = false;
     let mut fill_levels = false;
     let mut arrows = false;
     let mut centre_outline = false;
-    let (mut shadow, mut glow) = (false, false);
+    let (mut shadow, mut glow, mut tone) = (false, false, false);
     let (mut offline_area_id, mut paper, mut native, mut guided, mut weighed, mut cleared, mut deduped, mut stacked) =
         (false, false, false, false, false, false, false, false);
     let mut obstructing = false;
@@ -3261,28 +4180,44 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut overrunning = false;
     let mut repelling = false;
     let mut callouts_from = false;
+    let mut ranked = false;
+    let mut callout_lines = false;
     let mut dbf_encoding = false;
+    let mut crs_block = false;
+    let mut polygon_on_left = false;
     let mut lidar_crs = false;
     let mut parquet_columns = false;
+    let mut parquet_crs = false;
+    let mut parquet_geometry = false;
     let (mut crisp, mut bed, mut walls_top, mut soft, mut aerial, mut terrain_type, mut flats, mut generalize) =
         (false, false, false, false, false, false, false, false);
     let mut style_file = false;
+    let mut tile_mask = false;
     let mut ascii_crs = false;
     let mut tiff_crs = false;
     let mut light_color = false;
     let mut widths = false;
     let mut tone_curve = false;
     let mut adapt = false;
+    let mut z_scaling = false;
+    let mut tones = false;
     let mut heat = false;
     let mut clustered = false;
+    let mut merged = false;
+    let mut inverted = false;
     let mut displacing = false;
     let mut texture = false;
     let mut raster_class_style = false;
     let mut keyframe_turn = false;
+    let mut undef_kept = false;
+    let mut empty_group_order = false;
     for map in maps {
         // A keyframe keeping a bearing or pitch (#4497), 0 included: an older reader would play
         // and export it at the camera's own and save it without, so it would follow the camera.
         keyframe_turn |= map.animation.iter().any(rustgis_map::view::Keyframe::keeps_turn);
+        // An empty group anchored above a sibling in the outline (#4065): an older reader would
+        // list it at the end of its level and save the map without `before`.
+        empty_group_order |= map.groups.iter().any(|g| g.before.is_some());
         style_file |= map.tiles.iter().any(|t| t.kind == rustgis_map::tiles::TileKind::Style && t.local_file().is_some());
         offline_area_id |= map.offline_area_id.is_some();
         // A blank basemap's paper colour (#2532), which an older reader would draw and save white.
@@ -3297,19 +4232,28 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         overrunning |= map.layers.iter().any(overruns_labels);
         repelling |= map.layers.iter().any(repels_labels);
         callouts_from |= map.layers.iter().any(callouts_from_fields);
+        ranked |= map.layers.iter().any(|l| l.labels.in_order().any(ranks_labels));
+        callout_lines |= map.layers.iter().any(|l| l.labels.in_order().any(draws_callouts_anew));
         dbf_encoding |= map.layers.iter().any(has_dbf_encoding);
         lidar_crs |= map.layers.iter().any(has_lidar_crs_override);
         parquet_columns |= map.layers.iter().any(has_parquet_columns);
+        parquet_crs |= map.layers.iter().any(has_parquet_crs_override);
+        parquet_geometry |= map.layers.iter().any(has_parquet_geometry_column);
         // A tile layer drawn nearest (#2804), which an older reader would draw and save blended.
         crisp |= map.tiles.iter().any(|t| t.resampling != rustgis_map::raster::Resampling::Bilinear);
+        // A tile layer masked by a polygon layer (#2530), which an older reader would draw whole.
+        tile_mask |= map.tiles.iter().any(|t| t.mask.is_some());
         ascii_crs |= map.layers.iter().any(ascii_grid_crs);
         tiff_crs |= map.layers.iter().any(geotiff_crs);
+        undef_kept |= map.layers.iter().any(grads_undef_kept);
         // An older reader doesn't know the MGRS graticule (#1042 piece 8): it refuses the
         // project by name rather than failing to read the type.
         mgrs |= map.graticule_type == rustgis_map::graticule::GraticuleType::Mgrs;
         // Nor the graticule drawn over the layers or in a color of its own: it would save them away.
         on_top |= map.graticule_on_top;
         grid_color |= map.graticule_color.is_some();
+        // A snapping target saved other than as it starts (#4876), which an older reader would save away.
+        snap_modes |= map.editing.snapping.modes_changed();
         if let Some(t) = &map.view.terrain {
             block |= t.block.is_some();
             // A round block (#2318), which an older reader would draw and save as a box; one cut
@@ -3339,11 +4283,15 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         light_color |= map.layers.iter().any(colours_light);
         tone_curve |= map.layers.iter().any(sets_tone_curve);
         adapt |= map.layers.iter().any(sets_adapt);
+        z_scaling |= map.layers.iter().any(sets_z_adjust);
+        tones |= map.layers.iter().any(sets_tones);
         texture |= map.layers.iter().any(sets_texture);
         sized |= map.layers.iter().any(|layer| layer.size_by.is_some());
         widths |= map.layers.iter().any(sizes_lines);
         heat |= map.layers.iter().any(heat_map);
         clustered |= map.layers.iter().any(clusters);
+        merged |= map.layers.iter().any(|l| l.merged);
+        inverted |= map.layers.iter().any(|l| l.inverted);
         displacing |= map.layers.iter().any(displaced);
         centre_outline |= map.layers.iter().any(outlines_centre);
         pictures |= map.layers.iter().any(Layer::has_picture_markers);
@@ -3351,11 +4299,17 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         zarr |= map.layers.iter().any(zarr_window);
         rows |= map.layers.iter().any(grib_rows);
         native |= map.layers.iter().any(|layer| held_natively(&layer.dataset));
+        crs_block |= map.layers.iter().any(|layer| has_crs_block(&layer.dataset));
+        polygon_on_left |= map.layers.iter().any(|layer| layer.dataset.polygon_on_left);
         raster_mask |= map.layers.iter().any(|layer| layer.raster_mask.is_some());
         shadow |= map.layers.iter().any(|layer| layer.shadow.is_some());
         glow |= map.layers.iter().any(|layer| layer.glow.is_some());
+        tone |= map.layers.iter().any(|layer| layer.tone.is_some()) || map.tiles.iter().any(|t| t.tone.is_some());
         credit |= map.layers.iter().any(|layer| layer.credit.is_some());
+        exclusions |= map.layers.iter().any(|layer| !layer.exclusions.is_empty());
         scaled |= map.layers.iter().any(raster_scaled) || map.tiles.iter().any(tile_scaled);
+        oriented |= map.layers.iter().any(scan_exif);
+        fitted |= map.layers.iter().any(scan_fit);
         class_order |= map.layers.iter().any(|layer| keeps_class_order(&layer.renderer));
         classes_off |= map.layers.iter().any(|layer| layer.renderer.has_off());
         fill_levels |= map.layers.iter().any(Layer::keeps_fill_levels);
@@ -3386,12 +4340,16 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (light_color, "shaded-relief-light-color"),
         (tone_curve, "raster-tone-curve"),
         (adapt, "shaded-relief-adapt"),
+        (z_scaling, "shaded-relief-z-scaling"),
+        (tones, "shaded-relief-tones"),
         (texture, "shaded-relief-texture"),
         (legends, "normalized-legend-urls"),
         (sized, super::SIZE_BY_CAPABILITY),
         (widths, super::LINE_WIDTH_BY_CAPABILITY),
         (heat, super::HEAT_MAP),
         (clustered, super::POINT_CLUSTERS),
+        (merged, super::FEATURES_MERGED),
+        (inverted, super::POLYGONS_INVERTED),
         (displacing, super::POINT_DISPLACEMENT),
         (centre_outline, super::DISPLACEMENT_CENTRE_OUTLINE),
         (pictures, "picture-markers"),
@@ -3401,8 +4359,12 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (raster_mask, "layer-raster-mask"),
         (shadow, "layer-shadow"),
         (glow, "layer-glow"),
+        (tone, "layer-tone"),
         (credit, "layer-credit"),
+        (exclusions, super::ATTENTION_EXCLUSIONS),
         (scaled, "raster-scaled"),
+        (oriented, "scan-exif"),
+        (fitted, "scan-fit"),
         (class_order, UNIQUE_KEEP_ORDER),
         (classes_off, super::CLASSES_OFF),
         (fill_levels, super::FILL_LEVELS),
@@ -3416,42 +4378,55 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (shrunk, "label-shrink"),
         (overrunning, "label-overrun"),
         (repelling, "label-repel"),
+        (repelling, "label-repel-breaks"),
         (callouts_from, "label-callout-from"),
+        (ranked, "label-priority"),
+        (callout_lines, "label-callout-line"),
         (crisp, "tile-resampling"),
+        (tile_mask, "tile-mask"),
         (style_file, "tile-style-file"),
         (offline_area_id, "offline-map-area-id"),
         (paper, "blank-paper"),
         (native, super::NATIVE_COORDINATES),
+        (crs_block, super::CRS_BLOCK),
+        (polygon_on_left, super::POLYGON_ON_LEFT),
         (dbf_encoding, super::DBF_ENCODING),
         (lidar_crs, super::LIDAR_CRS_OVERRIDE),
         (parquet_columns, super::PARQUET_COLUMNS),
+        (parquet_crs, super::PARQUET_CRS_OVERRIDE),
+        (parquet_geometry, super::PARQUET_GEOMETRY_COLUMN),
         (mgrs, "graticule-mgrs"),
         (on_top, "graticule-on-top"),
         (grid_color, "graticule-color"),
+        (snap_modes, "snapping-modes"),
         (shared, "raster-shared-files"),
         (ascii_crs, "ascii-grid-crs"),
         (tiff_crs, "geotiff-crs"),
+        (undef_kept, "grads-undef-kept"),
         (keyframe_turn, super::KEYFRAME_TURN),
+        (empty_group_order, super::EMPTY_GROUP_ORDER),
     ]
     .into_iter()
     .filter_map(|(used, name)| used.then_some(name))
     .collect()
 }
 
-/// Whether saving `project` serializes any [`rustgis_data::raster::Crs`] requiring `crs-wkt`,
-/// inspected directly across all `Crs`-bearing fields without double-serializing the project.
+/// Whether saving `project` serializes any [`rustgis_data::raster::Crs`] for which `pred` holds
+/// (such as [`rustgis_data::raster::Crs::needs_wkt`], one requiring `crs-wkt`), inspected
+/// directly across all `Crs`-bearing fields without double-serializing the project.
 /// The project's own fields, and those of each `Layer` and `SourceLayer`, are destructured
 /// exhaustively, so a field added there is a compile error until it is looked at. The containers
 /// those match with `_` (layouts, reports, models, a layer's raster or database link, …) are
 /// assumed to hold no `Crs`-typed field: their coordinate systems are strings or
 /// `#[serde(skip)]`. `crs_wkt_direct_walk_matches_saves_wkt_across_all_fields` checks the walk
 /// against [`rustgis_data::raster::crs::saves_wkt`].
-fn project_needs_wkt(project: &Project) -> bool {
+fn project_any_saved_crs(project: &Project, pred: impl Fn(rustgis_data::raster::Crs) -> bool + Copy) -> bool {
     let Project {
         first_layer: _,
         removed_shared_keys: _,
         read_notices: _,
         styles_unread: _,
+        unread_rasters: _,
         halos_unread: _,
         turns_dropped: _,
         format: _,
@@ -3487,20 +4462,20 @@ fn project_needs_wkt(project: &Project) -> bool {
         crs_from_first_layer: _,
     } = project;
     let super::GpEnvironment { extent: _, cell_size: _, projected } = gp_env;
-    coordinate_system.is_some_and(rustgis_data::raster::Crs::needs_wkt)
+    coordinate_system.is_some_and(pred)
         || projected.is_some_and(|p| {
             let super::ProjectedCells { crs, cell_size: _ } = p;
-            crs.needs_wkt()
+            pred(crs)
         })
         || workspaces.iter().any(|w| {
             let crate::cmd::imagery::Workspace { name: _, kind: _, images: _, cell_size: _, crs, projected_cell_size: _, method: _ } = w;
-            crs.is_some_and(rustgis_data::raster::Crs::needs_wkt)
+            crs.is_some_and(pred)
         })
         || tables.iter().any(|t| {
-            let super::Table { id: _, dataset, instance_id: _, selection: _ } = t;
-            dataset.needs_wkt()
+            let super::Table { id: _, dataset, definition_query: _, instance_id: _, selection: _ } = t;
+            dataset.any_saved_crs(pred)
         })
-        || maps.iter().any(Map::needs_wkt)
+        || maps.iter().any(|m| m.any_saved_crs(pred))
         || offline_areas.iter().any(|a| {
             let super::OfflineArea {
                 id: _,
@@ -3515,8 +4490,26 @@ fn project_needs_wkt(project: &Project) -> bool {
                 conflicts: _,
                 data,
             } = a;
-            data.needs_wkt()
+            data.any_saved_crs(pred)
         })
+}
+
+/// Whether `map` holds or shows a local engineering drawing (#1971), which an older reader can't
+/// read: its projection, a saved system of a layer, or a raster's system (read, or given as text
+/// to read it in again).
+fn uses_engineering(map: &Map) -> bool {
+    use rustgis_data::raster::Crs;
+    map.projection == rustgis_map::Projection::Engineering
+        || map.any_saved_crs(|c| c == Crs::Engineering)
+        || map.layers.iter().any(layer_raster_is_engineering)
+}
+
+/// Whether `layer` is a raster in a local engineering system, read or given as text.
+fn layer_raster_is_engineering(layer: &Layer) -> bool {
+    layer.raster.as_ref().is_some_and(|r| {
+        r.data.as_ref().is_some_and(|d| d.crs == rustgis_data::raster::Crs::Engineering)
+            || r.crs.as_deref().is_some_and(rustgis_data::raster::Crs::names_engineering)
+    })
 }
 
 #[derive(Serialize)]
@@ -3542,8 +4535,11 @@ pub(crate) fn map_file_within(map: &Map, out: Output<'_>) -> Result<Vec<u8>, Str
 /// What a map file's header requires for `map`.
 fn map_file_requires(map: &Map) -> Vec<&'static str> {
     let mut requires = map_capabilities([map]);
-    if map.needs_wkt() {
+    if map.any_saved_crs(rustgis_data::raster::Crs::needs_wkt) {
         requires.push("crs-wkt");
+    }
+    if uses_engineering(map) {
+        requires.push(super::ENGINEERING_CRS);
     }
     requires
 }
@@ -3551,9 +4547,36 @@ fn map_file_requires(map: &Map) -> Vec<&'static str> {
 /// A layout file has its own header, as a map file has: what its elements use, as the project
 /// holding it requires for them (#2277). Indented, as layout files have always been written. No
 /// `crs-wkt`: a layout holds no coordinate system, only a measured grid's as text.
-pub(crate) fn layout_file_within(layout: &rustgis_map::layout::Layout, out: Output<'_>) -> Result<Vec<u8>, String> {
-    let requires = layout_capabilities(std::slice::from_ref(layout));
+/// `layout` as a layout file. Its frames' maps (`maps`) aren't saved with it, but tell a colorbar
+/// of a vector layer's classes, which requires `layout-colorbar-classes` (#5197).
+pub(crate) fn layout_file_within(layout: &rustgis_map::layout::Layout, maps: &[Map], out: Output<'_>) -> Result<Vec<u8>, String> {
+    let layouts = std::slice::from_ref(layout);
+    let mut requires = layout_capabilities(layouts);
+    if colorbars_of_classes(layouts, maps) {
+        requires.push(COLORBAR_CLASSES);
+    }
     out.json_pretty(&Item { format: FORMAT, requires, value: layout })
+}
+
+/// A layout colorbar of a vector layer's Graduated Colors classes (#5197): an older reader takes
+/// rasters only, and draws an empty placeholder.
+const COLORBAR_CLASSES: &str = "layout-colorbar-classes";
+
+/// Whether a colorbar of `layouts` names a vector layer of its frame's map, among `maps`, that it
+/// can show ([`COLORBAR_CLASSES`]): one it can't is drawn as a placeholder by any reader. A saved command naming one needs no capability: an older reader
+/// refuses it, saying it has no raster layer of that name.
+fn colorbars_of_classes(layouts: &[rustgis_map::layout::Layout], maps: &[Map]) -> bool {
+    use rustgis_map::layout::ElementKind;
+    layouts.iter().any(|l| {
+        l.elements.iter().any(|e| {
+            let ElementKind::Colorbar { frame, layer: Some(name), .. } = &e.kind else { return false };
+            let Some(ElementKind::MapFrame { map, .. }) = l.element(*frame).map(|f| &f.kind) else { return false };
+            maps.iter()
+                .find(|m| m.name.eq_ignore_ascii_case(map))
+                .and_then(|m| m.layer_by_name(name))
+                .is_some_and(|l| !l.is_raster() && rustgis_map::layout::colorbar_shows(l))
+        })
+    })
 }
 
 /// What the elements of `layouts` use that an older reader would draw without and save again
@@ -3565,6 +4588,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(|e| e.kind.ink().is_some()), "layout-element-ink"),
         (elements().any(wraps), "layout-element-wrap"),
         (elements().any(text_blocks), "layout-text-block"),
+        (elements().any(justifies), "layout-text-justify"),
         (elements().any(charts_data), "layout-chart-data"),
         (elements().any(charts_look), "layout-chart-look"),
         (elements().any(charts_classes), "layout-chart-classes"),
@@ -3573,6 +4597,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(charts_outlined), "layout-chart-outline"),
         (elements().any(charts_treemap), "layout-chart-treemap"),
         (elements().any(charts_percent), "layout-chart-percent"),
+        (elements().any(charts_range), "layout-chart-range"),
         (elements().any(tables_with_a_look), "layout-table-look"),
         (elements().any(tables_with_rows), "layout-table-rows"),
         (elements().any(tables_in_frame), "layout-table-in-frame"),
@@ -3595,13 +4620,18 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(|e| e.kind.has_custom_border()), "layout-frame-border"),
         (elements().any(|e| e.kind.has_sections()), "layout-section"),
         (elements().any(|e| e.kind.is_profile()), "layout-profile"),
+        (elements().any(is_bivariate), "layout-bivariate"),
+        (elements().any(has_bivariate_shares), "layout-bivariate-shares"),
         (elements().any(|e| e.kind.has_custom_text_size()), "layout-text-size"),
         (elements().any(|e| e.anchor.is_some()), "layout-element-anchor"),
         (elements().any(|e| e.shadow.is_some()), "layout-element-shadow"),
         (elements().any(ellipse_shadow), "layout-ellipse-shadow"),
+        (elements().any(frame_picture_text_shadow), super::FRAME_PICTURE_TEXT_SHADOW),
         (elements().any(legends_fitting), "layout-legend-fit"),
         (elements().any(legend_labels_classes), "layout-legend-class-labels"),
         (elements().any(legend_hides_classes), "layout-legend-hidden-classes"),
+        (elements().any(legend_has_headings), "layout-legend-headings"),
+        (elements().any(legend_has_patches), "layout-legend-patches"),
         (elements().any(legend_counts_features), "layout-legend-counts"),
         (elements().any(legend_subtitle_features), "layout-legend-subtitle"),
         (elements().any(legend_patch_features), "layout-legend-patch-size"),
@@ -3616,10 +4646,12 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(hide_graticule_features), "layout-map-graticule"),
         (elements().any(extent_fill_features), "layout-extent-fill"),
         (elements().any(frame_layer_shape_features), "layout-frame-layer-shape"),
+        (elements().any(frame_shape_buffer_features), "layout-frame-shape-buffer"),
         (elements().any(legend_orders_layers), "layout-legend-order"),
         (elements().any(legend_breaks_columns), "layout-legend-column-breaks"),
         (elements().any(legend_in_one_row), "layout-legend-one-row"),
         (elements().any(pictures_with_files), "layout-picture-source"),
+        (elements().any(clipped_pictures), "layout-picture-clip"),
         (elements().any(bar_details), "layout-scale-bar-details"),
         (layouts.iter().any(|l| l.paper.is_some()), "layout-page-color"),
         (layouts.iter().any(|l| l.day_first_date), "layout-day-first-date"),
@@ -3683,14 +4715,18 @@ pub(crate) fn style_file_items(text: &str) -> Result<Vec<super::StyleItem>, Stri
 /// What a layer file's header requires for `layer`.
 fn layer_file_requires(layer: &Layer) -> Vec<&'static str> {
     let mut requires = layer_capabilities(layer);
-    if layer.needs_wkt() {
+    if layer.any_saved_crs(rustgis_data::raster::Crs::needs_wkt) {
         requires.push("crs-wkt");
+    }
+    if layer.any_saved_crs(|c| c == rustgis_data::raster::Crs::Engineering) || layer_raster_is_engineering(layer) {
+        requires.push(super::ENGINEERING_CRS);
     }
     requires
 }
 
-/// A layer file holding a group (#2870): `groups` and their `layers`, requiring `layer-group`
-/// and what each layer requires in a layer file of its own, each once.
+/// A layer file holding a group (#2870): `groups` and their `layers`, requiring `layer-group`,
+/// `empty-group-order` when any saved group carries a `before` anchor (#4065), and what each
+/// layer requires in a layer file of its own, each once.
 pub(crate) fn group_file_within(groups: &[rustgis_map::LayerGroup], layers: &[Layer], out: Output<'_>) -> Result<Vec<u8>, String> {
     #[derive(Serialize)]
     struct GroupFile<'a> {
@@ -3699,13 +4735,17 @@ pub(crate) fn group_file_within(groups: &[rustgis_map::LayerGroup], layers: &[La
         groups: &'a [rustgis_map::LayerGroup],
         layers: &'a [Layer],
     }
-    out.json(&GroupFile { format: FORMAT, requires: group_file_requires(layers), groups, layers })
+    out.json(&GroupFile { format: FORMAT, requires: group_file_requires(groups, layers), groups, layers })
 }
 
-/// What a group file's header requires for its `layers`: [`crate::cmd::group_file::LAYER_GROUP`]
-/// and what each layer requires in a layer file of its own, each once.
-fn group_file_requires(layers: &[Layer]) -> Vec<&'static str> {
+/// What a group file's header requires for its `groups` and `layers`:
+/// [`crate::cmd::group_file::LAYER_GROUP`], [`super::EMPTY_GROUP_ORDER`] when any group has a
+/// `before` anchor, and what each layer requires in a layer file of its own, each once.
+fn group_file_requires(groups: &[rustgis_map::LayerGroup], layers: &[Layer]) -> Vec<&'static str> {
     let mut requires = vec![crate::cmd::group_file::LAYER_GROUP];
+    if groups.iter().any(|g| g.before.is_some()) {
+        requires.push(super::EMPTY_GROUP_ORDER);
+    }
     for l in layers {
         for name in layer_file_requires(l) {
             if !requires.contains(&name) {
@@ -3737,7 +4777,7 @@ fn command_uses_lidar_crs_override(id: &str, params: &Value) -> bool {
     let text = |key| params.get(key).and_then(Value::as_str);
     let lidar = match id {
         "script.run" => return text("script").is_some_and(|s| script_uses(s, command_uses_lidar_crs_override)),
-        "layer.addData" => text("path").is_some_and(is_lidar_name),
+        "layer.addData" => text("path").is_some_and(rustgis_data::vpc::is_cloud_path),
         "layer.addDataBytes" => text("fileName").and_then(crate::cmd::raster::bytes_file_name).is_some_and(is_lidar_name),
         "layer.addUrl" => text("url").map(str::trim).is_some_and(url_may_supply_lidar),
         "layer.addDownload" => url_may_supply_lidar(text("url").unwrap_or("data")),
@@ -3763,6 +4803,39 @@ fn command_uses_parquet_columns(id: &str, params: &Value) -> bool {
         }
         _ => false,
     }
+}
+
+/// A command adding a GeoParquet layer read in a coordinate system it was given (`crs`).
+fn command_uses_parquet_crs_override(id: &str, params: &Value) -> bool {
+    let text = |key| params.get(key).and_then(Value::as_str);
+    let parquet = match id {
+        "script.run" => return text("script").is_some_and(|s| script_uses(s, command_uses_parquet_crs_override)),
+        "layer.addData" => text("path").is_some_and(crate::cmd::layer::is_parquet_name),
+        // Uploaded names are trimmed to their leaf by the importer; replay must use the same name.
+        "layer.addDataBytes" => {
+            text("fileName").and_then(crate::cmd::raster::bytes_file_name).is_some_and(crate::cmd::layer::is_parquet_name)
+        }
+        // An address that names no format may serve a GeoParquet, named by its contents; a plain
+        // download without an address is named "data", whose contents are sniffed.
+        "layer.addUrl" => text("url").map(str::trim).is_some_and(crate::cmd::layer::url_may_be_parquet),
+        "layer.addDownload" => crate::cmd::layer::url_may_be_parquet(text("url").unwrap_or("data")),
+        _ => false,
+    };
+    parquet && text("crs").is_some_and(|crs| !crs.trim().is_empty())
+}
+
+/// `layer.addData` or `layer.addDataBytes` naming a GeoParquet's geometry column (`"layer"`).
+fn command_uses_parquet_geometry_column(id: &str, params: &Value) -> bool {
+    let text = |key| params.get(key).and_then(Value::as_str);
+    let parquet = match id {
+        "script.run" => return text("script").is_some_and(|s| script_uses(s, command_uses_parquet_geometry_column)),
+        "layer.addData" => text("path").is_some_and(crate::cmd::layer::is_parquet_name),
+        "layer.addDataBytes" => {
+            text("fileName").and_then(crate::cmd::raster::bytes_file_name).is_some_and(crate::cmd::layer::is_parquet_name)
+        }
+        _ => false,
+    };
+    parquet && text("layer").is_some_and(|layer| !layer.trim().is_empty())
 }
 
 /// Only executable export options require the capability, not fields in unrelated data.
@@ -4216,6 +5289,12 @@ mod tests {
             "shaded-relief-adapt" if wanted => {
                 Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_adapt.rgis")).unwrap()
             }
+            "shaded-relief-z-scaling" if wanted => {
+                Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_z_scaling.rgis")).unwrap()
+            }
+            "shaded-relief-tones" if wanted => {
+                Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_tones.rgis")).unwrap()
+            }
             _ => Project::default(),
         };
         let mut s = crate::Session::new(base);
@@ -4325,6 +5404,8 @@ mod tests {
             "raster-tone-curve",
             "raster-class-style",
             "shaded-relief-adapt",
+            "shaded-relief-z-scaling",
+            "shaded-relief-tones",
             "layout-legend-patch-size",
             "layout-legend-patch-shape",
             "layout-legend-wrap",
@@ -4508,6 +5589,23 @@ mod tests {
         assert!(!command_resamples_tiles("map.setTiles", &json!({"index": 0, "resampling": "bilinear"})));
     }
 
+    /// A tile layer masked by a polygon layer (#2530) reads back with its mask and saving names
+    /// `tile-mask`; one unmasked, as an older reader would save it, names nothing.
+    #[test]
+    fn tile_mask_fixture_reads_its_mask() {
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/tile_mask.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["tile-mask"]));
+        assert_eq!(fixture.maps[0].tiles[0].mask.as_deref(), Some("Study area"));
+        let reopened = Project::from_json(&saved.to_string()).unwrap();
+        assert_eq!(serde_json::to_value(&reopened).unwrap(), saved);
+        let mut plain = fixture;
+        plain.maps[0].tiles[0].mask = None;
+        let plain = serde_json::to_value(&plain).unwrap();
+        assert!(plain.get("requires").is_none());
+        assert!(plain["maps"][0]["tiles"][0].get("mask").is_none(), "no mask, no key");
+    }
+
     /// A data cube drawn in physical units (#3955) reads back with its look and saving names
     /// `raster-scaled`, as a map file's header does; one drawn as stored names nothing, as a
     /// project saved before opens. So does a saved step switching a tile layer to physical units.
@@ -4544,6 +5642,32 @@ mod tests {
         assert!(command_scales_tiles("map.setTiles", &json!({"index": 0, "scaled": "true"})));
         assert!(!command_scales_tiles("map.setTiles", &json!({"index": 0, "scaled": false})));
         assert!(!command_scales_tiles("map.setTiles", &json!({"index": 0, "scaled": null})));
+    }
+
+    /// Snapping targets saved other than as they start (#4876) are required by name, so an older
+    /// reader that would save them away refuses the project; a project with them as they start,
+    /// and one with only the older switches, tolerance or on/off changed, requires nothing.
+    #[test]
+    fn snapping_modes_are_required_only_when_changed() {
+        let saved = |change: &dyn Fn(&mut rustgis_map::design::Snapping)| {
+            let mut project = Project::default();
+            change(&mut project.maps[0].editing.snapping);
+            serde_json::to_value(&project).unwrap()
+        };
+        assert!(saved(&|_| {}).get("requires").is_none());
+        let older = saved(&|s| {
+            s.enabled = true;
+            s.tolerance_px = 25.0;
+            (s.vertex, s.edge, s.end) = (false, false, false);
+        });
+        assert!(older.get("requires").is_none(), "{older}");
+        let changes: [&dyn Fn(&mut rustgis_map::design::Snapping); 5] =
+            [&|s| s.midpoint = false, &|s| s.intersection = false, &|s| s.center = false, &|s| s.quadrant = false, &|s| {
+                s.geometric_center = true
+            }];
+        for change in changes {
+            assert_eq!(saved(&change)["requires"], json!(["snapping-modes"]));
+        }
     }
 
     /// A saved MGRS graticule drawn on top in a color of its own (#1042 piece 8) reads back as it
@@ -4992,6 +6116,17 @@ mod tests {
         }
     }
 
+    /// An address that names no format may serve a GeoParquet (named by its contents), so a `crs`
+    /// given it is kept as one; one naming another format isn't.
+    #[test]
+    fn a_crs_for_an_address_naming_no_format_is_kept() {
+        let uses = |id, params| command_uses_parquet_crs_override(id, &params);
+        assert!(uses("layer.addUrl", json!({"url": "https://x.org/export", "crs": "EPSG:3857"})));
+        assert!(uses("layer.addDownload", json!({"crs": "EPSG:3857"})));
+        assert!(!uses("layer.addUrl", json!({"url": "https://x.org/a.geojson", "crs": "EPSG:3857"})));
+        assert!(!uses("layer.addUrl", json!({"url": "https://x.org/export"})));
+    }
+
     /// A node of an inline graph is checked as a step of a saved model is, by every capability: one
     /// sample for each entry of `COMMAND_CAPABILITIES`, each requiring exactly its own name, so an
     /// entry added later without a sample fails here. The walk takes a node's id and parameters as
@@ -5018,8 +6153,18 @@ mod tests {
         let samples: Vec<(&[&str], &str, Value)> = vec![
             (&["ascii-grid-crs"], "layer.addData", json!({"path": "grid.asc", "crs": "EPSG:32630"})),
             (&["geotiff-crs"], "layer.addData", json!({"path": "local.tif", "crs": "EPSG:31255"})),
+            (&["scan-exif"], "layer.addData", json!({"path": "photo.jpg", "as": "scan"})),
+            (&["scan-exif"], "layer.addUrl", json!({"url": "https://x.org/overlay.kmz "})),
+            (&["scan-exif"], "layer.addUrl", json!({"url": "https://x.org/photo.PNG?v=3"})),
+            (&["scan-exif"], "layer.addDownload", json!({"url": "https://x.org/photo.png", "id": 1})),
+            (&["scan-fit"], "raster.georeference", json!({"layer": "plate", "transform": "affine", "points": [], "keepSource": true})),
+            (&[], "raster.georeference", json!({"layer": "plate", "transform": "affine", "points": []})),
+            (&[], "layer.addData", json!({"path": "roads.kml", "layer": "roads"})),
+            (&[], "layer.addDataText", json!({"fileName": "points.kml", "text": "<kml><Placemark/></kml>"})),
             (&["slope-percent"], "raster.function", json!({"function": "slope", "units": "percent"})),
             (&["slope-percent"], "raster.functionChain", json!({"steps": [{"function": "slope", "units": "percent"}]})),
+            (&["terrain-method"], "raster.function", json!({"function": "slope", "method": "ground"})),
+            (&["terrain-method"], "raster.functionChain", json!({"steps": [{"function": "hillshade", "method": "ground"}]})),
             (&["tabulate-intersection-unit"], "tabulateIntersection", json!({"areaUnit": "ac"})),
             (&["tabulate-intersection-empty-zones"], "tabulateIntersection", json!({"includeEmptyZones": true})),
             (&["layout-element-background"], "layout.update", json!({"element": 1, "background": {}})),
@@ -5027,9 +6172,11 @@ mod tests {
             (&["graticule-mgrs"], "map.graticule", json!({"type": "mgrs"})),
             (&["graticule-on-top"], "map.graticule", json!({"onTop": true})),
             (&["graticule-color"], "map.graticule", json!({"color": "#000000"})),
+            (&["snapping-modes"], "edit.snapping", json!({"on": true, "midpoint": false})),
             (&["layout-element-ink"], "layout.import", json!({"text": ink_layout})),
             (&["layout-element-wrap"], "layout.addElement", json!({"kind": "text", "wrap": true})),
             (&["layout-text-block"], "layout.update", json!({"element": 1, "lineSpacing": 1.5})),
+            (&["layout-text-justify"], "layout.update", json!({"element": 1, "align": "justify"})),
             (&["layout-chart-data"], "layout.addElement", json!({"kind": "chart", "group": "Region"})),
             (&["layout-chart-look"], "layout.update", json!({"element": 1, "values": true})),
             (&["layout-chart-classes"], "layout.update", json!({"element": 1, "classes": true})),
@@ -5038,6 +6185,7 @@ mod tests {
             (&["layout-chart-outline"], "layout.update", json!({"element": 1, "barOutline": {"width": 1}})),
             (&["layout-chart-treemap"], "layout.update", json!({"element": 1, "form": "treemap"})),
             (&["layout-chart-percent"], "layout.update", json!({"element": 1, "percent": true})),
+            (&["layout-chart-range"], "layout.update", json!({"element": 1, "field2": "Kind"})),
             (&["layout-table-look"], "layout.update", json!({"element": 1, "header": false})),
             (&["layout-table-rows"], "layout.update", json!({"element": 1, "selectedOnly": true})),
             (&["layout-table-in-frame"], "layout.update", json!({"element": 1, "inFrameOnly": true})),
@@ -5048,11 +6196,19 @@ mod tests {
             (&["layout-section"], "layout.update", json!({"element": 1, "section": {"name": "A", "y": 0}})),
             (&["layout-profile"], "layout.import", json!({"text": profile_layout})),
             (&["layout-profile"], "layout.addElement", json!({"kind": "profile"})),
+            (&["layout-bivariate"], "layout.addElement", json!({"kind": "bivariate", "layer": "Towns"})),
+            (&["layout-bivariate"], "layout.update", json!({"element": 2, "xClasses": null})),
+            (&["layout-bivariate"], "layout.addElement", json!({"kind": "bivariate", "shares": null})),
+            (&["layout-bivariate", "layout-bivariate-shares"], "layout.addElement", json!({"kind": "bivariate", "shares": true})),
+            (&["layout-bivariate", "layout-bivariate-shares"], "layout.update", json!({"element": 2, "shares": false})),
             (&["layout-profile"], "layout.update", json!({"element": 2, "thickness": 20})),
             (&["layout-text-size"], "layout.update", json!({"element": 1, "textSize": 12})),
             (&["layout-legend-fit"], "layout.update", json!({"element": 1, "fit": "adjustSize"})),
             (&["layout-legend-class-labels"], "layout.update", json!({"element": 1, "classLabels": {"a": {"x": "X"}}})),
             (&["layout-legend-hidden-classes"], "layout.update", json!({"element": 1, "hiddenClasses": {"a": ["x"]}})),
+            (&["layout-legend-headings"], "layout.update", json!({"element": 1, "headings": [{"text": "H"}]})),
+            (&["layout-legend-patches"], "layout.update", json!({"element": 1, "patches": {"a": {"fill": "#8C8C8C"}}})),
+            (&["layout-legend-patches"], "layout.update", json!({"element": 1, "patches": {"a": {"x": {"outline": "#FFFFFF"}}}})),
             (&["layout-legend-counts"], "layout.update", json!({"element": 1, "showCounts": true})),
             (&["layout-legend-nested-sizes"], "layout.update", json!({"element": 1, "sizes": "nested"})),
             (&["layout-extent-indicators"], "layout.addElement", json!({"kind": "extentIndicator", "frame": 1, "of": 2})),
@@ -5066,6 +6222,20 @@ mod tests {
             (&["layout-frame-layer-shape"], "layout.addFrame", json!({"shape": {"layer": "Area"}})),
             (&["layout-frame-layer-shape"], "layout.update", json!({"element": 1, "shape": {"layer": "Area", "where": "n = 1"}})),
             (&["layout-frame-layer-shape"], "layout.update", json!({"element": 1, "shape": "circle"})),
+            (
+                &["layout-frame-layer-shape", "layout-frame-shape-buffer"],
+                "layout.addFrame",
+                json!({"shape": {"layer": "Area", "buffer": 2}}),
+            ),
+            (
+                &["layout-frame-layer-shape", "layout-frame-shape-buffer"],
+                "layout.update",
+                json!({"element": 1, "shape": {"layer": "Area", "buffer": -0.5}}),
+            ),
+            // No buffer, or one the command refuses, gives an older reader nothing to drop.
+            (&["layout-frame-layer-shape"], "layout.addFrame", json!({"shape": {"layer": "Area", "buffer": 0}})),
+            (&["layout-frame-layer-shape"], "layout.update", json!({"element": 1, "shape": {"layer": "Area", "buffer": null}})),
+            (&["layout-frame-layer-shape"], "layout.addFrame", json!({"shape": {"layer": "Area", "buffer": "2"}})),
             (&["layout-legend-subtitle"], "layout.update", json!({"element": 1, "subtitle": "a"})),
             (&["layout-legend-patch-size"], "layout.update", json!({"element": 1, "patchWidth": 20})),
             (&["layout-legend-patch-shape"], "layout.update", json!({"element": 1, "patchShape": "rounded"})),
@@ -5077,10 +6247,31 @@ mod tests {
             (&["layout-legend-column-breaks"], "layout.update", json!({"element": 1, "columnBreaks": ["a"]})),
             (&["layout-legend-one-row"], "layout.update", json!({"element": 1, "oneRow": true})),
             (&["layout-picture-source"], "layout.update", json!({"element": 1, "path": "logo.png"})),
+            (&["layout-picture-clip"], "layout.update", json!({"element": 1, "clip": "circle"})),
+            (&["layout-picture-clip"], "layout.addElement", json!({"kind": "picture", "image": "iVBORw0KGgo=", "clip": "rounded"})),
+            (&[], "layout.update", json!({"element": 1, "clip": "rectangle"})),
+            (&[], "layout.update", json!({"element": 1, "clip": " Rectangle "})),
+            (&["layout-picture-clip"], "layout.update", json!({"element": 1, "clip": "rectangle", "radius": 2})),
+            (&["layout-picture-clip"], "layout.update", json!({"element": 1, "clip": "star"})),
             (&[crate::project::LIDAR_CRS_OVERRIDE], "layer.addData", json!({"path": "survey.las", "crs": "EPSG:31980"})),
             (&[crate::project::DBF_ENCODING], "layer.addData", json!({"path": "places.shp", "encoding": 932})),
             (&[crate::project::PARQUET_COLUMNS], "layer.addUrl", json!({"url": "https://x.org/a.parquet", "columns": ["names.primary"]})),
+            (&[crate::project::PARQUET_CRS_OVERRIDE], "layer.addData", json!({"path": "a.parquet", "crs": "EPSG:3857"})),
+            (&[], "layer.addData", json!({"path": "a.parquet", "crs": ""})),
+            (
+                &[crate::project::PARQUET_CRS_OVERRIDE],
+                "layer.addDataBytes",
+                json!({"fileName": " a.parquet ", "data": "", "crs": "EPSG:3857"}),
+            ),
+            (&[crate::project::PARQUET_CRS_OVERRIDE], "layer.addUrl", json!({"url": "https://x.org/a.parquet?sig=1", "crs": "EPSG:3857"})),
             (&[crate::project::PARQUET_COLUMNS], "overture.add", json!({"theme": "addresses"})),
+            (&[crate::project::PARQUET_GEOMETRY_COLUMN], "layer.addData", json!({"path": "a.parquet", "layer": "centroid"})),
+            (
+                &[crate::project::PARQUET_GEOMETRY_COLUMN],
+                "layer.addDataBytes",
+                json!({"fileName": " buildings.parquet ", "layer": "centroid"}),
+            ),
+            (&[], "layer.addData", json!({"path": "a.parquet", "layer": " "})),
             (&[], "overture.add", json!({"theme": "addresses", "columns": []})),
             (&[], "overture.add", json!({"theme": "buildings"})),
             (&[], "overture.add", json!({"theme": "addresses", "tiles": true})),
@@ -5092,6 +6283,10 @@ mod tests {
             (&["label-obstacles"], "labels.placement", json!({"obstacleWeight": 9})),
             (&[crate::project::HEAT_MAP], "layer.aggregation", json!({"shape": "heatmap"})),
             (&[crate::project::POINT_CLUSTERS], "layer.aggregation", json!({"shape": "cluster"})),
+            (&[crate::project::FEATURES_MERGED], "layer.mergeFeatures", json!({"layer": "Countries", "on": true})),
+            (&[], "layer.mergeFeatures", json!({"layer": "Countries", "on": false})),
+            (&[crate::project::POLYGONS_INVERTED], "layer.invertPolygons", json!({"layer": "Countries", "on": true})),
+            (&[], "layer.invertPolygons", json!({"layer": "Countries", "on": false})),
             (&[crate::project::POINT_DISPLACEMENT], "layer.aggregation", json!({"shape": "displacement"})),
             (
                 &[crate::project::POINT_DISPLACEMENT, crate::project::DISPLACEMENT_CENTRE_OUTLINE],
@@ -5104,10 +6299,28 @@ mod tests {
             (&["label-stack"], "labels.placement", json!({"stack": true})),
             (&["label-shrink"], "labels.placement", json!({"minSize": 6})),
             (&["label-overrun"], "labels.placement", json!({"overrun": 0})),
-            (&["label-repel"], "labels.placement", json!({"repel": true})),
-            (&["label-repel"], "labels.placement", json!({"repel": {"direction": "y"}})),
+            (&["label-repel", "label-repel-breaks"], "labels.placement", json!({"repel": true})),
+            (&["label-repel", "label-repel-breaks"], "labels.placement", json!({"repel": {"direction": "y"}})),
+            (&["label-repel", "label-repel-breaks"], "labels.placement", json!({"repel": {"breaks": 2}})),
+            (&["label-repel", "label-repel-breaks"], "labels.placement", json!({"repel": {"breaks": 1}})),
             (&[], "labels.placement", json!({"repel": false})),
+            (&["label-priority"], "labels.placement", json!({"priorityField": "pop_max"})),
+            (&["label-priority"], "labels.placement", json!({"priorityReversed": true})),
+            (&[], "labels.placement", json!({"priorityField": null, "priorityReversed": false})),
+            (&[], "labels.placement", json!({"priorityField": " "})),
+            (&["label-callout-line"], "labels.placement", json!({"lineStyle": "underline"})),
+            (&[], "labels.placement", json!({"lineStyle": "simple"})),
+            (&[], "labels.placement", json!({"lineStyle": null})),
             (&["tile-resampling"], "map.addTiles", json!({"resampling": "nearest"})),
+            (&["tile-mask"], "map.setTiles", json!({"index": 0, "mask": "Countries"})),
+            (&[], "map.setTiles", json!({"index": 0, "mask": null})),
+            (&[], "map.setTiles", json!({"index": 0, "mask": " "})),
+            (&["tile-mask"], "map.addTiles", json!({"url": "https://tiles.example.com/{z}/{x}/{y}.png", "mask": "Countries"})),
+            (&[], "map.addTiles", json!({"url": "https://tiles.example.com/{z}/{x}/{y}.png", "mask": null})),
+            (&[], "map.addTiles", json!({"url": "https://tiles.example.com/{z}/{x}/{y}.png", "mask": " "})),
+            (&["tile-mask"], "service.add", json!({"url": "https://maps.example.com/wms", "layer": "roads", "mask": "Countries"})),
+            (&[], "service.add", json!({"url": "https://maps.example.com/wms", "layer": "roads", "mask": null})),
+            (&[], "service.add", json!({"url": "https://maps.example.com/wms", "layer": "roads", "mask": " "})),
             (&["raster-scaled"], "map.setTiles", json!({"index": 0, "scaled": true})),
             (&["raster-scaled"], "layer.addUrl", json!({"url": "https://x.org/b.tif", "cube": true, "scaled": true})),
             (&[], "map.setTiles", json!({"index": 0, "scaled": false})),
@@ -5225,6 +6438,8 @@ mod tests {
             (&["layer-shadow"], "layer.shadow", json!({"off": true})),
             (&["layer-glow"], "layer.glow", json!({"spread": 2})),
             (&["layer-glow"], "layer.glow", json!({"off": true})),
+            (&["layer-tone"], "layer.tone", json!({"saturation": -100})),
+            (&["layer-tone"], "layer.tone", json!({"reset": true})),
             (&["layer-credit"], "layer.credit", json!({"credit": "Example Agency"})),
             (&["layer-credit"], "layer.credit", json!({"credit": ""})),
             (&["layer-credit"], "layer.credit", json!({"credit": null})),
@@ -5251,6 +6466,16 @@ mod tests {
             (&["layout-element-rotation"], "layout.addElement", json!({"kind": "rectangle", "rotation": 30})),
             (&["layout-element-anchor"], "layout.addElement", json!({"kind": "rectangle", "anchor": {"frame": 1, "lon": 0, "lat": 0}})),
             (&["layout-element-shadow"], "layout.update", json!({"element": 1, "shadow": {}})),
+            (&[], "layout.update", json!({"element": 1, "shadow": null})),
+            (&["layout-element-shadow"], "layout.addElement", json!({"kind": "rectangle", "shadow": {}})),
+            (&["layout-element-shadow", "layout-ellipse-shadow"], "layout.addElement", json!({"kind": "circle", "shadow": {}})),
+            (
+                &["layout-element-background", "layout-element-shadow", "layout-frame-picture-text-shadow"],
+                "layout.addElement",
+                json!({"kind": "text", "background": {}, "shadow": {}}),
+            ),
+            (&["layout-element-shadow", "layout-frame-picture-text-shadow"], "layout.addElement", json!({"kind": "picture", "shadow": {}})),
+            (&[], "layout.addElement", json!({"kind": "rectangle", "shadow": null})),
             (
                 &["layout-element-shadow", "layout-ellipse-shadow"],
                 "layout.import",
@@ -5272,6 +6497,54 @@ mod tests {
             // An arrow on a line stroke (#882 piece 9b); a null one draws the line as before.
             (&["line-arrows"], "layer.lineStrokes", json!({"strokes": [{"width": 1, "arrow": {"heads": "both"}}]})),
             (&[], "layer.lineStrokes", json!({"strokes": [{"width": 1, "arrow": null}]})),
+            // A Z factor adjusted to the scale (#4000): only "adjusted", on a Shaded Relief, in a
+            // step or a recorded preset; none, null and another renderer are what an older reader runs.
+            (&["shaded-relief-z-scaling"], "raster.symbology", json!({"type": "shadedRelief", "zScaling": "adjusted"})),
+            (&["shaded-relief-z-scaling"], "raster.symbology", json!({"type": "shadedRelief", "zScaling": " Adjusted "})),
+            (&[], "raster.symbology", json!({"type": "shadedRelief", "zScaling": "none"})),
+            (&[], "raster.symbology", json!({"type": "shadedRelief", "zScaling": null})),
+            (&[], "raster.symbology", json!({"type": "stretch", "zScaling": "adjusted"})),
+            (
+                &["shaded-relief-z-scaling", "raster-relief-preset"],
+                "raster.reliefPreset",
+                json!({"preset": "Mine", "settings": {"zScaling": "adjusted"}}),
+            ),
+            // Tones (#3997): an object of colours, on a Shaded Relief, in a step or a recorded
+            // preset; null, false, a refused value and another renderer are what an older reader runs.
+            (&["shaded-relief-tones"], "raster.symbology", json!({"type": "shadedRelief", "tones": {"flat": "#E8E0D0"}})),
+            (&["shaded-relief-tones"], "raster.symbology", json!({"type": "shadedRelief", "tones": {}})),
+            (&[], "raster.symbology", json!({"type": "shadedRelief", "tones": null})),
+            (&[], "raster.symbology", json!({"type": "shadedRelief", "tones": false})),
+            (&[], "raster.symbology", json!({"type": "shadedRelief", "tones": {"flat": "blue"}})),
+            (&[], "raster.symbology", json!({"type": "stretch", "tones": {"flat": "#E8E0D0"}})),
+            // A preset passes over a tone's key it doesn't know and applies the rest: it asks for tones.
+            (
+                &["shaded-relief-tones", "raster-relief-preset"],
+                "raster.reliefPreset",
+                json!({"preset": "Mine", "settings": {"tones": {"flat": "#E8E0D0", "future": true}}}),
+            ),
+            (
+                &["shaded-relief-tones", "raster-relief-preset"],
+                "raster.reliefPreset",
+                json!({"preset": "Mine", "settings": {"tones": {"flat": "#E8E0D0"}}}),
+            ),
+            // Definition query on a standalone table (#4075): targeting "table" requires the
+            // capability; a layer query or null "table" does not.
+            (&["table-definition-query"], "layer.definitionQuery", json!({"table": 1, "where": "v > 5"})),
+            (&["table-definition-query"], "layer.definitionQuery", json!({"table": "Stats", "where": ""})),
+            (&[], "layer.definitionQuery", json!({"layer": "Cities", "where": "pop > 1"})),
+            (&[], "layer.definitionQuery", json!({"table": null, "where": "pop > 1"})),
+            // Needs attention exclusions: commands and `"excluded": true` on `attention.features`.
+            (
+                &["attention-exclusions"],
+                "attention.exclude",
+                json!({"layer": "Parcels", "kind": "geometry-invalid", "scope": "layer", "reason": "ok"}),
+            ),
+            (&["attention-exclusions"], "attention.include", json!({"layer": "Parcels", "kind": "geometry-invalid", "scope": "layer"})),
+            (&["attention-exclusions"], "attention.exclusions", json!({})),
+            (&["attention-exclusions"], "attention.features", json!({"layer": "Parcels", "kind": "geometry-invalid", "excluded": true})),
+            (&[], "attention.features", json!({"layer": "Parcels", "kind": "geometry-invalid", "excluded": false})),
+            (&[], "attention.features", json!({"layer": "Parcels", "kind": "geometry-invalid"})),
         ];
         let mut covered = std::collections::BTreeSet::new();
         for (capability, id, params) in samples {
@@ -5627,6 +6900,40 @@ mod tests {
         }
     }
 
+    /// A saved step that opens a project or imports a layout from its text requires
+    /// `layout-frame-shape-buffer` when a frame's polygons are buffered there, header or not, in a
+    /// script too, its key spelled with escapes or left out (a shape's values in order are read as
+    /// well); and only `layout-frame-layer-shape` when they aren't.
+    #[test]
+    fn a_step_whose_text_buffers_a_frames_shape_requires_it() {
+        let mut project: Value = serde_json::from_str(include_str!("../../../schema/fixtures/layout_frame_shape_buffer.rgis")).unwrap();
+        project.as_object_mut().unwrap().remove("requires");
+        let needs = |id: &str, params: Value| {
+            let found = model_capabilities(&[ModelStep { tool: id.into(), params }], None);
+            assert!(found.contains(&"layout-frame-layer-shape"), "{found:?}");
+            found.contains(&"layout-frame-shape-buffer")
+        };
+        for (shape, wanted) in [
+            (json!({"layer": "Massif", "buffer": 2.5}), true),
+            (json!({"layer": "Massif", "buffer": 0}), false),
+            (json!({"layer": "Massif"}), false),
+            (json!(["Massif", null, 2.5]), true),
+            (json!(["Massif", null, 0]), false),
+        ] {
+            project["layouts"][0]["elements"][0]["kind"]["MapFrame"]["shape"] = json!({"Layer": shape});
+            let (opened, layout) = (project.to_string(), project["layouts"][0].to_string());
+            for hide in [false, true] {
+                let spelled = |text: &str| if hide { text.replace("\"buffer\"", "\"b\\u0075ffer\"") } else { text.to_string() };
+                let (opened, layout) = (spelled(&opened), spelled(&layout));
+                assert_eq!(needs("project.openText", json!({"text": opened})), wanted, "{opened}");
+                assert_eq!(needs("layout.import", json!({"text": layout})), wanted, "{layout}");
+                assert_eq!(needs("report.existingTemplate", json!({"text": layout})), wanted, "{layout}");
+                let line = format!("project.openText {}", json!({"text": opened}));
+                assert_eq!(needs("script.run", json!({"script": line})), wanted, "in a script: {opened}");
+            }
+        }
+    }
+
     /// `report.existingTemplate` imports a layout file as `layout.import` does, so a step of it
     /// requires what a `layout.import` of the same file does (#3226), by `text` or by `data`. Every
     /// `layout_*` fixture is walked, so a capability added with one and read for `layout.import`
@@ -5670,11 +6977,19 @@ mod tests {
         for name in ONLY_FOR_COMMANDS {
             assert!(crate::project::CAPABILITIES.contains(&name), "{name} is exempt but is not a capability");
         }
+        // A capability read from the frames' maps as well as the layout, which a layout imported
+        // on its own doesn't bring: `layout_colorbar` (engine tests) checks the project and the
+        // layout file ask for it.
+        const NEEDS_THE_MAPS: [&str; 1] = ["layout-colorbar-classes"];
+        let exempt = |c: &&str| ONLY_FOR_COMMANDS.contains(c) || NEEDS_THE_MAPS.contains(c);
+        for name in NEEDS_THE_MAPS {
+            assert!(crate::project::CAPABILITIES.contains(&name), "{name} is exempt but is not a capability");
+        }
         assert!(crate::project::CAPABILITIES.iter().any(|c| c.starts_with("layout-")), "no layout capability is read");
         let wrong: Vec<_> = crate::project::CAPABILITIES
             .iter()
             .filter(|c| c.starts_with("layout-"))
-            .filter(|c| imported.contains(*c) == ONLY_FOR_COMMANDS.contains(c))
+            .filter(|c| imported.contains(*c) == exempt(c))
             .collect();
         assert!(wrong.is_empty(), "no layout fixture asks for these, or an exempt one is asked for: {wrong:?}");
         // A layout named, or read from a file with its own header (#2277), needs nothing.
@@ -5916,6 +7231,59 @@ mod tests {
         assert!(serde_json::to_value(&project).unwrap().get("requires").is_none());
     }
 
+    /// Every saved executable container protects ground-method terrain steps, while default/explicit
+    /// planar and non-executable notebook text stay readable without the capability.
+    #[test]
+    fn terrain_method_capability_follows_saved_executables() {
+        let mut fixture = Project::from_json(include_str!("../../../schema/fixtures/terrain_method.rgis")).unwrap();
+        assert_eq!(fixture.models[0].steps[0].params["steps"][0]["method"], "ground");
+        assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["terrain-method"]));
+        fixture.models.clear();
+        let base = serde_json::to_value(&fixture).unwrap();
+        for method in [None, Some("planar"), Some("ground")] {
+            let mut step = json!({"function": "slope", "layer": "DEM"});
+            if let Some(method) = method {
+                step["method"] = json!(method);
+            }
+            for (id, params) in [("raster.function", step.clone()), ("raster.functionChain", json!({"layer": "DEM", "steps": [step]}))] {
+                let script = format!("# Slope\n{id}= {params}");
+                for (field, value) in [
+                    ("models", json!([{"name": "Steps", "steps": [{"tool": id, "params": params}]}])),
+                    ("models", json!([{"name": "Graph", "graph": {"nodes": [{"id": "s", "kind": "tool", "tool": id, "params": params}]}}])),
+                    ("tasks", json!([{"name": "Task", "steps": [{"title": "Slope", "command": id, "params": params}]}])),
+                    (
+                        "tasks",
+                        json!([{"name": "Script", "steps": [{"title": "Slope", "command": "script.run", "params": {"script": script}}]}]),
+                    ),
+                    ("notebooks", json!([{"name": "Notebook", "cells": [{"kind": "code", "source": script}]}])),
+                    (
+                        "gp_history",
+                        json!([{"tool": "Slope", "params": {}, "command": [id, params], "ok": true, "messages": [], "millis": 0}]),
+                    ),
+                ] {
+                    let mut document = base.clone();
+                    document[field] = value;
+                    let project = Project::from_json(&document.to_string()).unwrap();
+                    let saved = serde_json::to_value(&project).unwrap();
+                    if method == Some("ground") {
+                        assert_eq!(saved["requires"], json!(["terrain-method"]), "{id} {field}");
+                    } else {
+                        assert!(saved.get("requires").is_none(), "{id} {field} {method:?}");
+                    }
+                }
+            }
+        }
+        let mut document = base;
+        let script = "raster.function {\"function\":\"hillshade\",\"method\":\"ground\"}";
+        document["notebooks"] = json!([
+            {"name": "Notes", "cells": [{"kind": "markdown", "source": script}]},
+            {"name": "Foreign", "cells": [{"kind": "code", "source": script}],
+             "jupyter": {"metadata": {"kernelspec": {"language": "python"}}}}
+        ]);
+        let project = Project::from_json(&document.to_string()).unwrap();
+        assert!(serde_json::to_value(&project).unwrap().get("requires").is_none());
+    }
+
     /// A saved import of a layout requires shadows only where the read keeps one, on a rectangle
     /// or an ellipse: one on a text is dropped. An ellipse's asks for its own capability too, which
     /// a rectangle's doesn't (#3458).
@@ -5950,6 +7318,49 @@ mod tests {
         let requires_of = |p: &Project| serde_json::to_value(p).unwrap()["requires"].clone();
         assert_eq!(requires_of(&project), json!(["layout-element-shadow"]));
         assert_eq!(requires_of(&fixture), json!(["layout-element-shadow", "layout-ellipse-shadow"]));
+    }
+
+    /// A saved import of a layout requires the shadows of map frames, pictures and texts where the
+    /// read keeps them: on a text with a background, not on one without; a rectangle's or an
+    /// ellipse's needs no more than before (#3458). Saved in a project, the fixture's frame, picture
+    /// and text require it.
+    #[test]
+    fn an_imported_frame_picture_or_text_shadow_is_required_where_it_is_kept() {
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/layout_frame_picture_text_shadow.rgis")).unwrap();
+        let layout = serde_json::to_value(&fixture.layouts[0]).unwrap();
+        let only = |element: Value| {
+            let mut l = layout.clone();
+            l["elements"] = json!([element]);
+            assert!(serde_json::from_value::<rustgis_map::layout::Layout>(l.clone()).is_ok(), "a layout that reads: {l}");
+            l
+        };
+        let element = |kind: Value| json!({"id": 1, "name": "E", "x": 10, "y": 10, "w": 40, "h": 10, "kind": kind, "shadow": {}});
+        let text = json!({"Text": {"text": "T", "size": 12, "color": [0, 0, 0, 255]}});
+        let mut boxed = element(text.clone());
+        boxed["background"] = json!({"fill": [255, 255, 255, 255]});
+        let cases = [
+            (layout.clone(), true),
+            (only(boxed), true),
+            (only(element(text)), false),
+            (only(element(json!({"Picture": {"image": ""}}))), true),
+            (only(element(json!({"Rectangle": {"fill": [255, 255, 255, 255], "outline": [0, 0, 0, 255], "width": 0.5}}))), false),
+        ];
+        for (layout, required) in cases {
+            let text = json!({"text": layout.to_string()});
+            let script = json!({"script": format!("layout.import= {text}")});
+            let capability = "layout-frame-picture-text-shadow";
+            assert_eq!(requires(capability, "layout.import", text.clone()), required, "{layout}");
+            assert_eq!(requires(capability, "script.run", script.clone()), required, "{layout}");
+        }
+        let requires_of = |p: &Project| serde_json::to_value(p).unwrap()["requires"].clone();
+        let shadows = json!(["layout-element-background", "layout-element-shadow", "layout-frame-picture-text-shadow"]);
+        assert_eq!(requires_of(&fixture), shadows);
+        // Without them, only the text's background.
+        let mut project = fixture.clone();
+        for e in &mut project.layouts[0].elements {
+            e.shadow = None;
+        }
+        assert_eq!(requires_of(&project), json!(["layout-element-background"]));
     }
 
     /// A layout element's background is required where it is saved, so an older reader refuses
@@ -6459,7 +7870,7 @@ mod tests {
         let sources: Vec<Option<&str>> = reread.layouts.iter().map(|l| l.elements[0].kind.picture_source()).collect();
         assert_eq!(sources, [Some("/data/logos/north.png"), Some("/data/logos/inset.png")]);
         assert_eq!(
-            layout_file_within(&fixture.layouts[1], Output::UNLIMITED)
+            layout_file_within(&fixture.layouts[1], &fixture.maps, Output::UNLIMITED)
                 .map(|b| String::from_utf8_lossy(&b).contains("layout-picture-source")),
             Ok(true)
         );
@@ -6514,6 +7925,67 @@ mod tests {
                 let requires = saved.get("requires").and_then(Value::as_array).cloned().unwrap_or_default();
                 let expected: Vec<Value> = if required { vec![json!("layout-picture-source")] } else { vec![] };
                 assert_eq!(requires, expected, "{id} {params}");
+            }
+        }
+    }
+
+    /// A justified text is required where it is saved (#5198), so an older reader refuses the
+    /// project instead of drawing its lines unspread and saving it again without it; so is a saved
+    /// command that justifies one. Another alignment, null or a value refused need nothing.
+    #[test]
+    fn text_justify_capability_follows_saved_layouts_and_commands() {
+        use rustgis_map::layout::ElementKind;
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/layout_text_justify.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["layout-element-wrap", "layout-text-justify"]));
+        let reread = Project::from_json(&saved.to_string()).unwrap();
+        assert!(reread.layouts[0].elements[1].kind.text_justifies());
+        assert!(!reread.layouts[0].elements[2].kind.text_justifies());
+        let mut clean = fixture;
+        for e in &mut clean.layouts[0].elements {
+            if let ElementKind::Text { text, size, color, bold, .. } = &e.kind {
+                e.kind = ElementKind::text(text.clone(), *size, *color, *bold);
+            }
+        }
+        let base = serde_json::to_value(&clean).unwrap();
+        assert!(base.get("requires").is_none() && !base["layouts"].to_string().contains("justify"), "a plain text needs nothing");
+        // A text written as a list of its fields' values, unnamed, reads as the named one does.
+        let listed = |justify: bool| {
+            let mut layout = saved["layouts"][0].clone();
+            let named = layout["elements"][1]["kind"]["Text"].clone();
+            let align = serde_json::to_value(rustgis_map::layout::TextAlign::default()).unwrap();
+            layout["elements"][1]["kind"]["Text"] = json!([named["text"], named["size"], named["color"], false, false, align, justify]);
+            // As `layout.import` reads it: from its text (a JSON value refuses a list for a variant).
+            let text = layout.to_string();
+            let read: rustgis_map::layout::Layout = serde_json::from_str(&text).unwrap();
+            assert_eq!(read.elements[1].kind.text_justifies(), justify);
+            assert!(!text.contains("justify"));
+            text
+        };
+        for (id, params, required) in [
+            ("layout.import", json!({"text": listed(true)}), true),
+            ("report.existingTemplate", json!({"text": listed(true)}), true),
+            ("layout.import", json!({"text": listed(false)}), false),
+            ("layout.addElement", json!({"kind": "text", "align": "justify"}), true),
+            ("layout.addElement", json!({"kind": "dynamicText", "align": " JUSTIFY "}), true),
+            ("layout.update", json!({"element": 2, "align": "justify"}), true),
+            ("layout.update", json!({"element": 2, "align": "center"}), false),
+            ("layout.update", json!({"element": 2, "align": null}), false),
+            ("layout.update", json!({"element": 2, "align": true}), false),
+            ("layout.update", json!({"element": 2, "align": "justified"}), false),
+            ("layout.import", json!({"text": saved["layouts"][0].to_string()}), true),
+            ("layout.import", json!({"text": base["layouts"][0].to_string()}), false),
+        ] {
+            let script = format!("{id}= {params}");
+            for value in [
+                json!([{"name": "Task", "steps": [{"title": "Text", "command": id, "params": params}]}]),
+                json!([{"name": "Script", "steps": [{"title": "Text", "command": "script.run", "params": {"script": script}}]}]),
+            ] {
+                let mut document = base.clone();
+                document["tasks"] = value;
+                let saved = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
+                let requires = saved.get("requires").and_then(Value::as_array).cloned().unwrap_or_default();
+                assert_eq!(requires.contains(&json!("layout-text-justify")), required, "{id} {params}");
             }
         }
     }
@@ -6866,6 +8338,71 @@ mod tests {
                 let saved = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
                 let expected = if required { json!(["layout-chart-treemap"]) } else { Value::Null };
                 assert_eq!(saved.get("requires").cloned().unwrap_or(Value::Null), expected, "{id} {params}");
+            }
+        }
+    }
+
+    /// A chart drawn as a range, or keeping a range's second field or end colours (#5314), requires
+    /// `layout-chart-range`, in a saved layout and in the commands that give one; bars without them
+    /// need nothing.
+    #[test]
+    fn chart_range_capability_follows_saved_layouts_and_commands() {
+        use rustgis_map::layout::{ChartForm, ChartOrder, ElementKind};
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/layout_chart_range.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["layout-chart-range"]));
+        let look = fixture.layouts[0].elements[1].kind.chart_look().unwrap();
+        assert_eq!((look.form, look.min), (ChartForm::Range, Some(-10.0)));
+        let names = fixture.layouts[0].elements[1].kind.chart_end_names();
+        assert_eq!(names, Some(["Residents", "visitors"].map(String::from)), "a blank name is its field's");
+        // Grouped, a range is one without a second field too, and orders by difference.
+        let groups = Project::from_json(include_str!("../../../schema/fixtures/layout_chart_range_groups.rgis")).unwrap();
+        assert_eq!(serde_json::to_value(&groups).unwrap()["requires"], json!(["layout-chart-data", "layout-chart-range"]));
+        let kind = &groups.layouts[0].elements[1].kind;
+        assert_eq!(
+            (kind.chart_form(), kind.chart_title().as_deref()),
+            (Some(ChartForm::Range), Some("Minimum and maximum of people by region"))
+        );
+        assert!(matches!(kind, ElementKind::Chart { order: ChartOrder::Difference, field2: None, .. }));
+        // Drawn as bars, its second field kept still requires it; without its own keys, nothing.
+        let mut kept = fixture;
+        if let ElementKind::Chart { form, end_colors, end_names, min, .. } = &mut kept.layouts[0].elements[1].kind {
+            (*form, *end_colors, *end_names, *min) = (ChartForm::Bars, None, None, None);
+        }
+        assert_eq!(serde_json::to_value(&kept).unwrap()["requires"], json!(["layout-chart-range"]));
+        if let ElementKind::Chart { field2, .. } = &mut kept.layouts[0].elements[1].kind {
+            *field2 = None;
+        }
+        let base = serde_json::to_value(&kept).unwrap();
+        assert!(base.get("requires").is_none(), "{base}");
+        for (id, params, required) in [
+            ("layout.addElement", json!({"kind": "chart", "form": "range"}), true),
+            ("layout.addElement", json!({"kind": "chart", "field2": "b"}), true),
+            ("layout.addElement", json!({"kind": "chart", "field2": ""}), false),
+            ("layout.addElement", json!({"kind": "legend", "field2": "b"}), false),
+            ("layout.update", json!({"element": 2, "endColors": ["#000000", "#FFFFFF"]}), true),
+            ("layout.update", json!({"element": 2, "endColors": null, "form": "bars"}), false),
+            ("layout.addElement", json!({"kind": "chart", "min": -1}), true),
+            ("layout.addElement", json!({"kind": "chart", "min": "auto", "endNames": null}), false),
+            ("layout.update", json!({"element": 2, "endNames": ["March", ""]}), true),
+            ("layout.import", json!({"text": saved["layouts"][0].to_string()}), true),
+        ] {
+            let mut document = base.clone();
+            document["tasks"] = json!([{"name": "Task", "steps": [{"title": "Chart", "command": id, "params": params}]}]);
+            let saved = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
+            let expected = if required { json!(["layout-chart-range"]) } else { Value::Null };
+            assert_eq!(saved.get("requires").cloned().unwrap_or(Value::Null), expected, "{id} {params}");
+        }
+        // A profile takes a minimum too, so one alone is read as a profile's, not a range's.
+        assert!(!command_uses_chart_range("layout.update", &json!({"element": 2, "min": -1})));
+        // An order by difference is a range's; the others are any chart's.
+        assert!(command_uses_chart_range("layout.update", &json!({"element": 2, "order": "difference"})));
+        assert!(!command_uses_chart_range("layout.update", &json!({"element": 2, "order": "layer"})));
+        for (order, required) in [("difference", true), ("layer", false)] {
+            let mut layout = base["layouts"][0].clone();
+            layout["elements"][1]["kind"]["Chart"]["order"] = json!(order);
+            for id in ["layout.import", "report.existingTemplate"] {
+                assert_eq!(command_uses_chart_range(id, &json!({"text": layout.to_string()})), required, "{id} {order}");
             }
         }
     }
@@ -7652,6 +9189,20 @@ mod tests {
         assert!(Project::from_json(&unknown.to_string()).unwrap_err().contains("future-terrain"));
     }
 
+    #[test]
+    fn jpeg_placement_requires_exif_only_when_the_scan_was_turned() {
+        let mut p = Project::from_json(include_str!("../../../schema/fixtures/scan_exif.rgis")).unwrap();
+        let layer = &p.map().layers[0];
+        let saved = serde_json::to_value(&p).unwrap();
+        assert_eq!(saved["requires"], json!(["scan-exif"]));
+        assert_eq!(json_bytes(&map_file_bytes(p.map()).unwrap())["requires"], saved["requires"]);
+        assert_eq!(json_bytes(&layer_file_bytes(layer).unwrap())["requires"], saved["requires"]);
+        p.maps[0].layers[0].raster.as_mut().unwrap().scan_exif = None;
+        let legacy = serde_json::to_value(&p).unwrap();
+        assert!(legacy.get("requires").is_none());
+        assert!(legacy["maps"][0]["layers"][0]["raster"].get("scan_exif").is_none());
+    }
+
     /// A Zarr window following the time slider (#1720) is required by name in a project, a map
     /// file and a layer file: an older reader would drop it and read the whole map at each step.
     #[test]
@@ -7676,9 +9227,10 @@ mod tests {
         assert!(Project::from_json(&unknown.to_string()).unwrap_err().contains("future-zarr"));
     }
 
-    /// A project's coordinate system and its first-layer option (#2032 C3a) are required by name:
-    /// an older reader would save the project again without them. A project with neither needs
-    /// nothing, and one listing a capability this release lacks is still refused by name.
+    /// A project's coordinate system (#2032 C3a) is required by name: an older reader would save
+    /// the project again without it. A project without one needs nothing, even while it waits to
+    /// take one from its first layer (as every new project does), and one listing a capability this
+    /// release lacks is still refused by name.
     #[test]
     fn a_project_coordinate_system_is_required_where_it_is_saved() {
         let text = include_str!("../../../schema/fixtures/project_crs.rgis");
@@ -7689,6 +9241,8 @@ mod tests {
         assert_eq!(saved["requires"], json!(["project-crs"]));
         assert_eq!(saved["coordinate_system"], json!({"Epsg": 2056}));
         p.coordinate_system = None;
+        let waiting = serde_json::to_value(&p).unwrap();
+        assert!(waiting.get("requires").is_none() && waiting["crs_from_first_layer"] == json!(true));
         p.crs_from_first_layer = false;
         let clean = serde_json::to_value(&p).unwrap();
         assert!(clean.get("requires").is_none() && clean.get("coordinate_system").is_none() && clean.get("crs_from_first_layer").is_none());
@@ -8092,6 +9646,8 @@ mod tests {
             "flats",
             "generalize",
             "adapt",
+            "z_adjust",
+            "tones",
             "texture",
             "sun_color",
             "shadow_color",
@@ -8100,6 +9656,8 @@ mod tests {
             value["raster"]["style"]["renderer"]["ShadedRelief"][field] = match field {
                 "rock" => serde_json::to_value(rustgis_map::raster::Rock::DEFAULT).unwrap(),
                 "flats" => json!({"amount": 0.0, "size": 6}),
+                "z_adjust" => json!({"power": 0.664, "factor": 0.024}),
+                "tones" => json!({"flat": [1, 2, 3, 255]}),
                 "balanced" => json!(true),
                 "sun_color" | "shadow_color" => serde_json::to_value(rustgis_map::Rgba::rgb(0xFF, 0xFB, 0xF3)).unwrap(),
                 _ => json!(0.4),
@@ -8120,6 +9678,8 @@ mod tests {
                     "flats" => "shaded-relief-flats",
                     "generalize" => "shaded-relief-generalize",
                     "adapt" => "shaded-relief-adapt",
+                    "z_adjust" => "shaded-relief-z-scaling",
+                    "tones" => "shaded-relief-tones",
                     "texture" => "shaded-relief-texture",
                     "sun_color" | "shadow_color" => "shaded-relief-light-color",
                     _ => "shaded-relief-effects",
@@ -8232,8 +9792,8 @@ mod tests {
         assert!(!plain_custom.needs_wkt());
 
         let base = populated_project();
-        assert!(!project_needs_wkt(&base));
-        assert_eq!(project_needs_wkt(&base), payload_saves_wkt(&base));
+        assert!(!project_any_saved_crs(&base, Crs::needs_wkt));
+        assert_eq!(project_any_saved_crs(&base, Crs::needs_wkt), payload_saves_wkt(&base));
 
         for (crs, expected) in [(wkt_crs, true), (plain_custom, false)] {
             let cases: Vec<(&str, Box<dyn FnOnce(&mut Project)>)> = vec![
@@ -8267,8 +9827,8 @@ mod tests {
             for (name, apply) in cases {
                 let mut p = populated_project();
                 apply(&mut p);
-                assert_eq!(project_needs_wkt(&p), expected, "{name}");
-                assert_eq!(project_needs_wkt(&p), payload_saves_wkt(&p), "{name}");
+                assert_eq!(project_any_saved_crs(&p, Crs::needs_wkt), expected, "{name}");
+                assert_eq!(project_any_saved_crs(&p, Crs::needs_wkt), payload_saves_wkt(&p), "{name}");
                 assert_eq!(p.required_capabilities().contains(&"crs-wkt"), expected, "{name}");
             }
 
@@ -8276,18 +9836,18 @@ mod tests {
             let mut p = populated_project();
             p.maps[0].layers[0].dataset.windowed = true;
             p.maps[0].layers[0].dataset.held_in = crs;
-            assert!(!project_needs_wkt(&p));
-            assert_eq!(project_needs_wkt(&p), payload_saves_wkt(&p));
+            assert!(!project_any_saved_crs(&p, Crs::needs_wkt));
+            assert_eq!(project_any_saved_crs(&p, Crs::needs_wkt), payload_saves_wkt(&p));
 
-            // Standalone Map::needs_wkt / Layer::needs_wkt agree with saves_wkt and bytes helpers.
+            // Standalone Map::any_saved_crs / Layer::any_saved_crs agree with saves_wkt and bytes helpers.
             let mut p = populated_project();
             p.maps[0].layers[0].dataset.crs = Some(crs);
             let map = &p.maps[0];
             let layer = &map.layers[0];
-            assert_eq!(map.needs_wkt(), expected);
-            assert_eq!(map.needs_wkt(), rustgis_data::raster::crs::saves_wkt(map));
-            assert_eq!(layer.needs_wkt(), expected);
-            assert_eq!(layer.needs_wkt(), rustgis_data::raster::crs::saves_wkt(layer));
+            assert_eq!(map.any_saved_crs(Crs::needs_wkt), expected);
+            assert_eq!(map.any_saved_crs(Crs::needs_wkt), rustgis_data::raster::crs::saves_wkt(map));
+            assert_eq!(layer.any_saved_crs(Crs::needs_wkt), expected);
+            assert_eq!(layer.any_saved_crs(Crs::needs_wkt), rustgis_data::raster::crs::saves_wkt(layer));
             let map_doc = json_bytes(&map_file_bytes(map).unwrap());
             let layer_doc = json_bytes(&layer_file_bytes(layer).unwrap());
             assert_eq!(map_doc.get("requires").and_then(|v| v.as_array()).is_some_and(|a| a.iter().any(|x| x == "crs-wkt")), expected);
@@ -8308,5 +9868,102 @@ mod north_svg_kind_tests {
         assert!(!adds_with_svg(&json!({"kind": "NorthArrow", "svg": "<svg/>"})));
         assert!(!adds_with_svg(&json!({"kind": " northArrow", "svg": "<svg/>"})));
         assert!(!adds_with_svg(&json!({"kind": "northArrow"})));
+    }
+
+    /// `commands_capabilities` decodes an inline zipped layout once across all capability
+    /// predicates, preserves detection for valid inline documents, deduplicates output, and bounds
+    /// total inflated bytes with `OpenedReads`.
+    #[test]
+    fn commands_capabilities_decodes_inline_zip_once_and_bounds_budget() {
+        use base64::Engine;
+
+        let mut layout =
+            Project::from_json(include_str!("../../../schema/fixtures/layout_extent_indicators.rgis")).unwrap().layouts.remove(0);
+        layout.day_first_date = true;
+        let layout_text = serde_json::to_string(&layout).unwrap();
+        let zip = rustgis_data::zip::write(&[("template.rgis".to_string(), layout_text.into_bytes())]).unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(zip);
+        let params = json!({"data": data});
+
+        INLINE_DECODE_COUNT.with(|c| c.set(0));
+        let caps = commands_capabilities([("report.existingTemplate", &params), ("report.existingTemplate", &params)]);
+        assert_eq!(
+            INLINE_DECODE_COUNT.with(Cell::get),
+            1,
+            "identical inline ZIP must decode once across all predicates and repeated steps"
+        );
+        assert!(caps.contains(&"layout-day-first-date"), "{caps:?}");
+        assert!(caps.contains(&"layout-extent-indicators"), "{caps:?}");
+
+        // Duplicate table-export-order inputs stay deduplicated.
+        let export_params = json!({"layer": "Cities", "sort": "name", "limit": 5});
+        let export_caps = commands_capabilities([("share.exportTable", &export_params), ("share.exportTable", &export_params)]);
+        assert_eq!(export_caps.iter().filter(|&&c| c == "table-export-order").count(), 1, "{export_caps:?}");
+
+        // Multiple distinct inline ZIPs exceeding the walk budget stop decoding and fall back to all capabilities.
+        let padded = |tag: &str| {
+            let mut copy = layout.clone();
+            copy.name = format!("{tag}-{}", "x".repeat(4000));
+            let text = serde_json::to_string(&copy).unwrap();
+            let zip = rustgis_data::zip::write(&[("template.rgis".to_string(), text.into_bytes())]).unwrap();
+            json!({"data": base64::engine::general_purpose::STANDARD.encode(zip)})
+        };
+        let p1 = padded("first");
+        let p2 = padded("second");
+        let p3 = padded("third");
+        let reads = OpenedReads::with_budget(5000);
+        INLINE_DECODE_COUNT.with(|c| c.set(0));
+        let capped = commands_capabilities_at(
+            [("report.existingTemplate", &p1), ("report.existingTemplate", &p2), ("report.existingTemplate", &p3)],
+            0,
+            &reads,
+        );
+        assert!(INLINE_DECODE_COUNT.with(Cell::get) <= 2, "budget must stop decoding once exhausted");
+        assert_eq!(capped.len(), super::super::CAPABILITIES.len(), "exhausted budget requires all capabilities conservatively");
+
+        // Multi-member ZIP charges every inflated matching member against the walk budget.
+        let small = serde_json::to_string(&layout).unwrap();
+        let extra = "y".repeat(4500);
+        let multi_zip =
+            rustgis_data::zip::write(&[("a.rgis".to_string(), small.clone().into_bytes()), ("b.rgismap".to_string(), extra.into_bytes())])
+                .unwrap();
+        let multi_params = json!({"data": base64::engine::general_purpose::STANDARD.encode(multi_zip)});
+        let multi_reads = OpenedReads::with_budget(small.len() as u64 + 6000);
+        let _ = commands_capabilities_at([("report.existingTemplate", &multi_params)], 0, &multi_reads);
+        assert!(
+            multi_reads.bytes.get() >= small.len() as u64 + 4500,
+            "all inflated ZIP members must be charged: {}",
+            multi_reads.bytes.get()
+        );
+
+        // Oversized inline presentation data over the walk budget marks the walk exhausted conservatively.
+        let big_presentation = json!({"data": "A".repeat(400)});
+        let tiny_reads = OpenedReads::with_budget(200);
+        let pres_caps = commands_capabilities_at([("presentation.import", &big_presentation)], 0, &tiny_reads);
+        assert_eq!(
+            pres_caps.len(),
+            super::super::CAPABILITIES.len(),
+            "oversized presentation.import data must exhaust walk conservatively"
+        );
+
+        // Damaged ZIPs (bad CRC/payload or truncated "PK" prefix) require nothing and never exhaust the walk.
+        let mut bad_crc_zip = rustgis_data::zip::write(&[("template.rgis".to_string(), small.into_bytes())]).unwrap();
+        let payload_offset = 30 + "template.rgis".len() + 4;
+        if let Some(byte) = bad_crc_zip.get_mut(payload_offset) {
+            *byte ^= 0xFF;
+        }
+        assert!(rustgis_data::zip::read(&bad_crc_zip).is_err(), "fixture must be a damaged ZIP");
+        let bad_crc_params = json!({"data": base64::engine::general_purpose::STANDARD.encode(&bad_crc_zip)});
+        assert!(commands_capabilities([("report.existingTemplate", &bad_crc_params)]).is_empty(), "damaged ZIP must not exhaust walk");
+        let pk_prefix = json!({"data": "UEs="});
+        assert!(commands_capabilities([("presentation.import", &pk_prefix)]).is_empty(), "truncated PK must not exhaust walk");
+
+        // Padded base64 whose decoded size fits the remaining budget is inspected instead of rejected.
+        let padded_style = json!({"data": "W10gIA=="});
+        let five_byte_reads = OpenedReads::with_budget(5);
+        assert!(
+            commands_capabilities_at([("style.add", &padded_style)], 0, &five_byte_reads).is_empty(),
+            "4-byte padded base64 must fit a 5-byte remaining budget"
+        );
     }
 }

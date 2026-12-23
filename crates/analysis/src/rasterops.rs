@@ -7,6 +7,25 @@ use std::ops::Range;
 use rustgis_data::raster::{BandStats, ColorHint, Crs, GeoTransform, Raster, Transformer};
 use rustgis_geom::{Coord, Extent};
 
+/// Grid refusal shared by interpolation, density, rasterization and workspace mosaics.
+pub fn grid_budget_error(width: usize, height: usize, allowed: usize) -> String {
+    fn grouped(value: usize) -> String {
+        let digits = value.to_string();
+        let mut text = String::with_capacity(digits.len() + digits.len() / 3);
+        for (i, digit) in digits.chars().enumerate() {
+            if i > 0 && (digits.len() - i).is_multiple_of(3) {
+                text.push(',');
+            }
+            text.push(digit);
+        }
+        text
+    }
+    rustgis_data::error::ErrorCode::MemoryBudgetExceeded.message(format!(
+        "The requested grid exceeds the memory budget.\nRequested grid: {} × {} cells\nAllowed cell count: {} cells\nUse a larger cell size or a smaller extent.",
+        grouped(width), grouped(height), grouped(allowed),
+    ))
+}
+
 /// The no-data value written by these operations.
 pub const NODATA: f32 = -3.4e38;
 /// The fewest pixels [`max_pixels`] allows, and its limit in the browser.
@@ -36,7 +55,7 @@ pub fn new_band<T: Clone>(w: usize, h: usize, fill: T) -> Result<Vec<T>, String>
 
 /// A new single- or multi-band raster on `r`'s grid.
 pub fn derive(r: &Raster, name: &str, bands: Vec<Vec<f32>>) -> Result<Raster, String> {
-    r.require_coordinates()?;
+    r.require_coordinates_coded()?;
     Raster::new(name, r.width, r.height, bands, r.transform, r.crs, Some(NODATA as f64), ColorHint::Gray, "Float32")
         .map_err(|e| e.to_string())
 }
@@ -48,7 +67,7 @@ pub fn derive(r: &Raster, name: &str, bands: Vec<Vec<f32>>) -> Result<Raster, St
 /// ([`BandStats::of_byte_counts`]), the same as [`Raster::new`] makes by reading the cells twice,
 /// one of the passes on one thread; cells that aren't whole numbers to 255 take that way instead.
 pub fn derive_hillshade(r: &Raster, name: &str, mut shade: Vec<f32>) -> Result<Raster, String> {
-    r.require_coordinates()?;
+    r.require_coordinates_coded()?;
     for v in &mut shade {
         if !v.is_finite() || *v < 1.0 {
             *v = 0.0;
@@ -233,11 +252,48 @@ impl TerrainCounter {
     }
 }
 
+/// How terrain functions (`slope`, `aspect`, `hillshade`) measure cell sizes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TerrainMethod {
+    /// Stored cell sizes (geographic rasters converted at their centre latitude): the default.
+    #[default]
+    Planar,
+    /// On a Mercator elevation model, each row's x and y cell sizes are scaled by
+    /// [`Crs::mercator_ground_scale`] at that row's centre latitude. Other coordinate systems
+    /// keep their planar cell sizes.
+    Ground,
+}
+
+impl TerrainMethod {
+    /// The method named `name` (`"planar"` or `"ground"`, ignoring ASCII case); `None` for any other.
+    pub fn named(name: &str) -> Option<TerrainMethod> {
+        if name.eq_ignore_ascii_case("planar") {
+            Some(TerrainMethod::Planar)
+        } else if name.eq_ignore_ascii_case("ground") {
+            Some(TerrainMethod::Ground)
+        } else {
+            None
+        }
+    }
+}
+
+/// Precomputed cell sizes for a terrain traversal: one pair for the whole raster, one per row
+/// for east-first Mercator rasters, or one per column for north-first (`+axis=neu`) Mercator rasters.
+enum GroundCells {
+    Fixed((f64, f64)),
+    ByRow(Vec<(f64, f64)>),
+    ByCol(Vec<(f64, f64)>),
+}
+
 /// Draw the interior from three borrowed rows; edges and no-data keep the scalar path. On
 /// `threads` threads (none: as many as pay off). Each output row is made from the
 /// three input rows around it and written where it lies, so rows go on several threads (#1252).
 /// Its cells measured on `ground` when given ([`Raster::cell_size_m_on`]), as the whole raster of
-/// which `r` is a part measures them, else on `r`'s own.
+/// which `r` is a part measures them, else on `r`'s own. With [`TerrainMethod::Ground`] on a
+/// Mercator raster, each row's (or column's, for north-first `+axis=neu` definitions) cell size is
+/// scaled by [`Crs::mercator_ground_scale`] at its centre latitude; any row or column whose scale
+/// cannot be computed refuses the run rather than silently falling back to planar.
+#[expect(clippy::too_many_arguments, reason = "internal traversal shared by terrain_reported and its parallel-equivalence tests")]
 fn terrain_counted_on(
     threads: Option<usize>,
     r: &Raster,
@@ -245,12 +301,56 @@ fn terrain_counted_on(
     zf: f64,
     ground: Option<&Extent>,
     core: Option<[usize; 4]>,
+    method: TerrainMethod,
     f: impl Fn(f64, f64) -> f64 + Sync,
 ) -> Result<(Vec<f32>, TerrainEdges), String> {
     let (w, h) = (r.width as usize, r.height as usize);
     let cell = ground.map_or_else(|| r.cell_size_m(), |g| r.cell_size_m_on(g));
+    let use_ground = method == TerrainMethod::Ground && r.crs.is_mercator();
+    let ground_cells = if use_ground {
+        if r.mercator_north_first() {
+            let mut cols = Vec::new();
+            cols.try_reserve_exact(w).map_err(|_| format!("raster is too wide ({w} columns)"))?;
+            for col in 0..w {
+                if col & 1023 == 0 {
+                    crate::control::check()?;
+                }
+                let Some(c) = r.mercator_col_cell_size(col) else {
+                    return Err(format!(
+                        "cannot compute Mercator ground scale for column {col} (latitude out of range); use method \"planar\" or clip the DEM away from the poles"
+                    ));
+                };
+                cols.push(c);
+            }
+            GroundCells::ByCol(cols)
+        } else {
+            let mut rows = Vec::new();
+            rows.try_reserve_exact(h).map_err(|_| format!("raster is too tall ({h} rows)"))?;
+            for row in 0..h {
+                if row & 1023 == 0 {
+                    crate::control::check()?;
+                }
+                let Some(c) = r.mercator_row_cell_size(row) else {
+                    return Err(format!(
+                        "cannot compute Mercator ground scale for row {row} (latitude out of range); use method \"planar\" or clip the DEM away from the poles"
+                    ));
+                };
+                rows.push(c);
+            }
+            GroundCells::ByRow(rows)
+        }
+    } else {
+        GroundCells::Fixed(cell)
+    };
+    let cell_at = |col: usize, row: usize| -> Option<(f64, f64)> {
+        match &ground_cells {
+            GroundCells::Fixed(c) => Some(*c),
+            GroundCells::ByRow(rows) => rows.get(row).copied(),
+            GroundCells::ByCol(cols) => cols.get(col).copied(),
+        }
+    };
     let counts = TerrainCounter::new(core);
-    let scalar = |c, row| {
+    let scalar_with = |c: i64, row: i64, cell: (f64, f64)| {
         z(r, data, c, row)?;
         let (x, y) = gradient(r, data, c, row, zf, cell)?;
         let value = f(x, y);
@@ -258,6 +358,10 @@ fn terrain_counted_on(
             counts.observe(r, data, c, row);
         }
         Some(value)
+    };
+    let scalar = |c: i64, row: i64| {
+        let cell = cell_at(c.max(0) as usize, row.max(0) as usize)?;
+        scalar_with(c, row, cell)
     };
     let Some(len) = w.checked_mul(h) else { return per_cell(r, 1, scalar).map(|pixels| (pixels, counts.finish())) };
     if w < 3 || h < 3 || data.len() != len {
@@ -273,8 +377,14 @@ fn terrain_counted_on(
         threads,
         || (),
         |_, row, line: &mut [f32]| {
+            let row_cell = match &ground_cells {
+                GroundCells::Fixed(c) => Some(*c),
+                GroundCells::ByRow(rows) => rows.get(row).copied(),
+                GroundCells::ByCol(_) => None,
+            };
+            let cell_for = |col: usize| -> Option<(f64, f64)> { row_cell.or_else(|| cell_at(col, row)) };
             // The first and last rows, and each row's first and last cells, take the edge path.
-            let edge = |col: usize| value(scalar(col as i64, row as i64));
+            let edge = |col: usize| value(cell_for(col).and_then(|c| scalar_with(col as i64, row as i64, c)));
             let (Some(top), Some(mid), Some(bottom)) = (
                 row.checked_sub(1).and_then(|t| data.get(t * w..(t + 1) * w)),
                 data.get(row * w..(row + 1) * w),
@@ -285,6 +395,33 @@ fn terrain_counted_on(
                 }
                 return;
             };
+            // Three rows without a no-data or non-finite cell, over a known cell size: no cell
+            // needs its neighbours checked, so the interior is a straight pass over the rows. The
+            // rows are looked at here, on the thread that makes the row, so Cancel is looked at
+            // between rows as for any other. The arithmetic is the general path's below, cell for
+            // cell.
+            if let Some(cell) = row_cell
+                && [top, mid, bottom].iter().all(|s| s.iter().all(|v| r.is_valid(*v)))
+                && w >= 3
+            {
+                let (sx, sy) = (r.transform.pixel_width.signum(), -r.transform.pixel_height.signum());
+                let (dx, dy) = (8.0 * cell.0, 8.0 * cell.1);
+                if let Some(first) = line.first_mut() {
+                    *first = edge(0);
+                }
+                if let Some(last) = line.last_mut() {
+                    *last = edge(w - 1);
+                }
+                let inner = line.get_mut(1..w - 1).unwrap_or_default();
+                for (o, ((t, m), bw)) in inner.iter_mut().zip(top.windows(3).zip(mid.windows(3)).zip(bottom.windows(3))) {
+                    let ([a, b0, c], [d, _, f0], [g, hh, i]) = (t, m, bw) else { continue };
+                    let [a, b0, c, d, f0, g, hh, i] = [a, b0, c, d, f0, g, hh, i].map(|v| f64::from(*v) * zf);
+                    let x = ((c + 2.0 * f0 + i) - (a + 2.0 * d + g)) / dx * sx;
+                    let y = ((a + 2.0 * b0 + c) - (g + 2.0 * hh + i)) / dy * sy;
+                    *o = value(Some(f(x, y)));
+                }
+                return;
+            }
             for (col, o) in line.iter_mut().enumerate() {
                 *o = if col == 0 || col + 1 == w {
                     edge(col)
@@ -295,6 +432,10 @@ fn terrain_counted_on(
                     if !r.is_valid(center) {
                         NODATA
                     } else if [a, b, c, d, f0, g, hh, i].iter().all(|v| r.is_valid(*v)) {
+                        let Some(cell) = cell_for(col) else {
+                            *o = NODATA;
+                            continue;
+                        };
                         let [a, b, c, d, f0, g, hh, i] = [a, b, c, d, f0, g, hh, i].map(|v| f64::from(v) * zf);
                         let x = ((c + 2.0 * f0 + i) - (a + 2.0 * d + g)) / (8.0 * cell.0) * r.transform.pixel_width.signum();
                         let y = ((a + 2.0 * b + c) - (g + 2.0 * hh + i)) / (8.0 * cell.1) * -r.transform.pixel_height.signum();
@@ -327,6 +468,7 @@ pub fn terrain_reported(
     zf: f64,
     ground: Option<&Extent>,
     core: Option<[usize; 4]>,
+    method: TerrainMethod,
     function: TerrainFunction,
 ) -> Result<(Vec<f32>, TerrainEdges, usize), String> {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -337,7 +479,7 @@ pub fn terrain_reported(
         _ => (0.0, 0.0),
     };
     let (cos_zen, sin_zen, cos_az, sin_az) = (zen.cos(), zen.sin(), az.cos(), az.sin());
-    let (pixels, edges) = terrain_counted_on(None, r, data, zf, ground, core, |gx, gy| match function {
+    let (pixels, edges) = terrain_counted_on(None, r, data, zf, ground, core, method, |gx, gy| match function {
         TerrainFunction::Slope => gx.hypot(gy).atan().to_degrees(),
         TerrainFunction::SlopePercent => {
             let value = 100.0 * gx.hypot(gy);
@@ -378,7 +520,7 @@ pub fn slope(r: &Raster, b: usize, zf: f64) -> Result<Vec<f32>, String> {
 /// [`slope`] of `r`, a part of a raster covering `ground`, its cells measured as the whole's are
 /// ([`Raster::cell_size_m_on`]); `None`: `r` is the whole.
 pub fn slope_on(r: &Raster, b: usize, zf: f64, ground: Option<&Extent>) -> Result<Vec<f32>, String> {
-    terrain_reported(r, b, zf, ground, None, TerrainFunction::Slope).map(|(pixels, _, _)| pixels)
+    terrain_reported(r, b, zf, ground, None, TerrainMethod::Planar, TerrainFunction::Slope).map(|(pixels, _, _)| pixels)
 }
 
 /// Slope as percent rise: 100 times the gradient magnitude, equivalent to 100 × tan(angle in radians).
@@ -401,7 +543,8 @@ pub const PERCENT_OVERFLOW: &str = "percent slope cells exceed the Float32 range
 /// part of a raster read with a margin, whose cells past the range the caller counts only where
 /// it keeps them.
 pub fn slope_percent_cells_on(r: &Raster, b: usize, zf: f64, ground: Option<&Extent>) -> Result<(Vec<f32>, usize), String> {
-    terrain_reported(r, b, zf, ground, None, TerrainFunction::SlopePercent).map(|(pixels, _, overflow)| (pixels, overflow))
+    terrain_reported(r, b, zf, ground, None, TerrainMethod::Planar, TerrainFunction::SlopePercent)
+        .map(|(pixels, _, overflow)| (pixels, overflow))
 }
 
 /// Aspect: the compass direction the slope faces, in degrees (flat cells are -1).
@@ -411,7 +554,7 @@ pub fn aspect(r: &Raster, b: usize) -> Result<Vec<f32>, String> {
 
 /// [`aspect`], as [`slope_on`].
 pub fn aspect_on(r: &Raster, b: usize, ground: Option<&Extent>) -> Result<Vec<f32>, String> {
-    terrain_reported(r, b, 1.0, ground, None, TerrainFunction::Aspect).map(|(pixels, _, _)| pixels)
+    terrain_reported(r, b, 1.0, ground, None, TerrainMethod::Planar, TerrainFunction::Aspect).map(|(pixels, _, _)| pixels)
 }
 
 /// Hillshade (1–255) lit from `azimuth` and `altitude` degrees: a cell in full shadow is 1, so
@@ -430,7 +573,8 @@ pub fn hillshade(r: &Raster, b: usize, azimuth: f64, altitude: f64, zf: f64) -> 
 /// (cos zenith − sin zenith · (gy · cos azimuth + gx · sin azimuth)) / √(1 + p²): a square root a
 /// cell and no trigonometry. Where 1 + p² overflows, the angles are taken instead.
 pub fn hillshade_on(r: &Raster, b: usize, azimuth: f64, altitude: f64, zf: f64, ground: Option<&Extent>) -> Result<Vec<f32>, String> {
-    terrain_reported(r, b, zf, ground, None, TerrainFunction::Hillshade { azimuth, altitude }).map(|(pixels, _, _)| pixels)
+    terrain_reported(r, b, zf, ground, None, TerrainMethod::Planar, TerrainFunction::Hillshade { azimuth, altitude })
+        .map(|(pixels, _, _)| pixels)
 }
 
 /// What a result says of its `n` cells whose value is finite but past the range of 32-bit floats,
@@ -696,8 +840,8 @@ pub fn source_cell(src: &Raster, target: &Raster, col: i64, row: i64) -> Option<
 
 /// `band`'s values resampled (nearest neighbour) onto `target`'s grid, through longitude/latitude.
 pub fn resample_to(src: &Raster, b: usize, target: &Raster) -> Result<Vec<f32>, String> {
-    src.require_coordinates()?;
-    target.require_coordinates()?;
+    src.require_coordinates_coded()?;
+    target.require_coordinates_coded()?;
     band(src, b)?;
     if same_grid(src, target) {
         let d = band(src, b)?;
@@ -1199,6 +1343,74 @@ fn viewshed_on(
     Ok(Viewshed { cells: out, through_gaps: through_gaps.into_inner(), read_nearest: read_nearest.into_inner() })
 }
 
+/// Refuses a cell size an interpolation's grid can't be made with: one that isn't above zero and,
+/// in degrees, one wider than the world, such as one given in metres. Its one cell was centred
+/// far past the world's longitudes, and rounding could put it past a pole too (#4592). A geographic
+/// `crs` is EPSG:4326, as in [`grid_over`].
+pub(crate) fn usable_cell(cell: f64, crs: Crs) -> Result<(), String> {
+    if !(cell.is_finite() && cell > 0.0) {
+        return Err("the cell size must be positive".into());
+    }
+    if crs.is_geographic() && cell > 360.0 {
+        return Err(format!(
+            "a cell of {cell}° is wider than the world (360°); give the cell size in degrees, the units of the system the raster is made in ({})",
+            crs.label()
+        ));
+    }
+    Ok(())
+}
+
+/// A grid of `cell` over `extent`, laid from its top-left corner: its columns and rows, the
+/// northing or latitude of its top edge, and what it leaves out. The rows are rounded up to whole
+/// cells. In degrees, a row whose centre would lie past a pole is left out, and the note says
+/// where the grid stops instead (#4592): rounding up reached past the south pole, and a raster
+/// named as the extent can reach half its cell past the north one. Under a cell so large that no
+/// row would be centred within the poles, one row is, on the pole: it covers the extent up to it.
+///
+/// A geographic `crs` is always EPSG:4326 here, so its units are degrees: the interpolations refuse
+/// any other geographic system for their grid ([`crate::projected_crs`]), one in grads included.
+pub(crate) fn grid_over(extent: &Extent, cell: f64, crs: Crs) -> (usize, usize, f64, Option<String>) {
+    let (w, h) = ((extent.width() / cell).ceil().max(1.0) as usize, (extent.height() / cell).ceil().max(1.0) as usize);
+    // A count past what `usize` holds is left for the callers to refuse: the rows past a pole
+    // can't be told from the others in it.
+    if !crs.is_geographic() || h == usize::MAX {
+        return (w, h, extent.max_y, None);
+    }
+    // The rows at the top centred past the north pole, and the end of those centred within the
+    // south one. A row centred on a pole is kept: a global grid registered on its cells' centres
+    // has one there, which rounding (90.025 - 90) / 0.05 would put a hair past it. The hair, in
+    // rows, is at most 1e-10°: less than a raster named as an extent may reach past the pole.
+    let on_the_pole = (1e-10 / cell).min(1e-9);
+    let skip = ((extent.max_y - 90.0) / cell - 0.5 - on_the_pole).ceil().max(0.0) as usize;
+    let last = ((extent.max_y + 90.0) / cell - 0.5 + on_the_pole).floor();
+    // Clamped before the cast: a tiny cell puts `last` past what `usize` holds, and adding one
+    // after a saturating cast would overflow; the grid's size is then refused by its callers.
+    let end = if last < 0.0 { 0 } else { (last + 1.0).min(h as f64) as usize };
+    if end <= skip {
+        return (w, 1, extent.max_y.clamp(cell / 2.0 - 90.0, cell / 2.0 + 90.0), None);
+    }
+    let top = extent.max_y - skip as f64 * cell;
+    let bottom = top - (end - skip) as f64 * cell;
+    let mut cut = Vec::new();
+    if skip > 0 {
+        cut.push(format!("starts at {}, below the extent's {}", latitude(top), latitude(extent.max_y)));
+    }
+    // A row left out only because rounding up added it to an extent the grid already covers says
+    // nothing.
+    if end < h && bottom > extent.min_y + on_the_pole * cell {
+        cut.push(format!("stops at {}, short of the extent's {}", latitude(bottom), latitude(extent.min_y)));
+    }
+    let note = (!cut.is_empty())
+        .then(|| format!("the grid {}, as a further row of {cell}° cells would be centred past the pole", cut.join(" and ")));
+    (w, end - skip, top, note)
+}
+
+/// A latitude as a notice gives it: degrees north or south, to a millionth.
+pub(crate) fn latitude(y: f64) -> String {
+    let v = (y.abs() * 1e6).round() / 1e6;
+    format!("{v}°{}", if y < 0.0 && v > 0.0 { "S" } else { "N" })
+}
+
 /// Inverse distance weighted interpolation of point values onto a grid in `crs`, from each cell's
 /// `neighbours` nearest points, or from every point (as QGIS does) when it is 0. The points,
 /// extent and cell size are in `crs`: degrees for longitude/latitude, where east-west distances
@@ -1420,15 +1632,13 @@ fn idw_on(
             None => "interpolation needs at least two points with values".into(),
         });
     }
-    if !(cell.is_finite() && cell > 0.0) {
-        return Err("the cell size must be positive".into());
-    }
+    usable_cell(cell, crs)?;
     if extent.is_empty() {
         return Err("the area to interpolate over is empty".into());
     }
-    let (w, h) = ((extent.width() / cell).ceil().max(1.0) as usize, (extent.height() / cell).ceil().max(1.0) as usize);
+    let (w, h, top, pole_note) = grid_over(extent, cell, crs);
     if w.saturating_mul(h) > max_pixels() / 4 {
-        return Err(format!("{w} × {h} cells is too many, more than this computer's {}; use a larger cell size", max_pixels() / 4));
+        return Err(grid_budget_error(w, h, max_pixels() / 4));
     }
     if !(power.is_finite() && power >= 0.0) {
         return Err("the distance coefficient must be zero or more".into());
@@ -1453,12 +1663,12 @@ fn idw_on(
         let index_bytes = crate::knn::index_bytes(points.len()).saturating_add(finite.retained_bytes());
         let per_thread = k.saturating_mul(std::mem::size_of::<crate::knn::Candidate>());
         if index_bytes.saturating_add(per_thread) > budget {
-            return Err(format!(
+            return Err(rustgis_data::error::ErrorCode::MemoryBudgetExceeded.message(format!(
                 "not enough memory to index {} points (needs about {} MiB, more than this computer's {} MiB scratch budget); filter or clip the points first",
                 points.len(),
                 index_bytes.saturating_add(per_thread).div_ceil(1 << 20),
                 budget / (1 << 20),
-            ));
+            )));
         }
         let work_per_cell = crate::knn::query_work(points.len(), k).saturating_add(k);
         // The cells' work only: the index build is the same at any cell size.
@@ -1502,7 +1712,7 @@ fn idw_on(
             )
         },
         |(near, pace, dy2): &mut (Vec<crate::knn::Candidate>, crate::control::Pace, [f64; IDW_BLOCK]), row, out: &mut [f32]| {
-            let y = extent.max_y - (row as f64 + 0.5) * cell;
+            let y = top - (row as f64 + 0.5) * cell;
             let x = |col: usize| extent.min_x + (col as f64 + 0.5) * cell;
             // East-west degrees shrink with latitude, which only changes by row; a projected
             // system's units don't.
@@ -1568,10 +1778,11 @@ fn idw_on(
     if let n @ 1.. = unfound.into_inner() {
         return Err(format!("IDW: {n} nearest-point lookups found no point; nothing was made"));
     }
-    let gt = GeoTransform { origin_x: extent.min_x, origin_y: extent.max_y, pixel_width: cell, pixel_height: -cell };
+    let gt = GeoTransform { origin_x: extent.min_x, origin_y: top, pixel_width: cell, pixel_height: -cell };
     let mut r = Raster::new(name, w as u32, h as u32, vec![data], gt, crs, Some(NODATA as f64), ColorHint::Gray, "Float32")
         .map_err(|e| e.to_string())?;
     finite.push_losses(&mut r);
+    r.lost.extend(pole_note.map(|n| rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedCells, n)));
     if let Some(note) = past_f32_note(past.into_inner()) {
         r.lost.push(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedValue, note));
     }
@@ -2444,11 +2655,11 @@ impl<'a> ClassMeans<'a> {
         let per = (bands.len() as u64).saturating_mul(16).saturating_add(64);
         let floor = ((256u64 << 20) / per.max(1)) as usize;
         if under > rustgis_data::memory::planned(floor, usize::MAX, per) {
-            return Err(format!(
+            return Err(rustgis_data::error::ErrorCode::MemoryBudgetExceeded.message(format!(
                 "its {under} training polygons over {} bands need {} MB for their sums and means, more than this computer can give now: use fewer training polygons or bands",
                 bands.len(),
                 (under as u64).saturating_mul(per) >> 20
-            ));
+            )));
         }
         let sums = windows
             .iter()
@@ -2627,6 +2838,382 @@ impl std::fmt::Display for PolygonTransformError {
 
 impl std::error::Error for PolygonTransformError {}
 
+#[derive(Clone, Copy)]
+struct BandEntry {
+    min_x: f64,
+    prefix_max_x: f64,
+    edge: usize,
+}
+
+#[derive(Default)]
+struct EdgeBand {
+    by_min_x: Vec<BandEntry>,
+    /// Non-horizontal edges in this band, sorted by `max_x` descending for ray-casting.
+    non_horiz_by_max_x: Vec<usize>,
+}
+
+/// Returns `(a, b)` for exterior edge `edge_idx`, borrowing `exterior` directly with no edge copy.
+#[inline]
+fn ring_edge(exterior: &[Coord], edge_idx: usize) -> Option<(Coord, Coord)> {
+    let prev_idx = if edge_idx == 0 { exterior.len().checked_sub(1)? } else { edge_idx - 1 };
+    Some((*exterior.get(prev_idx)?, *exterior.get(edge_idx)?))
+}
+
+impl EdgeBand {
+    fn finish(&mut self, exterior: &[Coord]) {
+        self.by_min_x.sort_by(|x, y| x.min_x.total_cmp(&y.min_x));
+        let mut running_max = f64::NEG_INFINITY;
+        for entry in &mut self.by_min_x {
+            if let Some((a, b)) = ring_edge(exterior, entry.edge) {
+                running_max = running_max.max(a.x.max(b.x));
+            }
+            entry.prefix_max_x = running_max;
+        }
+        self.non_horiz_by_max_x.sort_by(|&x, &y| {
+            let mx = ring_edge(exterior, x).map_or(f64::NEG_INFINITY, |(a, b)| a.x.max(b.x));
+            let my = ring_edge(exterior, y).map_or(f64::NEG_INFINITY, |(a, b)| a.x.max(b.x));
+            my.total_cmp(&mx)
+        });
+    }
+
+    fn for_each_overlapping_x(&self, exterior: &[Coord], min_x: f64, max_x: f64, mut visit: impl FnMut(Coord, Coord) -> bool) -> bool {
+        let upper = self.by_min_x.partition_point(|e| e.min_x <= max_x);
+        for entry in self.by_min_x.get(..upper).unwrap_or_default().iter().rev() {
+            if entry.prefix_max_x < min_x {
+                break;
+            }
+            if let Some((a, b)) = ring_edge(exterior, entry.edge)
+                && a.x.max(b.x) >= min_x
+                && !visit(a, b)
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Spatial index over one exterior ring's edges, borrowing the ring directly (no edge copies) and
+/// built once per polygon that has holes (#2643). Small rings (`<= 32` vertices) scan inline with
+/// zero heap allocation.
+struct ExteriorIndex<'a> {
+    exterior: &'a [Coord],
+    bands: Vec<EdgeBand>,
+    tall: EdgeBand,
+    ext_min_x: f64,
+    ext_max_x: f64,
+    ext_min_y: f64,
+    ext_max_y: f64,
+    band_span: f64,
+    eps: f64,
+}
+
+impl<'a> ExteriorIndex<'a> {
+    fn new(exterior: &'a [Coord]) -> Option<Self> {
+        let n = exterior.len();
+        if n < 3 {
+            return None;
+        }
+        let mut ext_min_x = f64::INFINITY;
+        let mut ext_max_x = f64::NEG_INFINITY;
+        let mut ext_min_y = f64::INFINITY;
+        let mut ext_max_y = f64::NEG_INFINITY;
+        let mut scale = 1.0_f64;
+        for &c in exterior {
+            ext_min_x = ext_min_x.min(c.x);
+            ext_max_x = ext_max_x.max(c.x);
+            ext_min_y = ext_min_y.min(c.y);
+            ext_max_y = ext_max_y.max(c.y);
+            scale = scale.max(c.x.abs()).max(c.y.abs());
+        }
+        let eps = (1e-11_f64).max(scale * 1e-11);
+        const DIRECT_SCAN_LIMIT: usize = 32;
+        if n <= DIRECT_SCAN_LIMIT {
+            return Some(Self {
+                exterior,
+                bands: Vec::new(),
+                tall: EdgeBand::default(),
+                ext_min_x,
+                ext_max_x,
+                ext_min_y,
+                ext_max_y,
+                band_span: 0.0,
+                eps,
+            });
+        }
+        let y_range = ext_max_y - ext_min_y;
+        let num_bands = if y_range > 0.0 { (n / 8).clamp(1, 512) } else { 1 };
+        let band_span = if num_bands > 1 { y_range / num_bands as f64 } else { 0.0 };
+        let mut index = Self {
+            exterior,
+            bands: (0..num_bands).map(|_| EdgeBand::default()).collect(),
+            tall: EdgeBand::default(),
+            ext_min_x,
+            ext_max_x,
+            ext_min_y,
+            ext_max_y,
+            band_span,
+            eps,
+        };
+        const MAX_BANDS_PER_EDGE: usize = 8;
+        for edge_idx in 0..n {
+            let Some((a, b)) = ring_edge(exterior, edge_idx) else { continue };
+            let min_x = a.x.min(b.x);
+            let max_x = a.x.max(b.x);
+            let min_y = a.y.min(b.y);
+            let max_y = a.y.max(b.y);
+            let b0 = index.band_index(min_y - eps);
+            let b1 = index.band_index(max_y + eps);
+            let non_horiz = a.y != b.y;
+            let entry = BandEntry { min_x, prefix_max_x: max_x, edge: edge_idx };
+            if b1.saturating_sub(b0) + 1 > MAX_BANDS_PER_EDGE {
+                index.tall.by_min_x.push(entry);
+                if non_horiz {
+                    index.tall.non_horiz_by_max_x.push(edge_idx);
+                }
+            } else {
+                for band_i in b0..=b1 {
+                    if let Some(band) = index.bands.get_mut(band_i) {
+                        band.by_min_x.push(entry);
+                        if non_horiz {
+                            band.non_horiz_by_max_x.push(edge_idx);
+                        }
+                    }
+                }
+            }
+        }
+        for band in &mut index.bands {
+            band.finish(exterior);
+        }
+        index.tall.finish(exterior);
+        Some(index)
+    }
+
+    fn band_index(&self, y: f64) -> usize {
+        if self.bands.len() <= 1 || self.band_span <= 0.0 {
+            return 0;
+        }
+        let raw = ((y - self.ext_min_y) / self.band_span).floor();
+        if !raw.is_finite() || raw <= 0.0 { 0 } else { (raw as usize).min(self.bands.len() - 1) }
+    }
+
+    /// Whether point `p` lies inside the exterior ring or on its boundary (within `eps` so holes
+    /// touching the exterior at a vertex or edge are still accepted).
+    fn contains_or_on(&self, p: Coord) -> bool {
+        let eps = self.eps;
+        if p.x < self.ext_min_x - eps || p.x > self.ext_max_x + eps || p.y < self.ext_min_y - eps || p.y > self.ext_max_y + eps {
+            return false;
+        }
+        let check_on = |ea: Coord, eb: Coord| -> bool {
+            let (min_y, max_y) = (ea.y.min(eb.y), ea.y.max(eb.y));
+            if max_y + eps < p.y || min_y - eps > p.y {
+                return true;
+            }
+            let (dx, dy) = (eb.x - ea.x, eb.y - ea.y);
+            let len2 = dx * dx + dy * dy;
+            let t = if len2 > 0.0 { ((p.x - ea.x) * dx + (p.y - ea.y) * dy) / len2 } else { 0.0 }.clamp(0.0, 1.0);
+            let (px, py) = (ea.x + t * dx, ea.y + t * dy);
+            (p.x - px).hypot(p.y - py) > eps
+        };
+        if self.bands.is_empty() {
+            let Some(mut prev) = self.exterior.last().copied() else { return false };
+            let mut inside = false;
+            for &cur in self.exterior {
+                if !check_on(prev, cur) {
+                    return true;
+                }
+                if (cur.y > p.y) != (prev.y > p.y) {
+                    let x_cross = prev.x + (p.y - prev.y) * (cur.x - prev.x) / (cur.y - prev.y);
+                    if p.x < x_cross {
+                        inside = !inside;
+                    }
+                }
+                prev = cur;
+            }
+            return inside;
+        }
+        let b = self.band_index(p.y);
+        if self.bands.get(b).is_some_and(|band| !band.for_each_overlapping_x(self.exterior, p.x - eps, p.x + eps, check_on)) {
+            return true;
+        }
+        if !self.tall.for_each_overlapping_x(self.exterior, p.x - eps, p.x + eps, check_on) {
+            return true;
+        }
+        // Standard ray-casting parity check; every exterior edge appears in at most one of
+        // `bands[b]` or `tall`, so no edge can be double-counted.
+        let mut inside = false;
+        let mut cast = |band: &EdgeBand| {
+            for &edge_idx in &band.non_horiz_by_max_x {
+                let Some((ea, eb)) = ring_edge(self.exterior, edge_idx) else { continue };
+                if ea.x.max(eb.x) < p.x {
+                    break;
+                }
+                if (eb.y > p.y) != (ea.y > p.y) {
+                    let x_cross = ea.x + (p.y - ea.y) * (eb.x - ea.x) / (eb.y - ea.y);
+                    if p.x < x_cross {
+                        inside = !inside;
+                    }
+                }
+            }
+        };
+        if let Some(band) = self.bands.get(b) {
+            cast(band);
+        }
+        cast(&self.tall);
+        inside
+    }
+
+    /// Checks whether segment `(a, b)` lies wholly inside or on the exterior ring (allowing shared
+    /// vertices and collinear boundary edges, while rejecting edges that cross a concavity).
+    fn segment_inside_exterior(&self, a: Coord, b: Coord) -> bool {
+        let eps = self.eps;
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let len2 = dx * dx + dy * dy;
+        if len2 <= eps * eps {
+            return true;
+        }
+        let seg_len = len2.sqrt();
+        let t_tol = eps / seg_len;
+        let (smin_x, smax_x) = (a.x.min(b.x) - eps, a.x.max(b.x) + eps);
+        let (smin_y, smax_y) = (a.y.min(b.y) - eps, a.y.max(b.y) + eps);
+        let mut splits: Vec<f64> = vec![0.0, 1.0];
+        let mut covered: Vec<(f64, f64)> = Vec::new();
+        let mut inspect_edge = |ea: Coord, eb: Coord| -> bool {
+            let (min_y, max_y) = (ea.y.min(eb.y), ea.y.max(eb.y));
+            if max_y < smin_y || min_y > smax_y {
+                return true;
+            }
+            let (ex, ey) = (eb.x - ea.x, eb.y - ea.y);
+            let edge_len = ex.hypot(ey);
+            let denom = dx * ey - dy * ex;
+            // `denom` and `seg_len * edge_len` share area units, so comparing their ratio against
+            // a dimensionless sine threshold works consistently at any coordinate scale.
+            let scale = seg_len * edge_len;
+            let non_parallel = edge_len > eps && denom.abs() > 1e-12 * scale;
+            if non_parallel {
+                let (rx, ry) = (ea.x - a.x, ea.y - a.y);
+                let t = (rx * ey - ry * ex) / denom;
+                let u = (rx * dy - ry * dx) / denom;
+                let u_tol = eps / edge_len;
+                // Strictly crossing an exterior edge means the segment leaves the exterior.
+                if t > t_tol && t < 1.0 - t_tol && u > u_tol && u < 1.0 - u_tol {
+                    return false;
+                }
+                if t > t_tol && t < 1.0 - t_tol && u >= -u_tol && u <= 1.0 + u_tol {
+                    splits.push(t);
+                }
+            }
+            if !non_parallel || denom.abs() <= 2.0 * eps * seg_len.max(edge_len) {
+                // Collinear or near-collinear exterior edge: record covered boundary intervals so
+                // shared collinear boundaries skip midpoint rescans, and record touching endpoints.
+                let da = ((ea.x - a.x) * dy - (ea.y - a.y) * dx).abs() / seg_len;
+                let db = ((eb.x - a.x) * dy - (eb.y - a.y) * dx).abs() / seg_len;
+                let ta = ((ea.x - a.x) * dx + (ea.y - a.y) * dy) / len2;
+                let tb = ((eb.x - a.x) * dx + (eb.y - a.y) * dy) / len2;
+                if da <= eps && db <= eps {
+                    let lo = ta.min(tb).max(0.0);
+                    let hi = ta.max(tb).min(1.0);
+                    if hi > lo {
+                        covered.push((lo, hi));
+                        if lo > t_tol && lo < 1.0 - t_tol {
+                            splits.push(lo);
+                        }
+                        if hi > t_tol && hi < 1.0 - t_tol {
+                            splits.push(hi);
+                        }
+                    }
+                } else {
+                    for (dist, t) in [(da, ta), (db, tb)] {
+                        if dist <= eps && t > t_tol && t < 1.0 - t_tol {
+                            splits.push(t);
+                        }
+                    }
+                }
+            }
+            true
+        };
+        if self.bands.is_empty() {
+            let Some(mut prev) = self.exterior.last().copied() else { return false };
+            for &cur in self.exterior {
+                let (min_x, max_x) = (prev.x.min(cur.x), prev.x.max(cur.x));
+                if max_x >= smin_x && min_x <= smax_x && !inspect_edge(prev, cur) {
+                    return false;
+                }
+                prev = cur;
+            }
+        } else {
+            let b0 = self.band_index(smin_y);
+            let b1 = self.band_index(smax_y);
+            for b in b0..=b1 {
+                if let Some(band) = self.bands.get(b)
+                    && !band.for_each_overlapping_x(self.exterior, smin_x, smax_x, &mut inspect_edge)
+                {
+                    return false;
+                }
+            }
+            if !self.tall.for_each_overlapping_x(self.exterior, smin_x, smax_x, &mut inspect_edge) {
+                return false;
+            }
+        }
+        covered.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let mut merged: Vec<(f64, f64)> = Vec::new();
+        for (lo, hi) in covered {
+            if let Some(last) = merged.last_mut()
+                && lo <= last.1 + t_tol
+            {
+                last.1 = last.1.max(hi);
+            } else {
+                merged.push((lo, hi));
+            }
+        }
+        splits.sort_by(f64::total_cmp);
+        splits.dedup_by(|x, y| (*x - *y).abs() <= t_tol);
+        for w in splits.windows(2) {
+            let (Some(&t0), Some(&t1)) = (w.first(), w.get(1)) else { continue };
+            let mid_t = 0.5 * (t0 + t1);
+            if mid_t <= 0.0 || mid_t >= 1.0 {
+                continue;
+            }
+            let ci = merged.partition_point(|&(lo, _)| lo <= mid_t);
+            if ci > 0 && merged.get(ci - 1).is_some_and(|&(_, hi)| mid_t <= hi) {
+                continue;
+            }
+            let mid = Coord::new(a.x + mid_t * dx, a.y + mid_t * dy);
+            if !self.contains_or_on(mid) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether `hole` lies wholly inside or on the indexed exterior ring (including every complete
+    /// hole edge), preventing even-odd scanline fill from counting a hole outside its exterior
+    /// ring or across a concave notch as positive area (#2643). Runs as one uncancelled step per
+    /// polygon (callers check Cancel between features).
+    fn contains_hole(&self, hole: &[Coord]) -> bool {
+        if hole.len() < 3 {
+            return false;
+        }
+        let eps = self.eps;
+        for &c in hole {
+            if c.x < self.ext_min_x - eps || c.x > self.ext_max_x + eps || c.y < self.ext_min_y - eps || c.y > self.ext_max_y + eps {
+                return false;
+            }
+        }
+        let Some(mut prev) = hole.last().copied() else { return false };
+        for &cur in hole {
+            if !self.contains_or_on(cur) {
+                return false;
+            }
+            if !self.segment_inside_exterior(prev, cur) {
+                return false;
+            }
+            prev = cur;
+        }
+        true
+    }
+}
+
 /// Transforms a single polygon's rings (exterior ring + optional holes) to WGS 84 lon/lat coordinates.
 ///
 /// - The exterior ring must have at least 3 points and all points must project successfully.
@@ -2653,31 +3240,49 @@ pub fn transform_polygon_to_lonlat(rings: &[Vec<Coord>], tr: Option<&Transformer
         return Err(PolygonTransformError::InvalidExterior("fewer than 3 vertices".into()));
     }
 
-    let mut out_rings = vec![ext_lonlat];
-    for (idx, hole) in rings.iter().skip(1).enumerate() {
-        let hole_num = idx + 1;
-        let mut hole_lonlat = Vec::with_capacity(hole.len());
-        for &c in hole {
-            if !c.is_finite() {
-                return Err(PolygonTransformError::InvalidHole { index: hole_num, reason: "non-finite coordinate".into() });
-            }
-            let ll = match tr {
-                Some(t) => t.to_lonlat(c).ok_or_else(|| PolygonTransformError::InvalidHole {
-                    index: hole_num,
-                    reason: "coordinate transformation failed".into(),
-                })?,
-                None => c,
-            };
-            if !ll.is_finite() {
-                return Err(PolygonTransformError::InvalidHole { index: hole_num, reason: "transformed coordinate is non-finite".into() });
-            }
-            hole_lonlat.push(ll);
-        }
-        if hole_lonlat.len() < 3 {
-            return Err(PolygonTransformError::InvalidHole { index: hole_num, reason: "fewer than 3 vertices".into() });
-        }
-        out_rings.push(hole_lonlat);
+    if rings.len() == 1 {
+        return Ok(vec![ext_lonlat]);
     }
+    let mut hole_rings = Vec::with_capacity(rings.len() - 1);
+    {
+        let exterior_index = ExteriorIndex::new(&ext_lonlat);
+        for (idx, hole) in rings.iter().skip(1).enumerate() {
+            let hole_num = idx + 1;
+            let mut hole_lonlat = Vec::with_capacity(hole.len());
+            for &c in hole {
+                if !c.is_finite() {
+                    return Err(PolygonTransformError::InvalidHole { index: hole_num, reason: "non-finite coordinate".into() });
+                }
+                let ll = match tr {
+                    Some(t) => t.to_lonlat(c).ok_or_else(|| PolygonTransformError::InvalidHole {
+                        index: hole_num,
+                        reason: "coordinate transformation failed".into(),
+                    })?,
+                    None => c,
+                };
+                if !ll.is_finite() {
+                    return Err(PolygonTransformError::InvalidHole {
+                        index: hole_num,
+                        reason: "transformed coordinate is non-finite".into(),
+                    });
+                }
+                hole_lonlat.push(ll);
+            }
+            if hole_lonlat.len() < 3 {
+                return Err(PolygonTransformError::InvalidHole { index: hole_num, reason: "fewer than 3 vertices".into() });
+            }
+            if exterior_index.as_ref().is_none_or(|ext| !ext.contains_hole(&hole_lonlat)) {
+                return Err(PolygonTransformError::InvalidHole {
+                    index: hole_num,
+                    reason: "hole extends outside its exterior ring".into(),
+                });
+            }
+            hole_rings.push(hole_lonlat);
+        }
+    }
+    let mut out_rings = Vec::with_capacity(1 + hole_rings.len());
+    out_rings.push(ext_lonlat);
+    out_rings.extend(hole_rings);
 
     Ok(out_rings)
 }
@@ -2813,10 +3418,17 @@ impl ToWorld<'_> {
             Self::Own(to) => to.vertex(c),
         }
     }
+
+    fn geographic_longitude_turn(&self) -> Option<(bool, f64)> {
+        match self {
+            Self::LonLat(tr) => tr.geographic_longitude_turn(),
+            Self::Own(to) => to.geographic_longitude_turn(),
+        }
+    }
 }
 
-/// Projects a complete ring to the raster grid without dropping failed vertices.
-fn project_ring(tr: ToWorld<'_>, t: &GeoTransform, ring: &[Coord]) -> Option<Vec<(f64, f64)>> {
+/// Projects a complete ring to world coordinates without dropping failed vertices.
+fn world_ring(tr: ToWorld<'_>, ring: &[Coord]) -> Option<Vec<Coord>> {
     if ring.len() < 3 {
         return None;
     }
@@ -2825,7 +3437,17 @@ fn project_ring(tr: ToWorld<'_>, t: &GeoTransform, ring: &[Coord]) -> Option<Vec
             if !c.is_finite() {
                 return None;
             }
-            let pt = t.to_pixel(tr.world(c)?);
+            let w = tr.world(c)?;
+            w.is_finite().then_some(w)
+        })
+        .collect()
+}
+
+/// Converts a world-space ring to raster pixel coordinates, adding `(shift_x, shift_y)`.
+fn pixels_ring(t: &GeoTransform, ring: &[Coord], shift_x: f64, shift_y: f64) -> Option<Vec<(f64, f64)>> {
+    ring.iter()
+        .map(|&c| {
+            let pt = t.to_pixel(Coord::new(c.x + shift_x, c.y + shift_y));
             (pt.0.is_finite() && pt.1.is_finite()).then_some(pt)
         })
         .collect()
@@ -2909,6 +3531,63 @@ struct Edge {
     b: (f64, f64),
 }
 
+/// Geographic longitude period and raster longitude span `(lat_first, turn, lo, hi)` for wrapping
+/// polygons onto 0..360 (or 0..400 in grads) geographic rasters (#2643).
+pub(crate) fn geographic_longitude_span(
+    geo_turn: Option<(bool, f64)>,
+    t: &GeoTransform,
+    size: (u32, u32),
+) -> Option<(bool, f64, f64, f64)> {
+    let (width, height) = size;
+    geo_turn.map(|(lat_first, turn)| {
+        let (lo, hi) = if lat_first {
+            let y0 = t.origin_y;
+            let y1 = t.origin_y + t.pixel_height * f64::from(height);
+            (y0.min(y1), y0.max(y1))
+        } else {
+            let x0 = t.origin_x;
+            let x1 = t.origin_x + t.pixel_width * f64::from(width);
+            (x0.min(x1), x0.max(x1))
+        };
+        (lat_first, turn, lo, hi)
+    })
+}
+
+/// Full-turn `(shift_x, shift_y)` offsets along the longitude axis whose shifted polygon has
+/// positive overlap with the raster's longitude span, or `[(0.0, 0.0)]` when non-geographic or
+/// disjoint (#2643).
+pub(crate) fn geographic_longitude_shifts(geo_span: Option<(bool, f64, f64, f64)>, world_rings: &[Vec<Coord>]) -> Vec<(f64, f64)> {
+    let Some((lat_first, turn, lo, hi)) = geo_span else {
+        return vec![(0.0, 0.0)];
+    };
+    if !turn.is_finite() || turn <= 0.0 || !lo.is_finite() || !hi.is_finite() || hi <= lo {
+        return vec![(0.0, 0.0)];
+    }
+    let (mut min_lon, mut max_lon) = (f64::INFINITY, f64::NEG_INFINITY);
+    for c in world_rings.iter().flatten() {
+        let lon = if lat_first { c.y } else { c.x };
+        min_lon = min_lon.min(lon);
+        max_lon = max_lon.max(lon);
+    }
+    if !min_lon.is_finite() || !max_lon.is_finite() {
+        return vec![(0.0, 0.0)];
+    }
+    let k_lo_f = ((lo - max_lon) / turn).floor();
+    let k_hi_f = ((hi - min_lon) / turn).ceil();
+    if !k_lo_f.is_finite() || !k_hi_f.is_finite() || k_lo_f.abs() > 1e9 || k_hi_f.abs() > 1e9 || (k_hi_f - k_lo_f) > 16.0 {
+        return vec![(0.0, 0.0)];
+    }
+    let (k_lo, k_hi) = (k_lo_f as i64, k_hi_f as i64);
+    let mut chosen = Vec::new();
+    for k in k_lo..=k_hi {
+        let shift = (k as f64) * turn;
+        if max_lon + shift > lo && min_lon + shift < hi {
+            chosen.push(if lat_first { (0.0, shift) } else { (shift, 0.0) });
+        }
+    }
+    if chosen.is_empty() { vec![(0.0, 0.0)] } else { chosen }
+}
+
 impl Placed {
     /// `None` when no polygon can be placed or none reaches the grid of `size` (columns, rows).
     /// The zero-based indices of the rejected parts are appended to `failed_parts`.
@@ -2920,19 +3599,36 @@ impl Placed {
         failed_parts: &mut Vec<usize>,
     ) -> Option<Self> {
         let (width, height) = size;
-        let parts: Vec<Vec<Vec<(f64, f64)>>> = polygons
-            .iter()
-            .enumerate()
-            .filter_map(|(index, rings)| {
-                // Reject a complete part if any ring fails, so a lost hole cannot enlarge it.
-                let part =
-                    if rings.is_empty() { None } else { rings.iter().map(|ring| project_ring(tr, t, ring)).collect::<Option<Vec<_>>>() };
-                if part.is_none() {
-                    failed_parts.push(index);
+        let geo_span = geographic_longitude_span(tr.geographic_longitude_turn(), t, size);
+        let mut parts: Vec<Vec<Vec<(f64, f64)>>> = Vec::new();
+        for (index, rings) in polygons.iter().enumerate() {
+            // Reject a complete part if any ring fails, so a lost hole cannot enlarge it.
+            let Some(world_part) =
+                (if rings.is_empty() { None } else { rings.iter().map(|ring| world_ring(tr, ring)).collect::<Option<Vec<_>>>() })
+            else {
+                failed_parts.push(index);
+                continue;
+            };
+            // On geographic rasters stored in 0..360 (or 0..400 in grads, or with zones in 0..360
+            // over -180..180), emit every full-turn shift along the longitude axis that overlaps
+            // the raster's longitude span (#2643).
+            let shifts = geographic_longitude_shifts(geo_span, &world_part);
+            let mut part_failed = false;
+            let mut shifted_parts = Vec::with_capacity(shifts.len());
+            for (shift_x, shift_y) in shifts {
+                if let Some(px_part) = world_part.iter().map(|ring| pixels_ring(t, ring, shift_x, shift_y)).collect::<Option<Vec<_>>>() {
+                    shifted_parts.push(px_part);
+                } else {
+                    part_failed = true;
+                    break;
                 }
-                part
-            })
-            .collect();
+            }
+            if part_failed {
+                failed_parts.push(index);
+            } else {
+                parts.extend(shifted_parts);
+            }
+        }
         let (mut c0, mut r0, mut c1, mut r1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
         for &(x, y) in parts.iter().flatten().flatten() {
             (c0, r0, c1, r1) = (c0.min(x), r0.min(y), c1.max(x), r1.max(y));
@@ -3120,7 +3816,7 @@ pub(crate) fn zonal_statistics_from(
     polygons: &[Vec<Vec<Coord>>],
     failed_parts: &mut Vec<usize>,
 ) -> Result<Vec<ZoneStats>, String> {
-    r.require_coordinates()?;
+    r.require_coordinates_coded()?;
     for &b in bands {
         if b >= r.band_count() {
             return Err(format!("band index {} is out of range: {} has {} bands", b + 1, r.name, r.band_count()));
@@ -3936,6 +4632,48 @@ impl Expr {
 mod tests {
     use super::*;
 
+    /// A grid in degrees leaves out a row centred past a pole and says where it starts or stops
+    /// instead (#4592): at the top, a box reaching half a degree past the north pole; at the bottom,
+    /// rows rounded up past the south one. A projected grid and one that fits are as they were, and
+    /// a cell too large for any row to be centred within the poles gives one row centred on the pole.
+    #[test]
+    fn a_grid_in_degrees_leaves_out_rows_centred_past_a_pole() {
+        let (w, h, top, note) = grid_over(&Extent::new(0.0, -10.0, 10.0, 90.5), 0.25, Crs::LonLat);
+        assert_eq!((w, h, top), (40, 400, 90.0));
+        assert_eq!(
+            note.as_deref(),
+            Some("the grid starts at 90°N, below the extent's 90.5°N, as a further row of 0.25° cells would be centred past the pole")
+        );
+        let (_, h, top, note) = grid_over(&Extent::new(-180.0, -90.0, 180.0, 90.0), 25.0, Crs::LonLat);
+        assert_eq!((h, top), (7, 90.0));
+        assert!(note.is_some_and(|n| n.starts_with("the grid stops at 85°S, short of the extent's 90°S")));
+        assert_eq!(grid_over(&Extent::new(-180.0, -80.0, 180.0, 80.0), 10.0, Crs::LonLat), (36, 16, 80.0, None));
+        assert_eq!(grid_over(&Extent::new(0.0, -1e7, 1e6, 1e7), 3e6, Crs::WebMercator), (1, 7, 1e7, None));
+        // A global grid of 0.05° or 0.9° cells registered on their centres, named as the extent,
+        // reaches half a cell past each pole: its rows centred on the poles are kept.
+        for cell in [0.05, 0.9] {
+            let e = Extent::new(-180.0 - cell / 2.0, -90.0 - cell / 2.0, 180.0 + cell / 2.0, 90.0 + cell / 2.0);
+            let (_, h, top, note) = grid_over(&e, cell, Crs::LonLat);
+            assert_eq!((h, top, note), ((180.0 / cell).round() as usize + 1, e.max_y, None), "{cell}");
+        }
+        // A cell so small that the rows to the south pole are past what `usize` holds: clamped, not
+        // an overflow, and the grid is the extent's own (its size is refused by the callers). On a
+        // 32-bit target that is already a cell of 1e-8°, over a grid of only 10 × 11.
+        let (_, h, _, note) = grid_over(&Extent::new(0.0, 45.0, 1e-7, 45.000_000_1), 1e-8, Crs::LonLat);
+        assert!((10..=11).contains(&h) && note.is_none(), "{h} {note:?}");
+        let (w, h, _, note) = grid_over(&Extent::new(0.0, 0.0, 1.0, 1.0), 1e-300, Crs::LonLat);
+        assert_eq!((w, h, note), (usize::MAX, usize::MAX, None));
+        // Nor is the grid cut at the pole down to one row when every count is past it.
+        assert_eq!(grid_over(&Extent::new(0.0, -90.5, 1e-20, 90.5), 1e-20, Crs::LonLat), (1, usize::MAX, 90.5, None));
+        // An extent by a pole under a cell larger than it is high, whose one row would be centred
+        // past the pole: it is centred on it, and covers the extent as far as the pole. What the
+        // second one asks for past 90.5° is no place, and no tool passes such an extent.
+        assert_eq!(grid_over(&Extent::new(0.0, -90.0, 10.0, -89.9), 1.0, Crs::LonLat), (10, 1, -89.5, None));
+        assert_eq!(grid_over(&Extent::new(0.0, 89.9, 10.0, 90.6), 1.0, Crs::LonLat), (10, 1, 90.5, None));
+        // A latitude that rounds to the equator is on neither side of it.
+        assert_eq!((latitude(-1e-7), latitude(-1e-6)), ("0°N".to_string(), "0.000001°S".to_string()));
+    }
+
     /// [`band_math_guarded`] on `threads` threads (none: as many as pay off).
     fn band_math_on(threads: Option<usize>, r: &Raster, expr: &str, undefined: &[Undefined]) -> Result<(Vec<f32>, usize, usize), String> {
         band_math_extras_on(threads, r, expr, undefined, &[])
@@ -3950,7 +4688,7 @@ mod tests {
         ground: Option<&Extent>,
         f: impl Fn(f64, f64) -> f64 + Sync,
     ) -> Result<Vec<f32>, String> {
-        terrain_counted_on(threads, r, data, zf, ground, None, f).map(|(pixels, _)| pixels)
+        terrain_counted_on(threads, r, data, zf, ground, None, TerrainMethod::Planar, f).map(|(pixels, _)| pixels)
     }
 
     /// A grid the machine can't hold is an error naming its size, not the end of the program
@@ -4590,6 +5328,44 @@ mod tests {
         assert_eq!(cells_on_path(&polar, &[a, b]).map(|(n, _)| n), Some(apart));
     }
 
+    /// On flat world grids that stop at 180°, a line from 179.99° to 180.01° reads the ground all the
+    /// way and sees its end, as one to -179.99° does (#4593), with a sample on 180° itself too, and
+    /// keeps the longitudes it was given. A grid that goes on past 180° (from 0 to 360°, or in a
+    /// Mercator about 150° E) is read there at 190° to 195° and at -170° to -165° alike.
+    #[test]
+    fn a_line_past_180_reads_the_ground_of_a_projected_grid() {
+        let half = std::f64::consts::PI * rustgis_geom::MERCATOR_R;
+        let flat = |crs: Crs, x: f64, w: u32, cell: f64| {
+            let gt = GeoTransform { origin_x: x, origin_y: cell * 1.5, pixel_width: cell, pixel_height: -cell };
+            Raster::new("flat", w, 3, vec![vec![0.0; w as usize * 3]], gt, crs, None, ColorHint::Gray, "Float32")
+                .unwrap_or_else(|e| panic!("{e}"))
+        };
+        let epsg = |code: u32| Crs::from_epsg(code).unwrap_or_else(|| panic!("{code}"));
+        let no_ground = |prof: &[(f64, Coord, Option<f64>)]| prof.iter().filter(|p| p.2.is_none()).count();
+        for code in [3857, 3395] {
+            let world = flat(epsg(code), -half, 2000, half / 1000.0);
+            let from = Coord::new(179.99, 0.0);
+            for lon in [180.01, -179.99] {
+                let to = Coord::new(lon, 0.0);
+                // With 101 samples one is on 180°.
+                for samples in [100, 101] {
+                    let prof = profile(&world, 0, &[from, to], samples);
+                    assert_eq!((prof.len(), no_ground(&prof)), (samples, 0), "EPSG:{code} to {lon}, {samples} samples");
+                }
+                let (seen, prof) = line_of_sight(&world, 0, from, to, 1.7, 2.0, 400).unwrap_or_else(|| panic!("no line of sight"));
+                assert!(seen && prof.iter().all(|p| p.2 == Some(0.0)), "EPSG:{code} to {lon}");
+            }
+            let prof = profile(&world, 0, &[from, Coord::new(180.01, 0.0)], 100);
+            assert!(prof.iter().all(|p| (179.99..=180.01).contains(&p.1.x)), "EPSG:{code}: the longitudes given");
+        }
+        let cell = half / 1000.0;
+        for (name, grid) in [("0 to 360°", flat(Crs::LonLat, 0.0, 720, 0.5)), ("EPSG:3832", flat(epsg(3832), 0.0, 500, cell))] {
+            for (from, to) in [(190.0, 195.0), (-170.0, -165.0)] {
+                assert_eq!(no_ground(&profile(&grid, 0, &[Coord::new(from, 0.0), Coord::new(to, 0.0)], 50)), 0, "{name} from {from}");
+            }
+        }
+    }
+
     /// A line's cells are the larger of its column and row offsets, rounded up, the short way
     /// round as the profile runs: one cell across the antimeridian on a grid one turn wide (not
     /// 359), 9 on a regional grid the far end lies off, 10 on a grid from 0 to 360°, in NAD83 as
@@ -5032,20 +5808,50 @@ mod tests {
         let mut r = Raster::new("height", 5, 5, vec![values], gt, Crs::WebMercator, Some(-9999.0), ColorHint::Gray, "Float32").unwrap();
         let f = |x: f64, y: f64| x.hypot(y).atan().to_degrees();
         let data = band(&r, 0).unwrap();
-        let (want, full) = terrain_counted_on(Some(1), &r, data, 1.0, None, Some([0, 0, 5, 5]), f).unwrap();
+        let (want, full) = terrain_counted_on(Some(1), &r, data, 1.0, None, Some([0, 0, 5, 5]), TerrainMethod::Planar, f).unwrap();
         assert_eq!(full, TerrainEdges { clamped: 16, filled: 8, at_most: false });
         assert_eq!(want[12], NODATA);
         for threads in [2, 7] {
-            let (got, counts) = terrain_counted_on(Some(threads), &r, data, 1.0, None, Some([0, 0, 5, 5]), f).unwrap();
+            let (got, counts) =
+                terrain_counted_on(Some(threads), &r, data, 1.0, None, Some([0, 0, 5, 5]), TerrainMethod::Planar, f).unwrap();
             assert_eq!(got, want);
             assert_eq!(counts, full);
         }
-        let (got, inner) = terrain_counted_on(Some(1), &r, data, 1.0, None, Some([1, 1, 4, 4]), f).unwrap();
+        let (got, inner) = terrain_counted_on(Some(1), &r, data, 1.0, None, Some([1, 1, 4, 4]), TerrainMethod::Planar, f).unwrap();
         assert_eq!(got, want, "counting a core does not clip the computed raster");
         assert_eq!(inner, TerrainEdges { clamped: 0, filled: 8, at_most: false });
         r.bands[0].data[12] = 10.0;
-        let (_, clean) = terrain_counted_on(Some(1), &r, band(&r, 0).unwrap(), 1.0, None, Some([1, 1, 4, 4]), f).unwrap();
+        let (_, clean) =
+            terrain_counted_on(Some(1), &r, band(&r, 0).unwrap(), 1.0, None, Some([1, 1, 4, 4]), TerrainMethod::Planar, f).unwrap();
         assert_eq!(clean, TerrainEdges::default());
+    }
+
+    #[test]
+    fn ground_terrain_matches_across_threads_for_east_and_north_first_mercator() {
+        let f = |x: f64, y: f64| x.hypot(y).atan().to_degrees();
+        let (w, h) = (15u32, 17u32);
+        let values: Vec<f32> = (0..w * h).map(|i| ((i % w) as f32 * 5.0) + ((i / w) as f32 * 3.0)).collect();
+        let web_gt = GeoTransform { origin_x: 0.0, origin_y: 8_399_737.0, pixel_width: 30_000.0, pixel_height: -30_000.0 };
+        let web = Raster::new("web", w, h, vec![values.clone()], web_gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
+        let neu_crs = Crs::parse("+proj=merc +datum=WGS84 +axis=neu +units=m +no_defs").unwrap();
+        let neu_gt = GeoTransform { origin_x: 3_500_000.0, origin_y: 0.0, pixel_width: 300_000.0, pixel_height: -300_000.0 };
+        let neu = Raster::new("neu", w, h, vec![values], neu_gt, neu_crs, None, ColorHint::Gray, "Float32").unwrap();
+        assert!(!web.mercator_north_first());
+        assert!(neu.mercator_north_first());
+        for raster in [web, neu] {
+            let data = band(&raster, 0).unwrap();
+            let (want, want_edges) = terrain_counted_on(Some(1), &raster, data, 1.0, None, None, TerrainMethod::Ground, f).unwrap();
+            for threads in [2, 7] {
+                let (got, edges) = terrain_counted_on(Some(threads), &raster, data, 1.0, None, None, TerrainMethod::Ground, f).unwrap();
+                assert_eq!(
+                    got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "{} threads={threads}",
+                    raster.name
+                );
+                assert_eq!(edges, want_edges);
+            }
+        }
     }
 
     #[test]
@@ -5184,6 +5990,66 @@ mod tests {
         assert_eq!(out.bands[0].stats.count, 24);
     }
 
+    /// Rows without a no-data or NaN cell are made in a straight pass over the three rows around
+    /// them; any other row goes cell by cell, checking each neighbour. Both give the same cells:
+    /// the same terrain with a no-data cell at the end of every row (so every row goes cell by
+    /// cell) and with that cell valid (so every row goes straight) agrees, bit for bit, wherever a
+    /// cell's neighbours don't reach that column.
+    #[test]
+    fn terrain_over_clean_rows_equals_terrain_cell_by_cell() {
+        let (w, h) = (37usize, 29usize);
+        let height =
+            |col: usize, row: usize| 100.0 + 40.0 * (col as f32 / 5.0).sin() + 25.0 * (row as f32 / 3.0).cos() + (col * row % 7) as f32;
+        let make = |hole: bool, crs: Crs, gt: GeoTransform| {
+            let mut cells: Vec<f32> = (0..w * h).map(|i| height(i % w, i / w)).collect();
+            if hole {
+                (0..h).for_each(|row| cells[row * w + w - 1] = -9999.0);
+            }
+            Raster::new("dem", w as u32, h as u32, vec![cells], gt, crs, Some(-9999.0), ColorHint::Gray, "Float32")
+                .unwrap_or_else(|e| panic!("{e}"))
+        };
+        let projected = GeoTransform { origin_x: 500_000.0, origin_y: 5_000_000.0, pixel_width: 30.0, pixel_height: -30.0 };
+        let degrees = GeoTransform { origin_x: 8.0, origin_y: 47.0, pixel_width: 0.0003, pixel_height: -0.0002 };
+        // A north-up grid, one whose rows run south to north, one whose columns run east to west, and
+        // one in degrees.
+        let flipped = GeoTransform { pixel_height: 30.0, origin_y: 4_999_000.0, ..projected };
+        let mirrored = GeoTransform { pixel_width: -30.0, origin_x: 501_000.0, ..projected };
+        // A Mercator grid measured on the ground has a cell size for each row.
+        let web = GeoTransform { origin_x: 0.0, origin_y: 8_399_737.0, pixel_width: 30_000.0, pixel_height: -30_000.0 };
+        let planar = TerrainMethod::Planar;
+        for (label, crs, gt, method) in [
+            ("projected", Crs::from_epsg(32632).unwrap(), projected, planar),
+            ("flipped", Crs::from_epsg(32632).unwrap(), flipped, planar),
+            ("mirrored", Crs::from_epsg(32632).unwrap(), mirrored, planar),
+            ("degrees", Crs::LonLat, degrees, planar),
+            ("mercator on the ground", Crs::WebMercator, web, TerrainMethod::Ground),
+        ] {
+            let (straight, by_cell) = (make(false, crs, gt), make(true, crs, gt));
+            let functions = [
+                ("slope", TerrainFunction::Slope),
+                ("slope percent", TerrainFunction::SlopePercent),
+                ("aspect", TerrainFunction::Aspect),
+                ("hillshade", TerrainFunction::Hillshade { azimuth: 315.0, altitude: 45.0 }),
+            ];
+            for (name, function) in functions {
+                let run =
+                    |r: &Raster| terrain_reported(r, 0, 1.3, None, None, method, function).map(|(pixels, _, _)| pixels).unwrap_or_default();
+                let (a, b) = (run(&straight), run(&by_cell));
+                assert_eq!((a.len(), b.len()), (w * h, w * h), "{label} {name}");
+                let mut compared = 0;
+                for row in 1..h - 1 {
+                    // Columns 1 to w - 3: a cell there has no neighbour in the last column.
+                    for col in 1..w - 2 {
+                        let i = row * w + col;
+                        assert_eq!(a[i].to_bits(), b[i].to_bits(), "{label} {name} at column {col}, row {row}: {} against {}", a[i], b[i]);
+                        compared += usize::from(a[i] != NODATA);
+                    }
+                }
+                assert_eq!(compared, (h - 2) * (w - 3), "{label} {name}: every cell compared has a value");
+            }
+        }
+    }
+
     #[test]
     fn polygon_mask_fills_polygons_and_cuts_holes() {
         let r = ramp();
@@ -5270,7 +6136,15 @@ mod tests {
             let found = polygon_mask_on(ToWorld::LonLat(&tr), &t, (width, height), &polygons, &mut Vec::new()).unwrap();
             let parts: Vec<Vec<Vec<(f64, f64)>>> = polygons
                 .iter()
-                .map(|rings| rings.iter().map(|ring| project_ring(ToWorld::LonLat(&tr), &t, ring).unwrap()).collect())
+                .map(|rings| {
+                    rings
+                        .iter()
+                        .map(|ring| {
+                            let world = world_ring(ToWorld::LonLat(&tr), ring).unwrap();
+                            pixels_ring(&t, &world, 0.0, 0.0).unwrap()
+                        })
+                        .collect()
+                })
                 .collect();
             let want = plain(&parts, width, height);
             let mut got = vec![false; want.len()];
@@ -6097,5 +6971,74 @@ mod tests {
         let one = band_math_extras_on(Some(1), &dem, "con('dem' < 0, int(sqrt(9.80665 * -b1)), 0)", &[], &[]).unwrap().0;
         let par = band_math_extras_on(Some(4), &dem, "con('dem' < 0, int(sqrt(9.80665 * -b1)), 0)", &[], &[]).unwrap().0;
         assert_eq!(one.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), par.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn zonal_mask_rejects_hole_outside_exterior_and_wraps_0_360_and_detects_custom_web_mercator() {
+        // 1. Hole strictly outside exterior is rejected instead of counting as positive area (#2643).
+        let ext = vec![Coord::new(0.0, 0.0), Coord::new(10.0, 0.0), Coord::new(10.0, 10.0), Coord::new(0.0, 10.0)];
+        let good_hole = vec![Coord::new(2.0, 2.0), Coord::new(4.0, 2.0), Coord::new(4.0, 4.0), Coord::new(2.0, 4.0)];
+        let touching_hole = vec![Coord::new(0.0, 2.0), Coord::new(4.0, 2.0), Coord::new(4.0, 4.0), Coord::new(0.0, 4.0)];
+        let bad_hole = vec![Coord::new(20.0, 20.0), Coord::new(22.0, 20.0), Coord::new(22.0, 22.0), Coord::new(20.0, 22.0)];
+        assert!(transform_polygon_to_lonlat(&[ext.clone(), good_hole], None).is_ok());
+        assert!(transform_polygon_to_lonlat(&[ext.clone(), touching_hole], None).is_ok());
+        assert!(matches!(transform_polygon_to_lonlat(&[ext, bad_hole], None), Err(PolygonTransformError::InvalidHole { index: 1, .. })));
+        // A hole whose vertices and midpoints are inside a U-shaped exterior but whose edges cross
+        // its concave notch must also be rejected.
+        let u_ext = vec![
+            Coord::new(0.0, 0.0),
+            Coord::new(10.0, 0.0),
+            Coord::new(10.0, 10.0),
+            Coord::new(3.0, 10.0),
+            Coord::new(3.0, 4.0),
+            Coord::new(2.0, 4.0),
+            Coord::new(2.0, 10.0),
+            Coord::new(0.0, 10.0),
+        ];
+        let notch_hole = vec![Coord::new(1.0, 5.0), Coord::new(9.0, 5.0), Coord::new(9.0, 6.0), Coord::new(1.0, 6.0)];
+        assert!(matches!(
+            transform_polygon_to_lonlat(&[u_ext.clone(), notch_hole.clone()], None),
+            Err(PolygonTransformError::InvalidHole { index: 1, .. })
+        ));
+        // Small geographic U-notch (1e-6 deg at lon=100, lat=45) must also reject crossing holes.
+        let scale_coord = |c: Coord| Coord::new(100.0 + 1e-6 * c.x, 45.0 + 1e-6 * c.y);
+        let small_u_ext: Vec<Coord> = u_ext.into_iter().map(scale_coord).collect();
+        let small_notch_hole: Vec<Coord> = notch_hole.into_iter().map(scale_coord).collect();
+        assert!(matches!(
+            transform_polygon_to_lonlat(&[small_u_ext, small_notch_hole], None),
+            Err(PolygonTransformError::InvalidHole { index: 1, .. })
+        ));
+        // A hole sharing a finely subdivided collinear exterior boundary must be accepted cleanly.
+        let mut dense_ext: Vec<Coord> = (0..=2000).map(|i| Coord::new(i as f64, 0.0)).collect();
+        dense_ext.push(Coord::new(2000.0, 10.0));
+        dense_ext.push(Coord::new(0.0, 10.0));
+        let shared_hole = vec![Coord::new(0.0, 0.0), Coord::new(2000.0, 0.0), Coord::new(1000.0, 5.0)];
+        assert!(transform_polygon_to_lonlat(&[dense_ext, shared_hole], None).is_ok());
+
+        // 2. Geographic raster stored in 0..360 matches a zone at -105..-95 -> 255..265 (#2643).
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 50.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let r = Raster::new("g", 360, 100, vec![vec![1.0; 360 * 100]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let zone = vec![vec![vec![Coord::new(-105.0, 35.0), Coord::new(-95.0, 35.0), Coord::new(-95.0, 45.0), Coord::new(-105.0, 45.0)]]];
+        let (cols, rows, mask) = polygon_mask(&r, &zone).unwrap().expect("zone must wrap onto 0..360 raster");
+        assert_eq!(cols, 255..265);
+        assert_eq!(rows, 5..15);
+        assert_eq!(mask.iter().filter(|&&b| b).count(), 100);
+        // A zone at 0..1 on a 0..360 raster must not emit a redundant edge-touching +360 copy.
+        let edge_zone = vec![vec![vec![Coord::new(0.0, 35.0), Coord::new(1.0, 35.0), Coord::new(1.0, 45.0), Coord::new(0.0, 45.0)]]];
+        let placed = Placed::new(ToWorld::LonLat(r.transformer()), &gt, (360, 100), &edge_zone, &mut Vec::new()).unwrap();
+        assert_eq!(placed.cols, 0..1);
+        // Arbitrary integer full-turn offsets (e.g. 720..730 raster with 0..10 zone) also wrap.
+        let gt720 = GeoTransform { origin_x: 720.0, origin_y: 50.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let r720 = Raster::new("g720", 10, 20, vec![vec![1.0; 200]], gt720, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let zone0 = vec![vec![vec![Coord::new(0.0, 35.0), Coord::new(10.0, 35.0), Coord::new(10.0, 45.0), Coord::new(0.0, 45.0)]]];
+        let (cols720, rows720, mask720) = polygon_mask(&r720, &zone0).unwrap().expect("zone must wrap onto 720..730 raster");
+        assert_eq!(cols720, 0..10);
+        assert_eq!(rows720, 5..15);
+        assert_eq!(mask720.iter().filter(|&&b| b).count(), 100);
+
+        // 3. Custom PROJ definition equivalent to Web Mercator is recognised (#2643).
+        let custom_wm = Crs::parse("+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 +x_0=0 +y_0=0 +k=1 +units=m +no_defs").unwrap();
+        assert!(custom_wm.is_web_mercator());
+        assert!(!Crs::Epsg(32617).is_web_mercator());
     }
 }

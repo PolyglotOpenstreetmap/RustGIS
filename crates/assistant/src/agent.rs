@@ -116,6 +116,10 @@ pub struct Asking {
 struct PendingRead {
     call: ToolCall,
     ahead: Option<rustgis_engine::cmd::reads::ReadAhead>,
+    /// Or the GeoLibre run the call left to the web app's runner (#3890), until the app takes it,
+    /// and its id, which only that run's answer lands for.
+    run: Option<rustgis_engine::cmd::plugins::geolibre_runs::LeftRun>,
+    run_id: Option<u64>,
     completion: tools::CommandCompletion,
     opened: u64,
     map: u64,
@@ -124,6 +128,8 @@ struct PendingRead {
 pub struct Agent {
     pub config: Config,
     turns: Vec<Turn>,
+    /// Signed Converse history belongs to one endpoint and model.
+    signed_for: Option<(String, String, String)>,
     pub transcript: Vec<Entry>,
     turn_start: usize,
     turn_touched_files: bool,
@@ -157,7 +163,7 @@ pub struct Agent {
     /// ([`provider::refuses_images`]): their requests carry the images' captions instead, and
     /// `view_map` says the model doesn't read them.
     no_images: Vec<(String, String, String)>,
-    /// The Chat Completions provider, address and model the request waiting was sent to: a refusal
+    /// The Chat Completions or Converse destination the request waiting was sent to: a refusal
     /// is theirs even if the settings changed since.
     sent_to: Option<(String, String, String)>,
     /// The provider, address and model the request waiting carried images to: a refusal of them
@@ -244,6 +250,7 @@ impl Agent {
         Agent {
             config,
             turns: Vec::new(),
+            signed_for: None,
             transcript: Vec::new(),
             turn_start: 0,
             turn_touched_files: false,
@@ -754,26 +761,45 @@ impl Agent {
             self.state = State::Idle;
             return Step::Done;
         }
-        // Old pictures, or all of them for a model that doesn't read them, go as their captions.
+        // Do not rewrite a signed prefix or pass its private blocks to a different model.
+        let signed = crate::bedrock::signed_prefix(&self.turns);
+        if signed > 0 && self.signed_for.as_ref() != Some(&identity(&self.config)) {
+            self.transcript.push(Entry::Error(
+                "Compact the conversation or start a new one before switching models with signed Bedrock history.".into(),
+            ));
+            self.state = State::Idle;
+            return Step::Done;
+        }
         let refused = self.refused_images();
-        compact::keep_images(&mut self.turns, if refused { 0 } else { compact::KEPT_IMAGES });
-        compact::keep_pictures(&mut self.turns, if refused { 0 } else { compact::KEPT_PICTURES });
+        let recent = &mut self.turns[signed..];
+        compact::keep_images(recent, if refused { 0 } else { compact::KEPT_IMAGES });
+        compact::keep_pictures(recent, if refused { 0 } else { compact::KEPT_PICTURES });
         // Past the budget: trim the finished part of the conversation, then summarise it.
         if compact::size(&self.turns) > compact::BUDGET {
             let upto = compact::boundary(&self.turns);
-            compact::trim(&mut self.turns, upto);
+            if signed == 0 {
+                compact::trim(&mut self.turns, upto);
+            }
             if compact::size(&self.turns) > compact::BUDGET {
-                if upto > 0 {
+                if upto > 0 && upto >= signed {
                     return self.summarise(upto, true);
                 }
                 // Nothing finished to summarise (one long run): cut its long results instead.
-                compact::trim_results(&mut self.turns);
+                compact::trim_results(&mut self.turns[signed..]);
             }
         }
         self.state = State::Waiting;
         self.preview = Some(provider::StreamPreview::new(self.config.api()));
-        self.sent_to = (self.config.api() == provider::Api::OpenAi).then(|| identity(&self.config));
-        self.sent_images_to = compact::has_images(&self.turns).then(|| identity(&self.config));
+        let destination = identity(&self.config);
+        let captions = !crate::bedrock::rich_results(&self.config) && compact::has_tool_images(&self.turns);
+        if captions && self.sent_to.as_ref() != Some(&destination) {
+            self.transcript.push(Entry::Note(Note::new(
+                "This Bedrock model receives captions for earlier map pictures. You can still attach user pictures on compatible models.",
+            )));
+        }
+        let sent_images = if captions { compact::has_pictures(&self.turns) } else { compact::has_images(&self.turns) };
+        self.sent_images_to = sent_images.then(|| destination.clone());
+        self.sent_to = Some(destination);
         let off = self.refused_reasoning().then(|| Config { reasoning: Some(false), ..self.config.clone() });
         Step::Send(provider::chat_request(off.as_ref().unwrap_or(&self.config), &self.system, &self.turns, &self.tool_defs()))
     }
@@ -781,7 +807,7 @@ impl Agent {
     /// Whether the selected provider, address and model refused reasoning alongside tools
     /// ([`Agent::no_reasoning`]).
     fn refused_reasoning(&self) -> bool {
-        self.config.api() == provider::Api::OpenAi && self.no_reasoning.contains(&identity(&self.config))
+        matches!(self.config.api(), provider::Api::OpenAi | provider::Api::Mantle) && self.no_reasoning.contains(&identity(&self.config))
     }
 
     /// Whether the selected provider, address and model refused images ([`Agent::no_images`]).
@@ -833,6 +859,9 @@ impl Agent {
                 let markdown = skills::load(&self.skills, name)?;
                 Ok((tools::bounded_json(&serde_json::json!({"name":name,"markdown":markdown}), tokens), Vec::new()))
             }
+            "view_map" if !crate::bedrock::rich_results(&self.config) => {
+                Err("This Bedrock model cannot take map images in tool results. Use a Nova or Claude 3/4 model for view_map.".into())
+            }
             "view_map" if self.refused_images() => {
                 Err("this model doesn't read images: check the map with list_layers and read_features instead".into())
             }
@@ -867,6 +896,7 @@ impl Agent {
     /// [`Agent::summarise`] without the note (a retry already said it).
     fn summarise_quietly(&mut self, upto: usize, resume: bool) -> Step {
         self.state = State::Compacting { upto, resume };
+        self.sent_to = Some(identity(&self.config));
         self.preview = None;
         // A summary is asked for in text only.
         self.sent_images_to = None;
@@ -982,6 +1012,15 @@ impl Agent {
             return self.after_child(step, s);
         }
         self.preview = None;
+        if let Some(to) = &self.sent_to
+            && (crate::bedrock::selected(&to.0) || crate::bedrock::selected(&self.config.provider))
+            && to != &identity(&self.config)
+        {
+            self.usage.partial = true;
+            self.transcript.push(Entry::Error("The Bedrock destination changed while waiting. No calls from this reply ran.".into()));
+            self.state = State::Idle;
+            return Step::Done;
+        }
         let parsed = resp.as_ref().map_err(Clone::clone).and_then(|r| provider::parse_reply(self.config.api(), r));
         // A request that failed may still have been charged for, without saying how much.
         if parsed.is_err() {
@@ -1005,7 +1044,7 @@ impl Agent {
             self.usage.add(reply.usage.unwrap_or(provider::Usage { partial: true, ..Default::default() }));
         }
         let images_refused = matches!(&parsed, Err(e) if self.sent_images_to.as_ref().is_some_and(|to| !self.no_images.contains(to))
-            && provider::refuses_images(e));
+            && crate::bedrock::signed_prefix(&self.turns) == 0 && provider::refuses_images(e));
         if self.retries < MAX_RETRIES
             && !images_refused
             && let Some(after) = provider::retry_delay_for(&resp, &parsed, self.retries)
@@ -1036,17 +1075,25 @@ impl Agent {
         let reply = match parsed {
             Ok(r) => r,
             // Too long for the model: compact the finished part of the conversation and go on, once.
-            Err(e) if compact::overflowed(&e) && !self.overflow_compacted => {
-                self.overflow_compacted = true;
+            Err(mut e) if compact::overflowed(&e) => {
                 let upto = compact::boundary(&self.turns);
-                // The run under way's results may be what's too long: cut them too.
-                let trimmed = compact::trim_results(&mut self.turns);
-                if upto > 0 {
-                    compact::trim(&mut self.turns, upto);
-                    return self.summarise(upto, true);
+                let signed = crate::bedrock::signed_prefix(&self.turns);
+                if !self.overflow_compacted {
+                    self.overflow_compacted = true;
+                    let trimmed = compact::trim_results(&mut self.turns[signed..]);
+                    if upto > 0 && upto >= signed {
+                        if signed == 0 {
+                            compact::trim(&mut self.turns, upto);
+                        }
+                        return self.summarise(upto, true);
+                    }
+                    if trimmed {
+                        return self.send();
+                    }
                 }
-                if trimmed {
-                    return self.send();
+                if signed > upto {
+                    e.detail
+                        .push_str(" Signed Bedrock history cannot be shortened during this run. Use Compact or start a new conversation.");
                 }
                 self.transcript.push(Entry::Error(e));
                 self.state = State::Idle;
@@ -1054,7 +1101,8 @@ impl Agent {
             }
             // The model takes tools only without reasoning: ask again so, once, and keep it so.
             Err(e)
-                if self.sent_to.as_ref().is_some_and(|to| !self.no_reasoning.contains(to))
+                if matches!(self.config.api(), provider::Api::OpenAi | provider::Api::Mantle)
+                    && self.sent_to.as_ref().is_some_and(|to| !self.no_reasoning.contains(to))
                     && provider::refuses_reasoning_with_tools(&e) =>
             {
                 self.no_reasoning.extend(self.sent_to.take());
@@ -1064,7 +1112,7 @@ impl Agent {
             Err(_) if images_refused => {
                 self.no_images.extend(self.sent_images_to.take());
                 // Each kind of picture the request carried is said: the map's, the user's.
-                if compact::has_tool_images(&self.turns) {
+                if crate::bedrock::rich_results(&self.config) && compact::has_tool_images(&self.turns) {
                     self.transcript.push(Entry::Note(Note::new(
                         "The model doesn't read images: the map's pictures go to it as their captions, and view_map is off for it.",
                     )));
@@ -1080,6 +1128,20 @@ impl Agent {
                 return Step::Done;
             }
         };
+        // Validate the whole batch before the first call can reach the approval queue.
+        if crate::bedrock::selected(&self.config.provider) && !reply.calls.is_empty() {
+            let defs = self.tool_defs();
+            for call in &reply.calls {
+                if let Some(def) = defs.iter().find(|t| t.name == call.name)
+                    && let Some(required) = def.schema["required"].as_array()
+                    && required.iter().filter_map(serde_json::Value::as_str).any(|key| call.args[key].is_null())
+                {
+                    self.transcript.push(Entry::Error("Bedrock omitted a required tool argument. No calls ran.".into()));
+                    self.state = State::Idle;
+                    return Step::Done;
+                }
+            }
+        }
         if !reply.text.trim().is_empty() {
             self.transcript.push(Entry::Assistant(reply.text.trim().to_string()));
         }
@@ -1093,6 +1155,9 @@ impl Agent {
             self.transcript.push(Entry::Error(error));
         }
         let calls = reply.calls.clone();
+        if self.config.api() == provider::Api::Converse && reply.native.is_array() {
+            self.signed_for = Some(identity(&self.config));
+        }
         self.turns.push(Turn::Assistant { text: reply.text, calls: reply.calls, native: Some((self.config.api(), reply.native)) });
         if calls.is_empty() {
             self.state = State::Idle;
@@ -1205,20 +1270,81 @@ impl Agent {
                 let step = child.finish_read(child.generation(), read, s);
                 return a.after_child(step, s);
             }
-            let Some(PendingRead { call, mut completion, .. }) = a.pending_read.take() else {
-                return Step::Done;
-            };
-            completion.resume(s);
-            let answer = read.and_then(|read| rustgis_engine::cmd::reads::read_land(s, read));
-            a.turn_has_late_edit |= answer.as_ref().is_ok_and(|result| tools::pending_call_edit(s, &call, result));
-            let answer = completion.finish_with_budget(s, answer, a.config.tool_output_token_limit);
-            let (content, error) = match answer {
-                Ok(text) => (text, false),
-                Err(text) => (tools::bounded_json(&serde_json::json!({"error": text}), a.config.tool_output_token_limit), true),
-            };
-            a.record(call, content.clone(), content, error, Vec::new());
-            a.drain(s)
+            a.land_pending(s, |s| read.and_then(|read| rustgis_engine::cmd::reads::read_land(s, read)))
         })
+    }
+
+    /// Takes the current call's GeoLibre run once, a delegated child's included, for the app to
+    /// start on the web app's runner (#3890).
+    pub fn take_geolibre_run(&mut self) -> Option<rustgis_engine::cmd::plugins::geolibre_runs::LeftRun> {
+        if let Some(child) = &mut self.child {
+            return child.take_geolibre_run();
+        }
+        self.pending_read.as_mut()?.run.take()
+    }
+
+    /// Whether this run's call (a delegated child's included) waits for GeoLibre run `id`.
+    pub fn waits_for_geolibre_run(&self, id: u64) -> bool {
+        match &self.child {
+            Some(child) => child.waits_for_geolibre_run(id),
+            None => self.pending_read.as_ref().is_some_and(|pending| pending.run_id == Some(id)),
+        }
+    }
+
+    /// Whether this run's call (a delegated child's included) waits for GeoLibre run `id` on
+    /// `s`'s current project and active map.
+    pub fn waits_for_geolibre_run_in(&self, id: u64, s: &Session) -> bool {
+        self.waits_for_geolibre_run(id) && self.read_owner().is_some_and(|(opened, map)| opened == s.opened && map == s.map().instance_id())
+    }
+
+    /// Completes this run's call waiting for GeoLibre run `running` with the runner's answer, or
+    /// with the cancelled error at its Cancel (`None`), then resumes its batch, as
+    /// [`Agent::finish_read`] does. A run nothing waits for any more is dropped, nothing applied.
+    pub fn finish_geolibre_run(
+        &mut self,
+        generation: u64,
+        running: &rustgis_engine::cmd::plugins::geolibre_runs::Running,
+        out: Option<rustgis_engine::cmd::gp::ExternalOutput>,
+        s: &mut Session,
+    ) -> Step {
+        self.guard(|a| {
+            // Another call's run, or one a stopped or cleared conversation left: nothing waits for it.
+            if generation != a.generation || !a.waits_for_geolibre_run(running.id) {
+                s.drop_geolibre_call(running);
+                return Step::Done;
+            }
+            if a.read_owner().is_some_and(|(opened, map)| opened != s.opened || map != s.map().instance_id()) {
+                s.drop_geolibre_call(running);
+                a.interrupt_read_batch();
+                return Step::Done;
+            }
+            if let Some(child) = &mut a.child {
+                let step = child.finish_geolibre_run(child.generation(), running, out, s);
+                return a.after_child(step, s);
+            }
+            a.land_pending(s, |s| match out {
+                Some(out) => s.geolibre_call_landed(running, out),
+                None => Err(s.geolibre_call_cancelled(running)),
+            })
+        })
+    }
+
+    /// Records what `answer` gives as the result of the call waiting off the window, then resumes
+    /// its batch.
+    fn land_pending(&mut self, s: &mut Session, answer: impl FnOnce(&mut Session) -> rustgis_engine::CmdResult) -> Step {
+        let Some(PendingRead { call, mut completion, .. }) = self.pending_read.take() else {
+            return Step::Done;
+        };
+        completion.resume(s);
+        let answer = answer(s);
+        self.turn_has_late_edit |= answer.as_ref().is_ok_and(|result| tools::pending_call_edit(s, &call, result));
+        let answer = completion.finish_with_budget(s, answer, self.config.tool_output_token_limit);
+        let (content, error) = match answer {
+            Ok(text) => (text, false),
+            Err(text) => (tools::bounded_json(&serde_json::json!({"error": text}), self.config.tool_output_token_limit), true),
+        };
+        self.record(call, content.clone(), content, error, Vec::new());
+        self.drain(s)
     }
 
     fn read_owner(&self) -> Option<(u64, u64)> {
@@ -1257,20 +1383,55 @@ impl Agent {
         let params = target.as_ref().map(|(_, params)| params).unwrap_or(&serde_json::Value::Null);
         let identify = command == Some("identify") && params.get("defer").and_then(rustgis_engine::cmd::bool_value) != Some(true);
         let spectral = command == Some("raster.spectral") && rustgis_engine::cmd::imagery::spectral_reads_in_place(s, params);
+        let raster_read = (identify || spectral || command.is_some_and(|c| rustgis_engine::cmd::surface::reads_in_place(s, c, params)))
+            && s.map().layers.iter().any(|l| l.raster.as_ref().is_some_and(|r| r.reads_in_place()));
+        let background_read = cfg!(not(target_arch = "wasm32"))
+            && matches!(
+                command,
+                Some(
+                    "analysis.route"
+                        | "labels.convert"
+                        | "labels.report"
+                        | "edit.calculateGeometry"
+                        | "table.statistics"
+                        | "info.chart"
+                        | "data.similar"
+                        | "topology.validate"
+                        | "edit.previewShapeConversion"
+                        | "raster.imageGrid"
+                        | "layer.sizeBy"
+                        | "map.reloadTiles"
+                        | "map.repairTiles"
+                )
+            );
+        // A switch of a raster's units waits only when it reads the raster again.
+        let units_read =
+            cfg!(not(target_arch = "wasm32")) && command == Some("raster.scaled") && rustgis_engine::cmd::raster::reads_units(s, params);
+        let area_read = cfg!(not(target_arch = "wasm32"))
+            && command.is_some_and(|c| rustgis_engine::cmd::design::measures_ambiguous_areas(s, c, params));
+        // An ArcGIS package is unpacked and its datasets listed on a read thread (#4650); other
+        // files are listed as the command runs.
+        let package_read = command == Some("info.fileLayers") && rustgis_engine::cmd::layer::lists_package_ahead(params);
+        // A GeoLibre tool's `gp.run` in the web app is left to the browser's runner, which answers
+        // on a later turn: the call waits for it as for a read (#3890).
+        let geolibre = command.is_some_and(|c| rustgis_engine::cmd::plugins::geolibre_runs::runs_in_app(s, c, params));
         if allow
-            && call.name == "run_command"
-            && (identify || spectral || command.is_some_and(|c| rustgis_engine::cmd::surface::reads_in_place(s, c, params)))
-            && s.map().layers.iter().any(|l| l.raster.as_ref().is_some_and(|r| r.reads_in_place()))
+            && (geolibre || (call.name == "run_command" && (raster_read || background_read || units_read || area_read || package_read)))
         {
+            self.turn_touched_files = self.turn_touched_files || tools::may_touch_files(s, &call);
             let mut completion = tools::CommandCompletion::capture(s);
-            let ahead = tools::policy_call(&call)
-                .and_then(|c| c.ok_or_else(|| "missing point read call".to_string()))
-                .and_then(|engine| s.start_scoped_archive_read(self.scope(), &engine, permit));
-            match ahead {
-                Ok(ahead) => {
+            let engine = tools::policy_call(&call).and_then(|c| c.ok_or_else(|| "missing point read call".to_string()));
+            let started = if geolibre {
+                engine.and_then(|engine| s.start_scoped_geolibre_run(self.scope(), &engine, permit)).map(|run| (None, Some(run)))
+            } else {
+                engine.and_then(|engine| s.start_scoped_archive_read(self.scope(), &engine, permit)).map(|ahead| (Some(ahead), None))
+            };
+            match started {
+                Ok((ahead, run)) => {
                     completion.prepared(s);
+                    let run_id = run.as_ref().map(|left| left.run.id);
                     self.pending_read =
-                        Some(PendingRead { call, ahead: Some(ahead), completion, opened: s.opened, map: s.map().instance_id() });
+                        Some(PendingRead { call, ahead, run, run_id, completion, opened: s.opened, map: s.map().instance_id() });
                 }
                 Err(error) => {
                     let error = completion.finish_with_budget(s, Err(error), tokens).unwrap_or_else(|error| error);
@@ -1908,6 +2069,41 @@ mod tests {
         }
     }
 
+    /// `raster.scaled` reads the whole raster again (#3954): the call waits for that read, made off
+    /// the window's thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn switching_raster_units_waits_for_its_read() {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aeti.tif");
+        let gt = GeoTransform { origin_x: 10., origin_y: 46., pixel_width: 1., pixel_height: -1. };
+        let raster = Raster::new("aeti", 1, 1, vec![vec![28.]], gt, Crs::LonLat, None, ColorHint::Gray, "Int16").unwrap();
+        std::fs::write(&path, geotiff::write(&raster, 0).unwrap()).unwrap();
+        let sidecar = r#"<PAMDataset><PAMRasterBand band="1"><Scale>0.1</Scale></PAMRasterBand></PAMDataset>"#;
+        std::fs::write(dir.path().join("aeti.tif.aux.xml"), sidecar).unwrap();
+        let mut s = Session::new(Project::default());
+        s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+        let shown = |s: &Session| s.map().layers[0].raster.as_ref().unwrap().data.as_ref().unwrap().in_physical_units;
+        let mut a = Agent::new(test_cfg(), &s);
+        assert!(matches!(a.ask("show stored values", &s), Step::Send(_)));
+        let args = json!({"command":"raster.scaled","params":{"layer":"aeti"}}).to_string();
+        let response = json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[
+            {"id":"units","type":"function","function":{"name":"run_command","arguments":args}}
+        ]}}]});
+        let mut step =
+            a.receive(a.generation(), Ok(HttpResponse { status: 200, body: response.to_string().into_bytes(), headers: vec![] }), &mut s);
+        if step == Step::Confirm {
+            let asked = a.asking().unwrap();
+            step = a.decide(&asked, true, false, &mut s).unwrap();
+        }
+        assert_eq!(step, Step::Read, "{:?}", a.transcript);
+        assert!(shown(&s));
+        let read = a.take_read().unwrap().run(&rustgis_engine::analysis::control::Control::new());
+        assert!(matches!(a.finish_read(a.generation(), read, &mut s), Step::Send(_)));
+        assert!(!shown(&s), "{:?}", a.transcript);
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn identify_waits_for_its_admitted_read_before_running_the_batch_suffix() {
@@ -2291,5 +2487,286 @@ mod tests {
             matches!(parent.receive(parent.generation(), repeat_first, &mut s), Step::Send(_)),
             "duplicate key from child evicted oldest approval"
         );
+    }
+
+    /// On the desktop, Assistant `labels.report` runs on the background read worker via
+    /// `Step::Read` and delivers the full JSON report payload on completion (#4950).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn assistant_labels_report_pauses_for_background_read_and_delivers_payload() {
+        use rustgis_engine::data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Cell};
+        use rustgis_engine::geom::Coord;
+        let mut s = Session::new(Project::default());
+        let mut ds = Dataset::new("Cities", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![Cell::Text("Ouro".into())]);
+        s.map_mut().add_dataset(ds);
+        s.run("labels.field", &json!({"layer": "Cities", "field": "name"})).unwrap();
+        let mut a = Agent::new(test_cfg(), &s);
+        assert!(matches!(a.ask("check cities labels", &s), Step::Send(_)));
+        let response = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "lr1",
+                        "type": "function",
+                        "function": {
+                            "name": "run_command",
+                            "arguments": json!({"command": "labels.report", "params": {"layer": "Cities"}}).to_string()
+                        }
+                    }]
+                }
+            }]
+        });
+        let reply = Ok(HttpResponse { status: 200, body: response.to_string().into_bytes(), headers: vec![] });
+        assert_eq!(a.receive(a.generation(), reply, &mut s), Step::Read, "must pause for background read worker");
+        let ahead = a.take_read().expect("pending read prepared");
+        let control = rustgis_engine::analysis::control::Control::stoppable();
+        let done = ahead.run(&control);
+        let step = a.finish_read(a.generation(), done, &mut s);
+        assert!(matches!(step, Step::Send(_)), "{step:?}");
+        let recorded = a
+            .transcript
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Tool { result, .. } => Some(result.as_str()),
+                _ => None,
+            })
+            .next_back()
+            .expect("tool result recorded");
+        assert!(recorded.contains("\"layers\"") && recorded.contains("\"unplaced\""), "{recorded}");
+    }
+
+    /// On the desktop, Assistant `labels.convert` prepares its placement off the window thread via
+    /// `Step::Read` and lands the resulting annotation layer cleanly (#4956).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn assistant_labels_convert_pauses_for_background_read() {
+        use rustgis_engine::data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Cell};
+        use rustgis_engine::geom::Coord;
+        let mut s = Session::new(Project::default());
+        let mut ds = Dataset::new("Cities", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![Cell::Text("Ouro".into())]);
+        s.map_mut().add_dataset(ds);
+        s.run("labels.field", &json!({"layer": "Cities", "field": "name"})).unwrap();
+        let mut a = Agent::new(test_cfg(), &s);
+        assert!(matches!(a.ask("convert cities labels", &s), Step::Send(_)));
+        let response = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "lc1",
+                        "type": "function",
+                        "function": {
+                            "name": "run_command",
+                            "arguments": json!({"command": "labels.convert", "params": {"layer": "Cities"}}).to_string()
+                        }
+                    }]
+                }
+            }]
+        });
+        let reply = Ok(HttpResponse { status: 200, body: response.to_string().into_bytes(), headers: vec![] });
+        assert_eq!(a.receive(a.generation(), reply, &mut s), Step::Read, "must pause for background read worker");
+        assert!(s.map().layer_by_name("Cities Annotation").is_none(), "not yet landed");
+        let ahead = a.take_read().expect("pending read prepared");
+        let control = rustgis_engine::analysis::control::Control::stoppable();
+        let done = ahead.run(&control);
+        let step = a.finish_read(a.generation(), done, &mut s);
+        assert!(matches!(step, Step::Send(_)), "{step:?}");
+        assert!(s.map().layer_by_name("Cities Annotation").is_some(), "annotation layer landed");
+    }
+
+    /// On the desktop, Assistant `style.apply` reading `$area` on an uncached pole-reaching layer
+    /// pauses for the background read worker via `Step::Read` and lands the style cleanly (#4381).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn assistant_polar_style_apply_pauses_for_background_read() {
+        use rustgis_engine::data::{Dataset, Geometry, GeometryType};
+        use rustgis_engine::geom::Coord;
+        let mut s = Session::new(Project::default());
+        let ring = [(-180.0, 90.0), (180.0, 90.0), (-90.0, -90.0), (90.0, -80.0), (-180.0, 90.0)];
+        let mut ds = Dataset::new("Polar", GeometryType::Polygon, vec![]);
+        ds.push(Some(Geometry::Polygon(vec![vec![ring.iter().map(|&(x, y)| Coord::new(x, y)).collect()]])), vec![]);
+        let id = s.map_mut().add_dataset(ds);
+        s.run("style.new", &json!({"layer": id, "name": "by area"})).unwrap();
+        s.project.styles[0].labels.default.by.text = Some("$area".into());
+        let mut a = Agent::new(test_cfg(), &s);
+        assert!(matches!(a.ask("apply area style", &s), Step::Send(_)));
+        let response = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "sa1",
+                        "type": "function",
+                        "function": {
+                            "name": "run_command",
+                            "arguments": json!({"command": "style.apply", "params": {"layer": id, "name": "by area"}}).to_string()
+                        }
+                    }]
+                }
+            }]
+        });
+        let reply = Ok(HttpResponse { status: 200, body: response.to_string().into_bytes(), headers: vec![] });
+        assert_eq!(a.receive(a.generation(), reply, &mut s), Step::Read, "must pause for background read worker");
+        assert_eq!(s.map().layer(id).unwrap().labels.default.by.text, None, "not yet landed");
+        let ahead = a.take_read().expect("pending read prepared");
+        let done = ahead.run(&rustgis_engine::analysis::control::Control::stoppable());
+        let step = a.finish_read(a.generation(), done, &mut s);
+        assert!(matches!(step, Step::Send(_)), "{step:?}");
+        assert_eq!(s.map().layer(id).unwrap().labels.default.by.text.as_deref(), Some("$area"));
+    }
+
+    /// On the desktop, Assistant `edit.calculateGeometry` pauses for the scoped background worker
+    /// via `Step::Read`, lands the calculated field on completion, and delivers the terminal JSON
+    /// payload back to the model (#5058).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn assistant_calculate_geometry_pauses_for_background_read_and_lands() {
+        use rustgis_engine::data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Cell};
+        use rustgis_engine::geom::Coord;
+        let mut s = Session::new(Project::default());
+        let mut ds = Dataset::new("Cities", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        ds.push(Some(Geometry::Point(Coord::new(10.0, 20.0))), vec![Cell::Text("Alpha".into())]);
+        let id = s.map_mut().add_dataset(ds);
+        let mut a = Agent::new(test_cfg(), &s);
+        assert!(matches!(a.ask("calculate x for Cities", &s), Step::Send(_)));
+        let response = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "cg1",
+                        "type": "function",
+                        "function": {
+                            "name": "run_command",
+                            "arguments": json!({
+                                "command": "edit.calculateGeometry",
+                                "params": {
+                                    "layer": "Cities",
+                                    "field": "lon_x",
+                                    "create": true,
+                                    "property": "x",
+                                    "unit": "deg",
+                                    "scope": "all"
+                                }
+                            }).to_string()
+                        }
+                    }]
+                }
+            }]
+        });
+        let reply = Ok(HttpResponse { status: 200, body: response.to_string().into_bytes(), headers: vec![] });
+        assert_eq!(a.receive(a.generation(), reply, &mut s), Step::Read, "must pause for background read worker");
+        assert!(s.map().layer(id).unwrap().dataset.field_index("lon_x").is_none(), "must not land before worker finishes");
+        let ahead = a.take_read().expect("pending read prepared");
+        let done = ahead.run(&rustgis_engine::analysis::control::Control::stoppable());
+        let step = a.finish_read(a.generation(), done, &mut s);
+        assert!(matches!(step, Step::Send(_)), "{step:?}");
+        let ds = &s.map().layer(id).unwrap().dataset;
+        let fi = ds.field_index("lon_x").expect("calculated field landed");
+        assert_eq!(ds.value(0, fi).to_string().parse::<f64>().unwrap(), 10.0);
+        assert!(
+            a.transcript.iter().any(|entry| matches!(
+                entry,
+                Entry::Tool { name, result, error: false, .. } if name == "run_command" && result.contains("\"lon_x\"")
+            )),
+            "terminal result delivered to transcript: {:?}",
+            a.transcript
+        );
+
+        // Renaming or shadowing the target layer before landing must refuse cleanly without
+        // writing to either layer (`geometry_calc::land_computed` re-resolves `layer`).
+        let mut ds2 = Dataset::new("Other", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        ds2.push(Some(Geometry::Point(Coord::new(30.0, 40.0))), vec![Cell::Text("Beta".into())]);
+        let id2 = s.map_mut().add_dataset(ds2);
+        let reply2 = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "cg2",
+                        "type": "function",
+                        "function": {
+                            "name": "run_command",
+                            "arguments": json!({
+                                "command": "edit.calculateGeometry",
+                                "params": {
+                                    "layer": "Cities",
+                                    "field": "lat_y",
+                                    "create": true,
+                                    "property": "y",
+                                    "unit": "deg",
+                                    "scope": "all"
+                                }
+                            }).to_string()
+                        }
+                    }]
+                }
+            }]
+        });
+        assert_eq!(
+            a.receive(a.generation(), Ok(HttpResponse { status: 200, body: reply2.to_string().into_bytes(), headers: vec![] }), &mut s),
+            Step::Read
+        );
+        let ahead2 = a.take_read().expect("second pending read");
+        let done2 = ahead2.run(&rustgis_engine::analysis::control::Control::stoppable());
+        // Rename original Cities and rename Other -> Cities before landing.
+        s.map_mut().layer_mut(id).unwrap().name = "OldCities".into();
+        s.map_mut().layer_mut(id2).unwrap().name = "Cities".into();
+        let step2 = a.finish_read(a.generation(), done2, &mut s);
+        assert!(matches!(step2, Step::Send(_)), "{step2:?}");
+        assert!(s.map().layer(id).unwrap().dataset.field_index("lat_y").is_none(), "renamed original must stay untouched");
+        assert!(s.map().layer(id2).unwrap().dataset.field_index("lat_y").is_none(), "shadowing layer must stay untouched");
+
+        // A file-effect background read (`map.reloadTiles`) still requires approval before
+        // entering `Step::Read`, and once approved records file access on the turn.
+        s.map_mut().tiles.push(rustgis_engine::map::TileLayer::new(
+            "Local",
+            rustgis_engine::map::TileKind::PmTiles,
+            std::env::temp_dir().join("nonexistent-reload-tiles.pmtiles").display().to_string(),
+        ));
+        assert!(!a.turn_touched_files(), "non-file reads must not mark turn_touched_files");
+        let reload_reply = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "rt1",
+                        "type": "function",
+                        "function": {
+                            "name": "run_command",
+                            "arguments": json!({"command": "map.reloadTiles", "params": {"index": 0}}).to_string()
+                        }
+                    }]
+                }
+            }]
+        });
+        assert_eq!(
+            a.receive(
+                a.generation(),
+                Ok(HttpResponse { status: 200, body: reload_reply.to_string().into_bytes(), headers: vec![] }),
+                &mut s
+            ),
+            Step::Confirm,
+            "map.reloadTiles must require approval before background dispatch"
+        );
+        assert!(!a.turn_touched_files(), "unapproved call must not mark turn_touched_files");
+        let asked = a.asking().expect("pending approval for map.reloadTiles");
+        let step3 = a.decide(&asked, true, false, &mut s).expect("approval handled");
+        assert_eq!(step3, Step::Read, "approved map.reloadTiles must enter Step::Read");
+        assert!(a.turn_touched_files(), "approved map.reloadTiles must mark turn_touched_files on the background path");
+        let ahead3 = a.take_read().expect("pending reloadTiles read");
+        let done3 = ahead3.run(&rustgis_engine::analysis::control::Control::stoppable());
+        let step4 = a.finish_read(a.generation(), done3, &mut s);
+        assert!(matches!(step4, Step::Send(_)), "{step4:?}");
+        assert!(a.turn_touched_files(), "turn_touched_files must remain set after finish_read");
     }
 }
