@@ -5374,10 +5374,36 @@ impl RustGisApp {
         self.session.notify(text, true);
     }
 
+    /// An explicit request for a docked GIS surface takes precedence over the OSM workspace.
+    fn reveal_gis(&mut self) -> bool {
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+        if self.osm_editor.active() {
+            osmeditor::leave(self);
+            if self.ui.tab == ribbon::OSM_TAB {
+                self.ui.tab = ribbon::TABS[0].into();
+            }
+            return true;
+        }
+        false
+    }
+
+    fn request_gis_pane(&mut self, pane: RightPane, toggle: bool) {
+        // A tab parked behind the OSM dock isn't visible, even if it is still selected.
+        let parked = !self.ui.pane_out(pane) && self.reveal_gis();
+        if toggle && !parked {
+            self.ui.toggle_right(pane);
+        } else {
+            self.ui.open_right(pane);
+        }
+    }
+
     /// Runs a command by id: `ui.*` here, everything else in the engine.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
         let started = self.holds.start();
         let out = panes::without_drag_previews(self, !matches!(id, "edit.undo" | "edit.redo"), |app| app.run_inner(id, params));
+        if id == "table.open" && out.is_ok() && !self.table.window.out {
+            self.reveal_gis();
+        }
         if let Some(text) = self.holds.finish(started, || i18n::fmt_raw("command {id}", &[("id", id)])) {
             self.say_hold(&text);
         }
@@ -6745,7 +6771,7 @@ impl RustGisApp {
             "ui.pane.contents" => self.ui.left = if self.ui.left == Some(LeftPane::Contents) { None } else { Some(LeftPane::Contents) },
             "ui.pane.catalog" => self.ui.left = if self.ui.left == Some(LeftPane::Catalog) { None } else { Some(LeftPane::Catalog) },
             "ui.pane.sources" => self.ui.left = if self.ui.left == Some(LeftPane::Sources) { None } else { Some(LeftPane::Sources) },
-            "ui.pane.geoprocessing" => toggle_right(&mut self.ui, RightPane::Geoprocessing),
+            "ui.pane.geoprocessing" => self.request_gis_pane(RightPane::Geoprocessing, true),
             "ui.pane.symbology" => {
                 // Showing its tab already open needs no layer.
                 if self.session.active_layer.is_none() && !self.ui.tab_or_window(RightPane::Symbology) {
@@ -6942,7 +6968,7 @@ impl RustGisApp {
                 if let Some(id) = p.get("table").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok()) {
                     self.gp.pick_table(id, &self.session);
                 }
-                self.ui.open_right(RightPane::Geoprocessing);
+                self.request_gis_pane(RightPane::Geoprocessing, false);
             }
             "ui.language" => {
                 let code = p.get("code").and_then(Value::as_str).unwrap_or(i18n::AUTO);
@@ -8242,7 +8268,7 @@ impl RustGisApp {
             "ui.pane.profile" => toggle_right(&mut self.ui, RightPane::Profile),
             "ui.pane.timeSeries" => toggle_right(&mut self.ui, RightPane::TimeSeries),
             "ui.pane.diagnostics" => toggle_right(&mut self.ui, RightPane::Diagnostics),
-            "ui.pane.diagnosticLog" => toggle_right(&mut self.ui, RightPane::DiagnosticLog),
+            "ui.pane.diagnosticLog" => self.request_gis_pane(RightPane::DiagnosticLog, true),
             "ui.pane.infographics" => toggle_right(&mut self.ui, RightPane::Infographics),
             "ui.pane.report" => toggle_right(&mut self.ui, RightPane::Report),
             "ui.pane.presentation" => toggle_right(&mut self.ui, RightPane::Presentation),
