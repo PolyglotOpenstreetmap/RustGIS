@@ -344,7 +344,7 @@ impl Viewer {
         }
         let paint = ui.painter_at(rect);
         let points: Vec<_> =
-            self.photos.iter().map(|p| lonlat_to_screen(app, rect, Coord::new(p.lon, p.lat)).filter(|q| rect.contains(*q))).collect();
+            self.photos.iter().map(|p| lonlat_to_screen(app, rect, Coord::new(p.lon, p.lat)).filter(|q| q.is_finite())).collect();
         let mut clicked = false;
         if self.pick_photos {
             for &(i, j) in &self.links {
@@ -369,10 +369,10 @@ impl Viewer {
                 && panel.operation.is_none()
                 && ui.input(|input| input.modifiers.is_none())
                 && let Some(cursor) = resp.hover_pos().filter(|p| rect.contains(*p))
-                && let Some(i) = coverage::pick(&points, &self.links, cursor)
+                && let Some(i) = coverage::pick(&points, &self.links, rect, cursor)
             {
                 ui.ctx().set_cursor_icon(if self.job.is_none() { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Wait });
-                if let Some(p) = points[i] {
+                if let Some(p) = points[i].filter(|p| rect.contains(*p)) {
                     paint.circle_stroke(p, 7., egui::Stroke::new(2., egui::Color32::WHITE));
                 }
                 clicked = resp.clicked();
@@ -384,7 +384,7 @@ impl Viewer {
         }
         let panoramic = self.spherical && self.textures.iter().any(|(i, _)| *i == self.index);
         'photos: for (i, p) in self.photos.iter().enumerate() {
-            if let Some(point) = points[i] {
+            if let Some(point) = points[i].filter(|p| rect.contains(*p)) {
                 paint.circle_filled(point, 3., egui::Color32::from_rgb(0, 170, 135));
                 if i == self.index {
                     let stroke = egui::Stroke::new(3., egui::Color32::from_rgb(0, 200, 150));

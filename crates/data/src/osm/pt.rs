@@ -72,6 +72,8 @@ pub enum RouteError {
     Deleted,
     NotRoute,
     DuplicateType,
+    /// Tracing the route's ways would take more memory than is left for it.
+    TooLarge,
 }
 
 fn role(text: &str) -> Option<(Kind, Access)> {

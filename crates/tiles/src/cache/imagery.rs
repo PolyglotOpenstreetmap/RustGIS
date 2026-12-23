@@ -62,7 +62,9 @@ fn now() -> Option<u64> {
     Some(SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs())
 }
 
-fn lifetime(headers: &HeaderMap) -> Option<u64> {
+/// The seconds an answer stays fresh, `elapsed` after it was asked for: the time it took to arrive
+/// counts towards its age, a part of a second as a whole one.
+fn lifetime(headers: &HeaderMap, elapsed: Duration) -> Option<u64> {
     if headers.contains_key("vary") || headers.contains_key("set-cookie") || headers.contains_key("pragma") {
         return None;
     }
@@ -83,7 +85,8 @@ fn lifetime(headers: &HeaderMap) -> Option<u64> {
         Some(v) => v.to_str().ok()?.parse().ok()?,
         None => 0,
     };
-    public.then_some(age?.saturating_sub(spent).min(86400)).filter(|n| *n > 0)
+    let taken = elapsed.as_secs().saturating_add(u64::from(elapsed.subsec_nanos() > 0));
+    public.then_some(age?.saturating_sub(spent).saturating_sub(taken).min(86400)).filter(|n| *n > 0)
 }
 impl Slot {
     pub(super) fn read(&self) -> Option<Vec<u8>> {
@@ -98,11 +101,12 @@ impl Slot {
         f.take(LIMIT as u64 + 1).read_to_end(&mut bytes).ok()?;
         (!bytes.is_empty() && bytes.len() <= LIMIT).then_some(bytes)
     }
-    pub(super) fn save(&self, headers: &HeaderMap, bytes: &[u8]) -> Option<()> {
+    /// Keeps `bytes`, read in full `elapsed` after they were asked for, while they stay fresh.
+    pub(super) fn save(&self, headers: &HeaderMap, bytes: &[u8], elapsed: Duration) -> Option<()> {
         if bytes.is_empty() || bytes.len() > LIMIT {
             return None;
         }
-        let expires = now()?.checked_add(lifetime(headers)?)?;
+        let expires = now()?.checked_add(lifetime(headers, elapsed)?)?;
         let mut buf = self.key.to_vec();
         buf.extend_from_slice(&expires.to_be_bytes());
         buf.extend_from_slice(bytes);
@@ -128,9 +132,11 @@ mod tests {
         ));
         let mut slot = Slot { path, key };
         let mut h = HeaderMap::new();
-        assert!(slot.save(&h, b"private").is_none());
+        assert!(slot.save(&h, b"private", Duration::ZERO).is_none());
         h.insert("cache-control", "public, max-age=60".parse().unwrap());
-        slot.save(&h, b"tile").ok_or("tile write")?;
+        // Stale by the time it was read: nothing is written.
+        assert!(slot.save(&h, b"tile", Duration::from_secs(60)).is_none() && !slot.path.exists());
+        slot.save(&h, b"tile", Duration::from_secs(5)).ok_or("tile write")?;
         assert_eq!(slot.read().as_deref(), Some(b"tile".as_slice()));
         slot.key[0] ^= 1;
         assert!(slot.read().is_none());
@@ -149,12 +155,14 @@ mod tests {
             ["private, max-age=60", "public, no-store, max-age=60", "max-age=60", "public, max-age=0", "public, max-age=30, no-cache"]
         {
             h.insert("cache-control", ureq::http::HeaderValue::from_static(policy));
-            assert_eq!(lifetime(&h), None);
+            assert_eq!(lifetime(&h, Duration::ZERO), None);
         }
         h.insert("cache-control", "public, max-age=60".parse().unwrap());
         h.insert("age", "15".parse().unwrap());
-        assert_eq!(lifetime(&h), Some(45));
+        assert_eq!(lifetime(&h, Duration::ZERO), Some(45));
+        assert_eq!(lifetime(&h, Duration::from_millis(9_500)), Some(35));
+        assert_eq!(lifetime(&h, Duration::from_secs(45)), None);
         h.insert("vary", "Authorization".parse().unwrap());
-        assert_eq!(lifetime(&h), None);
+        assert_eq!(lifetime(&h, Duration::ZERO), None);
     }
 }

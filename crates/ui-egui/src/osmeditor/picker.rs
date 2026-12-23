@@ -80,6 +80,23 @@ impl Picker {
         self.save();
     }
 
+    /// Finds the rows covering `center`, one for each address.
+    fn locate(&mut self, center: (f64, f64)) {
+        if self.center != Some(center) {
+            self.center = Some(center);
+            let mut seen = BTreeSet::new();
+            self.matches =
+                self.rows.iter().enumerate().filter(|(_, r)| r.covers(center.0, center.1) && seen.insert(&r.key)).map(|(i, _)| i).collect();
+        }
+    }
+
+    /// The row a kept key names. Several may share an address: the one covering the map's centre,
+    /// or else the first.
+    fn row(&self, key: &str) -> Option<usize> {
+        let nearby = self.matches.iter().copied().find(|&i| self.rows[i].key == key);
+        nearby.or_else(|| self.rows.iter().position(|r| r.key == key))
+    }
+
     pub fn show(&mut self, ui: &mut egui::Ui, center: (f64, f64)) -> Option<(serde_json::Value, String)> {
         if !self.status.is_empty() {
             ui.weak(&self.status);
@@ -87,12 +104,7 @@ impl Picker {
         if self.rows.is_empty() {
             return None;
         }
-        if self.center != Some(center) {
-            self.center = Some(center);
-            let mut seen = BTreeSet::new();
-            self.matches =
-                self.rows.iter().enumerate().filter(|(_, r)| r.covers(center.0, center.1) && seen.insert(&r.key)).map(|(i, _)| i).collect();
-        }
+        self.locate(center);
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.tab, 0, tl!("Nearby"));
             ui.selectable_value(&mut self.tab, 1, tl!("Favourites"));
@@ -100,8 +112,8 @@ impl Picker {
         });
         ui.add(egui::TextEdit::singleline(&mut self.query).hint_text(tl!("Filter imagery by name")));
         let mut ids = match self.tab {
-            1 => self.favourites.iter().filter_map(|k| self.rows.iter().position(|r| &r.key == k)).collect::<Vec<_>>(),
-            2 => self.recent.iter().filter_map(|k| self.rows.iter().position(|r| &r.key == k)).collect(),
+            1 => self.favourites.iter().filter_map(|k| self.row(k)).collect::<Vec<_>>(),
+            2 => self.recent.iter().filter_map(|k| self.row(k)).collect(),
             _ => self.matches.clone(),
         };
         let term = self.query.trim().to_lowercase();
@@ -160,4 +172,30 @@ impl Picker {
 pub(super) fn download(refresh: bool, cancel: &std::sync::atomic::AtomicBool) -> Result<super::Done, String> {
     let (features, status) = data::osm::api::imagery::load(refresh, cancel)?;
     Ok(super::Done::Catalog(catalog::build(features, cancel)?, status))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_kept_source_resolves_to_the_row_covering_the_centre() -> Result<(), String> {
+        let feature = |west: i32| {
+            let east = west + 10;
+            json!({"properties": {"type": "tms", "category": "photo", "name": format!("Part {west}"), "attribution": {"text": "Credit"},
+                "url": "https://example.invalid/{z}/{x}/{y}"},
+                "geometry": {"type": "Polygon", "coordinates": [[[west, 0], [east, 0], [east, 10], [west, 10], [west, 0]]]}})
+        };
+        let rows = catalog::build(vec![feature(0), feature(20)], &std::sync::atomic::AtomicBool::new(false))?;
+        let key = rows[0].key.clone();
+        assert_eq!(key, rows[1].key);
+        let mut picker = Picker { rows, ..Default::default() };
+        for (x, row) in [(5., 0), (25., 1), (50., 0)] {
+            picker.locate((x, 5.));
+            assert_eq!(picker.row(&key), Some(row), "centred on {x}");
+        }
+        // Outside both, the source stays listed and is not offered.
+        assert!(picker.matches.is_empty() && picker.row("other").is_none());
+        Ok(())
+    }
 }

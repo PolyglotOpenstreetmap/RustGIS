@@ -144,6 +144,21 @@ impl Editor {
                                 return Err("Moving this node would collapse an edge".into());
                             }
                         }
+                        // An area must stay one. An open way may cross itself, and so may a ring that does already.
+                        if nodes.first() == nodes.last() {
+                            let mut shape = Vec::with_capacity(nodes.len());
+                            for &n in nodes {
+                                shape.push(position(data, n)?);
+                            }
+                            let points = |shape: &[Position]| shape.iter().map(|p| (p.lon_e7 as f64, p.lat_e7 as f64)).collect::<Vec<_>>();
+                            let before = transform::validate(&points(&shape));
+                            for (p, _) in shape.iter_mut().zip(nodes).filter(|(_, n)| **n == node) {
+                                *p = edge.point();
+                            }
+                            if before.is_ok() {
+                                transform::validate(&points(&shape))?;
+                            }
+                        }
                     }
                 }
                 snap::stage(data, &mut batch, vec![(edge, node)])?;
@@ -264,6 +279,9 @@ impl Editor {
                     }
                     if shape.first() != shape.last() {
                         shape.push(shape[0]);
+                    } else if nodes.first() != nodes.last() {
+                        // Closing with the first node would add an edge of no length between the two.
+                        return Err("The last vertex lies on the first. Close the area on its first vertex.".into());
                     }
                     transform::validate(&shape)?;
                     if nodes.len() < 3 {
@@ -494,6 +512,40 @@ mod tests {
     }
 
     #[test]
+    fn connecting_never_folds_a_ring_over_itself() -> Result<(), String> {
+        // A square of 0.0001°, its second node offered to an edge past the opposite side and to one beside it.
+        let text = |ring: &str| {
+            format!(
+                r#"<osm version="0.6"><node id="1" lat="0" lon="0"/><node id="2" lat="0" lon="0.0001"/>
+          <node id="3" lat="0.0001" lon="0.0001"/><node id="4" lat="0.0001" lon="0"/>
+          <node id="5" lat="0.00015" lon="0.00005"/><node id="6" lat="0.00015" lon="0.0001"/>
+          <node id="7" lat="-0.0001" lon="0.0002"/><node id="8" lat="0.0001" lon="0.0002"/>
+          <way id="1">{ring}</way>
+          <way id="2"><nd ref="5"/><nd ref="6"/></way><way id="3"><nd ref="7"/><nd ref="8"/></way></osm>"#
+            )
+        };
+        let square = r#"<nd ref="1"/><nd ref="2"/><nd ref="3"/><nd ref="4"/>"#;
+        let connect = |text: String, way: i64| -> Result<bool, String> {
+            let mut e = Editor::new(read(text.as_bytes()).map_err(|e| e.to_string())?)?;
+            let before = write(e.document()).map_err(|e| e.to_string())?;
+            let data = &e.document().snapshot;
+            let (node, original, edge) = (NodeId(2), position(data, NodeId(2))?, EdgeSnap::new(data, way, 0, 0.5)?);
+            let done = e.geometry(Operation::Connect { node, original, edge }).is_ok();
+            assert_eq!(e.undo(), done);
+            assert_eq!(write(e.document()).map_err(|e| e.to_string())?, before);
+            Ok(done)
+        };
+        let ring = format!(r#"{square}<nd ref="1"/>"#);
+        assert!(!connect(text(&ring), 2)?);
+        assert!(connect(text(&ring), 3)?);
+        // The same shape left open may cross itself, and a ring that crosses already may go on doing so.
+        assert!(connect(text(&format!(r#"{square}<nd ref="7"/>"#)), 2)?);
+        let crossed = r#"<nd ref="1"/><nd ref="3"/><nd ref="2"/><nd ref="4"/><nd ref="1"/>"#;
+        assert!(connect(text(crossed), 3)?);
+        Ok(())
+    }
+
+    #[test]
     fn merge_requires_explicit_values_and_preserves_uncontested_tags() -> Result<(), String> {
         use super::super::Edit;
         let mut e = editor()?;
@@ -656,6 +708,15 @@ mod basic_tests {
         let mut e = Editor::new(crate::osm::xml::read(include_bytes!("../walk.osm")).map_err(|e| e.to_string())?)?;
         let point = |x, y| Vertex::New(Position { lon_e7: x, lat_e7: y });
         assert!(e.geometry(Operation::Area(vec![point(0, 0), point(1, 1), point(2, 2)])).is_err());
+        // A second node in the first one's place doesn't close the ring; the first one itself does.
+        assert!(e.geometry(Operation::Area(vec![point(0, 0), point(20, 0), point(20, 20), point(0, 0)])).is_err());
+        let corner = Vertex::Existing(NodeId(-1));
+        let ring = e.geometry(Operation::Area(vec![corner, point(0, 0), point(20, 0), corner]))?;
+        let Some(Element::Way { nodes, .. }) = e.document().snapshot.get(ring).map(|o| &o.element) else {
+            return Err("Expected way".into());
+        };
+        assert_eq!((nodes.len(), nodes.first()), (4, nodes.last()));
+        assert!(e.undo());
         let ObjectId::Way(way) = e.geometry(Operation::Area(vec![point(0, 0), point(20, 0), point(20, 20), point(0, 20)]))? else {
             return Err("Expected way".into());
         };

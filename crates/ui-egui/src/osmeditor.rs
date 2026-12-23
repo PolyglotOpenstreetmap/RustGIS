@@ -611,8 +611,8 @@ impl Panel {
                                         tl!("forward · original order")
                                     });
                                 } else {
-                                    ui.selectable_value(&mut v.backward, Some(false), "Forward");
-                                    ui.selectable_value(&mut v.backward, Some(true), "Backward");
+                                    ui.selectable_value(&mut v.backward, Some(false), tl!("Forward"));
+                                    ui.selectable_value(&mut v.backward, Some(true), tl!("Backward"));
                                     ui.add(egui::Label::new(format!("{:?}", v.role.as_deref().unwrap_or(""))).truncate());
                                 }
                             });
@@ -894,9 +894,12 @@ impl Panel {
         } else {
             ui.label(tl!("Object missing from this extract."));
         }
+        let mut deleted = false;
         let outcome = if let Some(op) = self.operation.take() {
+            let delete = matches!(op, Operation::Delete(_));
             Some(editor.geometry(op).map(|id| {
                 next = Some(id);
+                deleted = delete;
                 1
             }))
         } else {
@@ -919,13 +922,16 @@ impl Panel {
             let data = &editor.document().snapshot;
             let focus = if data.get(n).is_some_and(|o| o.metadata.action != Some(Action::Delete)) {
                 Some(n)
+            } else if !deleted {
+                // A reference to an object this copy doesn't hold: the selection stays.
+                None
             } else {
                 data.objects().find(|o| o.metadata.action != Some(Action::Delete)).map(|o| o.id())
             };
             if let Some(other) = focus {
                 self.focus(other);
             } else {
-                self.message = format!("Missing {}", label(n));
+                self.message = crate::i18n::fmt("Missing {object}", &[("object", &label(n))]);
             }
         }
     }
@@ -957,7 +963,7 @@ mod stops;
 mod street;
 mod toolbar;
 mod view;
-pub(super) use canvas::handle;
+pub(super) use canvas::{begin_drag, handle};
 pub(super) use toolbar::tab;
 pub(super) use view::{fit_pending, follow_view, leave, tab_name, take_fit, with_map_camera};
 
@@ -1004,6 +1010,35 @@ mod tests {
         assert_eq!(panel.slot, 2);
         assert_eq!(panel.role, "stop_exit_only");
         assert!(panel.stops.is_none());
+    }
+
+    /// A link to an object the copy doesn't hold leaves the selection; a deletion moves it on.
+    #[test]
+    fn a_missing_reference_keeps_the_selection_and_a_deletion_moves_it() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = crate::RustGisApp::with_sample();
+        app.start(&Default::default()).unwrap();
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1280.0, 800.0)).build_ui_state(
+            |ui, app: &mut crate::RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        let xml = r#"<osm version="0.6"><node id="1" lat="50" lon="4"/><node id="2" lat="51" lon="4"/>
+            <relation id="42"><member type="way" ref="9" role=""/></relation></osm>"#;
+        h.state_mut().run("ui.osmTags", serde_json::json!({"object":"relation 42","text":xml})).unwrap();
+        settle(&mut h);
+        h.get_by_label("Open member").click();
+        settle(&mut h);
+        let panel = &h.state().osm_editor;
+        assert_eq!((panel.id, panel.message.as_str()), (Some(ObjectId::Relation(42)), "Missing way 9"));
+
+        let gone = ObjectId::Node(NodeId(1));
+        h.state_mut().osm_editor.focus(gone);
+        h.state_mut().osm_editor.operation = Some(Operation::Delete(gone));
+        settle(&mut h);
+        assert_eq!(h.state().osm_editor.id, Some(ObjectId::Node(NodeId(2))));
     }
 
     #[test]

@@ -35,6 +35,22 @@ impl State {
             || self.edge.is_some()
             || !self.outline.is_empty()
     }
+    /// Ends a primary-button drag that is over. A preview of the whole selection stays to be
+    /// applied or cancelled; a drag with nowhere to go is dropped, which it says with `true`.
+    pub fn release(&mut self) -> bool {
+        if self.drag_way {
+            self.drag_way = false;
+            self.anchor = None;
+            self.spin = false;
+            self.resize = false;
+            return false;
+        }
+        let dropped = self.drag_node.is_some() || self.edge.is_some() || !self.outline.is_empty();
+        if dropped {
+            self.cancel();
+        }
+        dropped
+    }
     pub fn cancel(&mut self) {
         self.moves.clear();
         self.moving = false;
@@ -51,6 +67,16 @@ impl State {
 }
 
 impl Panel {
+    /// Whether a question or running work holds the map's gestures back.
+    pub(super) fn held(&self) -> bool {
+        self.confirm
+            || self.changes_open
+            || self.stops.is_some()
+            || self.job.is_some()
+            || self.incoming.is_some()
+            || self.publish.reviewing()
+            || self.review.is_some()
+    }
     pub(crate) fn selection_count(&self) -> usize {
         self.basic.extra.len() + usize::from(self.id.is_some())
     }
@@ -174,12 +200,14 @@ impl Panel {
                 max = max.max(x.hypot(y));
             }
         }
-        self.basic.warning = format!(
-            "{} nodes · {:.2} m maximum displacement\n{} tagged nodes · {} other loaded parents affected",
-            moves.len(),
-            max,
-            tagged,
-            parents.len()
+        self.basic.warning = crate::i18n::fmt(
+            "{n} nodes · {distance} m maximum displacement\n{tagged} tagged nodes · {parents} other loaded parents affected",
+            &[
+                ("n", &moves.len().to_string()),
+                ("distance", &format!("{max:.2}")),
+                ("tagged", &tagged.to_string()),
+                ("parents", &parents.len().to_string()),
+            ],
         );
         self.basic.moves = moves;
         self.message.clear();
@@ -212,7 +240,10 @@ impl Panel {
                 {
                     self.review = Some((
                         Operation::Merge { keep: *keep, source: *source },
-                        format!("Merge node {} into {} and redirect loaded references?", source.0, keep.0),
+                        crate::i18n::fmt(
+                            "Merge node {node} into {keep} and redirect loaded references?",
+                            &[("node", &source.0.to_string()), ("keep", &keep.0.to_string())],
+                        ),
                     ));
                     return Ok(());
                 }
@@ -222,7 +253,10 @@ impl Panel {
                     }
                     self.review = Some((
                         Operation::Delete(id),
-                        format!("Delete {}? Unreferenced vertices will be retained. Only loaded references are known.", label(id)),
+                        crate::i18n::fmt(
+                            "Delete {object}? Unreferenced vertices will be retained. Only loaded references are known.",
+                            &[("object", &label(id))],
+                        ),
                     ));
                     return Ok(());
                 }
@@ -234,7 +268,10 @@ impl Panel {
                 }
                 let Some(&way) = ways.first() else { return Err("Choose a way or two nodes".into()) };
                 if name == "Combine" && ways.len() == 2 && nodes.is_empty() {
-                    self.review = Some((Operation::Join { way, other: ways[1] }, format!("Combine ways and retain way {way}?")));
+                    self.review = Some((
+                        Operation::Join { way, other: ways[1] },
+                        crate::i18n::fmt("Combine ways and retain way {way}?", &[("way", &way.to_string())]),
+                    ));
                     return Ok(());
                 }
                 if name == "Split" && ways.len() == 1 && nodes.len() > 1 {
@@ -255,7 +292,10 @@ impl Panel {
                     let positions = at.iter().map(|i| (i + 1).to_string()).collect::<Vec<_>>().join(", ");
                     self.review = Some((
                         Operation::Cuts { way, at, visits },
-                        format!("Split way {way} at positions {positions}? All parts inherit the tags. Only loaded relations are checked."),
+                        crate::i18n::fmt(
+                            "Split way {way} at positions {positions}? All parts inherit the tags. Only loaded relations are checked.",
+                            &[("way", &way.to_string()), ("positions", &positions)],
+                        ),
                     ));
                     return Ok(());
                 }
@@ -297,7 +337,13 @@ impl Panel {
                     }
                     _ => return Err("Select two compatible ways or two nodes".into()),
                 };
-                self.review = Some((operation, format!("{name} · way {way} · position {}. Only loaded references are known.", at + 1)));
+                self.review = Some((
+                    operation,
+                    crate::i18n::fmt(
+                        "{action} · way {way} · position {at}. Only loaded references are known.",
+                        &[("action", tl_raw!(name)), ("way", &way.to_string()), ("at", &(at + 1).to_string())],
+                    ),
+                ));
                 return Ok(());
             }
         };
@@ -346,7 +392,7 @@ impl Panel {
         }
         if !self.basic.extra.is_empty() {
             ui.horizontal(|ui| {
-                ui.strong(format!("{} selected", 1 + self.basic.extra.len()));
+                ui.strong(crate::i18n::fmt("{n} selected", &[("n", &(1 + self.basic.extra.len()).to_string())]));
                 if ui.button(tl!("Keep first")).clicked() {
                     self.basic.extra.clear();
                 }
@@ -483,5 +529,23 @@ mod tests {
         p.action(ObjectId::Way(-2), "Split")?;
         assert!(matches!(p.review, Some((Operation::RouteSplit { way: -2, at: 1, .. }, _))));
         Ok(())
+    }
+
+    #[test]
+    fn letting_go_keeps_a_preview_of_the_selection_and_drops_the_rest() {
+        let place = Position { lon_e7: 1, lat_e7: 2 };
+        let moves = BTreeMap::from([(NodeId(1), place)]);
+        let mut preview = State { drag_way: true, spin: true, anchor: Some(place), moves: moves.clone(), ..Default::default() };
+        assert!(!preview.release());
+        assert!(!preview.drag_way && !preview.spin && preview.anchor.is_none() && preview.moves == moves);
+        // Nothing is being dragged now, so the preview stays.
+        assert!(!preview.release() && preview.moves == moves);
+        for mut drag in [
+            State { drag_node: Some(NodeId(1)), moves, ..Default::default() },
+            State { edge: Some((1, 1)), ..Default::default() },
+            State { outline: vec![egui::Pos2::ZERO], ..Default::default() },
+        ] {
+            assert!(drag.release() && !drag.pending());
+        }
     }
 }

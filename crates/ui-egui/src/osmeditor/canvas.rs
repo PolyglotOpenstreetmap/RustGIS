@@ -37,6 +37,117 @@ fn distance(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     p.distance(a + t * v)
 }
 
+fn project(app: &crate::RustGisApp, rect: egui::Rect, p: Position) -> Option<Pos2> {
+    lonlat_to_screen(app, rect, Coord::new(p.lon_e7 as f64 / 1e7, p.lat_e7 as f64 / 1e7)).filter(|p| p.is_finite())
+}
+
+fn inverse(app: &crate::RustGisApp, rect: egui::Rect, p: Pos2) -> Option<Position> {
+    let c = screen_to_lonlat(app, rect, p)?;
+    ((-180.0..=180.).contains(&c.x) && (-90.0..=90.).contains(&c.y))
+        .then(|| Position { lon_e7: (c.x * 1e7).round() as i64, lat_e7: (c.y * 1e7).round() as i64 })
+}
+
+/// What the view shows, to ask the snapshot's index for, so a frame costs what is on screen.
+/// A view whose corners are not all on the map, or which wraps round it, asks for everything.
+fn visible(app: &crate::RustGisApp, rect: egui::Rect) -> Area {
+    let inverse = |p| inverse(app, rect, p);
+    let corners = [rect.left_top(), rect.right_top(), rect.left_bottom(), rect.right_bottom()].map(inverse);
+    match (corners, inverse(rect.center())) {
+        ([Some(a), Some(b), Some(c), Some(d)], Some(mid)) => {
+            let all = [a, b, c, d];
+            let (west, east) = (all.iter().map(|p| p.lon_e7).min().unwrap_or(0), all.iter().map(|p| p.lon_e7).max().unwrap_or(0));
+            let (south, north) = (all.iter().map(|p| p.lat_e7).min().unwrap_or(0), all.iter().map(|p| p.lat_e7).max().unwrap_or(0));
+            if (west..=east).contains(&mid.lon_e7) && (south..=north).contains(&mid.lat_e7) {
+                Area { west: west as i32, south: south as i32, east: east as i32, north: north as i32 }
+            } else {
+                Area::WORLD
+            }
+        }
+        _ => Area::WORLD,
+    }
+}
+
+/// Gives a primary-button drag that starts on a vertex, a midpoint or the selection to an edit,
+/// or starts a selection box. It runs before the map pans, which leaves such a drag alone
+/// ([`Panel::pan`]), and so before anything is painted: [`handle`] then carries the drag on.
+pub(crate) fn begin_drag(app: &mut crate::RustGisApp, ui: &egui::Ui, rect: egui::Rect, resp: &egui::Response) {
+    let panel = &app.osm_editor;
+    if !resp.drag_started_by(egui::PointerButton::Primary)
+        || panel.held()
+        || panel.basic.pending()
+        || panel.tool != Tool::Select
+        || panel.proposed.is_some()
+        || panel.operation.is_some()
+        || matches!(panel.id, Some(ObjectId::Relation(_)))
+    {
+        return;
+    }
+    let (Some(editor), Some(origin)) = (panel.editor.clone(), ui.input(|i| i.pointer.press_origin())) else { return };
+    let data = &editor.document().snapshot;
+    let view = visible(app, rect);
+    let crowd: usize = data.crowd(view).map(|(_, n)| n).sum();
+    if crowd > LINES {
+        return;
+    }
+    let selected = |id: ObjectId| panel.id == Some(id) || panel.basic.extra.contains(&id);
+    let locate = |n: NodeId| project(app, rect, node_position(data, n)?);
+    let mut over_selection = false;
+    let mut vertex = None;
+    let mut midpoint = None;
+    for id in data.ways_in(view).into_iter().filter(|id| selected(ObjectId::Way(*id))) {
+        let Some(o) = data.get(ObjectId::Way(id)) else { continue };
+        let Element::Way { nodes, .. } = &o.element else { continue };
+        if o.metadata.action == Some(Action::Delete) || o.metadata.visible == Some(false) {
+            continue;
+        }
+        for (index, pair) in nodes.windows(2).enumerate() {
+            let (Some(a), Some(b)) = (locate(pair[0]), locate(pair[1])) else { continue };
+            if !rect.intersects(egui::Rect::from_two_pos(a, b)) {
+                continue;
+            }
+            over_selection |= distance(origin, a, b) < 7.;
+            if a.distance(b) > 34. && origin.distance(a.lerp(b, 0.5)) < 8. {
+                midpoint = Some((id, index + 1));
+            }
+        }
+    }
+    // Only what is drawn is picked: in a crowded view, the selected node alone.
+    let nodes: Vec<NodeId> = match panel.id {
+        Some(ObjectId::Node(n)) if crowd > DOTS => vec![n],
+        _ if crowd > DOTS => vec![],
+        _ => data.nodes_in(view).collect(),
+    };
+    for id in nodes {
+        let Some(p) = locate(id).filter(|p| rect.contains(*p)) else { continue };
+        if panel.basic.extra.is_empty() && origin.distance(p) < 8. {
+            vertex = Some(id);
+        }
+        over_selection |= selected(ObjectId::Node(id)) && origin.distance(p) < 10.;
+    }
+    let modifiers = ui.input(|i| i.modifiers);
+    let josm = panel.profile == interaction::Profile::Josm;
+    let start = inverse(app, rect, origin);
+    let basic = &mut app.osm_editor.basic;
+    if josm && modifiers.command && (modifiers.shift || modifiers.alt) {
+        basic.drag_way = true;
+        basic.anchor = start;
+        basic.pixels = 0.;
+        basic.spin = modifiers.shift;
+        basic.resize = !modifiers.shift;
+    } else if let Some(n) = vertex
+        && !modifiers.shift
+    {
+        basic.drag_node = Some(n);
+    } else if let Some(edge) = midpoint {
+        basic.edge = Some(edge);
+    } else if josm && over_selection && !modifiers.shift {
+        basic.drag_way = true;
+        basic.anchor = start;
+    } else if josm || modifiers.shift {
+        basic.outline.push(origin);
+    }
+}
+
 pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: &egui::Response) {
     let mut background = std::mem::take(&mut app.osm_editor.imagery);
     background.paint(app, ui, rect);
@@ -59,18 +170,10 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
     let ink = Color32::from_rgb(35, 137, 219);
     let accent = Color32::from_rgb(231, 126, 29);
     let pointer = resp.hover_pos().or_else(|| resp.interact_pointer_pos()).filter(|p| rect.contains(*p));
-    let project =
-        |p: Position| lonlat_to_screen(app, rect, Coord::new(p.lon_e7 as f64 / 1e7, p.lat_e7 as f64 / 1e7)).filter(|p| p.is_finite());
-    let inverse = |p: Pos2| {
-        let c = screen_to_lonlat(app, rect, p)?;
-        ((-180.0..=180.).contains(&c.x) && (-90.0..=90.).contains(&c.y))
-            .then(|| Position { lon_e7: (c.x * 1e7).round() as i64, lat_e7: (c.y * 1e7).round() as i64 })
-    };
+    let project = |p: Position| project(app, rect, p);
+    let inverse = |p: Pos2| inverse(app, rect, p);
     let modifiers = ui.input(|i| i.modifiers);
     let josm = panel.profile == interaction::Profile::Josm;
-    let origin = ui.input(|i| i.pointer.press_origin());
-    let mut over_selection = false;
-    let mut vertex_hit = None;
     let mut insert = None;
     let mut edge_hit = None;
     let snapping = panel.snap && !(if josm { modifiers.command } else { modifiers.alt });
@@ -82,7 +185,6 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
     let mut enclosed = Vec::new();
     let outline = &panel.basic.outline;
     let selecting = !outline.is_empty();
-    let mut midpoint = None;
     let locate = |n: NodeId| {
         if let Some(&pos) = panel.basic.moves.get(&n) {
             return project(pos);
@@ -94,22 +196,7 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
     let mut way = None;
     let mut nearest = 10.;
     let mut line_distance = 6.;
-    // What the view shows is asked of the snapshot's index, so a frame costs what is on screen.
-    // A view whose corners are not all on the map, or which wraps round it, asks for everything.
-    let corners = [rect.left_top(), rect.right_top(), rect.left_bottom(), rect.right_bottom()].map(inverse);
-    let view = match (corners, inverse(rect.center())) {
-        ([Some(a), Some(b), Some(c), Some(d)], Some(mid)) => {
-            let all = [a, b, c, d];
-            let (west, east) = (all.iter().map(|p| p.lon_e7).min().unwrap_or(0), all.iter().map(|p| p.lon_e7).max().unwrap_or(0));
-            let (south, north) = (all.iter().map(|p| p.lat_e7).min().unwrap_or(0), all.iter().map(|p| p.lat_e7).max().unwrap_or(0));
-            if (west..=east).contains(&mid.lon_e7) && (south..=north).contains(&mid.lat_e7) {
-                Area { west: west as i32, south: south as i32, east: east as i32, north: north as i32 }
-            } else {
-                Area::WORLD
-            }
-        }
-        _ => Area::WORLD,
-    };
+    let view = visible(app, rect);
     let crowd: usize = data.crowd(view).map(|(_, n)| n).sum();
     if crowd > LINES {
         // Too much to draw or pick an object at a time: blocks say where it is, darker where denser.
@@ -133,6 +220,10 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
             egui::FontId::proportional(14.),
             ui.visuals().strong_text_color(),
         );
+        // A drag begun before zooming out ends here too, or it would go on with no button held.
+        if !resp.dragged_by(egui::PointerButton::Primary) && app.osm_editor.basic.release() {
+            app.osm_editor.message = tl!("Nothing was changed. Zoom in to edit.").into();
+        }
         return;
     }
     // The selected node, being moved: it and the ways through it are drawn at the proposed place
@@ -214,9 +305,6 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
                 );
                 labels_left -= 1;
             }
-            if selected && origin.is_some_and(|p| distance(p, a, b) < 7.) {
-                over_selection = true;
-            }
             if selected
                 && relation.is_none()
                 && panel.tool == Tool::Select
@@ -227,9 +315,6 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
                 let mid = a.lerp(b, 0.5);
                 painter.circle_filled(mid, 6., Color32::WHITE);
                 painter.text(mid, egui::Align2::CENTER_CENTER, if josm { "+" } else { "▲" }, egui::FontId::proportional(14.), accent);
-                if origin.is_some_and(|p| p.distance(mid) < 8.) {
-                    midpoint = Some((id, index + 1));
-                }
             }
             if let Some(p) = pointer {
                 let d = distance(p, a, b);
@@ -279,14 +364,8 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
         let Some(o) = data.get(ObjectId::Node(id)) else { continue };
         let Some(p) = locate(id).filter(|p| rect.contains(*p)) else { continue };
         let selected = selected_id == Some(o.id()) || panel.basic.extra.contains(&o.id());
-        if origin.is_some_and(|pt| pt.distance(p) < 8.) && panel.basic.extra.is_empty() {
-            vertex_hit = Some(id);
-        }
         if selecting && inside(outline, p, josm) {
             enclosed.push(o.id());
-        }
-        if selected && origin.is_some_and(|pt| pt.distance(p) < 10.) {
-            over_selection = true;
         }
         if let Some(mouse) = pointer {
             let d = p.distance(mouse);
@@ -472,7 +551,6 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
         painter.rect_stroke(egui::Rect::from_center_size(p, egui::vec2(14., 14.)), 2., Stroke::new(2., accent), egui::StrokeKind::Outside);
     }
     let coord = pointer.and_then(inverse);
-    let start = origin.and_then(inverse);
     let hit = node.map(ObjectId::Node).or(way);
     let ready = relation.is_none() && panel.tool == Tool::Select && panel.proposed.is_none() && panel.operation.is_none();
     if ready
@@ -485,15 +563,7 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
         insert = Some(Operation::Insert { way: id, at, point: Vertex::New(p) });
     }
     let panel = &mut app.osm_editor;
-    if photo_click
-        || panel.confirm
-        || panel.changes_open
-        || panel.stops.is_some()
-        || panel.job.is_some()
-        || panel.incoming.is_some()
-        || panel.publish.reviewing()
-        || panel.review.is_some()
-    {
+    if photo_click || panel.held() {
         return;
     }
     if ready {
@@ -522,28 +592,6 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
                 }
             }
             return;
-        }
-        if resp.drag_started_by(egui::PointerButton::Primary) && !panel.basic.pending() {
-            if josm && modifiers.command && (modifiers.shift || modifiers.alt) {
-                panel.basic.drag_way = true;
-                panel.basic.anchor = start;
-                panel.basic.pixels = 0.;
-                panel.basic.spin = modifiers.shift;
-                panel.basic.resize = !modifiers.shift;
-            } else if let Some(n) = vertex_hit
-                && !modifiers.shift
-            {
-                panel.basic.drag_node = Some(n);
-            } else if let Some(edge) = midpoint {
-                panel.basic.edge = Some(edge);
-            } else if josm && over_selection && !modifiers.shift {
-                panel.basic.drag_way = true;
-                panel.basic.anchor = start;
-            } else if (josm || modifiers.shift)
-                && let Some(a) = origin
-            {
-                panel.basic.outline.push(a);
-            }
         }
         let stopped = resp.drag_stopped_by(egui::PointerButton::Primary);
         if let Some(n) = panel.basic.drag_node {
@@ -604,10 +652,7 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
                 }
             }
             if stopped {
-                panel.basic.drag_way = false;
-                panel.basic.anchor = None;
-                panel.basic.spin = false;
-                panel.basic.resize = false;
+                panel.basic.release();
                 if coord.is_none() {
                     panel.basic.cancel();
                 }
@@ -766,6 +811,110 @@ fn inside(path: &[Pos2], p: Pos2, rectangle: bool) -> bool {
         a = b;
     }
     inside
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::Harness;
+
+    fn step(h: &mut Harness<'static, crate::RustGisApp>, event: egui::Event) {
+        h.event(event);
+        h.step();
+    }
+
+    fn press(pos: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }
+    }
+
+    /// The app with a copy of `text` open on node 1, in a view a hundredth of a degree wide round it.
+    fn harness(text: &str) -> Harness<'static, crate::RustGisApp> {
+        let mut app = crate::RustGisApp::with_sample();
+        app.start(&Default::default()).unwrap();
+        let mut h = Harness::builder().with_size(egui::vec2(1280.0, 800.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut crate::RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        let start = r#"<osm version="0.6"><node id="1" lat="50" lon="4"/></osm>"#;
+        h.state_mut().run("ui.osmTags", serde_json::json!({"object": "node 1", "text": start})).unwrap();
+        let doc = xml::read(text.as_bytes()).unwrap();
+        h.state_mut().osm_editor.editor = Some(Arc::new(Editor::new(doc).unwrap()));
+        h.run_steps(4);
+        zoom_to(&mut h, 0.005);
+        h
+    }
+
+    fn zoom_to(h: &mut Harness<'static, crate::RustGisApp>, half: f64) {
+        h.state_mut().run("map.zoomToExtent", serde_json::json!({"extent": [4. - half, 50. - half, 4. + half, 50. + half]})).unwrap();
+        h.step();
+    }
+
+    /// Where node 1 is by the camera as it is now.
+    fn node(h: &Harness<'static, crate::RustGisApp>) -> Pos2 {
+        let app = h.state();
+        let (rect, _) = app.map.view_rect.expect("a view");
+        project(app, rect, Position { lon_e7: 40_000_000, lat_e7: 500_000_000 }).expect("on the map")
+    }
+
+    fn painted_at(h: &Harness<'static, crate::RustGisApp>, p: Pos2) -> bool {
+        h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.radius == 4. && c.center.distance(p) < 0.5))
+    }
+
+    /// The frame that pans is painted with the camera it moved to; a drag on a vertex moves that instead.
+    #[test]
+    fn a_pan_is_painted_in_its_own_frame_and_a_vertex_drag_does_not_pan() {
+        let mut h = harness(r#"<osm version="0.6"><node id="1" lat="50" lon="4"/></osm>"#);
+        let at = node(&h);
+        assert!(painted_at(&h, at));
+        let from = at + egui::vec2(60., 60.);
+        step(&mut h, egui::Event::PointerMoved(from));
+        step(&mut h, press(from, true));
+        for n in 1..4 {
+            let before = node(&h);
+            step(&mut h, egui::Event::PointerMoved(from + egui::vec2(30., 20.) * n as f32));
+            let now = node(&h);
+            assert!(before.distance(now) > 20., "step {n} pans");
+            assert!(painted_at(&h, now), "step {n} is painted where the camera now is");
+        }
+        step(&mut h, press(from + egui::vec2(90., 60.), false));
+        h.step();
+
+        let camera = h.state().session.map().camera;
+        let from = node(&h);
+        step(&mut h, egui::Event::PointerMoved(from));
+        step(&mut h, press(from, true));
+        step(&mut h, egui::Event::PointerMoved(from + egui::vec2(40., 0.)));
+        assert_eq!(h.state().osm_editor.basic.drag_node, Some(NodeId(1)));
+        step(&mut h, press(from + egui::vec2(40., 0.), false));
+        assert_eq!(h.state().session.map().camera, camera);
+        assert!(h.state().osm_editor.proposed.is_some() && !h.state().osm_editor.basic.pending());
+    }
+
+    /// Zoomed out until the view is too dense to draw, a drag still ends when its button is let go.
+    #[test]
+    fn a_drag_let_go_in_a_dense_view_ends() {
+        use std::fmt::Write;
+        let mut text = String::from(r#"<osm version="0.6"><node id="1" lat="50" lon="4"/>"#);
+        for n in 0..=LINES {
+            let _ = write!(text, r#"<node id="{}" lat="50.{:03}" lon="4.{:03}"/>"#, n + 2, 100 + n / 300, 100 + n % 300);
+        }
+        text.push_str("</osm>");
+        let mut h = harness(&text);
+        let from = node(&h);
+        step(&mut h, egui::Event::PointerMoved(from));
+        step(&mut h, press(from, true));
+        step(&mut h, egui::Event::PointerMoved(from + egui::vec2(40., 0.)));
+        assert_eq!(h.state().osm_editor.basic.drag_node, Some(NodeId(1)));
+        zoom_to(&mut h, 1.);
+        assert!(h.state().osm_editor.basic.pending(), "the button is still held");
+        step(&mut h, press(from + egui::vec2(40., 0.), false));
+        let panel = &h.state().osm_editor;
+        assert!(!panel.basic.pending() && panel.basic.moves.is_empty() && panel.proposed.is_none());
+        assert!(panel.message.contains("Nothing was changed"), "{}", panel.message);
+    }
 }
 
 #[cfg(test)]

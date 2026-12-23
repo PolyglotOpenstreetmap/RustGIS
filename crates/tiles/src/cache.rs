@@ -4478,6 +4478,7 @@ mod native {
             let first_origin = crate::logins::origin(&at);
             let mut same_origin = true;
             let mut redirects = 0;
+            let sent = std::time::Instant::now();
             let mut resp = loop {
                 // The login goes to its own origin only: once a redirect leaves it, never again.
                 let bound = crate::logins::inherit(url, &at);
@@ -4712,7 +4713,7 @@ mod native {
                 && resp.status().as_u16() == 200
                 && resp.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|s| s.starts_with("image/"))
             {
-                let _ = slot.save(resp.headers(), &buf);
+                let _ = slot.save(resp.headers(), &buf, sent.elapsed());
             }
             Ok(Fetched { validators, bytes: buf, origin })
         };
