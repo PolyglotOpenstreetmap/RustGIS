@@ -1,6 +1,6 @@
 //! Desktop OSM workspace. The map keeps its usual camera and status bar.
 //! Dock visibility is independent of the working copy and its undo history.
-use super::{Panel, Tool, interaction::Profile};
+use super::{Panel, Tool, commands};
 use crate::RustGisApp;
 use egui::Ui;
 
@@ -13,27 +13,51 @@ fn icon(ui: &mut Ui, name: &str, title: &str, active: bool, why: Option<&str>) -
     response.on_hover_text(title).on_disabled_hover_text(why.unwrap_or_default()).clicked()
 }
 
-fn rail(app: &mut RustGisApp, ui: &mut Ui) {
-    let p = &mut app.osm_editor;
-    let id = p.profile == Profile::Id;
-    for (action, name, title, checked) in [
-        ("select", "select", if id { tl!("Select") } else { tl!("Select (S)") }, p.tool == Tool::Select),
-        ("point", "point_tool", tl!("Point (1)"), p.tool == Tool::Point),
-        ("draw", "line_tool", if id { tl!("Line (2)") } else { tl!("Draw (A)") }, matches!(p.tool, Tool::Draw | Tool::Extend(_))),
-        ("polygon", "polygon_tool", tl!("Area (3)"), p.tool == Tool::Area),
-        ("snap", "vertices", tl!("Snap"), p.snap),
-    ] {
-        if !id && matches!(action, "polygon" | "point") {
-            continue;
-        }
-        if icon(ui, name, title, checked, p.why_not(action).map(crate::i18n::t)) {
-            let _ = p.act(action, [0.; 4]);
+pub(super) fn menus(p: &mut Panel, ui: &mut Ui) {
+    use egui::containers::menu::{MenuButton, MenuConfig};
+    let config = MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    MenuButton::new(tl!("Tools")).config(config.clone()).ui(ui, |ui| tools(p, ui, true));
+    MenuButton::new(tl!("Panels")).config(config).ui(ui, |ui| panels(p, ui, true));
+}
+
+fn toggle(ui: &mut Ui, in_menu: bool, name: &str, title: &str, mut active: bool, why: Option<&str>) -> bool {
+    if !in_menu {
+        return icon(ui, name, title, active, why);
+    }
+    ui.add_enabled(why.is_none(), egui::Checkbox::new(&mut active, title)).on_disabled_hover_text(why.unwrap_or_default()).changed()
+}
+
+fn tools(p: &mut Panel, ui: &mut Ui, in_menu: bool) {
+    for cmd in commands::tools(p.profile) {
+        let checked = match cmd.action {
+            "select" => p.tool == Tool::Select,
+            "draw" => matches!(p.tool, Tool::Draw | Tool::Extend(_)),
+            "point" => p.tool == Tool::Point,
+            "polygon" => p.tool == Tool::Area,
+            _ => p.snap,
+        };
+        let why = p.why_not(cmd.action).map(crate::i18n::t);
+        let title = tl!(cmd.title);
+        let clicked = if in_menu && cmd.action != "snap" {
+            let row = ui.add_enabled_ui(why.is_none(), |ui| crate::widgets::choice_row(ui, checked, title)).inner;
+            let picked = row.on_disabled_hover_text(why.unwrap_or_default()).clicked();
+            if picked {
+                ui.close();
+            }
+            picked
+        } else {
+            toggle(ui, in_menu, cmd.icon, title, checked, why)
+        };
+        if clicked {
+            let _ = p.act(cmd.action, [0.; 4]);
             p.inspector_hidden = false;
         }
     }
-    ui.separator();
+}
+
+fn panels(p: &mut Panel, ui: &mut Ui, in_menu: bool) {
     let lock = p.needs_inspector().then_some(tl!("Finish the current operation before hiding the inspector."));
-    if icon(ui, "table", tl!("Object inspector"), !p.inspector_hidden, lock) {
+    if toggle(ui, in_menu, "table", tl!("Object inspector"), !p.inspector_hidden, lock) {
         p.inspector_hidden = !p.inspector_hidden;
     }
     for (name, title, open) in [
@@ -42,10 +66,16 @@ fn rail(app: &mut RustGisApp, ui: &mut Ui) {
         ("picture", tl!("Street imagery"), &mut p.imagery.street.open),
         ("symbology", tl!("MapCSS styles"), &mut p.styles.open),
     ] {
-        if icon(ui, name, title, *open, None) {
+        if toggle(ui, in_menu, name, title, *open, None) {
             *open = !*open;
         }
     }
+}
+
+fn rail(app: &mut RustGisApp, ui: &mut Ui) {
+    tools(&mut app.osm_editor, ui, false);
+    ui.separator();
+    panels(&mut app.osm_editor, ui, false);
     ui.separator();
     if icon(ui, "back", tl!("Return to GIS and keep the working copy open"), false, None) {
         super::leave(app);
@@ -90,6 +120,7 @@ impl Panel {
             || self.publish.reviewing()
             || self.incoming.is_some()
             || self.review.is_some()
+            || self.basic.request.is_some()
             || self.basic.pending()
             || self.operation.is_some()
             || self.proposed.is_some()
@@ -161,4 +192,42 @@ pub(crate) fn show(app: &mut RustGisApp, ui: &mut Ui) {
         let height = ui.available_height();
         egui::ScrollArea::vertical().show(ui, |ui| dock(app, ui, height));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::kittest::Queryable;
+
+    #[test]
+    fn changing_drawing_tools_discards_only_unconsumed_geometry_requests() -> Result<(), String> {
+        let mut p = Panel::default();
+        p.select(&serde_json::json!({"object":"way -2","text":include_str!("../../../data/src/osm/walk.osm")}))?;
+        p.act("id", [0.; 4])?;
+        for action in ["draw", "point", "polygon"] {
+            p.basic.request = Some("Reverse");
+            p.act("snap", [0.; 4])?;
+            assert_eq!(p.basic.request, Some("Reverse"));
+            p.act(action, [0.; 4])?;
+            assert!(!p.needs_inspector());
+            p.act("select", [0.; 4])?;
+            assert_eq!(p.basic.request, None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn panels_stays_open_for_multiple_visibility_changes() {
+        let mut h =
+            egui_kittest::Harness::builder().with_size(egui::vec2(600., 400.)).build_ui_state(|ui, p| menus(p, ui), Panel::default());
+        h.run_steps(3);
+        h.get_by_label("Panels").click();
+        h.run_steps(4);
+        for title in ["Object inspector", "MapCSS styles"] {
+            h.get_by_label(title).click();
+            h.run_steps(4);
+            assert!(h.query_by_label(title).is_some());
+        }
+        assert!(h.state().inspector_hidden && h.state().styles.open);
+    }
 }

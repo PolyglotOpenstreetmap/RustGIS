@@ -84,14 +84,13 @@ impl Panel {
         if self.tool == Tool::Select && !matches!(self.id, Some(ObjectId::Relation(_))) && self.basic_shortcut(ctx) {
             return true;
         }
-        self.tool = match self.profile {
-            Profile::Josm if pressed(Key::A) => Tool::Draw,
-            Profile::Josm if pressed(Key::S) => Tool::Select,
-            Profile::Id if pressed(Key::Num1) => Tool::Point,
-            Profile::Id if pressed(Key::Num3) => Tool::Area,
-            Profile::Id if pressed(Key::Num2) => Tool::Draw,
-            _ => return false,
+        let Some(tool) = commands::tools(self.profile).find(|tool| tool.key.is_some_and(pressed)) else {
+            return false;
         };
+        if self.act(tool.action, [0.; 4]).is_err() {
+            return false;
+        }
+        self.inspector_hidden = false;
         true
     }
 }
