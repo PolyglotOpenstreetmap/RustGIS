@@ -8,8 +8,7 @@ use std::collections::BTreeMap;
 pub(super) struct Report {
     pub(super) route: i64,
     title: String,
-    /// What the trip amounts to.
-    summary: Vec<String>,
+    summary: Summary,
     pub(super) show_legs: bool,
     pub(super) colors: BTreeMap<(i64, usize), Color32>,
     departures: Vec<Result<Color32, pt::Unresolved>>,
@@ -53,6 +52,32 @@ impl Mix {
     }
 }
 
+/// What the trip amounts to, worded on the UI thread, where the language is set.
+struct Summary {
+    shape: pt::Shape,
+    resolved: usize,
+    legs: usize,
+    repeated: usize,
+}
+
+impl Summary {
+    fn text(&self) -> String {
+        let count = |text, n: usize| crate::i18n::fmt(text, &[("n", &n.to_string()), ("all", &self.legs.to_string())]);
+        let mut parts = vec![match self.shape {
+            pt::Shape::Empty => tl!("Fewer than two stops: nothing to travel.").to_owned(),
+            pt::Shape::Open => tl!("One way, from the first stop to the last").to_owned(),
+            pt::Shape::Loop => tl!("A loop: it ends where it begins").to_owned(),
+        }];
+        if self.legs > 0 {
+            parts.push(count("{n} of {all} legs traced along the ways", self.resolved));
+        }
+        if self.repeated > 0 {
+            parts.push(count("visited more than once: {n}", self.repeated));
+        }
+        parts.join(" · ")
+    }
+}
+
 fn inspect(data: &Snapshot, route: i64) -> Result<Report, String> {
     let trip = pt::trip(data, route).map_err(|e| match e {
         pt::RouteError::TooLarge => {
@@ -60,19 +85,7 @@ fn inspect(data: &Snapshot, route: i64) -> Result<Report, String> {
         }
         e => format!("Cannot inspect route {route} ({e:?})"),
     })?;
-    let count = |text, n: usize, all: usize| crate::i18n::fmt(text, &[("n", &n.to_string()), ("all", &all.to_string())]);
-    let mut summary = vec![match trip.shape {
-        pt::Shape::Empty => tl!("Fewer than two stops: nothing to travel.").to_owned(),
-        pt::Shape::Open => tl!("One way, from the first stop to the last").to_owned(),
-        pt::Shape::Loop => tl!("A loop: it ends where it begins").to_owned(),
-    }];
-    if !trip.legs.paths.is_empty() {
-        summary.push(count("{n} of {all} legs traced along the ways", trip.resolved(), trip.legs.paths.len()));
-    }
-    let repeated = trip.repeated().len();
-    if repeated > 0 {
-        summary.push(count("visited more than once: {n}", repeated, 0));
-    }
+    let summary = Summary { shape: trip.shape, resolved: trip.resolved(), legs: trip.legs.paths.len(), repeated: trip.repeated().len() };
     let title = format!("{} {}", label(ObjectId::Relation(route)), relation::name_of(data, ObjectId::Relation(route)));
     let pt::Trip { stops, legs, .. } = trip;
     let issues = stops.issues.iter().map(|(slot, issue)| format!("#{}  {issue:?}", slot.position + 1)).collect();
@@ -214,7 +227,7 @@ impl Panel {
                 }
             },
         );
-        ui.weak(report.summary.join(" · "));
+        ui.weak(report.summary.text());
         if !report.issues.is_empty() {
             ui.collapsing(format!("{} · {}", tl!("Member issues"), report.issues.len()), |ui| {
                 for issue in &report.issues {
