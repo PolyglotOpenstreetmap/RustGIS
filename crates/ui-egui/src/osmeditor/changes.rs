@@ -29,7 +29,6 @@ impl Panel {
         let Some(editor) = self.editor.as_mut().and_then(Arc::get_mut) else { return };
         let count = editor.changes().len();
         let ready = !self.confirm
-            && self.stops.is_none()
             && !self.basic.pending()
             && self.review.is_none()
             && self.proposed.is_none()
@@ -82,12 +81,13 @@ impl Panel {
         });
         if restore {
             editor.restore_saved();
-            self.stops = None;
-            self.session_saved = false;
             self.confirm = false;
             self.changes_open = false;
             let data = &editor.document().snapshot;
             select = self.id.filter(|id| live(data.get(*id))).or_else(|| data.objects().find(|o| live(Some(o))).map(Object::id));
+        }
+        if restore {
+            self.touched();
         }
         if let Some(id) = select {
             self.focus(id);

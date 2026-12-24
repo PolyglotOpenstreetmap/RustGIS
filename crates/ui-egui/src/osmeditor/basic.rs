@@ -69,12 +69,7 @@ impl State {
 impl Panel {
     /// Whether a question or running work holds the map's gestures back.
     pub(super) fn held(&self) -> bool {
-        self.confirm
-            || self.stops.is_some()
-            || self.job.is_some()
-            || self.incoming.is_some()
-            || self.publish.reviewing()
-            || self.review.is_some()
+        self.confirm || self.job.is_some() || self.incoming.is_some() || self.publish.reviewing() || self.review.is_some()
     }
     pub(crate) fn selection_count(&self) -> usize {
         self.basic.extra.len() + usize::from(self.id.is_some())
@@ -148,7 +143,7 @@ impl Panel {
         self.basic.request = Some(name);
         true
     }
-    fn selection(&self) -> Vec<ObjectId> {
+    pub(super) fn selection(&self) -> Vec<ObjectId> {
         self.id.into_iter().chain(self.basic.extra.iter().copied()).collect()
     }
     pub(super) fn plan(&mut self, op: Transform) -> Result<(), String> {
@@ -348,7 +343,7 @@ impl Panel {
                 {
                     match editor.apply(self.basic.moves.iter().map(|(&n, &p)| Edit::Move(n, p))) {
                         Ok(_) => {
-                            self.session_saved = false;
+                            self.touched();
                             self.basic.cancel();
                             self.message = tl!("Applied to working copy").into();
                         }

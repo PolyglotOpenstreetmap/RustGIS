@@ -1,12 +1,12 @@
 //! MapCSS for this working copy. A draft can be repaired while the last good sheet remains active.
 use super::{Done, Panel, open_guard, write_new};
 use rustgis_osm_editor::mapcss::{EXAMPLE, MAX_BYTES, Sheet};
-use std::{io::Read, path::Path};
+use std::{io::Read, path::Path, sync::Arc};
 
 #[derive(Default)]
 pub(super) struct Styles {
     pub open: bool,
-    pub sheet: Sheet,
+    pub sheet: Arc<Sheet>,
     draft: String,
     status: String,
 }
@@ -42,7 +42,7 @@ impl Styles {
     fn apply(&mut self) {
         match Sheet::parse(&self.draft) {
             Ok(sheet) => {
-                self.sheet = sheet;
+                self.sheet = Arc::new(sheet);
                 self.status = tl!("Style applied to this working copy.").into();
             }
             Err(error) => self.status = error,
@@ -80,6 +80,10 @@ impl Panel {
                 }
                 if ui.button(tl!("Public transport example")).clicked() {
                     self.styles.draft = rustgis_osm_editor::mapcss::TRANSIT.into();
+                    self.styles.status.clear();
+                }
+                if ui.button(tl!("Validation example")).clicked() {
+                    self.styles.draft = rustgis_osm_editor::mapcss::CHECKS.into();
                     self.styles.status.clear();
                 }
                 if ui.button(tl!("Copy")).clicked() {
@@ -129,7 +133,7 @@ impl Panel {
                     self.styles.apply();
                 }
                 if ui.button(tl!("Use default colours")).clicked() {
-                    self.styles.sheet = Sheet::default();
+                    self.styles.sheet = Default::default();
                     self.styles.status = tl!("Default style active. Apply to restore the draft.").into();
                 }
             });

@@ -157,7 +157,17 @@ pub(crate) fn begin_drag(app: &mut crate::RustGisApp, ui: &egui::Ui, rect: egui:
     }
 }
 
+/// Where a node is on the map, if the copy has it.
+pub(super) fn place(app: &crate::RustGisApp, data: &Snapshot, rect: egui::Rect, id: NodeId) -> Option<Pos2> {
+    project(app, rect, node_position(data, id)?)
+}
+
 pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: &egui::Response) {
+    draw(app, ui, rect, resp);
+    context::show(app, ui, rect);
+}
+
+fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: &egui::Response) {
     let mut background = std::mem::take(&mut app.osm_editor.imagery);
     background.paint(app, ui, rect);
     app.osm_editor.imagery = background;
@@ -262,7 +272,7 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
             }
         }
     }
-    let legs = panel.stops.as_ref().filter(|r| r.show_legs);
+    let legs = panel.stops.as_ref().filter(|r| r.show_legs && panel.id == Some(ObjectId::Relation(r.route)));
     let map = app.session.map();
     let zoom = crate::mapmenu::web_zoom(map.ground_res(), map.center_lonlat().y).floor() as u8;
     let sheet = &panel.styles.sheet;
