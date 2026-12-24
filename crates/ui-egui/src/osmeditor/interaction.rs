@@ -29,7 +29,6 @@ impl Panel {
         if !self.active()
             || self.incoming.is_some()
             || self.publish.reviewing()
-            || self.stops.is_some()
             || self.job.is_some()
             || self.confirm
             || self.operation.is_some()

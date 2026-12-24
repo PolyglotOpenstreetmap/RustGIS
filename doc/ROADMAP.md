@@ -188,7 +188,7 @@ undo history. **Close Copy** ends the editing session.
 - The **OSM** ribbon retains undo, redo, imagery, save, export and
   changeset controls. The status bar shows the selection count.
 
-### UI-3. Shared commands and menus — in progress
+### UI-3. Shared commands and menus
 
 With Select active, select a node or way and open **Geometry** or **Shape**
 in the OSM ribbon. Both menus show shortcuts for the current interaction
@@ -199,12 +199,8 @@ it needs to show a preview or explain a selection problem.
 The **Workspace** group offers **Tools** and **Panels** menus with the same
 choices as the left rail. Drawing tools share their shortcuts with the
 keyboard handler. The **Edit** menus, object inspector and context menu
-share geometry commands. File and history buttons also use shared command
-definitions in preparation for the configurable toolbar.
-
-Later phases cover a configurable toolbar (UI-4), saved layouts and undocking (UI-5), tag
-presets (UI-6), relation editing (UI-7), PT panels (UI-8) and contextual
-iD operations (UI-9).
+share geometry commands. File, history and toolbar buttons use the same
+definitions.
 
 Two more routes open a file. On the Project start screen choose
 **Open OSM file for editing…**. Or right-click a layer that Add Data read from
@@ -218,6 +214,60 @@ preview the change and apply it. Use **References** to inspect related objects.
 Use **OSM → Save → Save new copy…** before quitting. The editor checks the exported XML by
 reading it back and refuses to overwrite an existing file. Project saves
 exclude this working copy. Reopen the exported file to refresh the GIS layers.
+
+### UI-4. Toolbar
+
+The toolbar above the map holds the editor's own actions. The gear at its
+end opens **Customize OSM toolbar**: search the available buttons and add
+them, drag rows or use the arrows to reorder, add separators, or restore the
+defaults. File, history, drawing, geometry, panel and preset actions are
+available. A tooltip shows the shortcut of the current profile, and a button
+that can't run is disabled and says why. The choice is kept as a preference.
+
+### UI-5. Layouts
+
+Drag a panel's heading to reorder it. Its options dock it on the right or
+below the map, or float it over the map. Drag the lower edge of a docked
+panel to give it a height and double-click the edge to share the dock again.
+**Layouts** in the ribbon saves the open panels and their places under a
+name. The arrangement is kept between sessions, apart from projects and
+OSM sessions. A preference written by a newer version is used as far as it
+goes and never overwritten.
+
+### UI-6. Tags and presets
+
+**Tags and presets** edits values in place. Enter or leaving the box applies a
+value and Escape gives the old one back. Choose from **Presets** to see
+which tags would be added before anything changes. A preset adds missing tags
+and never replaces a value: a different value or a duplicate key anywhere in
+the selection holds the whole preset back. The matching preset suggests
+further keys.
+
+### UI-7. Relation members
+
+**Relation members** lists positions, not objects. A way visited twice has two
+rows with their own roles. Ctrl and Shift choose several rows to move, remove
+or give a role in one undo step. For a route a line runs down the
+list where consecutive ways touch and breaks where they don't. The lower part
+lists every place the selected object has in a relation.
+
+### UI-8. Public transport
+
+**Public transport** shows the stops of the selected route, how it is
+travelled ([Trip](TRIP.md)) and the lines of the working copy
+([Line](LINE.md)). It stays beside the tags and the relation members, and
+says when an edit made its list out of date.
+
+### UI-9. Operations beside the selection
+
+In the iD profile the operations that suit the selected node or way appear
+above it on the map. They ask for the same previews as the menus.
+
+### Validation
+
+**Validation** checks the loaded objects with
+[MapCSS rules](MAPCSS.md#validation-rules). Choose a finding to select its
+object.
 
 ## 6. Node and way editing — desktop prototype
 
@@ -692,12 +742,17 @@ of routes to compare. See the [real route checks](BUNDLESEGMENT.md#route-checks)
 
 Open **Inspect stops** and enable **Legs between the stops**. See the [Leg specification](LEG.md) for placement and overlap rules.
 
-### 10d–10e. Remaining layers — deferred until basic OSM editing is reviewed
+### 10d. Trip — one route as it is travelled
 
-| Phase | Layer | First design question |
-| --- | --- | --- |
-| 10d | Trip | How should an ordered route traversal represent loops and partial routes without schedules? |
-| 10e | Line | Which OSM evidence groups variants when route masters are missing or inconsistent? |
+[Trip](TRIP.md) reads one ordered route relation with its gaps and repeated stops. Call
+`rustgis_data::osm::pt::trip(&snapshot, relation_id)`. The **Public transport** panel shows
+its shape, how many legs are traced and which stops are visited again.
+
+### 10e. Line — variants of a route master
+
+[Line](LINE.md) groups the variants a route master lists, never by name or number. Call
+`rustgis_data::osm::pt::lines(&snapshot, &go)`. Routes in no route master are listed on
+their own, and inconsistent members are reported for mapper review.
 
 Document the answer and worked examples for each layer before implementing
 it. Leave ambiguous associations visible for mapper review.

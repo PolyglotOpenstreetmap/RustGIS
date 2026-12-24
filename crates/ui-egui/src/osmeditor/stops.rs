@@ -6,6 +6,9 @@ use egui::Color32;
 use std::collections::BTreeMap;
 
 pub(super) struct Report {
+    pub(super) route: i64,
+    title: String,
+    summary: Summary,
     pub(super) show_legs: bool,
     pub(super) colors: BTreeMap<(i64, usize), Color32>,
     departures: Vec<Result<Color32, pt::Unresolved>>,
@@ -49,8 +52,42 @@ impl Mix {
     }
 }
 
+/// What the trip amounts to, worded on the UI thread, where the language is set.
+struct Summary {
+    shape: pt::Shape,
+    resolved: usize,
+    legs: usize,
+    repeated: usize,
+}
+
+impl Summary {
+    fn text(&self) -> String {
+        let count = |text, n: usize| crate::i18n::fmt(text, &[("n", &n.to_string()), ("all", &self.legs.to_string())]);
+        let mut parts = vec![match self.shape {
+            pt::Shape::Empty => tl!("Fewer than two stops: nothing to travel.").to_owned(),
+            pt::Shape::Open => tl!("One way, from the first stop to the last").to_owned(),
+            pt::Shape::Loop => tl!("A loop: it ends where it begins").to_owned(),
+        }];
+        if self.legs > 0 {
+            parts.push(count("{n} of {all} legs traced along the ways", self.resolved));
+        }
+        if self.repeated > 0 {
+            parts.push(count("visited more than once: {n}", self.repeated));
+        }
+        parts.join(" · ")
+    }
+}
+
 fn inspect(data: &Snapshot, route: i64) -> Result<Report, String> {
-    let stops = pt::route_stops(data, route).map_err(|e| format!("Cannot inspect route {route} ({e:?})"))?;
+    let trip = pt::trip(data, route).map_err(|e| match e {
+        pt::RouteError::TooLarge => {
+            format!("Route {route} passes too many way segments to trace in the memory left. Open a smaller area or close other data.")
+        }
+        e => format!("Cannot inspect route {route} ({e:?})"),
+    })?;
+    let summary = Summary { shape: trip.shape, resolved: trip.resolved(), legs: trip.legs.paths.len(), repeated: trip.repeated().len() };
+    let title = format!("{} {}", label(ObjectId::Relation(route)), relation::name_of(data, ObjectId::Relation(route)));
+    let pt::Trip { stops, legs, .. } = trip;
     let issues = stops.issues.iter().map(|(slot, issue)| format!("#{}  {issue:?}", slot.position + 1)).collect();
     let mut rows = Vec::new();
     for visit in stops.visits {
@@ -92,12 +129,6 @@ fn inspect(data: &Snapshot, route: i64) -> Result<Report, String> {
         }
         rows.push(Row { name: name.unwrap_or("—").to_owned(), sources, detail });
     }
-    let legs = pt::legs(data, route).map_err(|e| match e {
-        pt::RouteError::TooLarge => {
-            format!("Route {route} passes too many way segments to trace in the memory left. Open a smaller area or close other data.")
-        }
-        e => format!("Cannot trace route {route} ({e:?})"),
-    })?;
     let mut mixes = BTreeMap::<_, Mix>::new();
     let mut departures = Vec::new();
     let mut end = 0;
@@ -115,36 +146,52 @@ fn inspect(data: &Snapshot, route: i64) -> Result<Report, String> {
         }));
     }
     let colors = mixes.into_iter().map(|(key, mix)| (key, mix.color())).collect();
-    Ok(Report { rows, issues, show_legs: false, colors, departures })
+    Ok(Report { route, title: title.trim().to_owned(), summary, rows, issues, show_legs: false, colors, departures })
 }
 
 impl Panel {
-    pub(super) fn stop_inspector(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, id: ObjectId) -> bool {
-        let ObjectId::Relation(route) = id else { return false };
-        let Some(editor) = &self.editor else { return false };
+    /// The selected relation, when it is a route.
+    pub(super) fn route(&self) -> Option<i64> {
+        let Some(ObjectId::Relation(route)) = self.id else { return None };
+        let object = self.editor.as_ref()?.document().snapshot.get(ObjectId::Relation(route))?;
+        object.tags.iter().any(|(k, v)| k == "type" && v == "route").then_some(route)
+    }
+
+    pub(super) fn inspect_stops(&mut self, ctx: &egui::Context) {
+        let (Some(route), Some(editor)) = (self.route(), self.editor.clone()) else { return };
+        self.start(ctx, false, move |_| inspect(&editor.document().snapshot, route).map(Done::Stops));
+    }
+
+    /// Offered for a route whose stops aren't shown.
+    pub(super) fn stops_button(&mut self, ui: &mut egui::Ui, id: ObjectId) {
+        let shown = self.stops.as_ref().is_some_and(|r| ObjectId::Relation(r.route) == id);
+        if !shown && self.route().is_some() && ui.button(tl!("Inspect stops")).clicked() {
+            self.queued = Some(Queued::Stops);
+        }
+    }
+
+    /// The visits of the route last inspected. They stay while its members are looked at, until an
+    /// edit makes them out of date.
+    pub(super) fn stop_visits(&mut self, ui: &mut egui::Ui) {
         let Some(report) = &mut self.stops else {
-            if self.review.is_none()
-                && editor.document().snapshot.get(id).is_some_and(|o| o.tags.iter().any(|(k, v)| k == "type" && v == "route"))
-                && ui.button(tl!("Inspect stops")).clicked()
-            {
-                let editor = Arc::clone(editor);
-                self.start(ctx, false, move |_| inspect(&editor.document().snapshot, route).map(Done::Stops));
-                return true;
-            }
-            return false;
+            ui.weak(tl!("Select a route relation to read its stops and the legs between them."));
+            return;
         };
-        if ui.button(tl!("Back to members")).clicked() {
-            self.stops = None;
-            return false;
-        }
-        ui.heading(format!("{} · {}", tl!("Stop visits"), report.rows.len()));
-        if !report.departures.is_empty() {
-            ui.checkbox(&mut report.show_legs, tl!("Legs between the stops"));
-            if report.show_legs {
-                ui.weak(tl!("Each colour leads to the next visit. Shared edges blend colours."));
+        let route = report.route;
+        let mut slot_chosen = None;
+        let (mut open, mut close) = (false, false);
+        ui.horizontal_wrapped(|ui| {
+            open = ui.link(&report.title).clicked();
+            close = ui.button(tl!("Back to members")).clicked();
+        });
+        ui.horizontal_wrapped(|ui| {
+            let title = ui.strong(format!("{} · {}", tl!("Stop visits"), report.rows.len()));
+            title.on_hover_text(tl!("Select a source member to highlight it on the map."));
+            if !report.departures.is_empty() {
+                let legs = ui.checkbox(&mut report.show_legs, tl!("Legs between the stops"));
+                legs.on_hover_text(tl!("Each colour leads to the next visit. Shared edges blend colours."));
             }
-        }
-        ui.weak(tl!("Select a source member to highlight it on the map."));
+        });
         let height = ui.spacing().interact_size.y + ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
         egui::ScrollArea::vertical().id_salt(("stop-visits", route)).max_height(380.).show_rows(
             ui,
@@ -170,10 +217,9 @@ impl Panel {
                     });
                     ui.horizontal(|ui| {
                         for (slot, title, hint) in &row.sources {
-                            if ui.selectable_label(self.slot == *slot, title).on_hover_text(hint).clicked() {
-                                self.slot = *slot;
-                                self.relation.loaded = None;
-                                self.relation.reveal = true;
+                            let chosen = self.id == Some(ObjectId::Relation(route)) && self.slot == *slot;
+                            if ui.selectable_label(chosen, title).on_hover_text(hint).clicked() {
+                                slot_chosen = Some(*slot);
                             }
                         }
                         ui.add(egui::Label::new(egui::RichText::new(&row.detail).weak()).truncate()).on_hover_text(&row.detail);
@@ -181,6 +227,7 @@ impl Panel {
                 }
             },
         );
+        ui.weak(report.summary.text());
         if !report.issues.is_empty() {
             ui.collapsing(format!("{} · {}", tl!("Member issues"), report.issues.len()), |ui| {
                 for issue in &report.issues {
@@ -188,6 +235,15 @@ impl Panel {
                 }
             });
         }
-        true
+        if close {
+            self.stops = None;
+        }
+        if (open || slot_chosen.is_some()) && self.id != Some(ObjectId::Relation(route)) {
+            self.focus(ObjectId::Relation(route));
+        }
+        if let Some(slot) = slot_chosen {
+            self.slot = slot;
+            self.relation.reveal = true;
+        }
     }
 }

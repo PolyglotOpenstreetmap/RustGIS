@@ -1,5 +1,5 @@
 //! Single-pass parser. No imports, nested blocks, evaluation or external resources.
-use super::{Comparison, Kind, MAX_BYTES, Op, Property, Rule, Selector, Sheet, Symbol, Test};
+use super::{Comparison, Kind, Level, MAX_BYTES, Op, Property, Rule, Selector, Sheet, Symbol, Test};
 
 pub(super) fn sheet(source: &str) -> Result<Sheet, String> {
     if source.len() > MAX_BYTES {
@@ -104,39 +104,46 @@ impl<'a> Parser<'a> {
                     return Err("Expected a semicolon or closing brace".into());
                 }
             }
+            let drawn = properties.iter().any(|p| !matches!(p, Property::Throw(..)));
+            if drawn && selectors.iter().any(|s| matches!(s.kind, Kind::Relation)) {
+                return Err("A relation can be checked, not drawn. Style its members with >".into());
+            }
             rules.push(Rule { selectors, properties });
         }
     }
 
     fn selector(&mut self) -> Result<Selector, String> {
-        let parent = if self.eat("relation") {
-            let mut tests = Vec::new();
+        let mut tests = Vec::new();
+        let mut parent = None;
+        let mut relation = self.eat("relation");
+        if relation {
             self.space()?;
             while self.eat("[") {
                 if tests.len() >= 8 {
-                    return Err("At most eight tests per parent".into());
+                    return Err("At most eight tests per selector".into());
                 }
                 tests.push(self.condition()?);
                 self.space()?;
             }
-            if !self.eat(">") {
-                return Err("Expected > and a member selector after relation".into());
+            if self.eat(">") {
+                self.space()?;
+                parent = Some(std::mem::take(&mut tests));
+                relation = false;
             }
-            self.space()?;
-            Some(tests)
+        }
+        let kind = if relation {
+            Kind::Relation
         } else {
-            None
-        };
-        let kind = match self.word("*_")? {
-            "*" => Kind::Any,
-            "node" => Kind::Node,
-            "way" => Kind::Way,
-            "line" => Kind::Line,
-            "area" => Kind::Area,
-            other => return Err(format!("Unsupported selector {other}")),
+            match self.word("*_")? {
+                "*" => Kind::Any,
+                "node" => Kind::Node,
+                "way" => Kind::Way,
+                "line" => Kind::Line,
+                "area" => Kind::Area,
+                other => return Err(format!("Unsupported selector {other}")),
+            }
         };
         let mut zoom = None;
-        let mut tests = Vec::new();
         loop {
             self.space()?;
             if self.eat("|z") {
@@ -230,6 +237,29 @@ impl<'a> Parser<'a> {
                 return Err("Empty label tag".into());
             }
             return Ok(Text(name));
+        }
+        let level = match key {
+            "throwError" => Some(Level::Error),
+            "throwWarning" => Some(Level::Warning),
+            "throwOther" => Some(Level::Other),
+            _ => None,
+        };
+        if let Some(level) = level {
+            let translated = self.eat("tr(");
+            let message = self.value()?;
+            if translated {
+                self.space()?;
+                if !self.eat(")") {
+                    return Err("Expected ) after the message".into());
+                }
+            }
+            if message.trim().is_empty() {
+                return Err("Empty message".into());
+            }
+            if message.contains('{') {
+                return Err("Placeholders in a message are unsupported".into());
+            }
+            return Ok(Throw(level, message));
         }
         let end = self.0.find([';', '}']).ok_or("Missing closing brace")?;
         let end = self.0[..end].find("/*").unwrap_or(end);

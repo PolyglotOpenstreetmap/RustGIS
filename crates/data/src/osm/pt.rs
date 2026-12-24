@@ -10,8 +10,12 @@ mod pairing;
 pub use pairing::Pairing;
 mod bundle;
 mod leg;
+mod line;
+mod trip;
 pub use bundle::{Break, BundleSegment, Direction, Network, Placement, Step, bundles};
 pub use leg::{Edge, Legs, Unresolved, legs};
+pub use line::{Line, LineIssue, Lines, Variant, line, lines, masters};
+pub use trip::{Shape, Trip, trip};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Access {

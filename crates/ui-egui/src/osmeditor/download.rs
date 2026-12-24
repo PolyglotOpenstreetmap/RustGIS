@@ -176,11 +176,10 @@ impl Panel {
         if ui.button(tl!("Apply reviewed updates")).clicked() {
             match e.reconcile(&p.doc, &p.take) {
                 Ok(n) => {
-                    if n > 0 {
-                        self.stops = None;
-                        self.session_saved = false;
-                    }
                     self.message = format!("Applied {n} server objects.");
+                    if n > 0 {
+                        self.touched();
+                    }
                 }
                 Err(err) => self.message = err,
             }

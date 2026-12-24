@@ -129,6 +129,20 @@ fn surfaces() -> Vec<Surface> {
         )
         .whole(),
     );
+    // The working copy's panels a few at a time, as each edge that cuts controls off is checked.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    for keys in
+        [["tags", "transit"].as_slice(), &["relation", "validation"], &["changes", "photos"], &["background"], &["styles"], &["toolbar"]]
+    {
+        all.push(
+            Surface::new(
+                format!("OSM workspace with {}", keys.join(" and ")),
+                vec![("ui.osmTags", json!({"object":"relation -1","text":include_str!("../../../data/src/osm/walk.osm")}))],
+                move |app, _| app.osm_editor.active() && app.osm_editor.shows_only(keys),
+            )
+            .then(move |app, _| app.osm_editor.show_only(keys)),
+        );
+    }
     // The Imagery extension's tab too: it is on by default.
     let imagery = rustgis_engine::extensions::tab_id("imagery");
     for tab in crate::ribbon::TABS.into_iter().map(String::from).chain([imagery]) {

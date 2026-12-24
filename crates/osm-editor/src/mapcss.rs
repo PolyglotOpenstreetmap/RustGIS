@@ -1,6 +1,9 @@
 //! MapCSS styling for the working copy. The parser runs once per stylesheet.
 //! Matching borrows the current tags so editing and undo need no cache invalidation.
+mod check;
 mod parse;
+
+pub use check::{Finding, Level, Report};
 
 use rustgis_data::{
     color::Rgba,
@@ -38,6 +41,8 @@ enum Kind {
     Way,
     Line,
     Area,
+    /// Checked, never drawn.
+    Relation,
 }
 
 #[derive(Debug)]
@@ -88,6 +93,8 @@ enum Property {
     Text(String),
     TextColor(Rgba),
     FontSize(f32),
+    /// A finding of the validation, with its message.
+    Throw(Level, String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,12 +129,30 @@ struct Feature<'a> {
     selected: bool,
     closed: bool,
     area: bool,
-    zoom: u8,
+    /// Unset, every zoom range fits.
+    zoom: Option<u8>,
+}
+
+impl<'a> Feature<'a> {
+    fn new(object: &'a Object, zoom: Option<u8>, selected: bool) -> Self {
+        let closed = matches!(&object.element, Element::Way {nodes, ..} if nodes.len() >= 4 && nodes.first() == nodes.last());
+        Self { object, zoom, selected, closed, area: closed && closed_way_is_area(&object.tags) }
+    }
+
+    /// The loaded, visible relations that hold the object directly.
+    fn parents(&self, data: &'a Snapshot) -> Vec<Self> {
+        data.parents(self.object.id())
+            .filter(|edge| matches!(edge.parent, ObjectId::Relation(_)))
+            .filter_map(|edge| data.get(edge.parent))
+            .filter(|parent| check::live(parent))
+            .map(|parent| Self::new(parent, self.zoom, false))
+            .collect()
+    }
 }
 
 impl Selector {
     fn matches(&self, f: &Feature<'_>) -> bool {
-        if !self.zoom.contains(&f.zoom) {
+        if f.zoom.is_some_and(|zoom| !self.zoom.contains(&zoom)) {
             return false;
         }
         let kind = match self.kind {
@@ -136,6 +161,7 @@ impl Selector {
             Kind::Way => matches!(f.object.element, Element::Way { .. }),
             Kind::Line => !f.area && matches!(f.object.element, Element::Way { .. }),
             Kind::Area => f.area,
+            Kind::Relation => matches!(f.object.element, Element::Relation { .. }),
         };
         kind && matches_tests(&self.tests, f)
     }
@@ -203,27 +229,9 @@ impl Sheet {
         if self.0.is_empty() || matches!(object.element, Element::Relation { .. }) {
             return style;
         }
-        let closed = matches!(&object.element, Element::Way {nodes, ..} if nodes.len() >= 4 && nodes.first() == nodes.last());
-        let feature = Feature { object, zoom, selected, closed, area: closed && closed_way_is_area(&object.tags) };
+        let feature = Feature::new(object, Some(zoom), selected);
         // Avoid traversing the parent index for sheets without matching membership rules.
-        let parents = std::cell::LazyCell::new(|| {
-            let Some(data) = data else { return Vec::new() };
-            data.parents(object.id())
-                .filter_map(|edge| {
-                    if !matches!(edge.parent, ObjectId::Relation(_)) {
-                        return None;
-                    }
-                    let parent = data.get(edge.parent)?;
-                    (parent.metadata.visible != Some(false) && parent.metadata.action != Some(Action::Delete)).then_some(Feature {
-                        object: parent,
-                        zoom,
-                        selected: false,
-                        closed: false,
-                        area: false,
-                    })
-                })
-                .collect::<Vec<_>>()
-        });
+        let parents = std::cell::LazyCell::new(|| data.map(|data| feature.parents(data)).unwrap_or_default());
         let mut text = None;
         for rule in &self.0 {
             if !rule.selectors.iter().any(|s| {
@@ -239,7 +247,7 @@ impl Sheet {
                     Opacity(v) => style.opacity = Some(v),
                     CasingColor(v) => style.casing_color = Some(v),
                     CasingWidth(v) => style.casing_width = Some(v),
-                    FillColor(v) if closed => style.fill_color = Some(v),
+                    FillColor(v) if feature.closed => style.fill_color = Some(v),
                     FillColor(_) => {}
                     FillOpacity(v) => style.fill_opacity = Some(v),
                     SymbolColor(v) => style.symbol_fill_color = Some(v),
@@ -250,6 +258,7 @@ impl Sheet {
                     Text(ref k) => text = Some(k),
                     TextColor(v) => style.text_color = Some(v),
                     FontSize(v) => style.font_size = Some(v),
+                    Throw(..) => {}
                 }
             }
         }
@@ -260,6 +269,9 @@ impl Sheet {
 
 /// Editable starting point for the desktop style window.
 pub const EXAMPLE: &str = include_str!("../examples/streets.mapcss");
+
+/// Editable starting point for the validation: what the working copy is checked for.
+pub const CHECKS: &str = include_str!("../examples/checks.mapcss");
 
 /// Example for direct route members and boarding points.
 pub const TRANSIT: &str = include_str!("../examples/transit.mapcss");

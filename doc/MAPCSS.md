@@ -89,9 +89,35 @@ names, hex and RGB/HSL functions. Sizes use screen points with optional
 - **Labels** use `text: name` or `text: tag("name:fr")` to read a tag, plus
   `text-color` and `font-size`. Way labels use the longest segment with a visible portion, centred on that portion. The editor keeps its selection and inspection highlights.
 
+## Validation rules
+
+A rule can report the objects it matches in the **Validation** panel. The
+message is in quotes, or in `tr("…")` as JOSM writes it.
+
+```css
+relation[type=route][!route] { throwError: "Route without its kind of transport"; }
+way[highway=road] { throwWarning: "Road of unknown class"; }
+node[highway=bus_stop][!name] { throwOther: "Bus stop without a name"; }
+```
+
+- `throwError`, `throwWarning` and `throwOther` can stand beside drawing
+  properties. They never change how an object is drawn.
+- `relation` alone selects relations in a rule that only reports. A
+  relation has no drawing of its own.
+- Zoom ranges are ignored and `:selected` matches nothing, so the result
+  is the same wherever the map is.
+- Only loaded objects are checked. Deleted objects are skipped. The panel
+  lists 5,000 findings and counts the rest.
+
+**Check copy** uses the rules of the active sheet when it has any, otherwise
+the [standard rules](../crates/osm-editor/examples/checks.mapcss). **Validation
+example** in the style panel puts those in the editor to change. Fixes
+(`fixAdd`, `fixRemove`), `assertMatch`, `group` and message placeholders
+such as `{0.key}` are refused.
+
 ## Limits
 
-This is a rendering subset. Relation rendering, JOSM validation, regexes,
+This is a subset. Relation rendering, automatic fixes, regexes,
 classes, subparts, imports, icons and expression evaluation are unsupported.
 The parser rejects unsupported rules. It never fetches external resources.
 

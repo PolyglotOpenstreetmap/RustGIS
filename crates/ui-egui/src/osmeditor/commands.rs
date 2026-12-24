@@ -102,8 +102,8 @@ pub(super) const OPEN: &[Action] = &[
     ),
 ];
 pub(super) const HISTORY: &[Action] = &[
-    action("back", "Undo", "Undo the last change to the working copy.", "undo"),
-    action("run", "Redo", "Redo the change you undid.", "redo"),
+    action("undo", "Undo", "Undo the last change to the working copy.", "undo"),
+    action("redo", "Redo", "Redo the change you undid.", "redo"),
     action("history", "Changes", "Review the changes since the copy was opened or saved, and restore that copy.", "changes"),
 ];
 pub(super) const SAVE: &[Action] = &[

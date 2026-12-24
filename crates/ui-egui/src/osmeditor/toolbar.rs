@@ -15,6 +15,16 @@ impl Panel {
         if action == "show" && self.editor.is_some() {
             return None;
         }
+        // Panels come and go whatever is under way, but the inspector holds its question.
+        if let Some(key) = action.strip_prefix("panel.")
+            && self.editor.is_some()
+        {
+            return match layout::Which::from_key(key) {
+                None => Some("Unknown OSM action"),
+                Some(layout::Which::Object) if self.needs_inspector() => Some("Finish the current operation before hiding the inspector."),
+                Some(_) => None,
+            };
+        }
         if self.busy() {
             return Some("An OSM operation is running.");
         }
@@ -39,7 +49,20 @@ impl Panel {
         }
         let drafting = !self.vertices.is_empty();
         let pending = drafting || self.proposed.is_some();
+        if pending && action.contains('.') {
+            return Some("Finish or cancel the sketch or move first.");
+        }
+        if let Some(name) = action.strip_prefix("geo.") {
+            return if geometry(name).is_none() { Some("Unknown OSM action") } else { self.no_geometry() };
+        }
+        if let Some(name) = action.strip_prefix("preset.") {
+            return match preset(name) {
+                None => Some("Unknown OSM action"),
+                Some(preset) => self.preset_edits(preset).err(),
+            };
+        }
         match action {
+            "stops" if self.route().is_none() => Some("Select a route relation first."),
             "undo" | "redo" => drafting.then_some("Finish or cancel the sketch first."),
             "changes" if !self.dirty() => Some("Nothing changed since the copy was opened or saved."),
             "changeset" if self.publish.uncertain => Some("Upload status needs verification. Check your OSM changesets."),
@@ -47,6 +70,12 @@ impl Panel {
             "close" | "changes" => None,
             _ => pending.then_some("Finish or cancel the sketch or move first."),
         }
+    }
+
+    /// Why no geometry edit can be asked for now.
+    fn no_geometry(&self) -> Option<&'static str> {
+        (self.confirm || self.tool != Tool::Select || !matches!(self.id, Some(ObjectId::Node(_) | ObjectId::Way(_))))
+            .then_some("Select a node or way and finish pending reviews first.")
     }
 
     /// Runs one of the ribbon's actions. `bounds` is the map's view, which a download starts from.
@@ -59,7 +88,23 @@ impl Panel {
             // What an action did is read in the copy's own view.
             self.reveal();
         }
+        if let Some(name) = action.strip_prefix("geo.").and_then(geometry) {
+            self.basic.request = Some(name);
+            return Ok(());
+        }
+        if let Some(which) = action.strip_prefix("panel.").and_then(layout::Which::from_key) {
+            self.set_open(which, !self.is_open(which));
+            return Ok(());
+        }
+        if let Some(preset) = action.strip_prefix("preset.").and_then(preset) {
+            let edits = self.preset_edits(preset)?;
+            return if self.commit(edits) { Ok(()) } else { Err(self.message.clone()) };
+        }
         match action {
+            "stops" => {
+                self.set_open(layout::Which::Transit, true);
+                self.queued = Some(Queued::Stops);
+            }
             "open" => {
                 self.open_file(None, bounds);
             }
@@ -90,7 +135,7 @@ impl Panel {
             }
             "snap" => self.snap = !self.snap,
             "undo" | "redo" => self.history(action == "undo"),
-            "changes" => self.changes_open = true,
+            "changes" => self.set_open(layout::Which::Changes, true),
             "save" => {
                 if let Some(path) = crate::dialogs::pick_save("edited.osm", &["osm"], "OpenStreetMap XML") {
                     self.queued = Some(Queued::Save(path));
@@ -124,7 +169,7 @@ impl Panel {
 
     /// One step back or forward in the copy's history. The selection moves on when the step took
     /// its object away.
-    fn history(&mut self, undo: bool) {
+    pub(super) fn history(&mut self, undo: bool) {
         let (Some(id), Some(editor)) = (self.id, self.editor.as_mut().and_then(Arc::get_mut)) else { return };
         if !(if undo { editor.undo() } else { editor.redo() }) {
             return;
@@ -136,19 +181,27 @@ impl Panel {
             .then(|| data.objects().find(|o| o.metadata.action != Some(Action::Delete)).map(|o| o.id()))
             .flatten();
         self.basic = Default::default();
-        self.stops = None;
-        self.session_saved = false;
+        self.tags = Default::default();
+        self.touched();
         self.key.clear();
         self.value.clear();
         self.remove = false;
         self.resolve = false;
         self.proposed = None;
-        self.relation.loaded = None;
         self.message.clear();
         if let Some(next) = next {
             self.focus(next);
         }
     }
+}
+
+/// The geometry command of that name, whichever profile has a shortcut for it.
+fn geometry(name: &str) -> Option<&'static str> {
+    commands::commands(interaction::Profile::Id).into_iter().map(|c| c.name).find(|n| *n == name)
+}
+
+fn preset(name: &str) -> Option<&'static rustgis_osm_editor::presets::Preset> {
+    rustgis_osm_editor::presets::PRESETS.iter().find(|p| p.name == name)
 }
 
 fn buttons(ui: &mut egui::Ui, app: &mut RustGisApp, actions: &[commands::Action]) {
@@ -306,10 +359,7 @@ pub(crate) fn tab(app: &mut RustGisApp, ui: &mut egui::Ui) {
 }
 
 fn edit_menus(ui: &mut egui::Ui, p: &mut Panel) {
-    let why = p.why_not("select").map(crate::i18n::t).or_else(|| {
-        (p.confirm || p.stops.is_some() || p.tool != Tool::Select || !matches!(p.id, Some(ObjectId::Node(_) | ObjectId::Way(_))))
-            .then_some(tl!("Select a node or way and finish pending reviews first."))
-    });
+    let why = p.why_not("select").or_else(|| p.no_geometry()).map(crate::i18n::t);
     for (group, title) in [(commands::Group::Geometry, tl!("Geometry")), (commands::Group::Shape, tl!("Shape"))] {
         let response = ui.add_enabled_ui(why.is_none(), |ui| {
             ui.menu_button(title, |ui| {

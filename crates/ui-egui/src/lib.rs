@@ -2889,6 +2889,10 @@ impl RustGisApp {
         if let Some(style) = self.services.load_pref.as_ref().and_then(|load| load("osm_style")) {
             self.osm_editor.load_style(&style);
         }
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+        if let Some(load) = self.services.load_pref.as_ref() {
+            self.osm_editor.load_workspace(|key| load(key));
+        }
         sourcespane::load_connections(&mut self);
         autosave::load(&mut self);
         if let Some(lang) = self.services.load_pref.as_ref().and_then(|load| load("language")) {

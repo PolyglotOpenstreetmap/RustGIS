@@ -1,0 +1,28 @@
+{"width": 1480, "height": 920, "pixelsPerPoint": 2}
+{"cmd": "project.new", "params": {"name": "OSM workspace"}}
+{"cmd": "layer.addData", "params": {"path": "crates/data/src/osm/walk.osm"}}
+{"cmd": "map.zoomToExtent", "params": {"extent": [4.3490, 50.8468, 4.3541, 50.8498]}}
+{"steps": 8}
+{"cmd": "ui.osmTags", "params": {"object": "relation 42", "source": "tram.osm", "text": "<osm version=\"0.6\">\n  <node id=\"1\" lat=\"50.8478\" lon=\"4.3503\"><tag k=\"name\" v=\"West gate\"/><tag k=\"public_transport\" v=\"stop_position\"/><tag k=\"tram\" v=\"yes\"/></node>\n  <node id=\"2\" lat=\"50.8482\" lon=\"4.3514\"><tag k=\"name\" v=\"Junction\"/><tag k=\"public_transport\" v=\"stop_position\"/><tag k=\"tram\" v=\"yes\"/></node>\n  <node id=\"3\" lat=\"50.8479\" lon=\"4.3526\"><tag k=\"name\" v=\"East gate\"/><tag k=\"public_transport\" v=\"stop_position\"/></node>\n  <node id=\"4\" lat=\"50.8490\" lon=\"4.3514\"/>\n  <node id=\"5\" lat=\"50.8491\" lon=\"4.3524\"/>\n  <way id=\"10\"><nd ref=\"1\"/><nd ref=\"2\"/><tag k=\"railway\" v=\"tram\"/></way>\n  <way id=\"11\"><nd ref=\"2\"/><nd ref=\"3\"/><tag k=\"railway\" v=\"tram\"/></way>\n  <way id=\"12\"><nd ref=\"4\"/><nd ref=\"5\"/><tag k=\"highway\" v=\"road\"/><tag k=\"name\" v=\"Depot road\"/></way>\n  <relation id=\"42\">\n    <member type=\"node\" ref=\"1\" role=\"stop\"/><member type=\"node\" ref=\"2\" role=\"stop\"/><member type=\"node\" ref=\"3\" role=\"stop\"/><member type=\"node\" ref=\"2\" role=\"stop\"/>\n    <member type=\"way\" ref=\"10\" role=\"\"/><member type=\"way\" ref=\"11\" role=\"\"/><member type=\"way\" ref=\"11\" role=\"\"/><member type=\"way\" ref=\"12\" role=\"\"/>\n    <tag k=\"type\" v=\"route\"/><tag k=\"route\" v=\"tram\"/><tag k=\"ref\" v=\"7\"/><tag k=\"name\" v=\"Tram 7: West gate - Junction\"/><tag k=\"public_transport:version\" v=\"2\"/>\n  </relation>\n  <relation id=\"43\"><tag k=\"type\" v=\"route\"/><tag k=\"route\" v=\"bus\"/><tag k=\"ref\" v=\"19\"/><tag k=\"name\" v=\"Harbour\"/></relation>\n  <relation id=\"50\"><member type=\"relation\" ref=\"42\" role=\"\"/><member type=\"relation\" ref=\"44\" role=\"\"/><tag k=\"type\" v=\"route_master\"/><tag k=\"route_master\" v=\"tram\"/><tag k=\"ref\" v=\"7\"/><tag k=\"name\" v=\"Tram 7\"/></relation>\n</osm>"}}
+{"cmd": "ui.osmAction", "params": {"action": "panel.object"}}
+{"cmd": "ui.osmAction", "params": {"action": "stops"}}
+{"sleep": 1500}
+{"click": "Find lines", "exact": true}
+{"sleep": 1500}
+{"click": "Legs between the stops", "exact": true}
+{"steps": 20}
+{"shot": "osm-workspace-transit.png"}
+{"cmd": "ui.osmAction", "params": {"action": "panel.transit"}}
+{"cmd": "ui.osmAction", "params": {"action": "panel.relation"}}
+{"cmd": "ui.osmAction", "params": {"action": "panel.validation"}}
+{"steps": 10}
+{"click": "Check copy", "exact": true}
+{"sleep": 1500}
+{"click": "Warning · Road of unknown class (1)", "exact": true}
+{"steps": 5}
+{"click": "way 12 Depot road", "exact": true}
+{"steps": 20}
+{"shot": "osm-workspace-operations.png"}
+{"click": "Customize toolbar", "exact": true}
+{"steps": 8}
+{"shot": "osm-workspace-toolbar.png"}

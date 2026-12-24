@@ -5,3 +5,4 @@
 pub mod api;
 pub mod edit;
 pub mod mapcss;
+pub mod presets;

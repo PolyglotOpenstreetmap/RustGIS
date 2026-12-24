@@ -95,6 +95,9 @@ enum OpenSource {
 enum Done {
     Style(Result<Option<String>, String>),
     Stops(stops::Report),
+    Lines(Vec<transit::Row>),
+    /// What a check found, and whether its rules were the mapper's own.
+    Validated(rustgis_osm_editor::mapcss::Report, bool),
     Authorized(rustgis_osm_editor::api::Account),
     Uploaded(rustgis_osm_editor::api::Receipt),
     Incoming(xml::Document),
@@ -118,6 +121,8 @@ enum Queued {
     Save(String),
     /// A session (`true`) or a change file.
     Output(String, bool),
+    /// The selected route's stops and legs.
+    Stops,
 }
 
 struct Job {
@@ -155,6 +160,11 @@ pub(super) struct Panel {
     imagery: imagery::Background,
     styles: mapcss::Styles,
     inspector_hidden: bool,
+    layout: layout::Layout,
+    bar: bar::Bar,
+    tags: tags::State,
+    transit: transit::State,
+    validation: validation::State,
     tool: Tool,
     profile: interaction::Profile,
     vertices: Vec<Vertex>,
@@ -220,8 +230,11 @@ impl Panel {
     fn fresh(&mut self) -> Self {
         // Keep the draft and applied rules, but do not open a window over the GIS map.
         self.styles.open = false;
+        self.layout.applied = false;
         Self {
             styles: std::mem::take(&mut self.styles),
+            layout: std::mem::take(&mut self.layout),
+            bar: std::mem::take(&mut self.bar),
             profile: self.profile,
             snap: self.snap,
             view: self.view.closed(),
@@ -286,9 +299,8 @@ impl Panel {
     }
 
     fn focus(&mut self, id: ObjectId) {
-        self.inspector_hidden = false;
         self.basic = Default::default();
-        self.stops = None;
+        self.tags = Default::default();
         self.tool = Tool::Select;
         self.review = None;
         self.vertices.clear();
@@ -344,6 +356,7 @@ impl Panel {
                     self.start(ctx, true, move |cancel| files::output(&editor, id, Path::new(&path), session, cancel));
                 }
             }
+            Some(Queued::Stops) => self.inspect_stops(ctx),
             None => {}
         }
         if self.job.as_ref().is_some_and(|job| job.handle.is_finished())
@@ -359,6 +372,17 @@ impl Panel {
                 Ok(Ok(Done::Stops(report))) => {
                     if !job.cancel.load(Ordering::Relaxed) {
                         self.stops = Some(report);
+                        self.set_open(layout::Which::Transit, true);
+                    }
+                }
+                Ok(Ok(Done::Lines(rows))) => {
+                    if !job.cancel.load(Ordering::Relaxed) {
+                        self.lines_read(rows);
+                    }
+                }
+                Ok(Ok(Done::Validated(report, own))) => {
+                    if !job.cancel.load(Ordering::Relaxed) {
+                        self.validated(report, own);
                     }
                 }
                 Ok(Ok(Done::Authorized(account))) => {
@@ -544,8 +568,8 @@ impl Panel {
                 self.merge_form(ui);
                 return;
             }
-            if self.stop_inspector(ui, ctx, id) {
-                return;
+            if self.review.is_none() && !self.is_open(layout::Which::Transit) {
+                self.stops_button(ui, id);
             }
             if self.basic_controls(ui, id) {
                 return;
@@ -649,7 +673,6 @@ impl Panel {
         }
         let mut next = None;
         let mut edit = None;
-        let mut bulk = None;
         interaction::draft(ui, id, self.profile, &mut self.tool, &mut self.vertices, &mut self.operation);
         if matches!(self.tool, Tool::Area | Tool::Draw | Tool::Extend(_)) && self.operation.is_none() {
             return;
@@ -683,66 +706,6 @@ impl Panel {
                         }
                     });
                 }
-                ui.separator();
-            }
-            if let Element::Relation { id: relation, members } = &o.element {
-                let before = self.slot;
-                self.relation.list(ui, data, *relation, members, &mut self.slot);
-                if before != self.slot || self.relation.loaded != Some(self.slot) {
-                    self.role = members.get(self.slot.saturating_sub(1)).and_then(|m| m.role.clone()).unwrap_or_default();
-                    self.relation.loaded = Some(self.slot);
-                }
-                let at = self.slot.saturating_sub(1);
-                if let Some(current) = members.get(at) {
-                    let role = current.role.as_deref().map(|s| format!("{s:?}")).unwrap_or_else(|| "—".into());
-                    ui.horizontal(|ui| {
-                        ui.label(format!("#{}  {}  {role}", self.slot, label(current.target)));
-                        if ui.button(tl!("Open member")).clicked() {
-                            next = Some(current.target);
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        if ui.add_enabled(at > 0, egui::Button::new(tl!("Move up"))).clicked() {
-                            edit = Some(Edit::MoveMember { relation: *relation, from: at, to: at.saturating_sub(1) });
-                            self.slot = self.slot.saturating_sub(1);
-                        }
-                        if ui.add_enabled(at + 1 < members.len(), egui::Button::new(tl!("Move down"))).clicked() {
-                            edit = Some(Edit::MoveMember { relation: *relation, from: at, to: at + 1 });
-                            self.slot += 1;
-                        }
-                        if ui.button(tl!("Remove occurrence")).clicked() {
-                            edit = Some(Edit::RemoveMember { relation: *relation, at });
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(tl!("Role"));
-                        ui.add(egui::TextEdit::singleline(&mut self.role).desired_width(135.));
-                        if ui.button(tl!("Set role")).clicked() {
-                            edit = Some(Edit::Role { relation: *relation, at, role: Some(self.role.clone()) });
-                        }
-                    });
-                }
-                ui.collapsing(tl!("Insert member here"), |ui| {
-                    ui.label(tl!("Enter a loaded object, for example way -2"));
-                    ui.text_edit_singleline(&mut self.target);
-                    ui.horizontal(|ui| {
-                        ui.label(tl!("Role"));
-                        ui.text_edit_singleline(&mut self.relation.insert_role);
-                    });
-                    if ui.button(tl!("Insert member")).clicked() {
-                        match identity(self.target.trim()) {
-                            Ok(target) if target != id => {
-                                edit = Some(Edit::InsertMember {
-                                    relation: *relation,
-                                    at,
-                                    member: Member { target, role: Some(self.relation.insert_role.clone()) },
-                                })
-                            }
-                            Ok(_) => self.message = "Cannot insert a relation into itself".into(),
-                            Err(e) => self.message = e,
-                        }
-                    }
-                });
                 ui.separator();
             }
             if let Element::Way { id: way, nodes } = &o.element {
@@ -809,72 +772,6 @@ impl Panel {
                     }
                 });
             }
-            ui.strong(tl!("Tags"));
-            egui::ScrollArea::vertical().id_salt("osm-tags").max_height(145.).show(ui, |ui| {
-                for (key, value) in o.tags.iter().take(200) {
-                    if ui.selectable_label(self.key == *key, format!("{key} = {value}")).clicked() {
-                        self.key = key.clone();
-                        self.value = value.clone();
-                        self.remove = false;
-                        self.resolve = false;
-                        self.message.clear();
-                    }
-                }
-                if o.tags.len() > 200 {
-                    ui.label(tl!("Showing the first 200 tags. Enter another key below."));
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label(tl!("Key"));
-                if ui.text_edit_singleline(&mut self.key).changed() {
-                    self.resolve = false;
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label(tl!("Value"));
-                ui.text_edit_singleline(&mut self.value);
-            });
-            ui.checkbox(&mut self.remove, tl!("Remove tag"));
-            let count = o.tags.iter().filter(|(k, _)| *k == self.key).count();
-            if count > 1 {
-                ui.checkbox(&mut self.resolve, tl!("Resolve all occurrences of this key"));
-            }
-            if !self.key.is_empty() {
-                let value = (!self.remove).then(|| self.value.clone());
-                let old = o.tags.iter().find(|(k, _)| *k == self.key).map(|(_, v)| v.as_str()).unwrap_or("—");
-                ui.label(format!("{old}  →  {}", value.as_deref().unwrap_or("—")));
-                if !self.basic.extra.is_empty() {
-                    let selection = std::iter::once(id).chain(self.basic.extra.iter().copied());
-                    let mut old_values = std::collections::BTreeMap::new();
-                    let mut duplicate = false;
-                    for target in selection.clone() {
-                        if let Some(obj) = data.get(target) {
-                            let mut values = obj.tags.iter().filter(|(k, _)| *k == self.key);
-                            *old_values.entry(values.next().map(|(_, v)| v.as_str())).or_insert(0usize) += 1;
-                            duplicate |= values.next().is_some();
-                        }
-                    }
-                    ui.collapsing(tl!("Review tag across selection"), |ui| {
-                        egui::ScrollArea::vertical().id_salt("osm-values").max_height(90.).show(ui, |ui| {
-                            for (v, n) in old_values {
-                                ui.label(format!("{n} × {} → {}", v.unwrap_or("—"), value.as_deref().unwrap_or("—")));
-                            }
-                        });
-                        if duplicate {
-                            ui.label(tl!("Resolve duplicate keys individually first."));
-                        } else if ui.button(tl!("Apply tag to selection")).clicked() {
-                            bulk = Some(selection.map(|target| Edit::Tag(target, self.key.clone(), value.clone())).collect::<Vec<_>>());
-                        }
-                    });
-                }
-                if ui.add_enabled(count <= 1 || self.resolve, egui::Button::new(tl!("Apply tag"))).clicked() {
-                    edit = Some(if count > 1 {
-                        Edit::ResolveDuplicates(id, self.key.clone(), value)
-                    } else {
-                        Edit::Tag(id, self.key.clone(), value)
-                    });
-                }
-            }
             ui.collapsing(tl!("References"), |ui| {
                 for p in data.parents(id).take(100) {
                     if ui.link(format!("↑ {}  #{}", label(p.parent), p.position + 1)).clicked() {
@@ -903,7 +800,7 @@ impl Panel {
         } else {
             ui.label(tl!("Object missing from this extract."));
         }
-        let mut deleted = false;
+        let (mut deleted, mut changed) = (false, false);
         let outcome = if let Some(op) = self.operation.take() {
             let delete = matches!(op, Operation::Delete(_));
             Some(editor.geometry(op).map(|id| {
@@ -912,36 +809,37 @@ impl Panel {
                 1
             }))
         } else {
-            bulk.map(|edits| editor.apply(edits)).or_else(|| edit.map(|e| editor.apply([e])))
+            edit.map(|e| editor.apply([e]))
         };
         if let Some(result) = outcome {
             match result {
                 Ok(0) => self.message = "No change".into(),
                 Ok(_) => {
-                    self.session_saved = false;
-                    self.relation.loaded = None;
+                    changed = true;
                     self.message = "Applied to working copy".into();
-                    self.resolve = false;
                     ui.ctx().request_repaint();
                 }
                 Err(e) => self.message = e,
             }
         }
-        if let Some(n) = next {
-            let data = &editor.document().snapshot;
-            let focus = if data.get(n).is_some_and(|o| o.metadata.action != Some(Action::Delete)) {
-                Some(n)
+        let data = &editor.document().snapshot;
+        let focus = next.map(|n| {
+            if data.get(n).is_some_and(|o| o.metadata.action != Some(Action::Delete)) {
+                Ok(n)
             } else if !deleted {
                 // A reference to an object this copy doesn't hold: the selection stays.
-                None
+                Err(n)
             } else {
-                data.objects().find(|o| o.metadata.action != Some(Action::Delete)).map(|o| o.id())
-            };
-            if let Some(other) = focus {
-                self.focus(other);
-            } else {
-                self.message = crate::i18n::fmt("Missing {object}", &[("object", &label(n))]);
+                data.objects().find(|o| o.metadata.action != Some(Action::Delete)).map(|o| o.id()).ok_or(n)
             }
+        });
+        if changed {
+            self.touched();
+        }
+        match focus {
+            Some(Ok(other)) => self.focus(other),
+            Some(Err(n)) => self.message = crate::i18n::fmt("Missing {object}", &[("object", &label(n))]),
+            None => {}
         }
     }
 }
@@ -956,15 +854,18 @@ fn node_position(data: &Snapshot, id: NodeId) -> Option<Position> {
 }
 
 mod areapicker;
+mod bar;
 mod basic;
 mod canvas;
 mod catalog;
 mod changes;
 mod commands;
+mod context;
 mod download;
 mod files;
 mod imagery;
 mod interaction;
+mod layout;
 mod mapcss;
 mod picker;
 mod publish;
@@ -972,7 +873,10 @@ mod relation;
 mod stops;
 mod street;
 mod style_paint;
+mod tags;
 mod toolbar;
+mod transit;
+mod validation;
 mod view;
 pub(super) mod workspace;
 pub(super) use canvas::{begin_drag, handle};
@@ -1015,6 +919,10 @@ mod tests {
         settle(&mut h);
         h.get_by_label("Inspect stops").click();
         settle(&mut h);
+        for which in [layout::Which::Object, layout::Which::Tags] {
+            h.state_mut().osm_editor.set_open(which, false);
+        }
+        h.run_steps(5);
         h.get_by_label("Stop #2").click();
         settle(&mut h);
         h.get_by_label("Back to members").click();
