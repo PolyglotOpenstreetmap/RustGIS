@@ -50,3 +50,53 @@ impl MapView for RustGisApp {
         crate::i18n::t(text)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::{Harness, kittest::Queryable};
+    use serde_json::{Value, json};
+
+    #[test]
+    fn street_command_brings_the_viewer_into_view() {
+        let mut app = RustGisApp::with_sample();
+        app.start(&Default::default()).unwrap();
+        app.run("layout.new", json!({"name":"Street test"})).unwrap();
+        let layouts = app.session.project.layouts.len();
+        let mut h = Harness::builder().with_size(egui::vec2(1280., 800.)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        let mut open_from = |view: &str, switch: fn(&mut RustGisApp)| {
+            h.state_mut().osm_editor.imagery.street.open = false;
+            switch(h.state_mut());
+            h.run_steps(3);
+            assert!(h.query_by_label("View nearby photos").is_none());
+            h.state_mut().run("ui.streetImagery", Value::Null).unwrap();
+            h.run_steps(5);
+            assert!(h.query_by_label("View nearby photos").is_some(), "{view}");
+        };
+        open_from("layout", |app| assert!(app.session.active_layout.is_some()));
+        open_from("catalog", |app| app.ws.catalog_view = true);
+        open_from("model", |app| {
+            app.mb.open = true;
+            app.mb.active = true;
+        });
+        assert!(h.state().mb.open);
+        assert_eq!(h.state().session.project.layouts.len(), layouts);
+    }
+
+    #[test]
+    fn street_command_leaves_detached_layout_open() {
+        let mut app = RustGisApp::with_sample();
+        app.run("layout.new", json!({"name":"Detached"})).unwrap();
+        crate::detach::restore(&mut app, Some(r#"{"layout":{"out":true,"x":40,"y":60,"w":800,"h":600}}"#));
+        assert!(crate::layoutview::detached(&app));
+        app.run("ui.streetImagery", Value::Null).unwrap();
+        assert!(app.session.active_layout.is_some() && crate::layoutview::detached(&app));
+        assert!(app.osm_editor.imagery.street.open);
+    }
+}

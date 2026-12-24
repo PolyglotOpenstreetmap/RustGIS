@@ -14,6 +14,15 @@ const LINES: usize = 80_000;
 /// The side, in screen points, of a block of the overview.
 const BLOCK: f32 = 12.;
 
+fn has_custom_symbol(style: &rustgis_osm_editor::mapcss::Style<'_>) -> bool {
+    style.symbol_shape.is_some()
+        || style.symbol_size.is_some()
+        || style.color.is_some()
+        || style.symbol_fill_color.is_some()
+        || style.symbol_stroke_color.is_some()
+        || style.symbol_stroke_width.is_some()
+}
+
 // Clip the segment parametrically before choosing the label anchor.
 fn visible_midpoint(rect: egui::Rect, a: Pos2, b: Pos2) -> Option<Pos2> {
     let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
@@ -396,10 +405,8 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
             continue;
         }
         let style = sheet.style_in(data, o, zoom, selected);
-        let custom =
-            style.symbol_shape.is_some() || style.symbol_size.is_some() || style.color.is_some() || style.symbol_fill_color.is_some();
         let radius = style.symbol_size.unwrap_or(8.) * 0.5;
-        if selected && (!custom || legs.is_some()) {
+        if selected && (legs.is_some() || !has_custom_symbol(&style)) {
             painter.circle_filled(p, 4., accent);
         } else {
             if selected {
@@ -830,6 +837,18 @@ fn inside(path: &[Pos2], p: Pos2, rectangle: bool) -> bool {
 mod tests {
     use super::*;
     use egui_kittest::Harness;
+
+    #[test]
+    fn selected_nodes_keep_outline_only_symbols() -> Result<(), String> {
+        let doc = xml::read(br#"<osm version="0.6"><node id="1" lat="50" lon="4"/></osm>"#).map_err(|e| e.to_string())?;
+        let node = doc.snapshot.get(ObjectId::Node(NodeId(1))).ok_or("Missing node")?;
+        for rule in ["symbol-stroke-color: red", "symbol-stroke-width: 3", "symbol-stroke-color: red; symbol-stroke-width: 3"] {
+            let sheet = rustgis_osm_editor::mapcss::Sheet::parse(&format!("node:selected {{ {rule}; }}"))?;
+            assert!(has_custom_symbol(&sheet.style(node, 15, true)), "{rule}");
+            assert!(!has_custom_symbol(&sheet.style(node, 15, false)));
+        }
+        Ok(())
+    }
 
     fn step(h: &mut Harness<'static, crate::RustGisApp>, event: egui::Event) {
         h.event(event);

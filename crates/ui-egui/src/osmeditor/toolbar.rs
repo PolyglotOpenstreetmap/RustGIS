@@ -256,10 +256,9 @@ pub(crate) fn tab(app: &mut RustGisApp, ui: &mut egui::Ui) {
     group(ui, "Imagery", |ui| {
         ui.menu_button(tl!("Imagery"), |ui| {
             if ui.button(tl!("Street imagery…")).clicked() {
-                if app.osm_editor.open() {
+                if app.run("ui.streetImagery", Value::Null).is_ok() && app.osm_editor.open() {
                     app.osm_editor.reveal();
                 }
-                app.osm_editor.open_street();
                 ui.close();
             }
             ui.add_enabled_ui(app.osm_editor.editor.is_some() && app.osm_editor.job.is_none(), |ui| {

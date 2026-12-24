@@ -29,6 +29,7 @@ const NOT_IDS: &[&str] = &[
 /// each with why. A literal listed here that the scan no longer finds fails the test, so the list
 /// stays true.
 const EXEMPT: &[(&str, &str)] = &[
+    ("style.mapcss", "the default filename for Save copy in the MapCSS editor"),
     ("ui.layoutNudge", "an arrow key on a selected layout element, handled where the key is read (chrome.rs), not a command"),
     ("ui.undoHistory", "the toolbar's Undo History button: a menu, not a command"),
     ("data.cityofberkeley.info", "an open-data portal's host name; `info` is not in `NOT_IDS`, because `time.info` is a command"),

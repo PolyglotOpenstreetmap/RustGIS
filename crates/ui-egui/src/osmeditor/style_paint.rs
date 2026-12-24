@@ -32,6 +32,45 @@ pub(super) fn symbol(painter: &Painter, p: Pos2, style: &Style<'_>, ink: Color32
     };
 }
 
+// Ear clipping can finish without a fallback even for a crossing ring. Check the
+// projected edges first, including the closing edge, within the same quadratic budget.
+fn simple_ring(ring: &[(f64, f64)]) -> bool {
+    type Point = (f64, f64);
+    fn side(a: Point, b: Point, p: Point) -> f64 {
+        (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0)
+    }
+
+    if ring.len() < 3 || !ring.iter().all(|(x, y)| x.is_finite() && y.is_finite()) {
+        return false;
+    }
+    let edges = ring.iter().copied().zip(ring.iter().copied().cycle().skip(1)).enumerate();
+    for (i, (a, b)) in edges.clone() {
+        if a == b {
+            return false;
+        }
+        for (j, (c, d)) in edges.clone().skip(i + 1) {
+            // Adjacent edges may share their endpoint, but cannot double back.
+            if j == i + 1 || (i == 0 && j + 1 == ring.len()) {
+                if side(a, b, c) == 0. && side(a, b, d) == 0. && (b.0 - a.0) * (d.0 - c.0) + (b.1 - a.1) * (d.1 - c.1) < 0. {
+                    return false;
+                }
+                continue;
+            }
+            // Inclusive bounds also catch a touch or collinear overlap.
+            if a.0.min(b.0) <= c.0.max(d.0)
+                && a.0.max(b.0) >= c.0.min(d.0)
+                && a.1.min(b.1) <= c.1.max(d.1)
+                && a.1.max(b.1) >= c.1.min(d.1)
+                && side(a, b, c) * side(a, b, d) <= 0.
+                && side(c, d, a) * side(c, d, b) <= 0.
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Fill the open ring in one mesh behind all way outlines, including concave buildings.
 /// Incomplete, oversized or non-simple rings keep the outline only.
 #[derive(Default)]
@@ -55,6 +94,10 @@ impl Decorations {
             self.skipped = true;
             return;
         };
+        if !simple_ring(&ring) {
+            self.skipped = true;
+            return;
+        }
         let Some((triangles, false)) = rustgis_engine::geom::triangulate::triangulate_reporting(&ring, &[]) else {
             self.skipped = true;
             return;
@@ -127,6 +170,22 @@ mod tests {
         d.fill(&style, 3, [Some(ring[0]), None, Some(ring[2])].into_iter());
         assert!(d.skipped);
         assert_eq!(d.fills.vertices.len(), 5);
+    }
+
+    #[test]
+    fn mapcss_omits_non_simple_fills_and_reports_them() {
+        let style = Style { fill_color: Some([255, 0, 0, 255]), ..Default::default() };
+        for ring in [
+            [pos2(0., 0.), pos2(8., 8.), pos2(0., 8.), pos2(8., 0.)],
+            [pos2(8., 8.), pos2(0., 8.), pos2(8., 0.), pos2(0., 0.)],
+            [pos2(0., 0.), pos2(8., 0.), pos2(4., 0.), pos2(4., 8.)],
+            [pos2(0., 0.), pos2(8., 0.), pos2(8., 0.), pos2(0., 8.)],
+        ] {
+            let mut d = Decorations::default();
+            d.fill(&style, ring.len(), ring.into_iter().map(Some));
+            assert!(d.skipped);
+            assert!(d.fills.vertices.is_empty() && d.fills.indices.is_empty());
+        }
     }
 
     #[test]
