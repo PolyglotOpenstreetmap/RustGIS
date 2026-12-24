@@ -1,0 +1,32 @@
+/* What the working copy is checked for. Only loaded objects are seen, so a rule about members
+   or parents says nothing of those outside the copy. */
+relation[!type] {
+  throwError: "Relation without a type";
+}
+relation[type=route][!route] {
+  throwError: "Route without its kind of transport (route)";
+}
+relation[type=route_master][!route_master] {
+  throwError: "Route master without its kind of transport (route_master)";
+}
+relation[type=route_master] > node, relation[type=route_master] > way {
+  throwError: "A route master holds route relations only";
+}
+relation[type=route][!ref][!name] {
+  throwWarning: "Route without a number or name";
+}
+way[highway][building] {
+  throwWarning: "Both a road and a building";
+}
+way[highway=road] {
+  throwWarning: "Road of unknown class";
+}
+node[highway=bus_stop][!name] {
+  throwOther: "Bus stop without a name";
+}
+node[public_transport=stop_position][!bus][!trolleybus][!tram][!train][!subway][!light_rail] {
+  throwOther: "Stop position without a kind of vehicle";
+}
+*[fixme] {
+  throwOther: "Has a note to fix something";
+}

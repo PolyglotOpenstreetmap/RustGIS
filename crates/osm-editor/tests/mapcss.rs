@@ -138,3 +138,45 @@ fn transit_rules_match_only_loaded_direct_relation_members() -> Result<(), Strin
     assert!(Sheet::parse("relation[type=route] {width: 3;}").is_err());
     Ok(())
 }
+
+#[test]
+fn a_sheet_checks_the_copy_without_styling_it() -> Result<(), String> {
+    use rustgis_osm_editor::mapcss::{CHECKS, Level};
+    let data = xml::read(
+        br#"<osm version="0.6"><node id="1" lat="0" lon="0"><tag k="highway" v="bus_stop"/></node>
+        <node id="2" lat="0" lon="1" action="delete"><tag k="highway" v="bus_stop"/></node><node id="3" lat="0" lon="1"/>
+        <way id="4"><nd ref="1"/><nd ref="3"/><tag k="highway" v="road"/></way>
+        <relation id="5"/><relation id="6"><member type="way" ref="4" role=""/><tag k="type" v="route_master"/>
+        <tag k="route_master" v="bus"/></relation></osm>"#,
+    )
+    .map_err(|e| e.to_string())?
+    .snapshot;
+    let sheet = Sheet::parse(CHECKS)?;
+    assert!(sheet.checks());
+    let report = sheet.validate(&data, &|| true).ok_or("cancelled")?;
+    let found: Vec<_> = report.findings.iter().map(|f| (f.level, f.id)).collect();
+    let way = ObjectId::Way(4);
+    let expected =
+        [(Level::Error, way), (Level::Error, ObjectId::Relation(5)), (Level::Warning, way), (Level::Other, ObjectId::Node(NodeId(1)))];
+    assert_eq!(found, expected);
+    assert_eq!(report.more, 0);
+    assert!(sheet.validate(&data, &|| false).is_none());
+    let way = data.get(way).ok_or("no way")?;
+    assert_eq!(sheet.style_in(&data, way, 15, true), Style::default());
+
+    // Drawing rules find nothing; a zoom range doesn't hide a finding, `:selected` never holds.
+    let sheet = Sheet::parse("way {width: 2;}")?;
+    assert!(!sheet.checks() && sheet.validate(&data, &|| false).is_some_and(|r| r.findings.is_empty()));
+    let sheet = Sheet::parse(r#"way|z18- {width: 2; throwOther: tr("far in");} way:selected {throwError: "no";}"#)?;
+    let report = sheet.validate(&data, &|| true).ok_or("cancelled")?;
+    assert_eq!(report.findings.iter().map(|f| f.message.as_str()).collect::<Vec<_>>(), ["far in"]);
+    for bad in [
+        "relation {throwError: '';}",
+        "relation {throwError: 'a {0.key}';}",
+        "relation[a] {throwError: 'x'; width: 2;}",
+        "node {throwError: tr('x';}",
+    ] {
+        assert!(Sheet::parse(bad).is_err(), "{bad}");
+    }
+    Ok(())
+}

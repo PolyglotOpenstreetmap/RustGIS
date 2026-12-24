@@ -82,6 +82,7 @@ impl Edit {
 
 mod change;
 mod geometry;
+pub mod members;
 mod reconcile;
 pub use reconcile::Review;
 // A saved session is the desktop editor's, and is checked with a hash the web build does not carry.
