@@ -4,33 +4,31 @@
 {"cmd": "map.zoomToExtent", "params": {"extent": [4.3498, 50.8474, 4.3531, 50.8494]}}
 {"steps": 8}
 {"cmd": "ui.osmTags", "params": {"object": "relation -1", "source": "walk.osm", "text": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<osm version=\"0.6\" generator=\"RustGIS synthetic example\" upload=\"never\">\n  <node id=\"-4\" lat=\"50.8478\" lon=\"4.3503\"><tag k=\"name\" v=\"West gate\"/></node>\n  <node id=\"-3\" lat=\"50.8482\" lon=\"4.3514\"><tag k=\"name\" v=\"Junction\"/></node>\n  <node id=\"-2\" lat=\"50.8479\" lon=\"4.3526\"><tag k=\"name\" v=\"East gate\"/></node>\n  <node id=\"-1\" lat=\"50.8490\" lon=\"4.3514\"><tag k=\"name\" v=\"North gate\"/></node>\n  <way id=\"-2\"><nd ref=\"-4\"/><nd ref=\"-3\"/><nd ref=\"-2\"/><tag k=\"highway\" v=\"footway\"/><tag k=\"name\" v=\"Main path\"/></way>\n  <way id=\"-1\"><nd ref=\"-3\"/><nd ref=\"-1\"/><tag k=\"highway\" v=\"footway\"/><tag k=\"name\" v=\"Spur\"/></way>\n  <relation id=\"-1\">\n    <member type=\"way\" ref=\"-2\" role=\"forward\"/>\n    <member type=\"way\" ref=\"-1\" role=\"\"/>\n    <member type=\"way\" ref=\"-2\" role=\"backward\"/>\n    <tag k=\"type\" v=\"route\"/><tag k=\"route\" v=\"foot\"/><tag k=\"name\" v=\"Demo walk\"/>\n  </relation>\n</osm>\n"}}
-{"steps": 5}
-{"steps": 4}
-{"steps": 5}
+{"cmd": "ui.osmAction", "params": {"action": "panel.object"}}
+{"cmd": "ui.osmAction", "params": {"action": "panel.tags"}}
+{"steps": 10}
 {"shot": "osm-visit-first.png"}
-{"pointer": [875, 582], "pressed": true}
-{"pointer": [875, 582], "pressed": false}
+{"pointer": [555, 593], "pressed": true}
+{"pointer": [555, 593], "pressed": false}
 {"steps": 5}
 {"steps": 5}
 {"shot": "osm-visit-third.png"}
-{"pointer": [767, 435], "pressed": true}
-{"pointer": [767, 435], "pressed": false}
+{"pointer": [461, 453], "pressed": true}
+{"pointer": [461, 453], "pressed": false}
 {"steps": 5}
 {"steps": 5}
 {"shot": "osm-visit-spur.png"}
-{"click": "#1  way -2  \"forward\"", "exact": true}
+{"click": "#1  way -2 · forward · Main path", "exact": true}
 {"steps": 5}
 {"steps": 5}
 {"shot": "osm-visit-list.png"}
-{"pointer": [767, 538], "pressed": true}
-{"pointer": [767, 538], "pressed": false}
+{"pointer": [461, 557], "pressed": true}
+{"pointer": [461, 557], "pressed": false}
 {"steps": 5}
 {"click": "Insert member here", "exact": true}
 {"steps": 5}
 {"steps": 5}
 {"shot": "osm-visit-candidate.png"}
-{"scroll":[205,638,-140]}
-{"steps":15}
 {"click": "Insert member", "exact": true}
 {"steps": 5}
 {"steps": 5}
