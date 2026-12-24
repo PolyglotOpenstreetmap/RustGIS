@@ -115,6 +115,21 @@ fn roots(file: Option<std::ffi::OsString>, dirs: Option<std::ffi::OsString>, no_
     if !named && no_system_roots() { RootCerts::WebPki } else { RootCerts::PlatformVerifier }
 }
 
+/// Shared, redirect-free client for OSM and street photography requests.
+pub fn osm_client() -> &'static ureq::Agent {
+    static CLIENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+        ureq::Agent::config_builder()
+            .tls_config(tls_config())
+            .user_agent(concat!("RustGIS/", env!("CARGO_PKG_VERSION"), " (https://github.com/PolyglotOpenstreetmap/RustGIS)"))
+            .timeout_global(Some(std::time::Duration::from_secs(30)))
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build()
+            .into()
+    });
+    &CLIENT
+}
+
 #[cfg(test)]
 mod tests {
     use super::{RootCerts, error_text, handshake_refused, roots};

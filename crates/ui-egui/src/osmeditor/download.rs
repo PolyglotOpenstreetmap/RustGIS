@@ -1,6 +1,6 @@
 //! Public API reads are initiated here, never from a project or a layer attribute.
 use super::*;
-use rustgis_engine::data::osm::api;
+use rustgis_osm_editor::api;
 
 pub(super) struct Request {
     kind: &'static str,
@@ -90,7 +90,7 @@ impl Panel {
             self.origin = self.source.clone();
             self.message.clear();
             self.start(ctx, false, move |cancel| {
-                let doc = rustgis_engine::data::osm::api::download(id, cancel)?;
+                let doc = rustgis_osm_editor::api::download(id, cancel)?;
                 Ok(files::opened(Editor::new(doc)?, id, OpenSource::Download))
             });
         }
@@ -105,7 +105,7 @@ fn identity_positive(id: ObjectId) -> bool {
 
 pub(super) struct Incoming {
     doc: xml::Document,
-    review: rustgis_engine::data::osm::edit::Review,
+    review: rustgis_osm_editor::edit::Review,
     take: std::collections::BTreeSet<ObjectId>,
 }
 
@@ -139,7 +139,7 @@ impl Panel {
             }
         });
         if let Some(target) = get {
-            self.start(ctx, false, move |cancel| rustgis_engine::data::osm::api::download(target, cancel).map(Done::Incoming));
+            self.start(ctx, false, move |cancel| rustgis_osm_editor::api::download(target, cancel).map(Done::Incoming));
         }
     }
 

@@ -1579,6 +1579,8 @@ fn main_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     if !app.map.hide_overlays {
         overlays(app, ui, &ui.painter_at(rect), rect, &t);
         popup(app, ui, rect);
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+        crate::osmeditor::show_street(app, ui, rect, &resp);
     }
 }
 

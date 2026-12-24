@@ -7,6 +7,28 @@ native graph because a rendered feature cannot recover member order or node iden
 See the [basic editing plan](OSM-BASIC-EDITING.md) for the bottom-right
 style selector, desktop gestures and geometry tools. Section 6 describes the current UI.
 
+## Working on the editor and street imagery
+
+Both libraries live in this Cargo workspace. Changes to either local dependency
+are picked up by the desktop app on the next build.
+
+- [rustgis-osm-editor](../crates/osm-editor/src/lib.rs) owns edit operations,
+  undo, sessions and the native OSM API. The shared OSM model and readers stay in
+  [rustgis-data](../crates/data/src/osm.rs).
+- [rustgis-horizontal-imagery](../crates/horizontal-imagery/src/lib.rs) owns
+  street photo searches and sequence navigation. Its optional `egui` feature
+  adds the viewer, coverage and panorama controls. The desktop
+  [map adapter](../crates/ui-egui/src/osmeditor/street.rs) supplies projection,
+  camera movement, picking policy and translation.
+
+Run these from the repository root.
+
+```sh
+cargo test -p rustgis-osm-editor
+cargo test -p rustgis-horizontal-imagery --features egui
+cargo check -p rustgis-ui-egui
+```
+
 ## 1. Native snapshot — implemented
 
 [The model](../crates/data/src/osm/model.rs) follows the OSM
@@ -199,6 +221,11 @@ exclude this working copy. Reopen the exported file to refresh the GIS layers.
 
 ## 6. Node and way editing — desktop prototype
 
+### 6a. MapCSS styling
+
+Choose **OSM Editor → Style → MapCSS…** to edit the appearance of the working copy.
+The [MapCSS guide](MAPCSS.md) covers the supported rules, example and limits.
+
 ### 6b. Live geometry
 
 Open the working copy as in phase 5. Its editing canvas is a view of its own:
@@ -347,18 +374,22 @@ project and XML.
 
 ### 6g. Street imagery — desktop prototype
 
-In either interaction mode, open **OSM Editor → Imagery → Street imagery…**.
-Centre the map and choose **Search here**. RustGIS sends a roughly 440 m
-wide search box to the selected provider and loads the nearest preview
-among up to 50 results. Panning alone does not trigger a search.
+On a desktop map, search for **Street imagery** in command search or use
+**OSM Editor → Imagery → Street imagery…**. You can browse without an OSM
+working copy. Centre the map, choose Panoramax or Mapillary and click
+**View nearby photos**. Only this action sends the search box (roughly
+440 m across) to the provider. The closest of up to 50 returned photos
+opens in RustGIS. Panning alone does not trigger a search.
 
 - Panoramax works without credentials. For Mapillary searches, set
-  `MAPILLARY_ACCESS_TOKEN` before launching RustGIS. The web viewer
-  link also works without configuring a token in RustGIS.
-- Map markers show photo positions and the selected camera direction
-  when available. Browse by distance from the search centre, independent
-  of capture sequence. Check the date and credit, zoom and drag the flat
-  preview, or open the provider viewer for panoramic navigation.
+  `MAPILLARY_ACCESS_TOKEN` before launching RustGIS.
+- Browse with **Previous** and **Next**, zoom and drag flat photos or
+  look around a 360° panorama. **Centre map on photo** moves the map.
+  The date and credit appear under the controls. **Source → Open provider
+  website in browser** is optional.
+- Photo markers show positions and camera headings. On the project map
+  clicks stay with the current GIS tool. In an OSM working copy you can
+  enable picking as described in 6i.
 - RustGIS keeps up to four recent previews in memory for the current
   search. Street imagery does not change OSM objects.
 - The editor excludes recognisable Google backgrounds and offers no
@@ -389,7 +420,7 @@ the existing preview cache and does not prefetch the rest of the sequence.
 
 ### 6i. Clickable photographic coverage — desktop prototype
 
-After **Search here**, enable **Pick photos on map** in the street imagery
+After **View nearby photos**, enable **Pick photos on map** in the street imagery
 window. With **Select** active, hover to highlight a camera and click to
 open it. Clicking a sequence line chooses the closer endpoint. Cameras
 take priority over overlapping lines. Use the photo list for coincident
@@ -406,7 +437,7 @@ or the path taken between cameras. No extra searches run while panning.
 
 ### 6j. Follow a capture sequence beyond the search area — desktop prototype
 
-After **Search here**, enable **Follow sequence beyond search area**.
+After **View nearby photos**, enable **Follow sequence beyond search area**.
 **Earlier** and **Later** then use the provider's sequence order, even
 when the next capture is outside the search box. **Centre map on photo**
 moves the map to the selected camera at the current zoom. The map stays
@@ -424,14 +455,6 @@ RustGIS retains the original distance-ordered search results, appending
 up to 32 additional captures in discovery order. Four recent previews
 remain in memory. Disable following to step among loaded photos only.
 A new search or provider switch clears the trail.
-
-### MapCSS working-copy styles — desktop prototype
-
-Use **OSM Editor → Style → MapCSS…** to load or paste local rules and
-apply the public transport example. Node and way styling uses current
-tags, zoom and direct relation membership. See the [MapCSS guide](MAPCSS.md)
-for supported syntax, limits and examples. Keep validation rules separate
-from rendering and review broader compatibility before adding dependencies.
 
 ## 7. Ordered relation editing
 
@@ -495,7 +518,7 @@ fixed. Neither walkthrough needs a network connection.
 
 ## 8. Session history and local changes
 
-The local [Editor](../crates/data/src/osm/edit.rs) owns an XML document. Call
+The local [Editor](../crates/osm-editor/src/edit.rs) owns an XML document. Call
 `preview` to obtain changed objects without touching history, then `apply` with
 the intended edits in order. Positions refer to the list after preceding operations
 in the batch. A failed operation discards the batch. Undo and redo exchange the

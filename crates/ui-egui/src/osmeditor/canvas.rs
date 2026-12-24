@@ -2,9 +2,9 @@
 use super::*;
 use crate::mapview::{lonlat_to_screen, screen_to_lonlat};
 use egui::{Color32, Pos2, Stroke};
-use rustgis_engine::data::osm::edit::EdgeSnap;
 use rustgis_engine::data::osm::spatial::Area;
 use rustgis_engine::geom::Coord;
+use rustgis_osm_editor::edit::EdgeSnap;
 
 /// Above this many nodes in the cells a view touches, node dots are left out: ways are drawn and
 /// picked, and the selected node keeps its handle.
@@ -13,6 +13,15 @@ const DOTS: usize = 8_000;
 const LINES: usize = 80_000;
 /// The side, in screen points, of a block of the overview.
 const BLOCK: f32 = 12.;
+
+fn has_custom_symbol(style: &rustgis_osm_editor::mapcss::Style<'_>) -> bool {
+    style.symbol_shape.is_some()
+        || style.symbol_size.is_some()
+        || style.color.is_some()
+        || style.symbol_fill_color.is_some()
+        || style.symbol_stroke_color.is_some()
+        || style.symbol_stroke_width.is_some()
+}
 
 // Clip the segment parametrically before choosing the label anchor.
 fn visible_midpoint(rect: egui::Rect, a: Pos2, b: Pos2) -> Option<Pos2> {
@@ -151,8 +160,8 @@ pub(crate) fn begin_drag(app: &mut crate::RustGisApp, ui: &egui::Ui, rect: egui:
 pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: &egui::Response) {
     let mut background = std::mem::take(&mut app.osm_editor.imagery);
     background.paint(app, ui, rect);
-    let photo_click = background.street.coverage(app, ui, rect, resp);
     app.osm_editor.imagery = background;
+    let photo_click = show_street(app, ui, rect, resp);
     let panel = &app.osm_editor;
     let Some(editor) = panel.editor.clone() else { return };
     let data = &editor.document().snapshot;
@@ -256,7 +265,9 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
     let legs = panel.stops.as_ref().filter(|r| r.show_legs);
     let map = app.session.map();
     let zoom = crate::mapmenu::web_zoom(map.ground_res(), map.center_lonlat().y).floor() as u8;
-    let mut labels_left = 200;
+    let sheet = &panel.styles.sheet;
+    let mut decorations = style_paint::Decorations::default();
+    let fills = painter.add(egui::Shape::Noop);
     for id in ways {
         let Some(o) = data.get(ObjectId::Way(id)) else { continue };
         let Element::Way { nodes, .. } = &o.element else { continue };
@@ -269,17 +280,28 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
         }
         let target = (drawing && !(matches!(panel.tool, Tool::Extend(_)) && panel.id == Some(o.id())))
             || (connecting && !dragged.is_some_and(|n| nodes.contains(&n)));
-        let style = if selected || legs.is_some() { Default::default() } else { panel.styles.paint(data, o, zoom) };
-        let stroke = if selected { Stroke::new(4., accent) } else { Stroke::new(style.width.unwrap_or(2.5), style.color.unwrap_or(ink)) };
-        let mut label = style.text;
+        let style = sheet.style_in(data, o, zoom, selected);
+        let mut anchor = None;
+        let mut length = 0.;
+        let stroke = style_paint::stroke(&style, ink);
+        let casing = style_paint::casing(&style, stroke);
+        if legs.is_none() && style.fill_color.is_some() {
+            let count = nodes.len().saturating_sub(1);
+            decorations.fill(&style, count, nodes.iter().take(count).map(|id| locate(*id)));
+        }
         for (index, pair) in nodes.windows(2).enumerate() {
             let (Some(a), Some(b)) = (locate(pair[0]), locate(pair[1])) else { continue };
             if !rect.intersects(egui::Rect::from_two_pos(a, b)) {
                 continue;
             }
-            let stroke = if let Some(report) = legs
-                && !selected
-            {
+            let stroke = if selected {
+                if style.color.is_some() && legs.is_none() {
+                    painter.line_segment([a, b], Stroke::new(stroke.width + 4., accent));
+                    stroke
+                } else {
+                    Stroke::new(stroke.width.max(4.), accent)
+                }
+            } else if let Some(report) = legs {
                 if let Some(color) = report.colors.get(&(id, index)) {
                     painter.line_segment([a, b], Stroke::new(8., Color32::WHITE));
                     Stroke::new(5., *color)
@@ -287,23 +309,20 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
                     Stroke::new(1.5, Color32::from_gray(175))
                 }
             } else {
+                if let Some(outer) = casing {
+                    painter.line_segment([a, b], outer);
+                }
                 stroke
             };
-            painter.line_segment([a, b], stroke);
-            if labels_left > 0
-                && label.is_some()
-                && let Some(anchor) = visible_midpoint(rect, a, b)
-                && let Some(text) = label.take()
+            if style.text.is_some()
+                && legs.is_none()
+                && a.distance_sq(b) > length
+                && let Some(mid) = visible_midpoint(rect, a, b)
             {
-                painter.text(
-                    anchor,
-                    egui::Align2::CENTER_BOTTOM,
-                    text.chars().take(50).collect::<String>(),
-                    egui::FontId::proportional(13.),
-                    style.text_color.unwrap_or(ui.visuals().text_color()),
-                );
-                labels_left -= 1;
+                anchor = Some(mid);
+                length = a.distance_sq(b);
             }
+            painter.line_segment([a, b], stroke);
             if selected
                 && relation.is_none()
                 && panel.tool == Tool::Select
@@ -334,6 +353,12 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
                 }
             }
         }
+        if let Some(point) = anchor {
+            decorations.label(&painter, point - egui::vec2(0., stroke.width * 0.5 + 2.), &style);
+        }
+    }
+    if !decorations.fills.is_empty() {
+        painter.set(fills, std::mem::take(&mut decorations.fills));
     }
 
     // Crowded: only the selected node, which keeps its handle and label.
@@ -379,24 +404,17 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
         if legs.is_some() && !selected {
             continue;
         }
-        if selected {
+        let style = sheet.style_in(data, o, zoom, selected);
+        let radius = style.symbol_size.unwrap_or(8.) * 0.5;
+        if selected && (legs.is_some() || !has_custom_symbol(&style)) {
             painter.circle_filled(p, 4., accent);
         } else {
-            let style = panel.styles.paint(data, o, zoom);
-            let size = style.size.unwrap_or(8.);
-            let fill = style.fill.unwrap_or(ink);
-            match style.shape {
-                mapcss::Shape::Circle => {
-                    painter.circle_filled(p, size * 0.5, fill);
-                }
-                mapcss::Shape::Square => {
-                    painter.rect_filled(egui::Rect::from_center_size(p, egui::Vec2::splat(size)), 0., fill);
-                }
+            if selected {
+                painter.circle_filled(p, radius * 1.5 + 2., accent);
             }
-            if labels.len() <= labels_left
-                && let Some(text) = style.text
-            {
-                labels.push((id, p + egui::vec2(size * 0.5 + 3., 0.), text, style.text_color.unwrap_or(ui.visuals().text_color())));
+            style_paint::symbol(&painter, p, &style, ink);
+            if !selected && style.text.is_some() && decorations.reserve_label(labels.len()) {
+                labels.push((id, p - egui::vec2(0., radius + 2.), style));
             }
         }
         if selected
@@ -406,7 +424,7 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
             && panel.tool == Tool::Select
             && panel.job.is_none()
         {
-            painter.circle_stroke(p, 8., Stroke::new(3., ink));
+            painter.circle_stroke(p, radius + 4., Stroke::new(3., ink));
         }
         if selected || node == Some(id) {
             if selected {
@@ -416,12 +434,15 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
             }
         }
     }
-    for (_, pos, text, color) in labels.into_iter().filter(|(id, ..)| Some(*id) != node).take(labels_left) {
-        painter.text(pos, egui::Align2::LEFT_CENTER, text.chars().take(50).collect::<String>(), egui::FontId::proportional(13.), color);
+    for (id, pos, style) in labels {
+        if Some(id) != node {
+            decorations.label(&painter, pos, &style);
+        }
     }
     if let Some((id, p, o)) = hovered.filter(|(id, ..)| Some(*id) == node) {
         draw_title(id, p, o);
     }
+    decorations.notice(&painter);
     // With the dots left out, Snap still finds the nodes near the pointer: asked of the index
     // around it, so drawing joins what is there. Selection keeps to what is drawn.
     if crowd > DOTS
@@ -572,7 +593,7 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
                 && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO)
             {
                 let (x, y) = basic::offset(a, p);
-                if let Err(e) = panel.plan(rustgis_engine::data::osm::edit::Transform::Translate(x, y)) {
+                if let Err(e) = panel.plan(rustgis_osm_editor::edit::Transform::Translate(x, y)) {
                     panel.message = e;
                 }
                 ui.ctx().request_repaint();
@@ -583,7 +604,7 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
                 if let Some(a) = panel.basic.anchor.take() {
                     let (x, y) = basic::offset(a, p);
                     panel.basic.moving = false;
-                    if let Err(e) = panel.plan(rustgis_engine::data::osm::edit::Transform::Translate(x, y)) {
+                    if let Err(e) = panel.plan(rustgis_osm_editor::edit::Transform::Translate(x, y)) {
                         panel.message = e;
                     }
                 } else {
@@ -635,7 +656,7 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
             return;
         }
         if panel.basic.drag_way {
-            use rustgis_engine::data::osm::edit::Transform;
+            use rustgis_osm_editor::edit::Transform;
             panel.basic.pixels += resp.drag_delta().y;
             if let Some((a, p)) = panel.basic.anchor.zip(coord) {
                 let (x, y) = basic::offset(a, p);
@@ -816,6 +837,18 @@ fn inside(path: &[Pos2], p: Pos2, rectangle: bool) -> bool {
 mod tests {
     use super::*;
     use egui_kittest::Harness;
+
+    #[test]
+    fn selected_nodes_keep_outline_only_symbols() -> Result<(), String> {
+        let doc = xml::read(br#"<osm version="0.6"><node id="1" lat="50" lon="4"/></osm>"#).map_err(|e| e.to_string())?;
+        let node = doc.snapshot.get(ObjectId::Node(NodeId(1))).ok_or("Missing node")?;
+        for rule in ["symbol-stroke-color: red", "symbol-stroke-width: 3", "symbol-stroke-color: red; symbol-stroke-width: 3"] {
+            let sheet = rustgis_osm_editor::mapcss::Sheet::parse(&format!("node:selected {{ {rule}; }}"))?;
+            assert!(has_custom_symbol(&sheet.style(node, 15, true)), "{rule}");
+            assert!(!has_custom_symbol(&sheet.style(node, 15, false)));
+        }
+        Ok(())
+    }
 
     fn step(h: &mut Harness<'static, crate::RustGisApp>, event: egui::Event) {
         h.event(event);

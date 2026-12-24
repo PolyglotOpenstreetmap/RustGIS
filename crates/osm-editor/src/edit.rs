@@ -1,6 +1,6 @@
 //! Reversible edits to a local document. Undo stores only the exchanged objects.
-use super::model::{Action, Element, Member, NodeId, Object, ObjectId, Position};
-use super::{tags, xml::Document};
+use rustgis_data::osm::model::{Action, Element, Member, NodeId, Object, ObjectId, Position};
+use rustgis_data::osm::{tags, xml::Document};
 use std::collections::BTreeMap;
 
 pub enum Edit {
@@ -219,8 +219,8 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Geometry;
-    use crate::osm::xml::{read, write};
+    use rustgis_data::Geometry;
+    use rustgis_data::osm::xml::{read, write};
 
     #[test]
     fn move_shared_node_and_insert_reference() -> Result<(), String> {
@@ -250,7 +250,7 @@ mod tests {
 
     #[test]
     fn preview_and_rejected_edits_leave_history_untouched() -> Result<(), String> {
-        let doc = read(include_bytes!("partial.osm")).map_err(|e| format!("{e:?}"))?;
+        let doc = read(include_bytes!("../../data/src/osm/partial.osm")).map_err(|e| format!("{e:?}"))?;
         let mut editor = Editor::new(doc)?;
         let way = ObjectId::Way(7);
         let tag = || Edit::Tag(way, "name".into(), Some("Local".into()));
@@ -272,7 +272,7 @@ mod tests {
 
     #[test]
     fn edit_one_occurrence_and_undo_across_xml() -> Result<(), String> {
-        let source = || read(include_bytes!("partial.osm")).map_err(|e| format!("{e:?}"));
+        let source = || read(include_bytes!("../../data/src/osm/partial.osm")).map_err(|e| format!("{e:?}"));
         let mut editor = Editor::new(source()?)?;
         let id = ObjectId::Node(NodeId(-1));
         assert!(editor.apply([Edit::Tag(id, "name".into(), None)]).is_err());
@@ -302,7 +302,7 @@ mod tests {
 
     #[test]
     fn restoring_reviewed_split_is_undoable_after_diverging_from_save() -> Result<(), String> {
-        let mut editor = Editor::new(read(include_bytes!("walk.osm")).map_err(|e| e.to_string())?)?;
+        let mut editor = Editor::new(read(include_bytes!("../../data/src/osm/walk.osm")).map_err(|e| e.to_string())?)?;
         let visits = editor.split_preview(-2, 1)?;
         let second = editor.geometry(Operation::RouteSplit { way: -2, at: 1, visits })?;
         assert_eq!(editor.changes().len(), 3);
@@ -330,7 +330,7 @@ mod tests {
 
     #[test]
     fn unchanged_restore_preserves_redo() -> Result<(), String> {
-        let mut editor = Editor::new(read(include_bytes!("walk.osm")).map_err(|e| e.to_string())?)?;
+        let mut editor = Editor::new(read(include_bytes!("../../data/src/osm/walk.osm")).map_err(|e| e.to_string())?)?;
         editor.geometry(Operation::Point(Position { lon_e7: 0, lat_e7: 0 }))?;
         assert!(editor.undo());
         assert_eq!(editor.restore_saved(), 0);

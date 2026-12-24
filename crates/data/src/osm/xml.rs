@@ -830,7 +830,8 @@ fn decimal(v: i64) -> String {
     format!("{}{}.{:07}", if v < 0 { "-" } else { "" }, mag / 10_000_000, mag % 10_000_000)
 }
 
-pub(super) fn attr(out: &mut String, key: &str, value: &str) -> Result<()> {
+/// Append a trusted attribute name and an escaped XML value.
+pub fn attr(out: &mut String, key: &str, value: &str) -> Result<()> {
     out.push(' ');
     out.push_str(key);
     out.push_str("=\"");
@@ -853,7 +854,8 @@ pub(super) fn attr(out: &mut String, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn identity(id: ObjectId) -> (&'static str, i64) {
+/// OSM element name and signed ID for XML and API paths.
+pub fn identity(id: ObjectId) -> (&'static str, i64) {
     match id {
         ObjectId::Node(NodeId(i)) => ("node", i),
         ObjectId::Way(i) => ("way", i),
@@ -909,7 +911,8 @@ pub fn write_to(doc: &Document, out: &mut impl Write) -> Result<()> {
     flush(&mut text)
 }
 
-pub(super) fn write_object(out: &mut String, obj: &Object, snapshot: bool) -> Result<()> {
+/// Append an object with snapshot metadata or in OSMChange form.
+pub fn write_object(out: &mut String, obj: &Object, snapshot: bool) -> Result<()> {
     let (kind, id) = identity(obj.id());
     out.push('<');
     out.push_str(kind);

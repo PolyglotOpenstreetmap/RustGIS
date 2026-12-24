@@ -1,7 +1,7 @@
 //! One immutable reviewed diff per changeset. Never retry a write after losing its response.
 use super::Account;
-use crate::osm::{
-    edit::Editor,
+use crate::edit::Editor;
+use rustgis_data::osm::{
     model::{Element, Metadata, NodeId, ObjectId, Snapshot},
     xml,
 };
@@ -218,7 +218,7 @@ fn body(mut r: ureq::http::Response<ureq::Body>, limit: u64) -> Result<String, S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::osm::api::Authorization;
+    use crate::api::Authorization;
     use std::{
         io::{BufRead, BufReader, Write},
         net::TcpListener,

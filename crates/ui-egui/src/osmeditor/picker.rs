@@ -170,7 +170,7 @@ impl Picker {
 }
 
 pub(super) fn download(refresh: bool, cancel: &std::sync::atomic::AtomicBool) -> Result<super::Done, String> {
-    let (features, status) = data::osm::api::imagery::load(refresh, cancel)?;
+    let (features, status) = rustgis_osm_editor::api::imagery::load(refresh, cancel)?;
     Ok(super::Done::Catalog(catalog::build(features, cancel)?, status))
 }
 

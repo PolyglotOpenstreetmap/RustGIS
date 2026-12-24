@@ -222,9 +222,9 @@ pub(super) fn combine(data: &Snapshot, way: i64, other: i64, prepend: bool, batc
 mod tests {
     use super::super::Operation;
     use super::*;
-    use crate::osm::xml::{read, write};
+    use rustgis_data::osm::xml::{read, write};
     fn example(extra: &str) -> Result<Editor, String> {
-        let text = include_str!("../walk.osm").replace("</osm>", &format!("{extra}</osm>"));
+        let text = include_str!("../../../data/src/osm/walk.osm").replace("</osm>", &format!("{extra}</osm>"));
         Editor::new(read(text.as_bytes()).map_err(|e| e.to_string())?)
     }
 

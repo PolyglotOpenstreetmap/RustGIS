@@ -13,7 +13,8 @@ pub fn resolve_duplicates(object: &Object, key: &str, value: Option<&str>) -> Re
     preview(object, key, value, true)
 }
 
-pub(super) fn valid_text(text: &str) -> bool {
+/// Whether text contains only characters allowed in OSM XML.
+pub fn valid_text(text: &str) -> bool {
     !text.chars().any(|c| matches!(c, '\0'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}'))
 }
 

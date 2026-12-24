@@ -1,17 +1,13 @@
 //! OSM API 0.6 downloads. No recursive fetches.
 mod account;
 pub mod imagery;
-pub mod street;
 mod upload;
-use super::{model::ObjectId, xml};
 pub use account::{Account, Authorization};
+use rustgis_data::http::osm_client as client;
+use rustgis_data::osm::{model::ObjectId, xml};
 use std::{
     io::Read,
-    sync::{
-        LazyLock,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
+    sync::atomic::{AtomicBool, Ordering},
 };
 pub use upload::{Preview, Receipt};
 
@@ -98,20 +94,6 @@ pub fn area(bounds: [f64; 4], cancel: &AtomicBool) -> Result<xml::Document, Stri
     fetch(client(), &map_url(bounds)?, None, cancel)
 }
 
-fn client() -> &'static ureq::Agent {
-    static CLIENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
-        ureq::Agent::config_builder()
-            .tls_config(crate::http::tls_config())
-            .user_agent(concat!("RustGIS/", env!("CARGO_PKG_VERSION"), " (https://github.com/PolyglotOpenstreetmap/RustGIS)"))
-            .timeout_global(Some(Duration::from_secs(30)))
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .build()
-            .into()
-    });
-    &CLIENT
-}
-
 fn fetch(client: &ureq::Agent, endpoint: &str, id: Option<ObjectId>, cancel: &AtomicBool) -> Result<xml::Document, String> {
     if cancel.load(Ordering::Relaxed) {
         return Err("Cancelled".into());
@@ -124,7 +106,8 @@ fn fetch(client: &ureq::Agent, endpoint: &str, id: Option<ObjectId>, cancel: &At
 mod tests {
     use super::super::edit::{Edit, Editor};
     use super::*;
-    use crate::osm::model::{Element, NodeId};
+    use rustgis_data::osm::model::{Element, NodeId};
+    use std::time::Duration;
 
     #[test]
     fn public_endpoints_are_typed_and_positive() -> Result<(), String> {

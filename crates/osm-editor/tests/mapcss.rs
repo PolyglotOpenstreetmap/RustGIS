@@ -1,0 +1,140 @@
+use rustgis_data::osm::{
+    model::{NodeId, Object, ObjectId},
+    xml,
+};
+use rustgis_osm_editor::{
+    edit::{Edit, Editor},
+    mapcss::{EXAMPLE, MAX_BYTES, Sheet, Style, Symbol},
+};
+
+fn walk() -> Result<Editor, String> {
+    Editor::new(xml::read(include_bytes!("../../data/src/osm/walk.osm")).map_err(|e| e.to_string())?)
+}
+
+fn object(e: &Editor, id: ObjectId) -> Result<&Object, String> {
+    e.document().snapshot.get(id).ok_or("Missing test object".into())
+}
+
+#[test]
+fn example_cascades_and_follows_tag_edits_and_undo() -> Result<(), String> {
+    let mut e = walk()?;
+    let sheet = Sheet::parse(EXAMPLE)?;
+    let id = ObjectId::Way(-2);
+    let at = |e: &Editor| -> Result<_, String> { Ok(sheet.style(object(e, id)?, 15, false).color) };
+    let style = sheet.style(object(&e, id)?, 15, false);
+    assert_eq!(style.color, Some([219, 93, 69, 255]));
+    assert_eq!(style.width, Some(2.));
+    assert_eq!(style.casing_width, Some(1.));
+    assert_eq!(style.text, Some("Main path"));
+    assert_eq!(sheet.style(object(&e, id)?, 14, false).text, None);
+    assert_eq!(sheet.style(object(&e, ObjectId::Node(NodeId(-4)))?, 15, false).text, Some("West gate"));
+    assert_eq!(sheet.style(object(&e, ObjectId::Relation(-1))?, 15, false), Style::default());
+    e.apply([Edit::Tag(id, "highway".into(), Some("primary".into()))])?;
+    assert_eq!(at(&e)?, Some([247, 198, 101, 255]));
+    assert!(e.undo());
+    assert_eq!(at(&e)?, Some([219, 93, 69, 255]));
+    Ok(())
+}
+
+#[test]
+fn closed_way_is_not_always_an_area() -> Result<(), String> {
+    let doc = xml::read(
+        br#"<osm version="0.6">
+        <way id="1"><nd ref="1"/><nd ref="2"/><nd ref="3"/><nd ref="1"/><tag k="building" v="yes"/></way>
+        <way id="2"><nd ref="1"/><nd ref="2"/><nd ref="3"/><nd ref="1"/><tag k="highway" v="secondary"/></way>
+        <way id="3"><nd ref="1"/><nd ref="2"/><tag k="building" v="yes"/></way>
+        </osm>"#,
+    )
+    .map_err(|e| e.to_string())?;
+    let sheet = Sheet::parse("way:closed {width:5} area {fill-color:#abc; fill-opacity:0.4} line {color: red}")?;
+    let style = |id| doc.snapshot.get(ObjectId::Way(id)).map(|o| sheet.style(o, 13, false)).ok_or("Missing way");
+    assert_eq!(style(1)?.fill_color, Some([170, 187, 204, 255]));
+    assert_eq!(style(1)?.fill_opacity, Some(0.4));
+    assert_eq!(style(1)?.color, None);
+    assert_eq!(style(2)?.width, Some(5.));
+    assert_eq!(style(2)?.fill_color, None);
+    assert_eq!(style(3)?.width, None);
+    assert_eq!(style(3)?.color, Some([255, 0, 0, 255]));
+    Ok(())
+}
+
+#[test]
+fn quoted_values_zoom_and_state() -> Result<(), String> {
+    let mut e = walk()?;
+    let id = ObjectId::Node(NodeId(-3));
+    e.apply([Edit::Tag(id, "name:fr".into(), Some("L'arrêt, [B] /*✓*/".into())), Edit::Tag(id, "route".into(), Some("bus; tram".into()))])?;
+    let sheet = Sheet::parse(
+        r#"/* comment */
+        node|z-14[!bus] {symbol-size: 4px;}
+        node|z15-17[name:fr='L\'arrêt, [B] /*✓*/'][route~=tram][name!=West] {symbol-shape:square; text:tag("name:fr");}
+        node|z16:new:selected[name^=Jun][name$=tion][name*=ct] {symbol-fill-color: rgb(1,2,3)}
+    "#,
+    )?;
+    let n = object(&e, id)?;
+    assert_eq!(sheet.style(n, 14, false).symbol_size, Some(4.));
+    assert_eq!(sheet.style(n, 15, false).symbol_shape, Some(Symbol::Square));
+    assert_eq!(sheet.style(n, 17, false).text, Some("L'arrêt, [B] /*✓*/"));
+    assert_eq!(sheet.style(n, 16, true).symbol_fill_color, Some([1, 2, 3, 255]));
+    assert_eq!(sheet.style(n, 16, false).symbol_fill_color, None);
+    assert_eq!(sheet.style(n, 18, true), Style::default());
+    Ok(())
+}
+
+#[test]
+fn unsupported_or_malformed_sheets_are_rejected_with_locations() {
+    for s in [
+        "way {",
+        "area|z13-9 {}",
+        "node {width:NaN;}",
+        "/*",
+        "node[foo='bad] {}",
+        "node, {}",
+        "relation {color:red}",
+        "way {foo:1}",
+        "node {color:#☃}",
+        "way {width: 4 color: red;}",
+        "node[bad] {opacity:2}",
+        "node {icon-image: url('remote');}",
+        "@import 'remote';",
+        "node {text:eval(foo)}",
+        "way::bridge {}",
+        "node[foo=~/.*/] {}",
+    ] {
+        let input = format!("way {{ color: blue; }}\n{s}");
+        assert!(Sheet::parse(&input).is_err_and(|e| e.starts_with("MapCSS line 2")), "{s}");
+    }
+    assert!(Sheet::parse(&" ".repeat(MAX_BYTES + 1)).is_err());
+    assert!(Sheet::parse(&"node {}\n".repeat(257)).is_err());
+    assert!(Sheet::parse(&format!("way{} {{}}", "[a]".repeat(9))).is_err());
+    assert!(Sheet::parse(&format!("way {{ {} }}", "width:1;".repeat(33))).is_err());
+}
+
+#[test]
+fn numeric_comparisons_are_finite_and_numeric() -> Result<(), String> {
+    let mut e = walk()?;
+    let id = ObjectId::Way(-2);
+    let s = Sheet::parse("way:tagged[lanes>=2][lanes<12] {width:6} way[lanes>10] {width:7}")?;
+    for (value, expected) in [("1", None), ("2", Some(6.)), ("10", Some(6.)), ("11", Some(7.)), ("inf", None), ("2 lanes", None)] {
+        e.apply([Edit::Tag(id, "lanes".into(), Some(value.into()))])?;
+        assert_eq!(s.style(object(&e, id)?, 15, false).width, expected);
+    }
+    assert!(Sheet::parse("way[width>NaN] {width:5}").is_err());
+    Ok(())
+}
+
+#[test]
+fn transit_rules_match_only_loaded_direct_relation_members() -> Result<(), String> {
+    let e = walk()?;
+    let data = &e.document().snapshot;
+    let way = object(&e, ObjectId::Way(-2))?;
+    let transit = Sheet::parse(rustgis_osm_editor::mapcss::TRANSIT)?;
+    assert_eq!(transit.style_in(data, way, 15, false).width, None);
+    let bus = Sheet::parse(&rustgis_osm_editor::mapcss::TRANSIT.replace("route=bus", "route=foot"))?;
+    assert_eq!(bus.style_in(data, way, 15, false).width, Some(4.));
+    assert_eq!(bus.style(way, 15, false).width, None);
+    let node = object(&e, ObjectId::Node(NodeId(-3)))?;
+    let direct = Sheet::parse("relation[type=route] > * {width: 3;}")?;
+    assert_eq!(direct.style_in(data, node, 15, false).width, None);
+    assert!(Sheet::parse("relation[type=route] {width: 3;}").is_err());
+    Ok(())
+}

@@ -1,9 +1,9 @@
 //! Exercise the public editor API used by both desktop interaction styles.
 use rustgis_data::osm::{
-    edit::{Edit, Editor, Operation, Transform, Vertex, transform},
     model::{Element, NodeId, ObjectId, Position},
     xml,
 };
+use rustgis_osm_editor::edit::{Edit, Editor, Operation, Transform, Vertex, transform};
 
 fn editor() -> Result<Editor, String> {
     Editor::new(

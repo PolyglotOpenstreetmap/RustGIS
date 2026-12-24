@@ -12,6 +12,8 @@ repository = "https://github.com/opengeos/RustGIS"
 
 [workspace.dependencies]
 # internal
+rustgis-horizontal-imagery = { path = "crates/horizontal-imagery" }
+rustgis-osm-editor = { path = "crates/osm-editor" }
 rustgis-geom = { path = "crates/geom" }
 rustgis-data = { path = "crates/data" }
 rustgis-map = { path = "crates/map" }

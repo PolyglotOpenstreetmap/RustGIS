@@ -36,6 +36,7 @@ use std::process::{Command, ExitCode};
 const LAYERS: &[(&str, u8)] = &[
     ("geom", 0),
     ("data", 1),
+    ("osm-editor", 2),
     ("map", 2),
     ("analysis", 2),
     ("tiles", 2),
@@ -45,8 +46,9 @@ const LAYERS: &[(&str, u8)] = &[
     ("plugins", 3),
     ("engine", 4),
     ("assistant", 5),
-    ("ui-egui", 6),
-    ("ui-touch", 7),
+    ("horizontal-imagery", 6),
+    ("ui-egui", 7),
+    ("ui-touch", 8),
 ];
 const UI_ONLY: &[&str] = &["egui", "eframe", "egui_extras", "egui-wgpu", "egui_kittest", "rfd", "wgpu", "winit"];
 

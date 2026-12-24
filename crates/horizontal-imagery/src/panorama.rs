@@ -2,7 +2,7 @@
 use egui::{Color32, Mesh, Rect, TextureId, Vec2, pos2, vec2};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
-pub(super) struct Camera {
+pub struct Camera {
     pub yaw: f32,
     pitch: f32,
     pub fov: f32,
@@ -26,7 +26,7 @@ impl Camera {
         self.pitch = (self.pitch + delta.y * scale).clamp(-FRAC_PI_2, FRAC_PI_2);
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, texture: TextureId) {
+    pub fn show(&mut self, ui: &mut egui::Ui, texture: TextureId, translate: fn(&str) -> &str) {
         let width = ui.available_width().clamp(1., 960.);
         let (area, response) = ui.allocate_exact_size(vec2(width, width * 0.625), egui::Sense::drag());
         if response.dragged() {
@@ -37,8 +37,8 @@ impl Camera {
             self.fov = (self.fov * (-scroll * 0.003).exp()).clamp(25., 110.);
         }
         ui.horizontal_wrapped(|ui| {
-            ui.add(egui::Slider::new(&mut self.fov, 25.0..=110.).suffix("°").text(tl!("Field of view")));
-            if ui.button(tl!("Reset view")).clicked() {
+            ui.add(egui::Slider::new(&mut self.fov, 25.0..=110.).suffix("°").text(translate("Field of view")));
+            if ui.button(translate("Reset view")).clicked() {
                 *self = Self::default();
             }
         });

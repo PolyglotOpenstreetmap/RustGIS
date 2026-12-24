@@ -1,6 +1,6 @@
 //! Local OSMChange 0.6 export. A saved working copy is not a server acknowledgement.
 use super::{Action, Editor, Element, Object, ObjectId};
-use crate::osm::xml;
+use rustgis_data::osm::xml;
 use std::collections::{BTreeMap, BTreeSet};
 
 fn dependencies(o: &Object) -> impl Iterator<Item = ObjectId> + '_ {

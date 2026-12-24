@@ -1,42 +1,37 @@
-//! Session-local styling for the OSM working copy. A rejected draft leaves the active style intact.
-mod rules;
-use super::{Action, ObjectId, Snapshot, open_guard};
-pub(super) use rules::Shape;
-use rules::{Kind, Sheet};
-use std::{io::Read, thread::JoinHandle};
-const TRANSIT: &str = include_str!("mapcss/transit.mapcss");
+//! MapCSS for this working copy. A draft can be repaired while the last good sheet remains active.
+use super::{Done, Panel, open_guard, write_new};
+use rustgis_osm_editor::mapcss::{EXAMPLE, MAX_BYTES, Sheet};
+use std::{io::Read, path::Path};
 
 #[derive(Default)]
 pub(super) struct Styles {
     pub open: bool,
+    pub sheet: Sheet,
     draft: String,
-    active: Option<Sheet>,
-    error: String,
-    loading: Option<JoinHandle<Result<String, String>>>,
+    status: String,
 }
 
-fn read(path: &str) -> Result<String, String> {
-    let path = std::path::Path::new(path);
+fn read(path: &Path) -> Result<String, String> {
     open_guard::check(path).map_err(|e| e.to_string())?;
     if !path.is_file() {
         return Err("Choose a regular MapCSS file".into());
     }
-    let mut source = String::new();
-    std::fs::File::open(path).and_then(|f| f.take(rules::LIMIT as u64 + 1).read_to_string(&mut source)).map_err(|e| e.to_string())?;
-    if source.len() > rules::LIMIT {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() > MAX_BYTES {
         return Err("MapCSS exceeds 64 KiB".into());
     }
-    Ok(source)
+    String::from_utf8(bytes).map_err(|_| "MapCSS must be UTF-8".into())
 }
 
 // Translate only on the UI thread, including errors returned by the reader.
 fn error_text(error: &str) -> String {
     use crate::i18n;
-    if let Some((line, reason)) = error.strip_prefix("Line ").and_then(|s| s.split_once(" — ")) {
+    if let Some((line, reason)) = error.strip_prefix("MapCSS line ").and_then(|s| s.split_once(" — ")) {
         return i18n::fmt("Line {line} — {reason}", &[("line", line), ("reason", i18n::t_raw(reason))]);
     }
     match error {
-        "Style reader stopped" => tl!("Style reader stopped").into(),
         "Choose a regular MapCSS file" => tl!("Choose a regular MapCSS file").into(),
         "MapCSS exceeds 64 KiB" => tl!("MapCSS exceeds 64 KiB").into(),
         other => i18n::t(other).into(),
@@ -44,126 +39,137 @@ fn error_text(error: &str) -> String {
 }
 
 impl Styles {
-    pub fn paint<'a>(&self, data: &Snapshot, object: &'a rustgis_engine::data::osm::model::Object, zoom: u8) -> rules::Paint<'a> {
-        let Some(sheet) = &self.active else { return Default::default() };
-        let id = object.id();
-        let kind = match id {
-            ObjectId::Node(_) => Kind::Node,
-            ObjectId::Way(_) => Kind::Way,
-            _ => return Default::default(),
-        };
-        sheet.paint(kind, zoom, &object.tags, || {
-            data.parents(id).filter_map(|edge| {
-                if !matches!(edge.parent, ObjectId::Relation(_)) {
-                    return None;
-                }
-                let parent = data.get(edge.parent)?;
-                (parent.metadata.visible != Some(false) && parent.metadata.action != Some(Action::Delete)).then_some(parent.tags.as_slice())
-            })
-        })
-    }
-
     fn apply(&mut self) {
         match Sheet::parse(&self.draft) {
             Ok(sheet) => {
-                self.active = Some(sheet);
-                self.error.clear();
+                self.sheet = sheet;
+                self.status = tl!("Style applied to this working copy.").into();
             }
-            Err(error) => self.error = error,
+            Err(error) => self.status = error,
         }
     }
 
-    pub fn show(&mut self, ctx: &egui::Context) {
-        if !self.open {
-            return;
-        }
-        let mut open = true;
-        egui::Window::new(tl!("MapCSS styles")).open(&mut open).default_width(510.).vscroll(true).show(ctx, |ui| self.controls(ctx, ui));
-        self.open = open;
-    }
-
-    pub(super) fn controls(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        if self.loading.as_ref().is_some_and(|job| job.is_finished())
-            && let Some(job) = self.loading.take()
-        {
-            match job.join().unwrap_or_else(|_| Err("Style reader stopped".into())) {
-                Ok(source) => {
-                    self.draft = source;
-                    self.error.clear();
-                }
-                Err(e) => self.error = e,
-            }
-        }
-
-        ui.label(tl!("Style the OSM working copy. Changes apply to this session only."));
-        if self.loading.is_some() {
-            ui.spinner();
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
-            return;
-        }
-        ui.horizontal_wrapped(|ui| {
-            if ui.button(tl!("Open MapCSS…")).clicked()
-                && let Some(path) = crate::dialogs::pick_open(&["mapcss"], "MapCSS")
-            {
-                match std::thread::Builder::new().name("osm-mapcss".into()).spawn(move || read(&path)) {
-                    Ok(job) => self.loading = Some(job),
-                    Err(e) => self.error = e.to_string(),
-                }
-            }
-            if ui.button(tl!("Public transport example")).clicked() {
-                self.draft = TRANSIT.into();
-                self.error.clear();
-            }
-            if ui.button(tl!("Copy")).clicked() {
-                ctx.copy_text(self.draft.clone());
-            }
-        });
-        ui.add(
-            egui::TextEdit::multiline(&mut self.draft)
-                .code_editor()
-                .desired_rows(13)
-                .desired_width(f32::INFINITY)
-                .char_limit(rules::LIMIT + 1),
-        );
-        ui.horizontal_wrapped(|ui| {
-            if ui.button(tl!("Apply")).clicked() {
+    pub fn finish(&mut self, result: Result<Option<String>, String>) {
+        match result {
+            Ok(Some(source)) => {
+                self.draft = source;
                 self.apply();
             }
-            if ui.button(tl!("Use default style")).clicked() {
-                self.active = None;
-                self.error.clear();
-            }
-            ui.label(if self.active.is_some() { tl!("MapCSS active") } else { tl!("Default style active") });
-        });
-        if !self.error.is_empty() {
-            ui.colored_label(ui.visuals().error_fg_color, error_text(&self.error));
+            Ok(None) => self.status = tl!("MapCSS file saved.").into(),
+            Err(e) => self.status = e,
         }
-        ui.weak(tl!("Use node, way or relation > member rules with tag and zoom filters. Maximum 64 KiB."));
+    }
+}
+
+impl Panel {
+    pub(super) fn style_window(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        egui::Window::new(tl!("MapCSS style")).open(&mut open).default_width(430.).vscroll(true).show(ctx, |ui| {
+            self.style_controls(ctx, ui);
+        });
+        self.styles.open = open;
+    }
+    pub(super) fn style_controls(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        ui.label(tl!("Style the current working copy. Save a separate .mapcss file to reuse the style."));
+        ui.add_enabled_ui(!self.busy(), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(tl!("Open MapCSS…")).clicked()
+                    && let Some(path) = crate::dialogs::pick_open(&["mapcss"], "MapCSS")
+                {
+                    self.start(ctx, false, move |_| Ok(Done::Style(read(Path::new(&path)).map(Some))));
+                }
+                if ui.button(tl!("Public transport example")).clicked() {
+                    self.styles.draft = rustgis_osm_editor::mapcss::TRANSIT.into();
+                    self.styles.status.clear();
+                }
+                if ui.button(tl!("Copy")).clicked() {
+                    ctx.copy_text(self.styles.draft.clone());
+                }
+                if ui.button(tl!("Load example")).clicked() {
+                    self.styles.draft = EXAMPLE.into();
+                    self.styles.status.clear();
+                }
+                if ui.add_enabled(self.styles.draft.len() <= MAX_BYTES, egui::Button::new(tl!("Save copy…"))).clicked()
+                    && let Some(path) = crate::dialogs::pick_save("style.mapcss", &["mapcss"], "MapCSS")
+                {
+                    let text = self.styles.draft.clone();
+                    self.start(ctx, true, move |cancel| {
+                        let path = Path::new(&path);
+                        let result = if path.extension().is_some_and(|s| s.eq_ignore_ascii_case("mapcss")) {
+                            write_new(path, text.as_bytes(), cancel).map(|()| None)
+                        } else {
+                            Err("Choose a new .mapcss file".into())
+                        };
+                        Ok(Done::Style(result))
+                    });
+                }
+            });
+            if ui
+                .add(
+                    egui::TextEdit::multiline(&mut self.styles.draft)
+                        .code_editor()
+                        .desired_rows(14)
+                        .desired_width(f32::INFINITY)
+                        // Keep an extra character so an oversized paste cannot silently apply a truncated sheet.
+                        .char_limit(MAX_BYTES + 1)
+                        .hint_text("way[highway] { color: #e87934; width: 4; }"),
+                )
+                .changed()
+            {
+                self.styles.status.clear();
+            }
+            if self.styles.draft.len() > MAX_BYTES {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    tl!("Draft exceeds 64 KiB. Check for truncated text before applying or saving."),
+                );
+            }
+            ui.horizontal(|ui| {
+                if ui.add_enabled(self.styles.draft.len() <= MAX_BYTES, egui::Button::new(tl!("Apply"))).clicked() {
+                    self.styles.apply();
+                }
+                if ui.button(tl!("Use default colours")).clicked() {
+                    self.styles.sheet = Sheet::default();
+                    self.styles.status = tl!("Default style active. Apply to restore the draft.").into();
+                }
+            });
+        });
+        if !self.styles.status.is_empty() {
+            ui.label(error_text(&self.styles.status));
+        }
+        ui.weak(tl!("Supports nodes, ways, lines, areas and relation membership. Unsupported rules leave the active style unchanged."));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn invalid_draft_keeps_the_last_applied_style() {
-        let mut styles = Styles { draft: TRANSIT.into(), ..Default::default() };
-        styles.apply();
-        assert!(styles.active.is_some());
-        styles.draft = "node { symbol-size: -1; }".into();
-        styles.apply();
-        assert!(styles.active.is_some());
-        assert!(styles.error.starts_with("Line 1"));
-    }
+    use rustgis_engine::data::osm::{model::ObjectId, xml};
 
     #[test]
-    fn reset_keeps_the_style_and_unapplied_draft() {
-        let mut panel = super::super::Panel::default();
-        panel.styles.draft = TRANSIT.into();
+    fn reset_keeps_the_style_and_unapplied_draft() -> Result<(), String> {
+        let mut panel = Panel::default();
+        panel.styles.draft = EXAMPLE.into();
         panel.styles.apply();
         panel.styles.draft = "unfinished".into();
         let fresh = panel.fresh();
         assert_eq!(fresh.styles.draft, "unfinished");
-        assert!(fresh.styles.active.is_some());
+        let doc = xml::read(include_bytes!("../../../data/src/osm/walk.osm")).map_err(|e| e.to_string())?;
+        let way = doc.snapshot.get(ObjectId::Way(-2)).ok_or("Missing path")?;
+        assert_eq!(fresh.styles.sheet.style(way, 15, false).width, Some(2.));
+        Ok(())
+    }
+
+    #[test]
+    fn mapcss_keeps_active_sheet_on_error() -> Result<(), String> {
+        let doc = xml::read(include_bytes!("../../../data/src/osm/walk.osm")).map_err(|e| e.to_string())?;
+        let way = doc.snapshot.get(ObjectId::Way(-2)).ok_or("Missing path")?;
+        let mut state = Styles::default();
+        state.finish(Ok(Some(EXAMPLE.into())));
+        assert_eq!(state.sheet.style(way, 15, false).width, Some(2.));
+        state.finish(Ok(Some("way { width:broken; }".into())));
+        assert!(state.status.contains("line 1"));
+        assert_eq!(state.sheet.style(way, 15, false).width, Some(2.));
+        Ok(())
     }
 }

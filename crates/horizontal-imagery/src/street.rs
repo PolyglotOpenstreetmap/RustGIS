@@ -58,6 +58,13 @@ pub struct Photo {
     sequence: Option<(String, i64)>,
 }
 
+#[cfg(feature = "egui")]
+impl Photo {
+    pub(crate) fn panoramax_id(&self) -> Option<&str> {
+        (self.provider == Provider::Panoramax).then_some(&self.id)
+    }
+}
+
 /// Return the previous and next captures within this search, regardless of distance order.
 pub fn neighbours(photos: &[Photo], selected: usize) -> [Option<usize>; 2] {
     let Some((id, _)) = photos.get(selected).and_then(|p| p.sequence.as_ref()) else { return [None; 2] };
@@ -102,13 +109,13 @@ impl Provider {
 
     fn get(self, path: &str) -> Result<Vec<u8>, String> {
         let req = match self {
-            Self::Panoramax => super::client().get(format!("https://api.panoramax.xyz/api/{path}")),
+            Self::Panoramax => rustgis_data::http::osm_client().get(format!("https://api.panoramax.xyz/api/{path}")),
             Self::Mapillary => {
                 let token = std::env::var("MAPILLARY_ACCESS_TOKEN")
                     .ok()
                     .filter(|v| !v.trim().is_empty())
-                    .ok_or("Set MAPILLARY_ACCESS_TOKEN before starting RustGIS or open the Mapillary viewer.")?;
-                super::client()
+                    .ok_or("Set MAPILLARY_ACCESS_TOKEN before starting RustGIS to load Mapillary photos here.")?;
+                rustgis_data::http::osm_client()
                     .get(format!("https://graph.mapillary.com/{path}"))
                     .header("Authorization", format!("OAuth {}", token.trim()))
             }
@@ -126,7 +133,7 @@ impl Provider {
         Ok(bytes)
     }
 
-    fn parse(self, bytes: &[u8], x: f64, y: f64) -> Result<Vec<Photo>, String> {
+    pub(crate) fn parse(self, bytes: &[u8], x: f64, y: f64) -> Result<Vec<Photo>, String> {
         let root: Value = serde_json::from_slice(bytes).map_err(|_| "Invalid photo response")?;
         let key = if self == Self::Panoramax { "features" } else { "data" };
         let rows = root[key].as_array().ok_or("Missing photo list")?;
@@ -164,7 +171,7 @@ impl Provider {
                 let creator = f["creator"]["username"].as_str().unwrap_or("Mapillary contributor");
                 let date = f["captured_at"]
                     .as_i64()
-                    .and_then(|t| crate::date::Date::from_days(t.div_euclid(86_400_000)))
+                    .and_then(|t| rustgis_data::date::Date::from_days(t.div_euclid(86_400_000)))
                     .map(|d| d.to_string())
                     .unwrap_or_default();
                 (

@@ -256,8 +256,9 @@ impl Snapshot {
         }
     }
 
-    // A missing value represents creation or removal in reversible history.
-    pub(super) fn exchange(&mut self, id: ObjectId, value: &mut Option<Object>) {
+    /// Swap an object with its undo entry, updating topology and the spatial index.
+    /// A replacement must have the same ID. A missing value represents creation or removal.
+    pub fn exchange(&mut self, id: ObjectId, value: &mut Option<Object>) {
         self.displaced(id);
         let old = self.objects.remove(&id);
         if let Some(obj) = &old {

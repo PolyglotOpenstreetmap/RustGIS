@@ -1,4 +1,4 @@
-//! L6: the RustGIS desktop front end, built around a ribbon (Home, Data, Style, Labeling, Edit,
+//! L7: the RustGIS desktop front end, built around a ribbon (Home, Data, Style, Labeling, Edit,
 //! Analyze, View, Publish), the Layers and Browser panes, a Tools pane, the map view, the
 //! attribute table and the status bar.
 //!
@@ -7359,6 +7359,17 @@ impl RustGisApp {
             "ui.osmEditor" => {
                 self.ui.tab = ribbon::OSM_TAB.into();
                 let _ = self.osm_editor.act("show", [0.; 4]);
+            }
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+            "ui.streetImagery" => {
+                // A detached layout already leaves the central view to the map.
+                if self.session.active_layout.is_some() && !layoutview::detached(self) {
+                    self.run("layout.close", Value::Null)?;
+                }
+                self.mb.active = false;
+                self.ws.catalog_view = false;
+                self.ui.backstage = false;
+                self.osm_editor.open_street();
             }
             // One of the OSM tab's controls, or the working copy's view tab. Like the launcher's
             // sources, an action carries no path: a file is asked for.

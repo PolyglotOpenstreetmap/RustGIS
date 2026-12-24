@@ -163,13 +163,13 @@ fn dock(app: &mut RustGisApp, ui: &mut Ui, height: f32) {
     if background.picker.expand && section(ui, "background", tl!("OSM imagery"), room, true, |ui| background.controls(app, ui)) {
         background.picker.expand = false;
     }
-    if background.street.open && section(ui, "photos", tl!("Street imagery"), room, true, |ui| background.street.show(app, ui)) {
+    if background.street.open && section(ui, "photos", tl!("Street imagery"), room, true, |ui| background.street.controls(app, ui)) {
         background.street.open = false;
     }
     app.osm_editor.imagery = background;
-    let styles = &mut app.osm_editor.styles;
-    if styles.open && section(ui, "styles", tl!("MapCSS styles"), room, true, |ui| styles.controls(&ctx, ui)) {
-        styles.open = false;
+    let panel = &mut app.osm_editor;
+    if panel.styles.open && section(ui, "styles", tl!("MapCSS styles"), room, true, |ui| panel.style_controls(&ctx, ui)) {
+        panel.styles.open = false;
     }
 }
 

@@ -162,6 +162,8 @@ pub(crate) const UI_COMMANDS: &[UiCommand] = &[
     // The local OSM editor reads and writes files, so it is desktop only.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     UiCommand { web: false, ..UiCommand::listed("ui.osmEditor", "OSM Editor", "Edit › Manage Edits") },
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    UiCommand { web: false, ..UiCommand::listed("ui.streetImagery", "Street imagery", "OSM Editor › Imagery") },
     UiCommand { web: false, ..UiCommand::new("ui.osmAction") },
     UiCommand { web: false, ..UiCommand::new("ui.osmEdit") },
     UiCommand { web: false, ..UiCommand::new("ui.osmTags") },

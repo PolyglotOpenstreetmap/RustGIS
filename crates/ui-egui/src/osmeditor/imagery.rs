@@ -65,7 +65,7 @@ fn adjust(bytes: &mut [u8], [brightness, contrast]: [f32; 2]) {
 }
 
 fn sources(map: &Map) -> (Vec<(Source, u64, &str)>, bool) {
-    use rustgis_engine::data::osm::api::street::google;
+    use rustgis_horizontal_imagery::street::google;
     let mut excluded = false;
     let mut sources = vec![];
     for (i, t) in map.tiles.iter().enumerate() {

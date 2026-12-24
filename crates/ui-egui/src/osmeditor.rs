@@ -4,11 +4,11 @@
 use rustgis_engine::data::{
     io, open_guard,
     osm::{
-        edit::{Edit, Editor, Operation, Vertex},
         model::{Action, Element, Member, NodeId, ObjectId, Position, Snapshot},
         pbf, xml,
     },
 };
+use rustgis_osm_editor::edit::{Edit, Editor, Operation, Vertex};
 use serde_json::Value;
 use std::{
     io::{Read, Write},
@@ -93,9 +93,10 @@ enum OpenSource {
 }
 
 enum Done {
+    Style(Result<Option<String>, String>),
     Stops(stops::Report),
-    Authorized(rustgis_engine::data::osm::api::Account),
-    Uploaded(rustgis_engine::data::osm::api::Receipt),
+    Authorized(rustgis_osm_editor::api::Account),
+    Uploaded(rustgis_osm_editor::api::Receipt),
     Incoming(xml::Document),
     Opened(Editor, ObjectId, Option<[f64; 4]>, OpenSource),
     /// Where the data of a file is, for a part of it to be chosen.
@@ -323,10 +324,10 @@ impl Panel {
     }
 
     pub(super) fn show(&mut self, ctx: &egui::Context) {
-        if !self.open() {
-            self.styles.show(ctx);
+        if !self.open() && self.styles.open {
+            self.style_window(ctx);
         }
-        if !self.visible {
+        if !self.visible && self.job.is_none() {
             return;
         }
         match self.queued.take() {
@@ -350,6 +351,11 @@ impl Panel {
         {
             self.publish.uploading = false;
             match job.handle.join() {
+                Ok(Ok(Done::Style(result))) => {
+                    if !job.cancel.load(Ordering::Relaxed) || job.saving {
+                        self.styles.finish(result);
+                    }
+                }
                 Ok(Ok(Done::Stops(report))) => {
                     if !job.cancel.load(Ordering::Relaxed) {
                         self.stops = Some(report);
@@ -431,7 +437,7 @@ impl Panel {
             }
         }
         // The active copy has a dock. Only setup and file prompts need standalone windows.
-        if self.editor.is_some() {
+        if !self.visible || self.editor.is_some() {
             return;
         }
         let Some(id) = self.id else {
@@ -965,10 +971,12 @@ mod publish;
 mod relation;
 mod stops;
 mod street;
+mod style_paint;
 mod toolbar;
 mod view;
 pub(super) mod workspace;
 pub(super) use canvas::{begin_drag, handle};
+pub(super) use street::show_street;
 pub(super) use toolbar::tab;
 pub(super) use view::{fit_pending, follow_view, leave, tab_name, take_fit, with_map_camera};
 

@@ -1,6 +1,7 @@
 //! Explicit, user-picked local files only. Loading a session never follows paths in it.
 use super::*;
-use rustgis_engine::data::osm::{edit::MAX_SESSION_BYTES, spatial::Whereabouts};
+use rustgis_engine::data::osm::spatial::Whereabouts;
+use rustgis_osm_editor::edit::MAX_SESSION_BYTES;
 
 pub(super) fn resume(path: &Path, cancel: &AtomicBool) -> Result<Done, String> {
     open_guard::check(path).map_err(|e| e.to_string())?;
