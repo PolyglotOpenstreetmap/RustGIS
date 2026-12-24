@@ -109,6 +109,24 @@ impl<'a> Parser<'a> {
     }
 
     fn selector(&mut self) -> Result<Selector, String> {
+        let parent = if self.eat("relation") {
+            let mut tests = Vec::new();
+            self.space()?;
+            while self.eat("[") {
+                if tests.len() >= 8 {
+                    return Err("At most eight tests per parent".into());
+                }
+                tests.push(self.condition()?);
+                self.space()?;
+            }
+            if !self.eat(">") {
+                return Err("Expected > and a member selector after relation".into());
+            }
+            self.space()?;
+            Some(tests)
+        } else {
+            None
+        };
         let kind = match self.word("*_")? {
             "*" => Kind::Any,
             "node" => Kind::Node,
@@ -120,6 +138,7 @@ impl<'a> Parser<'a> {
         let mut zoom = None;
         let mut tests = Vec::new();
         loop {
+            self.space()?;
             if self.eat("|z") {
                 if zoom.is_some() {
                     return Err("Duplicate zoom range".into());
@@ -151,7 +170,7 @@ impl<'a> Parser<'a> {
                 return Err("At most eight tests per selector".into());
             }
         }
-        Ok(Selector { kind, zoom: zoom.unwrap_or(0..=u8::MAX), tests })
+        Ok(Selector { parent, kind, zoom: zoom.unwrap_or(0..=u8::MAX), tests })
     }
 
     fn condition(&mut self) -> Result<Test, String> {

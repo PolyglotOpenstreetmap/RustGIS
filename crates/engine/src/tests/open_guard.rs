@@ -125,7 +125,7 @@ fn approve_then_swap(s: &mut Session, scope: Scope, swap: &Swap, call: &Call) ->
     let before = s.map().layers.len();
     let Outcome::NeedsApproval(approved) = s.review(&scope, call) else { panic!("{} doesn't ask", swap.file.display()) };
     swap.swap();
-    (s.run_permitted(scope, approved.allow(), call), s.map().layers.len() - before)
+    (s.run_permitted(scope, approved.allow(), call).map_err(String::from), s.map().layers.len() - before)
 }
 
 /// A session saved in a project folder, and a swap whose folder is `folder` (`/`-separated) under
@@ -245,10 +245,9 @@ fn open_guard_refuses_a_file_swapped_after_the_users_approval() {
     refused(&swap, approve_then_swap(&mut s, assistant(AssistantAccess::ProjectFolder), &swap, &swap.add()), YOURSELF);
 }
 
-/// The assistant at Full access, for Add Data with its QGIS style left on, which asks (a style's
-/// pictures can't all be listed): approved, then the data file's folder swapped. The guard binds
-/// the files it reads without the style; a GeoJSON file's style isn't one of them, and a native
-/// raster's is ([`crate::cmd::reads`]'s `a_read_beside_runs_under_the_open_guard_of_its_run`).
+/// The assistant at Ask, for Add Data with its QGIS style left on: approved, then the data file's
+/// folder swapped. The guard binds the files it lists, the `.qml` beside the file among them
+/// ([`crate::cmd::reads`]'s `a_read_beside_runs_under_the_open_guard_of_its_run`).
 #[test]
 fn open_guard_refuses_a_file_swapped_after_the_users_approval_with_its_style_left_on() {
     if isolate_process_test("tests::open_guard::open_guard_refuses_a_file_swapped_after_the_users_approval_with_its_style_left_on") {
@@ -257,7 +256,7 @@ fn open_guard_refuses_a_file_swapped_after_the_users_approval_with_its_style_lef
     let mut s = world();
     let swap = Swap::fresh("approved-style", "roads.geojson", GEOJSON.as_bytes());
     let call = Call::command("layer.addData", json!({"path": swap.file}));
-    refused(&swap, approve_then_swap(&mut s, assistant(AssistantAccess::Full), &swap, &call), YOURSELF);
+    refused(&swap, approve_then_swap(&mut s, assistant(AssistantAccess::Ask), &swap, &call), YOURSELF);
 }
 
 /// Each format Add Data reads by path the same way: delimited text, GeoParquet and FlatGeobuf.
@@ -274,6 +273,167 @@ fn open_guard_refuses_each_swapped_format_for_the_assistant_at_full_access() {
     {
         let swap = Swap::fresh(name, name, &bytes);
         refused(&swap, add_swapped(&mut s, Some(assistant(AssistantAccess::Full)), &swap), YOURSELF);
+    }
+}
+
+/// An Arc/Info grid's files: a 4 x 2 block of one value, in one tile.
+fn grid_files() -> Vec<(&'static str, Vec<u8>)> {
+    let mut hdr = vec![0u8; 308];
+    hdr[..8].copy_from_slice(b"GRID1.2\0");
+    hdr[16..20].copy_from_slice(&1i32.to_be_bytes());
+    hdr[256..264].copy_from_slice(&0.5f64.to_be_bytes());
+    hdr[264..272].copy_from_slice(&0.5f64.to_be_bytes());
+    for (at, v) in [(288, 1i32), (292, 1), (296, 4), (304, 2)] {
+        hdr[at..at + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    let bounds: Vec<u8> = [10.0f64, 40.0, 12.0, 41.0].iter().flat_map(|v| v.to_be_bytes()).collect();
+    let payload = [0x00u8, 1, 9, 0];
+    let mut data = vec![0u8; 100];
+    data.extend_from_slice(&((payload.len() / 2) as u16).to_be_bytes());
+    data.extend_from_slice(&payload);
+    let mut index = vec![0u8; 100];
+    index[..6].copy_from_slice(&[0, 0, 0x27, 0x0A, 0xFF, 0xFF]);
+    index[24..28].copy_from_slice(&(108i32 / 2).to_be_bytes());
+    index.extend_from_slice(&50u32.to_be_bytes());
+    index.extend_from_slice(&((payload.len() / 2) as u32).to_be_bytes());
+    vec![("hdr.adf", hdr), ("dblbnd.adf", bounds), ("w001001.adf", data), ("w001001x.adf", index)]
+}
+
+/// A grid in a folder of its own, and the same files in the plugin folder: a swap whose file is `hdr.adf`.
+fn grid_swap(test: &str) -> Swap {
+    let files = grid_files();
+    let swap = Swap::fresh(test, "hdr.adf", &files[0].1);
+    for dir in [&swap.folder, &swap.protected] {
+        for (name, bytes) in &files[1..] {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+    }
+    swap
+}
+
+/// A standalone server at full access can't ask: an Arc/Info grid, named by its folder or its
+/// `hdr.adf`, is a call whose files RustGIS lists, so it is added when they are outside its folders.
+#[test]
+fn open_guard_admits_an_arc_info_grid_by_folder_or_header_for_a_standalone_server_at_full_access() {
+    if isolate_process_test(
+        "tests::open_guard::open_guard_admits_an_arc_info_grid_by_folder_or_header_for_a_standalone_server_at_full_access",
+    ) {
+        return;
+    }
+    let s = world();
+    let swap = grid_swap("grid-admitted");
+    let scope = standalone(AgentAccess::Level(AssistantAccess::Full));
+    for p in
+        [json!({"path": swap.folder}), json!({"path": swap.folder, "qgisStyle": false}), json!({"path": swap.file, "qgisStyle": false})]
+    {
+        let outcome = s.review(&scope, &Call::command("layer.addData", p.clone()));
+        assert!(matches!(outcome, Outcome::Allowed), "{p}");
+    }
+    // A grid with one file linked into the plugin folder is not: it is held back.
+    std::fs::remove_file(swap.folder.join("dblbnd.adf")).unwrap();
+    #[cfg(unix)]
+    {
+        let mut s = s;
+        std::os::unix::fs::symlink(swap.protected.join("dblbnd.adf"), swap.folder.join("dblbnd.adf")).unwrap();
+        let call = Call::command("layer.addData", json!({"path": swap.folder}));
+        let error = s.run_scoped(standalone(AgentAccess::Level(AssistantAccess::Full)), &call).unwrap_err();
+        assert!(error.contains("was not run") && error.contains("is in, or links into, RustGIS's own settings"), "{error}");
+    }
+}
+
+/// An Arc/Info grid admitted and then swapped for a link into the plugin folder is refused as
+/// its first file is opened, by either spelling.
+#[test]
+fn open_guard_refuses_an_arc_info_grid_swapped_after_admission_by_either_spelling() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_an_arc_info_grid_swapped_after_admission_by_either_spelling") {
+        return;
+    }
+    for (test, header) in [("grid-swapped-folder", false), ("grid-swapped-header", true)] {
+        let mut s = world();
+        let swap = grid_swap(test);
+        let path = if header { swap.file.clone() } else { swap.folder.clone() };
+        let p = json!({"path": path, "qgisStyle": false});
+        let scope = standalone(AgentAccess::Level(AssistantAccess::Full));
+        let ahead = s.with_scope(scope, |s| read_ahead(s, "layer.addData", &p)).unwrap().unwrap();
+        swap.swap();
+        let before = s.map().layers.len();
+        let landed = ahead.run(&Control::new()).and_then(|read| read_land(&mut s, read));
+        let error = landed.unwrap_err();
+        assert!(error.contains(&swap.refusal(STANDALONE)), "{test}: {error}");
+        assert_eq!(s.map().layers.len(), before);
+    }
+}
+
+/// A grid whose folder is too large to list is asked about, and the folder is bound by either spelling, so a tile
+/// linked into the plugin folder after the user approved is refused as it is opened (`hdr.adf` alone binds only the
+/// files named after it).
+#[cfg(unix)]
+#[test]
+fn open_guard_refuses_a_tile_linked_after_approval_in_a_folder_too_large_to_list_by_either_spelling() {
+    if isolate_process_test(
+        "tests::open_guard::open_guard_refuses_a_tile_linked_after_approval_in_a_folder_too_large_to_list_by_either_spelling",
+    ) {
+        return;
+    }
+    for (test, header) in [("grid-large-folder", false), ("grid-large-header", true)] {
+        let mut s = world();
+        let swap = grid_swap(test);
+        std::fs::remove_file(swap.folder.join("w001001.adf")).unwrap();
+        // More entries than a folder is looked through for (10,000).
+        for i in 0..10_000 {
+            std::fs::create_dir(swap.folder.join(format!("d{i}"))).unwrap();
+        }
+        let path = if header { swap.file.clone() } else { swap.folder.clone() };
+        let call = Call::command("layer.addData", json!({"path": path, "qgisStyle": false}));
+        let scope = assistant(AssistantAccess::Ask);
+        let Outcome::NeedsApproval(approved) = s.review(&scope, &call) else { panic!("{test}: a folder too large to list asks") };
+        std::os::unix::fs::symlink(swap.protected.join("w001001.adf"), swap.folder.join("w001001.adf")).unwrap();
+        let before = s.map().layers.len();
+        let error = s.run_permitted(scope, approved.allow(), &call).map_err(String::from).unwrap_err();
+        assert!(error.contains("w001001.adf is in, or links into, RustGIS's own settings"), "{test}: {error}");
+        assert_eq!(s.map().layers.len(), before);
+    }
+}
+
+/// A grid whose folder can be searched but not listed is asked about, and the folder is bound by the `hdr.adf` spelling
+/// too (the header binds only itself), so a tile of it that links into the plugin folder is refused as it is opened.
+#[cfg(unix)]
+#[test]
+fn open_guard_binds_the_folder_of_a_grid_header_that_cannot_be_listed() {
+    use std::os::unix::fs::PermissionsExt;
+    if isolate_process_test("tests::open_guard::open_guard_binds_the_folder_of_a_grid_header_that_cannot_be_listed") {
+        return;
+    }
+    /// Gives the folder its permissions back so that it can be removed.
+    struct Restore(PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    // The header is also tried with a style beside it left on (the default): that must not drop the folder's binding.
+    for (test, header, style) in
+        [("grid-unlisted-folder", false, false), ("grid-unlisted-header", true, false), ("grid-unlisted-header-style", true, true)]
+    {
+        let mut s = world();
+        let swap = grid_swap(test);
+        let _restore = Restore(swap.folder.clone());
+        // The tile is a link into the plugin folder, the folder searchable (x) but not readable (r).
+        std::fs::remove_file(swap.folder.join("w001001.adf")).unwrap();
+        std::os::unix::fs::symlink(swap.protected.join("w001001.adf"), swap.folder.join("w001001.adf")).unwrap();
+        std::fs::set_permissions(&swap.folder, std::fs::Permissions::from_mode(0o111)).unwrap();
+        if std::fs::read_dir(&swap.folder).is_ok() {
+            return; // Running as root: a folder is listed whatever its permissions.
+        }
+        let path = if header { swap.file.clone() } else { swap.folder.clone() };
+        let params = if style { json!({"path": path}) } else { json!({"path": path, "qgisStyle": false}) };
+        let call = Call::command("layer.addData", params);
+        let scope = assistant(AssistantAccess::Ask);
+        let Outcome::NeedsApproval(approved) = s.review(&scope, &call) else { panic!("{test}: a folder that can't be listed asks") };
+        let before = s.map().layers.len();
+        let error = s.run_permitted(scope, approved.allow(), &call).map_err(String::from).unwrap_err();
+        assert!(error.contains("w001001.adf is in, or links into, RustGIS's own settings"), "{test}: {error}");
+        assert_eq!(s.map().layers.len(), before);
     }
 }
 
@@ -385,7 +545,7 @@ fn open_guard_refuses_a_file_swapped_before_a_remembered_approval_covers_the_cal
     let Outcome::NeedsApproval(mut again) = s.review(&assistant(AssistantAccess::Ask), &call) else { panic!("a file asks at Ask access") };
     assert!(again.adopt_remembered(&remembered), "the remembered approval covers the same call");
     let before = s.map().layers.len();
-    let ran = s.run_permitted(assistant(AssistantAccess::Ask), again.allow(), &call);
+    let ran = s.run_permitted(assistant(AssistantAccess::Ask), again.allow(), &call).map_err(String::from);
     refused(&swap, (ran, s.map().layers.len() - before), YOURSELF);
 }
 
@@ -402,7 +562,7 @@ fn open_guard_refuses_a_file_swapped_before_a_remembered_approval_runs() {
     let remembered = first.remember().expect("a file's approval can be remembered at Ask access");
     swap.swap();
     let before = s.map().layers.len();
-    let ran = s.run_remembered(assistant(AssistantAccess::Ask), &remembered, &call);
+    let ran = s.run_remembered(assistant(AssistantAccess::Ask), &remembered, &call).map_err(String::from);
     refused(&swap, (ran, s.map().layers.len() - before), YOURSELF);
 }
 
@@ -663,7 +823,7 @@ fn in_place_refused(test: &str, folder: Option<&str>, scope: Scope, yourself: &s
         Some(folder) => in_project(test, folder),
         None => (world(), Swap::fresh(test, "roads.geojson", GEOJSON.as_bytes())),
     };
-    let added = s.run_scoped(scope, &in_place(&swap));
+    let added = s.run_scoped(scope, &in_place(&swap)).map_err(String::from);
     refused_later(&swap, read_again_swapped(&mut s, added, &swap), yourself);
 }
 
@@ -749,7 +909,7 @@ fn open_guard_refuses_a_file_read_in_place_and_swapped_after_the_users_approval(
     let (mut s, swap) = in_project("later-approved", "outside");
     let scope = assistant(AssistantAccess::ProjectFolder);
     let Outcome::NeedsApproval(approved) = s.review(&scope, &in_place(&swap)) else { panic!("a file outside the folder asks") };
-    let added = s.run_permitted(scope, approved.allow(), &in_place(&swap));
+    let added = s.run_permitted(scope, approved.allow(), &in_place(&swap)).map_err(String::from);
     refused_later(&swap, read_again_swapped(&mut s, added, &swap), YOURSELF);
 }
 
@@ -945,11 +1105,10 @@ fn open_guard_refuses_a_tiled_raster_swapped_after_admission_for_a_connected_age
     tiled_refused("tiled-relay-full", scope, YOURSELF);
 }
 
-/// A tiled file in the project's folder, which `scope` at Project folder access asks for (the
-/// level runs only the formats `policy::folder` lists): approved, then swapped before the run reads
-/// it.
+/// A tiled file beside the project's folder, which `scope` at Project folder access asks for:
+/// approved, then swapped before the run reads it.
 fn tiled_approved(test: &str, scope: Scope) {
-    let (mut s, swap) = in_project_with(test, "project/data", "checks.tif", &tiled_bytes(test));
+    let (mut s, swap) = in_project_with(test, "beside/data", "checks.tif", &tiled_bytes(test));
     let swap = tiled_alike(swap);
     let _held = super::tiled_files::HeldWhole::at(1_000_000);
     let call = swap.add();
@@ -1006,7 +1165,11 @@ fn refused_now(swap: &Swap, said: &str) -> bool {
 /// them, as RustGIS can't list the files they read: `by_user` runs those as the user, or an agent
 /// the user approved, does, under the guard the layer kept all the same.
 fn later_error(s: &mut Session, command: &str, p: Value, by_user: bool) -> String {
-    let ran = if by_user { s.run(command, &p) } else { s.run_scoped(assistant(AssistantAccess::Full), &Call::command(command, p)) };
+    let ran = if by_user {
+        s.run(command, &p)
+    } else {
+        s.run_scoped(assistant(AssistantAccess::Full), &Call::command(command, p)).map_err(String::from)
+    };
     match ran {
         Ok(v) => format!("ran: {v}"),
         Err(e) => e,
@@ -1835,7 +1998,7 @@ fn open_guard_refuses_a_style_beside_a_file_swapped_after_admission() {
     let roots = vec![swap.protected.canonicalize().unwrap()];
     let guard = rustgis_data::open_guard::Guard::new(roots, std::slice::from_ref(&swap.file), YOURSELF);
     let path = swap.file.display().to_string();
-    let read = || crate::cmd::qgis::read_style_beside(&path).map(|beside| crate::cmd::qgis::style_refused(&beside));
+    let read = || crate::cmd::qgis::read_style_beside(&path, true).map(|beside| crate::cmd::qgis::style_refused(&beside));
     assert_eq!(rustgis_data::open_guard::with_guard(Some(guard.clone()), read), Some(Ok(())));
     swap.swap();
     let style = swap.folder.join("roads.qml");
@@ -1858,10 +2021,10 @@ fn open_guard_refuses_a_style_linked_after_the_users_approval_and_adds_nothing()
     let swap = Swap::fresh("style-linked", "roads.geojson", GEOJSON.as_bytes());
     let style = swap.protected.join("roads.qml");
     std::fs::write(&style, "<qgis/>").unwrap();
-    let scope = assistant(AssistantAccess::Full);
+    let scope = assistant(AssistantAccess::Ask);
     let call = Call::command("layer.addData", json!({"path": swap.file}));
     let before = s.map().layers.len();
-    let Outcome::NeedsApproval(approved) = s.review(&scope, &call) else { panic!("adding a file with its style doesn't ask") };
+    let Outcome::NeedsApproval(approved) = s.review(&scope, &call) else { panic!("adding a file at Ask doesn't ask") };
     let linked = swap.folder.join("roads.qml");
     std::os::unix::fs::symlink(&style, &linked).unwrap();
     let error = s.run_permitted(scope, approved.allow(), &call).unwrap_err();
@@ -2065,6 +2228,31 @@ fn open_guard_refuses_a_tile_export_whose_destination_was_swapped_after_its_admi
     assert!(!destination.protected.join("red.tif").exists(), "written into the plugin folder");
 }
 
+#[test]
+fn open_guard_refuses_stac_download_whose_folder_was_swapped_after_its_admission() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_stac_download_whose_folder_was_swapped_after_its_admission") {
+        return;
+    }
+    use rustgis_data::open_guard::{Guard, with_guard};
+    let s = Session::new(Project::default());
+    let root = Swap::fresh("stac-download-out", "dummy", b"");
+    let destination = Swap::new(&root.root, &root.root.join("out"), "notes.txt", b"");
+    let roots = vec![destination.protected.clone(), std::fs::canonicalize(&destination.protected).unwrap()];
+    let p = json!({
+        "items": [{"type": "Feature", "id": "s1", "collection": "c", "properties": {}, "assets": {"data": {"href": "https://example.org/a.tif"}}}],
+        "folder": destination.folder,
+    });
+    assert_eq!(
+        crate::cmd::exports::destination("stac.download", &p, None),
+        Some(("folder", destination.folder.to_string_lossy().as_ref()))
+    );
+    let work = crate::cmd::stac_download::download_work(&s, &p).unwrap();
+    destination.swap();
+    let export = Guard::new(roots, std::slice::from_ref(&destination.folder), YOURSELF);
+    let Err(error) = with_guard(Some(export), work) else { panic!("written through the link") };
+    assert!(error.contains(&refusal_at(&destination.folder, YOURSELF)), "{error}");
+}
+
 /// A vector PMTiles archive of one park in the middle of the world, as its file holds it.
 fn parks_pmtiles() -> Vec<u8> {
     use crate::render::rustgis_tiles::{mvt, pmtiles};
@@ -2250,4 +2438,186 @@ fn open_guard_kept_by_a_tile_layer_repaired_to_another_archive_is_the_runs_that_
     assert_eq!(repaired(&mut s, &swap.file), agents, "the assistant's layer repaired to its own file keeps its own");
     s.run("map.repairTiles", &json!({"index": 0, "path": mine})).unwrap();
     assert_eq!(s.map().tiles[0].open_guard, Kept::default(), "repaired by the user to another archive");
+}
+
+/// At Ask, an add whose Shapefile part or QGIS style beside the file links into RustGIS's own
+/// folders asks as any add does, and once approved is refused as it opens that part, adding
+/// nothing: only the file the call names runs unguarded under the user's approval. A Shapefile
+/// whose parts are all ordinary files is added once approved, and so is one that is itself in a
+/// protected folder, as it was before its parts were listed.
+#[cfg(unix)]
+#[test]
+fn open_guard_refuses_a_protected_part_of_an_approved_add() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_a_protected_part_of_an_approved_add") {
+        return;
+    }
+    let mut s = world();
+    let swap = Swap::fresh("protected-part", "sites.geojson", GEOJSON.as_bytes());
+    let shp = swap.folder.join("cities.shp");
+    s.run("share.exportLayer", &json!({"layer": "Cities", "path": shp})).unwrap();
+    let scope = assistant(AssistantAccess::Ask);
+    let add = |path: &Path| Call::command("layer.addData", json!({"path": path}));
+    let before = s.map().layers.len();
+    let Outcome::NeedsApproval(approved) = s.review(&scope, &add(&shp)) else { panic!("adding a Shapefile at Ask doesn't ask") };
+    s.run_permitted(scope.clone(), approved.allow(), &add(&shp)).unwrap();
+    assert_eq!(s.map().layers.len(), before + 1);
+    // The Shapefile's .dbf, and the style beside the GeoJSON file, made links into the plugin folder.
+    let (dbf, qml) = (swap.folder.join("cities.dbf"), swap.folder.join("sites.qml"));
+    std::fs::copy(&dbf, swap.protected.join("cities.dbf")).unwrap();
+    std::fs::remove_file(&dbf).unwrap();
+    std::os::unix::fs::symlink(swap.protected.join("cities.dbf"), &dbf).unwrap();
+    std::fs::write(swap.protected.join("sites.qml"), "<qgis/>").unwrap();
+    std::os::unix::fs::symlink(swap.protected.join("sites.qml"), &qml).unwrap();
+    for (path, part) in [(&shp, &dbf), (&swap.file, &qml)] {
+        let before = s.map().layers.len();
+        let Outcome::NeedsApproval(approved) = s.review(&scope, &add(path)) else { panic!("{} doesn't ask", path.display()) };
+        let error = s.run_permitted(scope.clone(), approved.allow(), &add(path)).unwrap_err();
+        assert!(error.contains(&format!("{} is in, or links into", part.display())), "{error}");
+        assert_eq!(s.map().layers.len(), before, "{}", path.display());
+    }
+    // A Shapefile that is itself in the plugin folder decides alone, as before its parts were
+    // listed: it asks at every level, and the user's approval adds it, parts and all.
+    let inside = swap.protected.join("towns.shp");
+    s.run("share.exportLayer", &json!({"layer": "Cities", "path": inside})).unwrap();
+    let before = s.map().layers.len();
+    let full = assistant(AssistantAccess::Full);
+    let Outcome::NeedsApproval(approved) = s.review(&full, &add(&inside)) else { panic!("a protected Shapefile doesn't ask") };
+    s.run_permitted(full, approved.allow(), &add(&inside)).unwrap();
+    assert_eq!(s.map().layers.len(), before + 1);
+}
+
+/// Writes `Cities` as a Shapefile at `path`, then adds it read in place under `name`.
+#[cfg(unix)]
+fn add_streamed_shapefile(s: &mut Session, path: &Path, name: &str) {
+    s.run("share.exportLayer", &json!({"layer": "Cities", "path": path})).unwrap();
+    s.run("layer.addData", &json!({"path": path, "name": name, "stream": true, "qgisStyle": false})).unwrap();
+    assert!(s.map().layer_by_name(name).is_some_and(rustgis_map::Layer::is_streamed));
+}
+
+/// Runs `call` once the user approves it at Ask access.
+#[cfg(unix)]
+fn run_approved(s: &mut Session, call: &Call) -> CmdResult {
+    let scope = assistant(AssistantAccess::Ask);
+    let Outcome::NeedsApproval(approved) = s.review(&scope, call) else { panic!("the file operation doesn't ask at Ask access") };
+    s.run_permitted(scope, approved.allow(), call).map_err(String::from)
+}
+
+/// A whole read names its linked source, so an approved read refuses a protected Shapefile part.
+/// Export Features to GeoJSON was refused before that too, because its destination is its named
+/// file; a Shapefile destination now keeps the same guard, and all commands run with ordinary parts.
+#[cfg(unix)]
+#[test]
+fn open_guard_refuses_a_protected_part_of_an_approved_whole_read() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_a_protected_part_of_an_approved_whole_read") {
+        return;
+    }
+    let mut s = world();
+    let swap = Swap::fresh("protected-whole-part", "sites.geojson", GEOJSON.as_bytes());
+    let (protected, ordinary) = (swap.folder.join("protected.shp"), swap.folder.join("ordinary.shp"));
+    add_streamed_shapefile(&mut s, &protected, "Protected part");
+    add_streamed_shapefile(&mut s, &ordinary, "Ordinary parts");
+    for layer in ["Protected part", "Ordinary parts"] {
+        s.run("labels.field", &json!({"layer": layer, "field": "name"})).unwrap();
+    }
+
+    let dbf = protected.with_extension("dbf");
+    std::fs::copy(&dbf, swap.protected.join("protected.dbf")).unwrap();
+    std::fs::remove_file(&dbf).unwrap();
+    std::os::unix::fs::symlink(swap.protected.join("protected.dbf"), &dbf).unwrap();
+    let refused_out = swap.folder.join("refused.geojson");
+    let refused_shp = swap.folder.join("refused.shp");
+    let before = s.map().layers.len();
+    let results = [
+        Call::command("share.exportLayer", json!({"layer": "Protected part", "path": refused_out})),
+        Call::command("share.exportLayer", json!({"layer": "Protected part", "path": refused_shp})),
+        Call::command("labels.convert", json!({"layer": "Protected part"})),
+        Call::command("layer.loadAll", json!({"layer": "Protected part"})),
+    ]
+    .map(|call| run_approved(&mut s, &call));
+    assert_eq!(
+        results.each_ref().map(Result::is_err),
+        [true, true, true, true],
+        "refused: share.exportLayer to GeoJSON and Shapefile, labels.convert, layer.loadAll"
+    );
+    for result in results {
+        let error = result.unwrap_err();
+        assert!(error.contains(&format!("{} is in, or links into", dbf.display())), "{error}");
+    }
+    assert!(!refused_out.exists(), "the refused export wrote its destination");
+    assert!(!refused_shp.exists(), "the refused Shapefile export wrote its destination");
+    assert_eq!(s.map().layers.len(), before, "the refused conversion added a layer");
+    assert!(s.map().layer_by_name("Protected part").is_some_and(rustgis_map::Layer::is_streamed));
+
+    let ordinary_out = swap.folder.join("ordinary.geojson");
+    let ordinary_shp = swap.folder.join("ordinary-out.shp");
+    run_approved(&mut s, &Call::command("share.exportLayer", json!({"layer": "Ordinary parts", "path": ordinary_out}))).unwrap();
+    run_approved(&mut s, &Call::command("share.exportLayer", json!({"layer": "Ordinary parts", "path": ordinary_shp}))).unwrap();
+    run_approved(&mut s, &Call::command("labels.convert", json!({"layer": "Ordinary parts"}))).unwrap();
+    run_approved(&mut s, &Call::command("layer.loadAll", json!({"layer": "Ordinary parts"}))).unwrap();
+    assert!(ordinary_out.is_file());
+    assert!(ordinary_shp.is_file());
+    assert_eq!(s.map().layers.len(), before + 1);
+    assert!(!s.map().layer_by_name("Ordinary parts").is_some_and(rustgis_map::Layer::is_streamed));
+}
+
+/// Convert To Annotation has the same file access decisions as Load All for a linked layer,
+/// and a conversion of a layer in memory reads no file, so it asks at no level.
+#[cfg(unix)]
+#[test]
+fn labels_convert_whole_read_matches_load_all_access() {
+    if isolate_process_test("tests::open_guard::labels_convert_whole_read_matches_load_all_access") {
+        return;
+    }
+    let mut s = world();
+    let swap = Swap::fresh("whole-read-access", "sites.geojson", GEOJSON.as_bytes());
+    add_streamed_shapefile(&mut s, &swap.folder.join("cities.shp"), "Linked cities");
+    s.run("project.saveAs", &json!({"path": swap.folder.join("atlas.rgis")})).unwrap();
+    let ask = assistant(AssistantAccess::Ask);
+    let project = assistant(AssistantAccess::ProjectFolder);
+    let full = assistant(AssistantAccess::Full);
+    for command in ["layer.loadAll", "labels.convert"] {
+        let linked = Call::command(command, json!({"layer": "Linked cities"}));
+        assert!(matches!(s.review(&ask, &linked), Outcome::NeedsApproval(_)), "{command} at Ask");
+        assert!(matches!(s.review(&project, &linked), Outcome::NeedsApproval(_)), "{command} at Project folder");
+        assert!(matches!(s.review(&full, &linked), Outcome::Allowed), "{command} at Full");
+    }
+    let memory = Call::command("labels.convert", json!({"layer": "Cities"}));
+    for scope in [&ask, &project, &full] {
+        assert!(matches!(s.review(scope, &memory), Outcome::Allowed), "a conversion in memory asks");
+    }
+}
+
+/// A Shapefile whose named source is protected decides alone for Load All, so its approved read
+/// works. An export still guards the separately bound source and refuses it as it opens it.
+#[cfg(unix)]
+#[test]
+fn an_approved_whole_read_of_a_protected_source_still_works() {
+    if isolate_process_test("tests::open_guard::an_approved_whole_read_of_a_protected_source_still_works") {
+        return;
+    }
+    let mut s = world();
+    let swap = Swap::fresh("protected-whole-source", "sites.geojson", GEOJSON.as_bytes());
+    let shp = swap.protected.join("cities.shp");
+    add_streamed_shapefile(&mut s, &shp, "Protected source");
+    let out = swap.folder.join("protected-source.shp");
+    let error = run_approved(&mut s, &Call::command("share.exportLayer", json!({"layer": "Protected source", "path": out}))).unwrap_err();
+    assert!(error.contains(&format!("{} is in, or links into", shp.display())), "{error}");
+    assert!(!out.exists());
+    run_approved(&mut s, &Call::command("layer.loadAll", json!({"layer": "Protected source"}))).unwrap();
+    assert!(!s.map().layer_by_name("Protected source").is_some_and(rustgis_map::Layer::is_streamed));
+}
+
+/// Export Features leaves its destination as the named file, so an approved protected destination
+/// is still written.
+#[cfg(unix)]
+#[test]
+fn an_approved_export_to_a_protected_destination_still_writes() {
+    if isolate_process_test("tests::open_guard::an_approved_export_to_a_protected_destination_still_writes") {
+        return;
+    }
+    let mut s = world();
+    let swap = Swap::fresh("protected-export-destination", "sites.geojson", GEOJSON.as_bytes());
+    let out = swap.protected.join("cities.geojson");
+    run_approved(&mut s, &Call::command("share.exportLayer", json!({"layer": "Cities", "path": out}))).unwrap();
+    assert!(out.is_file());
 }

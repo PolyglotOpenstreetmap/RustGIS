@@ -64,8 +64,9 @@ pub(super) fn run_with_budget(inp: &dyn Inputs, p: &Json, ds: &Dataset, budget: 
     fields.extend(added);
 
     // Convert the layer's own coordinates to longitude/latitude for WGS 84 geodesic length
-    // measurement, as Calculate Geometry Attributes does.
-    let to = ds.lonlat_conversion()?;
+    // measurement, as Calculate Geometry Attributes does; a local engineering drawing is measured
+    // on its own plane instead (`geodesic_line_length_m`).
+    let to = ds.drawn_conversion()?;
 
     // Group row indices by dissolve field value without copying input geometries.
     let mut groups: Vec<(Value, Vec<usize>)> = Vec::new();
@@ -87,13 +88,14 @@ pub(super) fn run_with_budget(inp: &dyn Inputs, p: &Json, ds: &Dataset, budget: 
             not_lines += 1;
             continue;
         }
-        let value = fi.map_or(&Value::Null, |fi| ds.value(r, fi));
+        let value = fi.map_or(rustgis_data::ValueRef::Null, |fi| ds.value(r, fi));
         // A NaN equals no value, so each one stays a group of its own; −0 is 0, as it compares.
         let part = crate::stats::equal_key(value);
         match part.as_ref().and_then(|k| index.get(k)).and_then(|&g| groups.get_mut(g)) {
             Some(g) => g.1.push(r),
             None => {
-                let key_bytes = std::mem::size_of::<(Value, Vec<usize>)>() + if let Value::Text(t) = value { t.len() } else { 0 };
+                let key_bytes =
+                    std::mem::size_of::<(Value, Vec<usize>)>() + if let rustgis_data::ValueRef::Text(t) = value { t.len() } else { 0 };
                 retained_bytes = retained_bytes.saturating_add(key_bytes);
                 if retained_bytes > budget {
                     return Err(memory_budget_error(retained_bytes, budget));
@@ -101,7 +103,7 @@ pub(super) fn run_with_budget(inp: &dyn Inputs, p: &Json, ds: &Dataset, budget: 
                 if let Some(k) = part {
                     index.insert(k, groups.len());
                 }
-                groups.push((value.clone(), vec![r]));
+                groups.push((value.to_value(), vec![r]));
             }
         }
     }
@@ -232,7 +234,7 @@ pub(super) fn run_with_budget(inp: &dyn Inputs, p: &Json, ds: &Dataset, budget: 
     let (said, rounded) = rounded_notice(&rounded, out.fields.get(first_added..).unwrap_or_default());
     messages.extend(said);
     losses.extend(rounded);
-    Ok(ToolResult { losses, output: Output::Layer(out), messages })
+    Ok(ToolResult { findings: None, losses, output: Output::Layer(out), messages })
 }
 
 /// Normalizes `-0.0` to `+0.0` so coordinate equality and bit-keys agree.
@@ -338,9 +340,10 @@ fn segments_collinear_overlap(a0: Coord, a1: Coord, b0: Coord, b1: Coord) -> Opt
 }
 
 /// Geodesic length in metres of a `Geometry::Line` on the WGS 84 ellipsoid, matching Calculate
-/// Geometry Attributes (each part's segments summed in order). `Ok(None)` if any vertex has no
-/// valid longitude/latitude. Converts a vertex at a time, so no copy of the geometry is made, and
-/// looks at Cancel between chunks of segments.
+/// Geometry Attributes (each part's segments summed in order); a local engineering drawing's
+/// (#1971) on its own plane, in its metres. `Ok(None)` if any vertex has no valid
+/// longitude/latitude (or isn't finite, on the plane). Converts a vertex at a time, so no copy of
+/// the geometry is made, and looks at Cancel between chunks of segments.
 fn geodesic_line_length_m(
     to: &rustgis_data::raster::Reprojection,
     g: &Geometry,
@@ -348,7 +351,14 @@ fn geodesic_line_length_m(
 ) -> Result<Option<f64>, String> {
     use geo::{Geodesic, Length};
     let Geometry::Line(parts) = g else { return Ok(Some(0.0)) };
-    let place = |c: Coord| if to.is_identity() { Some(c) } else { to.point(c) }.filter(|c| c.is_finite() && c.y.abs() <= 90.0);
+    let engineering = to.source() == rustgis_data::raster::Crs::Engineering;
+    let place = |c: Coord| {
+        if engineering {
+            c.is_finite().then_some(c)
+        } else {
+            if to.is_identity() { Some(c) } else { to.point(c) }.filter(|c| c.is_finite() && c.y.abs() <= 90.0)
+        }
+    };
     let mut total = 0.0f64;
     for part in parts {
         let mut length = 0.0f64;
@@ -359,7 +369,11 @@ fn geodesic_line_length_m(
             }
             let Some(here) = place(c) else { return Ok(None) };
             if let Some(a) = prev {
-                length += Geodesic.length(&geo::Line::new(geo::Coord { x: a.x, y: a.y }, geo::Coord { x: here.x, y: here.y }));
+                length += if engineering {
+                    (here.x - a.x).hypot(here.y - a.y)
+                } else {
+                    Geodesic.length(&geo::Line::new(geo::Coord { x: a.x, y: a.y }, geo::Coord { x: here.x, y: here.y }))
+                };
             }
             prev = Some(here);
         }
@@ -369,9 +383,13 @@ fn geodesic_line_length_m(
 }
 
 /// Geodesic length in metres of one segment `(a, b)` on the WGS 84 ellipsoid, matching Calculate
-/// Geometry Attributes. Returns `None` if either endpoint has no valid longitude/latitude.
+/// Geometry Attributes; a local engineering drawing's (#1971) on its own plane. Returns `None` if
+/// either endpoint has no valid longitude/latitude (or isn't finite, on the plane).
 fn geodesic_segment_length_m(to: &rustgis_data::raster::Reprojection, a: Coord, b: Coord) -> Option<f64> {
     use geo::{Geodesic, Length};
+    if to.source() == rustgis_data::raster::Crs::Engineering {
+        return (a.is_finite() && b.is_finite()).then(|| (b.x - a.x).hypot(b.y - a.y));
+    }
     let la = if to.is_identity() { Some(a) } else { to.point(a) }.filter(|c| c.is_finite() && c.y.abs() <= 90.0)?;
     let lb = if to.is_identity() { Some(b) } else { to.point(b) }.filter(|c| c.is_finite() && c.y.abs() <= 90.0)?;
     Some(Geodesic.length(&lonlat_line(&[la, lb])))
@@ -385,11 +403,11 @@ fn line_parts_bytes(parts: &[Vec<Coord>]) -> usize {
 }
 
 fn memory_budget_error(needed: usize, budget: usize) -> String {
-    format!(
+    rustgis_data::error::ErrorCode::MemoryBudgetExceeded.message(format!(
         "Dissolve: line group needs about {} MiB, more than this computer's memory budget of {} MiB; filter or select fewer features first",
         needed.div_ceil(1 << 20),
         budget >> 20
-    )
+    ))
 }
 
 /// Iterative disjoint-set forest (no recursion, no panics) for grouping collinear overlapping
@@ -850,7 +868,7 @@ mod tests {
         let (west, east) = (vec![vec![(0.0, 60.0), (40.0, 60.0)]], vec![vec![(40.0, 60.0), (80.0, 60.0)]]);
         let km = |order: &[Vec<Vec<(f64, f64)>>]| {
             let (out, _) = dissolved(&lines(order), serde_json::json!({"input": "l", "field": "grp"}));
-            out.value(0, 2).clone()
+            out.value(0, 2).to_value()
         };
         let long_first = km(&[long.clone(), west.clone(), east.clone()]);
         assert!(matches!(long_first, Value::Float(v) if v > 4_000.0), "{long_first:?}");
@@ -957,6 +975,7 @@ mod tests {
         let params = serde_json::json!({"input": "big", "field": "grp"});
         // Too tight to hold 1,500 unique segments.
         let err = run_with_budget(&m, &params, &ds, 4096).unwrap_err();
+        assert_eq!(rustgis_data::error::ErrorCode::from_message(&err), Some(rustgis_data::error::ErrorCode::MemoryBudgetExceeded));
         assert!(err.contains("memory budget"), "{err}");
         assert!(err.contains("filter or select fewer features"), "{err}");
         // Generous budget succeeds.

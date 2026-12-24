@@ -222,13 +222,86 @@ impl Parser<'_> {
 }
 
 fn parse(text: &str) -> Result<Node, String> {
+    parse_to(text).map(|(root, _)| root)
+}
+
+/// The system in `text` (after a byte order mark), and the byte, in the text without the mark,
+/// where it ends. A `.prj` with heights can give them as Esri writes it: a `,VERTCS[…]` after the
+/// system, with no compound system around the two. That is read as a compound system is
+/// ([`wkt1`]), as its horizontal part; other text after the system is refused.
+fn parse_to(text: &str) -> Result<(Node, usize), String> {
     let mut p = Parser { s: text.trim_start_matches('\u{feff}').as_bytes(), at: 0 };
     p.peek();
     let root = p.node(0)?;
+    let end = p.at;
+    if p.peek() == Some(b',') {
+        p.at += 1;
+        p.peek();
+        let vertical = p.node(0).is_ok_and(|n| n.name.eq_ignore_ascii_case("VERTCS") || n.name.eq_ignore_ascii_case("VERT_CS"));
+        if vertical && p.peek().is_none() {
+            return Ok((root, end));
+        }
+        return Err("text follows the coordinate system".into());
+    }
     match p.peek() {
-        None => Ok(root),
+        None => Ok((root, end)),
         Some(_) => Err("text follows the coordinate system".into()),
     }
+}
+
+/// `text` without a vertical system after its own ([`parse_to`]), as terrio-crs and the kept WKT
+/// take it; other text as it is.
+fn horizontal_text(text: &str) -> &str {
+    let text = text.trim_start_matches('\u{feff}');
+    parse_to(text).ok().and_then(|(_, end)| text.get(..end)).unwrap_or(text)
+}
+
+/// A vertical system after the system in `text` ([`parse_to`]), which only a reader that says it
+/// takes ([`read_wkt_noted`]).
+fn trailing_vertical(text: &str) -> Option<Node> {
+    let text = text.trim_start_matches('\u{feff}').trim();
+    let (_, end) = parse_to(text).ok()?;
+    let rest = text.get(end..)?.trim_start().strip_prefix(',')?;
+    parse(rest).ok()
+}
+
+/// The keywords of a vertical system, WKT1's and WKT2's.
+const VERTICAL: [&str; 4] = ["VERT_CS", "VERTCS", "VERTCRS", "VERTICALCRS"];
+
+/// The vertical part of a compound system (`COMPD_CS`, WKT2's `COMPOUNDCRS`), which is read as
+/// its horizontal part ([`wkt1`]): a child that is a vertical system, or a bound system around one.
+/// The compound system may itself be a bound system's source, as either part may be, through at
+/// least as many bound systems as [`wkt1`] reads; a loop, no recursion.
+fn compound_vertical(root: &Node) -> Option<&Node> {
+    /// `n` with the bound systems around it taken off, by their first source, `WKT1_DEPTH + 1` at most.
+    fn unbound(mut n: &Node) -> &Node {
+        for _ in 0..=WKT1_DEPTH {
+            match n.name.eq_ignore_ascii_case("BOUNDCRS").then(|| n.child("SOURCECRS").and_then(|s| s.nodes().next())).flatten() {
+                Some(source) => n = source,
+                None => break,
+            }
+        }
+        n
+    }
+    let is = |n: &Node, names: &[&str]| names.iter().any(|k| n.name.eq_ignore_ascii_case(k));
+    let root = Some(unbound(root)).filter(|n| is(n, &["COMPD_CS", "COMPOUNDCRS"]))?;
+    root.nodes().map(unbound).find(|c| is(c, &VERTICAL))
+}
+
+/// What a reader says of the vertical system in `text`, which isn't kept: a `dropped.vertical-crs`
+/// loss naming it. The system is one after the text's own ([`parse_to`]), or the vertical part of a
+/// compound system ([`compound_vertical`]), whichever system is kept: the heights' vertical system
+/// is recorded only in a layer's coordinate system block (#4753), which no reader writes yet.
+/// `None` when there is none.
+pub fn vertical_note(text: &str) -> Option<Note> {
+    let title = match trailing_vertical(text) {
+        Some(vertical) => vertical.title().to_string(),
+        None => compound_vertical(&parse(text.trim_start_matches('\u{feff}').trim()).ok()?)?.title().to_string(),
+    };
+    Some(Note::loss(
+        LossCode::DroppedVerticalCrs,
+        format!("its vertical system for heights ('{}') isn't kept; heights are read as they are", clip(&title)),
+    ))
 }
 
 /// Upper case with spaces, dashes and slashes as underscores, runs of them as one: Esri and EPSG
@@ -250,6 +323,11 @@ pub fn crs_from_wkt(text: &str) -> Result<Crs, String> {
     read_wkt(text).map(|(crs, _)| crs)
 }
 
+/// [`crs_from_wkt`] for WKT typed in a command (`typed`) or read from a file.
+pub(crate) fn crs_from_wkt_as(text: &str, typed: bool) -> Result<Crs, String> {
+    read_wkt_as(text, typed).map(|(crs, _)| crs)
+}
+
 /// The coordinate system a WKT text describes, with a note when:
 /// - its datum has no conversion to WGS 84 available (for example, NAD 27), so positions may be off
 ///   by up to a few hundred metres;
@@ -265,10 +343,103 @@ pub fn crs_from_wkt(text: &str) -> Result<Crs, String> {
 /// whichever way the system is read: by its code, by a UTM name or from its parameters. So is a
 /// bound system without a transformation, read as its source ([`untransformed`]).
 pub fn read_wkt(text: &str) -> Result<(Crs, Option<Note>), String> {
+    read_wkt_as(text, false)
+}
+
+/// [`read_wkt`], for WKT typed in a command (`typed`) or read from a file.
+pub(crate) fn read_wkt_as(text: &str, typed: bool) -> Result<(Crs, Option<Note>), String> {
+    // A vertical system after the text's own is refused here, as any text after it: only a
+    // reader that says it, with its own loss code, takes it ([`read_wkt_noted`]).
+    // Before the system is read, which keeps a custom one for the rest of the run.
+    if trailing_vertical(text).is_some() {
+        return Err(TEXT_FOLLOWS.into());
+    }
     // As the parser reads it: without a byte order mark (a `.prj` saved on Windows) or the space
     // around it, which terrio-crs doesn't take and the kept WKT doesn't need.
     let text = text.trim_start_matches('\u{feff}').trim();
-    read_tree(&tree(text)?, None, text)
+    if engineering_root(text) {
+        return engineering(&parse(text)?);
+    }
+    read_tree(&tree(text)?, None, text, typed)
+}
+
+/// [`read_wkt`] for a reader that passes its notes on, which also takes a vertical system after the
+/// text's own ([`parse_to`]). A vertical system that isn't kept, that one or a compound system's,
+/// is said in a note of its own ([`vertical_note`]) so it keeps its loss code beside another.
+/// A vertical system after another body's system is refused.
+pub fn read_wkt_noted(text: &str) -> Result<(Crs, Vec<Note>), String> {
+    read_wkt_noted_as(text, false)
+}
+
+/// [`read_wkt_noted`] for WKT typed in a command (`typed`) or read from a file.
+pub fn read_wkt_noted_as(text: &str, typed: bool) -> Result<(Crs, Vec<Note>), String> {
+    if trailing_vertical(text).is_some() && planetary_datum(text).is_some() {
+        return Err(TEXT_FOLLOWS.into());
+    }
+    let (crs, note) = read_wkt_as(horizontal_text(text), typed)?;
+    Ok((crs, note.into_iter().chain(vertical_note(text)).collect()))
+}
+
+/// What reading text with more after its coordinate system says.
+const TEXT_FOLLOWS: &str = "text follows the coordinate system";
+
+/// Whether WKT `text` (trimmed) is a local engineering system's, by its root keyword alone:
+/// `LOCAL_CS`, or WKT2's `ENGCRS`.
+fn engineering_root(text: &str) -> bool {
+    text.split_once('[')
+        .is_some_and(|(head, _)| ["LOCAL_CS", "ENGCRS", "ENGINEERINGCRS"].iter().any(|n| head.trim().eq_ignore_ascii_case(n)))
+}
+
+/// Whether WKT `text` is a local engineering system [`read_wkt`] reads as [`Crs::Engineering`],
+/// read without registering anything.
+pub(crate) fn names_engineering(text: &str) -> bool {
+    let text = text.trim_start_matches('\u{feff}').trim();
+    engineering_root(text) && parse(text).is_ok_and(|root| engineering(&root).is_ok())
+}
+
+/// A local engineering system (`LOCAL_CS`, WKT2's `ENGCRS`) as [`Crs::Engineering`] (#1971): a
+/// Cartesian plane in metres, or with no unit, which is read as metres and said. Another kind of
+/// coordinate system (polar, spherical), or a unit on the system or an axis other than the metre,
+/// is refused.
+fn engineering(root: &Node) -> Result<(Crs, Option<Note>), String> {
+    fn is_unit(n: &&Node) -> bool {
+        ["UNIT", "LENGTHUNIT", "ANGLEUNIT"].iter().any(|u| n.name.eq_ignore_ascii_case(u))
+    }
+    let (kind, name) = (clip(&root.name.to_ascii_uppercase()), clip(root.title()));
+    if let Some(cs) = root.child("CS")
+        && let Some(Item::Word(cs)) = cs.items.first()
+        && !cs.eq_ignore_ascii_case("cartesian")
+    {
+        return Err(format!(
+            "{kind} \"{name}\" has a {} coordinate system; RustGIS reads local engineering systems on a Cartesian plane only",
+            clip(cs)
+        ));
+    }
+    let axes = || root.nodes().filter(|a| a.name.eq_ignore_ascii_case("AXIS"));
+    // An axis pointing west or south would mirror the drawing read east and north, as
+    // projections' are refused ([`axis_flip`]); the direction is an axis's last bare word.
+    let reversed = axes().any(|a| {
+        a.items.iter().rev().find_map(|i| match i {
+            Item::Word(w) => Some(w.eq_ignore_ascii_case("WEST") || w.eq_ignore_ascii_case("SOUTH")),
+            _ => None,
+        }) == Some(true)
+    });
+    if reversed {
+        return Err(format!("{kind} \"{name}\": {REVERSED_AXES}"));
+    }
+    let mut units = root.nodes().filter(is_unit).chain(axes().flat_map(|a| a.nodes().filter(is_unit))).peekable();
+    if units.peek().is_none() {
+        let said = format!("{kind} \"{name}\" gives no unit: read as a local engineering system in metres");
+        return Ok((Crs::Engineering, Some(Note::loss(LossCode::AssumedEngineeringCrs, said))));
+    }
+    let metre = |u: &&Node| !u.name.eq_ignore_ascii_case("ANGLEUNIT") && factor(Some(u)).is_some_and(|f| (f - 1.0).abs() <= 1e-9);
+    match units.find(|u| !metre(u)) {
+        None => Ok((Crs::Engineering, None)),
+        Some(unit) => Err(format!(
+            "{kind} \"{name}\" is a local engineering system in {}; RustGIS reads local engineering systems in metres only",
+            clip(unit.title())
+        )),
+    }
 }
 
 /// Whether WKT `text` is read in place of the EPSG `code` RustGIS knows that comes with it (a
@@ -283,13 +454,18 @@ pub fn read_wkt(text: &str) -> Result<(Crs, Option<Note>), String> {
 ///
 /// The code stands in for the text's own `AUTHORITY`, and the same rule applies ([`read_root`]).
 /// EPSG's codes are the Earth's, so another body's system is read from its text whatever the code.
+///
+/// A vertical system after the text's own, or a compound system's, isn't said here, whichever
+/// system is used: the caller says it with [`vertical_note`], so it keeps its own loss code. After another body's system it is
+/// refused, as by [`read_wkt_noted`].
 pub fn read_wkt_over_code(text: &str, code: u32) -> Option<Result<(Crs, Option<Note>), String>> {
-    let text = text.trim_start_matches('\u{feff}').trim();
+    let whole = text.trim_start_matches('\u{feff}').trim();
     // Another body is looked for in the text first: `tree` can't parse a WKT2 whose longitudes
     // count west, so a check on the tree would miss it.
-    if planetary_datum(text).is_some() {
-        return Some(read_wkt(text));
+    if planetary_datum(whole).is_some() {
+        return Some(read_wkt(whole));
     }
+    let text = horizontal_text(whole);
     let root = match tree(text) {
         Ok(root) => root,
         // A bound system that can't be read (its target's shift to WGS 84 isn't known, say)
@@ -306,7 +482,7 @@ pub fn read_wkt_over_code(text: &str, code: u32) -> Option<Result<(Crs, Option<N
     if !unusable_towgs84(&root) && (files_shift.is_none() || Crs::from_epsg(code).is_some_and(|by_code| places_as(text, by_code))) {
         return None;
     }
-    Some(read_tree(&root, Some(code), text))
+    Some(read_tree(&root, Some(code), text, false))
 }
 
 /// What is said when WKT `text` gives a shift to WGS 84 other than PROJ definition `def`'s, and
@@ -350,8 +526,8 @@ fn has_bound_transformation(n: &Node, depth: usize) -> bool {
 
 /// [`read_wkt`] of a WKT1 tree. `code`, an EPSG code that comes with the text, replaces the tree's
 /// own `AUTHORITY` ([`read_root`]).
-fn read_tree(root: &Node, code: Option<u32>, text: &str) -> Result<(Crs, Option<Note>), String> {
-    let (crs, note) = read_root(root, code, text)?;
+fn read_tree(root: &Node, code: Option<u32>, text: &str, typed: bool) -> Result<(Crs, Option<Note>), String> {
+    let (crs, note) = read_root(root, code, text, typed)?;
     // A system without a datum, read on WGS 84 as before ([`with_wgs84_datum`]; a geographic one
     // on Greenwich as WGS 84 longitude/latitude), which PROJ 9.8.1 refuses.
     // Not one read by its EPSG code (`AUTHORITY["EPSG","4326"]`), which is that code exactly.
@@ -480,9 +656,14 @@ pub(crate) fn unapplied_note_beside(text: &str, name: &str, def: &str) -> Option
 }
 
 /// The notes a coordinate system given as text keeps when [`Crs::parse`] reads it as `crs`: its
-/// projection compatibility choice ([`projection_compatibility_note`]) and a shift it doesn't
-/// apply ([`unapplied_note`]).
+/// projection compatibility choice ([`projection_compatibility_note`]), a shift it sets aside for
+/// its EPSG code's ([`set_aside_by_code`]) and one it doesn't apply ([`unapplied_note`]).
 pub fn typed_crs_note(text: &str, crs: Crs) -> Option<Note> {
+    // A local engineering system given without a unit, read as metres (#1971).
+    if crs == Crs::Engineering {
+        let text = text.trim_start_matches('\u{feff}').trim();
+        return engineering_root(text).then(|| parse(text).ok()).flatten().and_then(|root| engineering(&root).ok()?.1);
+    }
     compatibility_and_dropped(text, crs, "the definition's")
 }
 
@@ -493,8 +674,50 @@ pub(crate) fn file_crs_note(text: &str, crs: Crs) -> Option<Note> {
 }
 
 fn compatibility_and_dropped(text: &str, crs: Crs, whose: &str) -> Option<Note> {
-    let dropped = tree(text).ok().and_then(|root| dropped_note(&root, whose, crs));
+    let dropped = tree(text).ok().and_then(|root| {
+        let aside = set_aside_by_code(&root, text, crs).map(|note| note.map_text(|t| t.replacen("the file's", whose, 1)));
+        joined(aside, dropped_note(&root, whose, crs))
+    });
     joined(projection_compatibility_note(text, crs).map(Note::plain), dropped)
+}
+
+/// What [`read_root`] says of the shift WKT `text` gives, when it read the text as its own EPSG
+/// code's system `crs` without that shift: the code has none, or the text can't be read by itself
+/// (an unsupported projection, or a full table).
+fn set_aside_by_code(root: &Node, text: &str, crs: Crs) -> Option<Note> {
+    let Some((code, by_code)) = earth_code(root, None) else {
+        return if crs == Crs::WebMercator { web_mercator_shift_note(root) } else { None };
+    };
+    if by_code != crs {
+        return None;
+    }
+    let shift = towgs84(geogcs(root).and_then(|g| g.child("DATUM")));
+    if shift.is_none() && crs != Crs::WebMercator {
+        return None;
+    }
+    let text = text.trim_start_matches('\u{feff}').trim();
+    if places_as(text, crs) {
+        let shifted = shift.is_some_and(|s| s.iter().any(|v| *v != 0.0));
+        return (shifted && code_with_shift(crs).is_none()).then(|| no_shift_of_code(code));
+    }
+    read_system(root, text, false).err().and_then(|why| unread_note(shift.as_deref(), code, crs, &why))
+}
+
+/// What is said of a system that gives `shift` and is read by EPSG `code` (`by_code`) because of
+/// `why`: a shift other than the code's is set aside, or the parameters of one that isn't Web
+/// Mercator as its code has it ([`places_as`]).
+fn unread_note(shift: Option<&[f64]>, code: u32, by_code: Crs, why: &str) -> Option<Note> {
+    if shift.is_some_and(|s| !matches_bundled_shift(code, s)) {
+        return Some(set_aside_note(code, by_code, why));
+    }
+    (by_code == Crs::WebMercator).then(|| {
+        transformation(format!("the file's own parameters are set aside for EPSG:{code}'s, because {why}, so positions may be off"))
+    })
+}
+
+/// What is said of a file's shift to WGS 84 set aside because EPSG `code` has none.
+fn no_shift_of_code(code: u32) -> Note {
+    transformation(format!("the file's own shift to WGS 84 is set aside, as EPSG:{code} has none, as in PROJ"))
 }
 
 /// `first` and `then` as one note, joined by "; ". The first loss code wins: a plain note joined
@@ -516,9 +739,9 @@ fn transformation(text: String) -> Note {
 
 /// [`read_wkt`] of a system in WKT1 form, without what it says of a shift it can't apply. `code`
 /// is an EPSG code that comes with the text, used in place of its own `AUTHORITY`.
-fn read_root(root: &Node, code: Option<u32>, text: &str) -> Result<(Crs, Option<Note>), String> {
+fn read_root(root: &Node, code: Option<u32>, text: &str, typed: bool) -> Result<(Crs, Option<Note>), String> {
     let Some((code, by_code)) = earth_code(root, code) else {
-        return read_system(root, text);
+        return read_system(root, text, typed);
     };
     // A shift the file gives (a `TOWGS84`, or a `BOUNDCRS`'s transformation) wins over the
     // transformation of its EPSG code, as in PROJ and GDAL. The code is used only when the two
@@ -533,15 +756,16 @@ fn read_root(root: &Node, code: Option<u32>, text: &str) -> Result<(Crs, Option<
         // either, so the file's is set aside: said, as the file asks for it.
         let set_aside = files_shift.is_some_and(|s| s.iter().any(|v| *v != 0.0)) && code_with_shift(by_code).is_none();
         if set_aside {
-            let said = format!("the file's own shift to WGS 84 is set aside, as EPSG:{code} has none, as in PROJ");
-            return Ok((by_code, joined(note, Some(transformation(said)))));
+            return Ok((by_code, joined(note, Some(no_shift_of_code(code)))));
         }
         return Ok((by_code, note));
     }
     // A system that can't be read from its parameters is still read by its EPSG code, with the
-    // code's shift in place of the file's, which is said.
-    match read_system(root, text) {
-        Err(e) => Ok((by_code, with_projection_note(Some(set_aside_note(code, by_code, &e)), root, by_code))),
+    // code's shift in place of the file's, which is said. For typed text the limit is an error:
+    // [`set_aside_by_code`] reads the text again as a file's, which would keep the system refused here.
+    match read_system(root, text, typed) {
+        Err(e) if typed && e.starts_with("too many") => Err(e),
+        Err(e) => Ok((by_code, with_projection_note(unread_note(files_shift.as_deref(), code, by_code, &e), root, by_code))),
         // A shift of zero, where the code has one, may be a writer's placeholder: said, as the
         // positions then differ from the code's by that shift.
         Ok((crs, note)) if files_shift.is_some_and(|s| s.iter().all(|v| *v == 0.0)) => {
@@ -558,7 +782,10 @@ fn read_root(root: &Node, code: Option<u32>, text: &str) -> Result<(Crs, Option<
 /// writes for some codes approximates them away from it (Guam's projection, EPSG:3993, 1.5 cm at
 /// 0.1°) and is read back as the code; and a shift on WGS 84 itself, which a WGS 84 or Web
 /// Mercator code's file may give, is none for PROJ anywhere. Web Mercator, which has no area of
-/// use to take the centre of, is compared at 10°E 45°N.
+/// use to take the centre of, is compared at 10°E 45°N. Only [`esri_code`] reaches the
+/// `Crs::Custom` arm (`Crs::from_epsg` returns only `Epsg`, `LonLat` or `WebMercator`, so the
+/// callers in `geotiff.rs` and elsewhere in `wkt.rs` never do), comparing an ESRI system near its
+/// projection origin since ESRI codes have no EPSG area-of-use entry.
 pub(crate) fn places_as(text: &str, crs: Crs) -> bool {
     let (Ok(file), Ok(code)) = (super::crs::transformer_of_wkt(text), super::crs::not_waiting_for_grids(|| crs.transformer())) else {
         return false;
@@ -569,7 +796,21 @@ pub(crate) fn places_as(text: &str, crs: Crs) -> bool {
         // Mercator, or GDAL 1's EPSG:900913 without its `PROJ4` extension, as PROJ reads it) are
         // 21 km apart at 45°; at the origin they meet.
         Crs::WebMercator => Some(rustgis_geom::Coord::new(10.0, 45.0)),
-        _ => None,
+        Crs::Custom(_) => code.params().map(|p| {
+            // Step 1° east of the central meridian (wrapping into [-180°, 180°)) so eastings are
+            // away from `x_0` and changes in scale factor, standard parallels or projection
+            // parameters actually separate the two points.
+            let lon = (p.lon_0 + p.prime_meridian + 1.0 + 180.0).rem_euclid(360.0) - 180.0;
+            // Near the equator (including projections with `lat_0 = 0`, such as Robinson or
+            // Mercator), sample at 10°N so ellipsoid flattening and meridional scale differences
+            // show up instead of vanishing at `y_0`.
+            // Clamp other origins to ±80° so polar projections (`lat_0 = ±90°`) stay off the
+            // poles, where meridians converge and the longitude offset would collapse to zero.
+            let lat = if p.lat_0.abs() < 1.0 { 10.0 } else { p.lat_0.clamp(-80.0, 80.0) };
+            rustgis_geom::Coord::new(lon, lat)
+        }),
+        Crs::LonLat => None,
+        Crs::Engineering => return false,
     }
     .unwrap_or(rustgis_geom::Coord::new(0.0, 0.0));
     let (Some(a), Some(b)) = (file.from_lonlat(centre), code.from_lonlat(centre)) else { return false };
@@ -609,27 +850,45 @@ fn earth_code(root: &Node, code: Option<u32>) -> Option<(u32, Crs)> {
     Some((code, Crs::from_epsg(code)?))
 }
 
+/// The projected ESRI code a WKT system names (`AUTHORITY["ESRI",n]` or WKT2 `ID["ESRI",n]`)
+/// when it is on the Earth, known to [`super::crs::esri_crs`] and places points as that code's
+/// own definition does (so modified projection parameters, custom datum shifts or axis flips
+/// fall through to the custom path). `None` for any other text.
+pub fn esri_code(text: &str) -> Option<u32> {
+    let text = text.trim_start_matches('\u{feff}').trim();
+    if !text.contains('[') {
+        return None;
+    }
+    let root = tree(text).ok()?;
+    if on_another_body(geogcs(&root)) {
+        return None;
+    }
+    let code = root.child("AUTHORITY").filter(|a| a.title().eq_ignore_ascii_case("ESRI")).and_then(authority_code)?;
+    let by_code = super::crs::esri_crs(code)?;
+    if axis_flip(&root).ok()?.is_some() {
+        return None;
+    }
+    places_as(text, by_code).then_some(code)
+}
+
 /// A WKT1 system read from its parameters, with its note ([`read_wkt`]).
-fn read_system(root: &Node, text: &str) -> Result<(Crs, Option<Note>), String> {
+fn read_system(root: &Node, text: &str, typed: bool) -> Result<(Crs, Option<Note>), String> {
     match root.name.to_ascii_uppercase().as_str() {
         "GEOGCS" => {
             if on_another_body(Some(root)) && planetographic(root) && !counts_east(root) {
                 return Err(planetary::OGRAPHIC.into());
             }
-            let crs = geographic(root, text)?;
+            let crs = geographic(root, text, typed)?;
             Ok((crs, note(crs, Some(root))))
         }
         "PROJCS" => {
             if on_another_body(root.child("GEOGCS")) {
                 mirrored_projection(root)?;
             }
-            let crs = projected(root, text)?;
+            let crs = projected(root, text, typed)?;
             let note = match crs {
                 Crs::Custom(_) => note(crs, root.child("GEOGCS")),
-                // Web Mercator is on WGS 84, so a shift the file gives its datum isn't applied.
-                Crs::WebMercator if towgs84(geogcs(root).and_then(|g| g.child("DATUM"))).is_some_and(|s| s.iter().any(|v| *v != 0.0)) => {
-                    Some(transformation("the file's own shift to WGS 84 is set aside, as Web Mercator is on WGS 84".into()))
-                }
+                Crs::WebMercator => web_mercator_shift_note(root),
                 _ => None,
             };
             let note = with_projection_note(note, root, crs);
@@ -637,6 +896,14 @@ fn read_system(root: &Node, text: &str) -> Result<(Crs, Option<Note>), String> {
         }
         other => Err(format!("{} coordinate systems aren't supported", clip(other))),
     }
+}
+
+/// What is said of a shift a system read as Web Mercator gives: Web Mercator is on WGS 84, so it
+/// isn't applied.
+fn web_mercator_shift_note(root: &Node) -> Option<Note> {
+    towgs84(geogcs(root).and_then(|g| g.child("DATUM")))
+        .is_some_and(|s| s.iter().any(|v| *v != 0.0))
+        .then(|| transformation("the file's own shift to WGS 84 is set aside, as Web Mercator is on WGS 84".into()))
 }
 
 /// A WKT1 system's geographic system: the system itself when it is one, else its `GEOGCS`.
@@ -653,7 +920,7 @@ fn with_projection_note(note: Option<Note>, root: &Node, crs: Crs) -> Option<Not
 /// WKT2's `ANGLEUNIT` of the system or of its first axis (not its prime meridian's), of a bound
 /// system's source or a compound one's first part. 1 when it
 /// gives none or isn't WKT this reader parses.
-pub(crate) fn angle_unit_degrees(text: &str) -> f64 {
+pub fn angle_unit_degrees(text: &str) -> f64 {
     let Ok(mut root) = parse(text) else { return 1.0 };
     // A bound system's source, a compound one's first (horizontal) part.
     while let Some(inner) = match root.name.to_ascii_uppercase().as_str() {
@@ -667,7 +934,7 @@ pub(crate) fn angle_unit_degrees(text: &str) -> f64 {
     }
     let unit = root
         .child_of(&["UNIT", "ANGLEUNIT"])
-        .or_else(|| root.nodes().find(|n| n.name.eq_ignore_ascii_case("AXIS")).and_then(|a| a.child("ANGLEUNIT")));
+        .or_else(|| root.nodes().find(|n| n.name.eq_ignore_ascii_case("AXIS")).and_then(|a| a.child_of(&["UNIT", "ANGLEUNIT"])));
     unit.and_then(|u| u.num(0)).filter(|f| *f > 0.0).map_or(1.0, f64::to_degrees)
 }
 
@@ -803,10 +1070,13 @@ pub fn planetary_datum(text: &str) -> Option<String> {
     find(&parse(text).ok()?, 0)
 }
 
+/// How deeply [`wkt1`] reads systems inside systems (compound and bound ones).
+const WKT1_DEPTH: usize = 4;
+
 /// The WKT1 form of a coordinate system: WKT1 as it is, WKT2 rewritten. A compound system (a
 /// horizontal one with heights) gives its horizontal part.
 fn wkt1(n: Node, depth: usize) -> Result<Node, String> {
-    if depth > 4 {
+    if depth > WKT1_DEPTH {
         return Err("the coordinate system is nested too deeply".into());
     }
     match n.name.to_ascii_uppercase().as_str() {
@@ -1106,7 +1376,7 @@ fn bound(b: Node, depth: usize) -> Result<Node, String> {
     let to = target.as_ref().map(|t| t.title().trim()).filter(|t| !t.is_empty()).unwrap_or("its target").to_string();
     let Some(t) = transformation.as_ref() else {
         // A source on WGS 84 (or a datum read as it) needs no transformation: nothing is lost.
-        if wgs84_like(geogcs(&crs).and_then(|g| g.child("DATUM"))).is_none() {
+        if !geogcs(&crs).and_then(|g| g.child("DATUM")).is_some_and(near_wgs84) {
             put_mark(&mut crs, UNTRANSFORMED, &to);
         }
         return Ok(crs);
@@ -1328,7 +1598,7 @@ fn authority_code(a: &Node) -> Option<u32> {
 /// Longitude/latitude in degrees: WGS 84 itself for WGS 84, NAD 83, ETRS 89 and SIRGAS 2000
 /// (which differ by a metre or so) from Greenwich, otherwise on the file's own datum and prime
 /// meridian.
-fn geographic(g: &Node, text: &str) -> Result<Crs, String> {
+fn geographic(g: &Node, text: &str, typed: bool) -> Result<Crs, String> {
     // A WKT1 system's own axes, when it gives them: longitudes counted west would be mirrored.
     if reversed_axes(g) {
         return Err(REVERSED_AXES.into());
@@ -1336,19 +1606,19 @@ fn geographic(g: &Node, text: &str) -> Result<Crs, String> {
     // Angles in another unit than degrees (grads, as PROJ and GDAL write EPSG:4807) are terrio-crs's
     // to read: coordinates are in that unit, as PROJ 9.8.1 reads them.
     if g.child("UNIT").and_then(|u| u.num(0)).is_some_and(|f| (f - 1f64.to_radians()).abs() > 1e-9) {
-        return terrio_custom(g, text);
+        return terrio_custom(g, text, typed);
     }
     let datum = g.child("DATUM");
     let greenwich = g.child("PRIMEM").and_then(|m| m.num(0)).is_none_or(|pm| pm == 0.0);
     if greenwich && (datum.is_none() || (wgs84_like(datum).is_some() && !shifted(datum))) {
         return Ok(Crs::LonLat);
     }
-    terrio_custom(g, text)
+    terrio_custom(g, text, typed)
 }
 
 /// A projected system: by EPSG code for the common names, else from its WKT `text` through
 /// terrio-crs ([`terrio_custom`]).
-fn projected(p: &Node, text: &str) -> Result<Crs, String> {
+fn projected(p: &Node, text: &str, typed: bool) -> Result<Crs, String> {
     let invalid_unit = p.child("UNIT").is_some_and(|unit| unit.num(0).is_none());
     let invalid_axis = p
         .child("GEOGCS")
@@ -1371,7 +1641,7 @@ fn projected(p: &Node, text: &str) -> Result<Crs, String> {
         if is_web_mercator(p, &method) {
             // With axes pointing west or south it is another system, read as PROJ 9.8.1 reads it.
             if axis_flip(p)?.is_some() {
-                return terrio_custom(p, text);
+                return terrio_custom(p, text, typed);
             }
             return Ok(Crs::WebMercator);
         }
@@ -1395,12 +1665,12 @@ fn projected(p: &Node, text: &str) -> Result<Crs, String> {
     if let Some(why) = refusal(p, &method) {
         return Err(why);
     }
-    terrio_custom(p, text)
+    terrio_custom(p, text, typed)
 }
 
 /// A system terrio-crs reads from the file's WKT `text` (`SpatialRef::from_wkt`), as PROJ 9.8.1
 /// does: its axes, angle unit and datum transformation included. `n` is its WKT1 tree, for its name.
-fn terrio_custom(n: &Node, text: &str) -> Result<Crs, String> {
+fn terrio_custom(n: &Node, text: &str, typed: bool) -> Result<Crs, String> {
     let promoted = promote_epsg_id_suffixes(text);
     let text = promoted.as_deref().unwrap_or(text);
     let sr = spatial_ref_of_wkt(text);
@@ -1455,9 +1725,30 @@ fn terrio_custom(n: &Node, text: &str) -> Result<Crs, String> {
         "" => "Custom coordinate system".to_string(),
         t => t.to_string(),
     };
+    // The text rewritten so terrio-crs can read it, with its PROJ string; `None` when nothing is
+    // rewritten.
+    let rewritten = || {
+        // Without the space the parser allows between a keyword and its bracket, so the keywords
+        // are found below.
+        let text = &compact(text);
+        let degrees = n.child("UNIT").and_then(|u| u.num(0)).is_none_or(|f| (f - 1f64.to_radians()).abs() <= 1e-9);
+        let bare = without_proj4_extension(text);
+        let bare = unapplied_bound_source(bare.as_deref().unwrap_or(text)).or(bare);
+        let bare = time_specific_as_frame(bare.as_deref().unwrap_or(text)).or(bare);
+        let bare = with_wgs84_datum(bare.as_deref().unwrap_or(text), n.name.eq_ignore_ascii_case("GEOGCS") && degrees).or(bare)?;
+        let proj4 =
+            spatial_ref_of_wkt(&bare).to_proj4().map(|d| d.replace(" +type=crs", "")).or_else(|| legacy_proj4(&bare)).unwrap_or_default();
+        Some(CustomCrs { proj4, label: label.clone(), wkt: Some(compact(&bare)), ..CustomCrs::default() })
+    };
+    let given = CustomCrs { proj4: proj4.clone(), label: label.clone(), wkt: Some(compact(text)), ..CustomCrs::default() };
     // A table full of files' systems says so; a system terrio-crs can't transform is unread.
-    match Crs::custom(CustomCrs { proj4: proj4.clone(), label: label.clone(), wkt: Some(compact(text)), ..CustomCrs::default() }) {
-        Err(e) if e.starts_with("too many") => Err(e),
+    match Crs::register(given.clone(), typed) {
+        // A rewritten system the table holds is still found. Looked up before `given` is built, so
+        // refused text normally isn't; and one that can be transformed as given (by its `PROJ4`
+        // extension) is another system than its rewritten form.
+        Err(e) if e.starts_with("too many") => {
+            rewritten().and_then(|d| Crs::registered(&d)).filter(|_| given.transformer().is_err()).ok_or(e)
+        }
         Ok(crs) => Ok(crs),
         // GDAL's `PROJ4` extension, which PROJ reads in place of the WKT, can name a grid that
         // isn't here, and PROJ 9.8.1 then refuses the system: read without it, as RustGIS read it
@@ -1469,23 +1760,8 @@ fn terrio_custom(n: &Node, text: &str) -> Result<Crs, String> {
         // geographic one in degrees (with its own prime meridian; in another unit it was refused).
         Err(e) => {
             let e = e.strip_prefix(&format!("{proj4}: ")).unwrap_or(&e).to_string();
-            // Without the space the parser allows between a keyword and its bracket, so the
-            // keywords are found below.
-            let text = &compact(text);
-            let degrees = n.child("UNIT").and_then(|u| u.num(0)).is_none_or(|f| (f - 1f64.to_radians()).abs() <= 1e-9);
-            let bare = without_proj4_extension(text);
-            let bare = unapplied_bound_source(bare.as_deref().unwrap_or(text)).or(bare);
-            let bare = time_specific_as_frame(bare.as_deref().unwrap_or(text)).or(bare);
-            match with_wgs84_datum(bare.as_deref().unwrap_or(text), n.name.eq_ignore_ascii_case("GEOGCS") && degrees).or(bare) {
-                Some(bare) => {
-                    let proj4 = spatial_ref_of_wkt(&bare)
-                        .to_proj4()
-                        .map(|d| d.replace(" +type=crs", ""))
-                        .or_else(|| legacy_proj4(&bare))
-                        .unwrap_or_default();
-                    Crs::custom(CustomCrs { proj4, label, wkt: Some(compact(&bare)), ..CustomCrs::default() })
-                        .map_err(|e| if e.starts_with("too many") { e } else { unread() })
-                }
+            match rewritten() {
+                Some(def) => Crs::register(def, typed).map_err(|e| if e.starts_with("too many") { e } else { unread() }),
                 None => Err(refused(&e).unwrap_or_else(unread)),
             }
         }
@@ -2061,9 +2337,35 @@ fn refusal(p: &Node, method: &str) -> Option<String> {
     }
 }
 
-/// Whether WKT `text` names its datum as WGS 84 or one read as it ([`wgs84_like`]).
+/// Whether WKT `text` names its datum as WGS 84 or one whose longitudes and latitudes are read as
+/// its own ([`wgs84_like`], [`county_harn`]).
 pub(crate) fn names_wgs84_datum(text: &str) -> bool {
-    tree(text).is_ok_and(|root| geogcs(&root).and_then(|g| g.child("DATUM")).is_some_and(|d| wgs84_like(Some(d)).is_some()))
+    tree(text).is_ok_and(|root| geogcs(&root).and_then(|g| g.child("DATUM")).is_some_and(near_wgs84))
+}
+
+/// Whether positions on the datum are within a metre or so of WGS 84's, so that reading them as WGS
+/// 84's approximates nothing worth saying: a datum read as it ([`wgs84_like`]) or a county's
+/// ([`county_harn`]), which keeps its own ellipsoid.
+fn near_wgs84(datum: &Node) -> bool {
+    wgs84_like(Some(datum)).is_some() || county_harn(datum)
+}
+
+/// Whether the datum is one of the county datums of Minnesota and Wisconsin
+/// (`D_NAD_1983_HARN_Adj_MN_Hennepin`): NAD 83 (HARN) with GRS 80's ellipsoid enlarged to the
+/// county's ground. The enlarged ellipsoid only scales the projection: longitudes and latitudes
+/// are NAD 83 (HARN)'s own, about a metre from WGS 84's, as the EPSG and ESRI catalogs relate them
+/// (`NAD_1983_HARN_To_HARN_Adjusted_WCCS_Chippewa` is null). By name, and only on such an
+/// ellipsoid: the catalog's are up to 533.4 m larger, with an inverse flattening up to 0.0243 more.
+fn county_harn(datum: &Node) -> bool {
+    let name = norm(datum.title());
+    let name = name.trim_start_matches("D_");
+    let axes = || {
+        let sph = datum.child_of(&["SPHEROID", "ELLIPSOID"])?;
+        Some((sph.num(0)?, sph.num(1)?))
+    };
+    ["NAD_1983_HARN_ADJ_MN_", "NAD_1983_HARN_ADJ_WI_"].iter().any(|n| name.starts_with(n))
+        && !shifted(Some(datum))
+        && axes().is_some_and(|(a, rf)| (6_378_136.99..6_378_670.5).contains(&a) && (298.257..298.2815).contains(&rf))
 }
 
 /// The centre of the area of use of the EPSG geographic system a WKT's datum is, by the
@@ -2487,11 +2789,7 @@ pub(crate) const OFF_BY: &str = "so positions may be off by up to a few hundred 
 /// A datum whose file gives a shift that can't be applied has [`read_wkt`] say that instead.
 fn datum_note(geog: Option<&Node>) -> Option<Note> {
     let datum = geog?.child("DATUM")?;
-    if wgs84_like(Some(datum)).is_some()
-        || towgs84(Some(datum)).is_some()
-        || national_datum(Some(datum)).is_some()
-        || unapplied(Some(datum)).is_some()
-    {
+    if near_wgs84(datum) || towgs84(Some(datum)).is_some() || national_datum(Some(datum)).is_some() || unapplied(Some(datum)).is_some() {
         return None;
     }
     Some(Note::loss(
@@ -2501,11 +2799,11 @@ fn datum_note(geog: Option<&Node>) -> Option<Note> {
 }
 
 /// [`datum_note`] for a system terrio-crs finds no transformation of: said unless the file names
-/// a datum read as WGS 84 ([`wgs84_like`]) or gives a shift (applied, or said not to be by
+/// a datum read as WGS 84 ([`near_wgs84`]) or gives a shift (applied, or said not to be by
 /// [`unapplied_note`]).
 fn unshifted_datum_note(geog: Option<&Node>) -> Option<Note> {
     let datum = geog?.child("DATUM")?;
-    if wgs84_like(Some(datum)).is_some() || towgs84(Some(datum)).is_some() || unapplied(Some(datum)).is_some() {
+    if near_wgs84(datum) || towgs84(Some(datum)).is_some() || unapplied(Some(datum)).is_some() {
         return None;
     }
     Some(Note::loss(
@@ -2557,6 +2855,10 @@ fn earth(geog: Option<&Node>) -> String {
 
 /// WGS 84 longitude/latitude.
 const WGS84_GEOGCS: &str = r#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563,AUTHORITY["EPSG","7030"]],AUTHORITY["EPSG","6326"]],PRIMEM["Greenwich",0,AUTHORITY["EPSG","8901"]],UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],AXIS["Longitude",EAST],AXIS["Latitude",NORTH],AUTHORITY["EPSG","4326"]]"#;
+
+/// [`Crs::Engineering`] as WKT1: a local system in metres, X east and Y north.
+pub(crate) const ENGINEERING_WKT: &str =
+    r#"LOCAL_CS["Engineering (local metres)",LOCAL_DATUM["Local",32767],UNIT["metre",1],AXIS["X",EAST],AXIS["Y",NORTH]]"#;
 
 /// Web Mercator, as GDAL writes it.
 const WEB_MERCATOR: &str = r#"PROJCS["WGS 84 / Pseudo-Mercator",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563,AUTHORITY["EPSG","7030"]],AUTHORITY["EPSG","6326"]],PRIMEM["Greenwich",0,AUTHORITY["EPSG","8901"]],UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],AUTHORITY["EPSG","4326"]],PROJECTION["Mercator_1SP"],PARAMETER["central_meridian",0],PARAMETER["scale_factor",1],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1,AUTHORITY["EPSG","9001"]],AXIS["Easting",EAST],AXIS["Northing",NORTH],EXTENSION["PROJ4","+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 +x_0=0 +y_0=0 +k=1 +units=m +nadgrids=@null +wktext +no_defs"],AUTHORITY["EPSG","3857"]]"#;
@@ -2686,6 +2988,7 @@ pub fn to_wkt(crs: Crs) -> Option<String> {
     let (def, name, code) = match crs {
         Crs::LonLat => return Some(WGS84_GEOGCS.into()),
         Crs::WebMercator => return Some(WEB_MERCATOR.into()),
+        Crs::Engineering => return Some(ENGINEERING_WKT.into()),
         Crs::Epsg(c) => {
             if super::crs::catalog_has_own(c) {
                 if let Some(wkt) = strict(terrio_crs::SpatialRef::from_epsg(u32::from(c)).ok()) {
@@ -3668,6 +3971,35 @@ pub(crate) mod tests {
         }
     }
 
+    /// The county systems of Minnesota and Wisconsin are on NAD 83 (HARN) with an enlarged
+    /// ellipsoid (#1998): their positions are right, so neither reading nor exporting calls them
+    /// approximate. The place is PROJ 9.9.0's (`cs2cs ESRI:103734 EPSG:4326`).
+    #[test]
+    fn a_county_harn_datum_is_not_called_approximate() {
+        let hennepin = r#"PROJCS["NAD_1983_HARN_Adj_MN_Hennepin_Feet",GEOGCS["GCS_NAD_1983_HARN_Adj_MN_Hennepin",DATUM["D_NAD_1983_HARN_Adj_MN_Hennepin",SPHEROID["S_GRS_1980_Adj_MN_Hennepin",6378418.941,298.257222100883]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Lambert_Conformal_Conic"],PARAMETER["False_Easting",500000.0],PARAMETER["False_Northing",100000.0],PARAMETER["Central_Meridian",-93.3833333333333],PARAMETER["Standard_Parallel_1",44.8833333333333],PARAMETER["Standard_Parallel_2",45.1333333333333],PARAMETER["Latitude_Of_Origin",44.7911111111111],UNIT["Foot_US",0.304800609601219]]"#;
+        let (crs, note) = read_wkt(hennepin).unwrap();
+        assert_eq!(note, None);
+        assert!(!crs.lacks_datum_shift());
+        let at = crs.transformer().unwrap().to_lonlat(Coord::new(530_000.0, 170_000.0)).unwrap();
+        assert!((at.x - -93.267400447765).abs() < 1e-9 && (at.y - 44.983036179840).abs() < 1e-9, "{at:?}");
+        assert!(!Crs::parse("ESRI:103734").unwrap().lacks_datum_shift());
+        // Bound to WGS 84 with no transformation given: none is missing.
+        let bound = |wkt: &str| format!(r#"BOUNDCRS[SOURCECRS[{wkt}],TARGETCRS[GEOGCRS["WGS 84"]]]"#);
+        assert_eq!(read_wkt(&bound(hennepin)).unwrap().1, None);
+        // The name alone isn't enough, nor another datum on that ellipsoid.
+        for other in [
+            hennepin.replace("6378418.941,298.257222100883", "6378206.4,294.9786982"),
+            hennepin.replace("6378418.941", "6378700"),
+            hennepin.replace("D_NAD_1983_HARN_Adj_MN_Hennepin", "D_Local_Survey"),
+        ] {
+            assert_ne!(other, hennepin);
+            let (crs, note) = read_wkt(&other).unwrap();
+            assert!(note.is_some_and(|n| n.contains("has no conversion to WGS 84")));
+            assert!(crs.lacks_datum_shift());
+            assert!(read_wkt(&bound(&other)).unwrap().1.is_some());
+        }
+    }
+
     #[test]
     fn sirgas_2000_reads_as_wgs_84_without_a_note() {
         // As FBDS ships its hydrography of Brazil (Esri names), projected and geographic.
@@ -4407,6 +4739,43 @@ pub(crate) mod tests {
             assert_eq!(unapplied_note(clean, Crs::parse(clean).unwrap()), None, "{clean}");
             assert_eq!(typed_crs_note(clean, Crs::parse(clean).unwrap()), None, "{clean}");
         }
+        // A shift set aside for the text's EPSG code, as its projection can't be read or the code
+        // has none.
+        let shifted = |wkt: &str| {
+            let crs = Crs::parse(wkt).unwrap();
+            (crs, typed_crs_note(wkt, crs).filter(|n| n.loss == Some(LossCode::ApproximatedTransformation)).map(|n| n.text))
+        };
+        let foo = r#"PROJCS["x",GEOGCS["OSGB 1936",DATUM["OSGB_1936",SPHEROID["Airy 1830",6377563.396,299.3249646],TOWGS84[1,2,3,0,0,0,0]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Foo"],UNIT["metre",1],AUTHORITY["EPSG","27700"]]"#;
+        let said = "the definition's own shift to WGS 84 is set aside for EPSG:27700's, because the Foo projection isn't supported";
+        assert_eq!(shifted(foo), (Crs::Epsg(27700), Some(said.into())));
+        // A shift of zero on a code whose own shift is non-zero is still set aside for the code's.
+        let foo_zero_osgb = foo.replace("1,2,3", "0,0,0");
+        assert_eq!(shifted(&foo_zero_osgb), (Crs::Epsg(27700), Some(said.into())));
+        // A shift matching the code's bundled shift (including zero on WGS 84) is not set aside.
+        let foo_zero_wgs84 = r#"PROJCS["x",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563],TOWGS84[0,0,0,0,0,0,0]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Foo"],UNIT["metre",1],AUTHORITY["EPSG","32630"]]"#;
+        assert_eq!(shifted(foo_zero_wgs84), (Crs::Epsg(32630), None));
+        assert_eq!(read_wkt(foo_zero_wgs84), Ok((Crs::Epsg(32630), None)));
+        // Web Mercator's code is read without the file's own parameters, which is said.
+        let web = ESRI_3857
+            .replace(r#""False_Easting",0.0"#, r#""False_Easting",1000.0"#)
+            .replace(r#"UNIT["Meter",1.0]]"#, r#"UNIT["Meter",1.0],AUTHORITY["EPSG","3857"]]"#);
+        let zero = web.replace("298.257223563]]", "298.257223563],TOWGS84[0,0,0,0,0,0,0]]");
+        assert_ne!(web, zero);
+        for web in [&web, &zero] {
+            let (crs, note) = read_wkt(web).unwrap();
+            assert_eq!(crs, Crs::WebMercator);
+            let note = note.unwrap_or_else(|| panic!("nothing is said of {web}"));
+            assert_eq!(note.loss, Some(LossCode::ApproximatedTransformation));
+            assert!(
+                note.text.starts_with("the file's own parameters are set aside for EPSG:3857's, because a Web Mercator system"),
+                "{note:?}"
+            );
+            assert_eq!(typed_crs_note(web, crs).map(|n| n.text), Some(note.text.replacen("the file's", "the definition's", 1)));
+        }
+        let wgs84 = r#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563],TOWGS84[1,2,3,0,0,0,0]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433],AUTHORITY["EPSG","4326"]]"#;
+        let said = "the definition's own shift to WGS 84 is set aside, as EPSG:4326 has none, as in PROJ";
+        assert_eq!(shifted(wgs84), (Crs::LonLat, Some(said.into())));
+        assert_eq!(shifted(&wgs84.replace("1,2,3", "0,0,0")), (Crs::LonLat, None));
         // A Helmert transformation is applied, and says nothing of it.
         let (_, note) = read_wkt(&bound_crs(OSGB36_WKT2, WGS84_WKT2, &[375.0, -111.0, 431.0])).unwrap();
         assert!(!note.as_ref().map(Note::as_str).unwrap_or("").contains("isn't applied"), "{note:?}");
@@ -4648,6 +5017,8 @@ pub(crate) mod tests {
         }
         assert!(t.to_lonlat(Coord::new(1.0, 100.5)).is_none());
         assert!((super::angle_unit_degrees(wkt) - 0.9).abs() < 1e-12);
+        let per_unit = [read_wkt(wkt).unwrap().0, Crs::Epsg(4807), Crs::LonLat, Crs::WebMercator].map(Crs::degrees_per_unit);
+        assert!(per_unit.iter().zip([0.9, 0.9, 1.0, 1.0]).all(|(u, want)| (u - want).abs() < 1e-9), "{per_unit:?}");
         // Of a bound system's source, not its prime meridian's degrees.
         let bound = r#"BOUNDCRS[SOURCECRS[GEOGCRS["NTF (Paris)",DATUM["x",ELLIPSOID["Clarke 1880 (IGN)",6378249.2,293.466021293627]],PRIMEM["Paris",2.33722917,ANGLEUNIT["degree",0.0174532925199433]],CS[ellipsoidal,2],AXIS["lon",east],AXIS["lat",north],ANGLEUNIT["grad",0.0157079632679489]]],TARGETCRS[GEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563]],CS[ellipsoidal,2],AXIS["lat",north],AXIS["lon",east],ANGLEUNIT["degree",0.0174532925199433]]],ABRIDGEDTRANSFORMATION["t",METHOD["Geocentric translations",ID["EPSG",9603]],PARAMETER["X-axis translation",-168],PARAMETER["Y-axis translation",-60],PARAMETER["Z-axis translation",320]]]"#;
         assert!((super::angle_unit_degrees(bound) - 0.9).abs() < 1e-12);
@@ -5381,7 +5752,7 @@ pub(crate) mod tests {
                     }
                 }
             }
-            let e = projected(&projected2(&malformed).unwrap(), "").unwrap_err();
+            let e = projected(&projected2(&malformed).unwrap(), "", false).unwrap_err();
             assert!(e.contains("unit or datum radius that isn't a finite number"), "{e}");
         }
     }
@@ -5439,6 +5810,9 @@ pub(crate) mod tests {
         let (crs, note) = read_wkt(&esri).unwrap();
         assert_eq!(crs, Crs::WebMercator);
         assert_eq!(note.as_ref().map(Note::as_str), Some("the file's own shift to WGS 84 is set aside, as Web Mercator is on WGS 84"));
+        let said = "the definition's own shift to WGS 84 is set aside, as Web Mercator is on WGS 84";
+        assert_eq!(typed_crs_note(&esri, crs).as_ref().map(Note::as_str), Some(said));
+        assert_eq!(typed_crs_note(ESRI_3857, crs), None);
         assert_eq!(read_wkt(ESRI_3857), Ok((Crs::WebMercator, None)));
         let zero = ESRI_3857.replace("6378137.0,298.257223563]]", "6378137.0,298.257223563],TOWGS84[0,0,0]]");
         assert_eq!(read_wkt(&zero), Ok((Crs::WebMercator, None)));
@@ -5648,6 +6022,108 @@ pub(crate) mod tests {
             "{:?}",
             crs.custom_def()
         );
+    }
+
+    /// An Esri `.prj` can give heights after its system, a `,VERTCS[…]` with no compound system
+    /// around the two (#4785): it reads as the horizontal system alone, as a compound system does.
+    /// Other text after a system is still refused.
+    #[test]
+    fn a_vertical_system_after_the_horizontal_one_reads_as_the_horizontal_one() {
+        let grid = r#"PROJCS["Hong_Kong_1980_Grid",GEOGCS["GCS_Hong_Kong_1980",DATUM["D_Hong_Kong_1980",SPHEROID["International_1924",6378388.0,297.0]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["False_Easting",836694.05],PARAMETER["False_Northing",819069.8],PARAMETER["Central_Meridian",114.1785555555556],PARAMETER["Scale_Factor",1.0],PARAMETER["Latitude_Of_Origin",22.31213333333334],UNIT["Meter",1.0]]"#;
+        let heights = r#",VERTCS["Hong_Kong_Principal_Datum",VDATUM["Hong_Kong_Principal_Datum"],PARAMETER["Vertical_Shift",0.0],PARAMETER["Direction",1.0],UNIT["Meter",1.0]]"#;
+        let prj = format!("\u{feff}{grid}{heights}\r\n");
+        let said = Note::loss(
+            LossCode::DroppedVerticalCrs,
+            "its vertical system for heights ('Hong_Kong_Principal_Datum') isn't kept; heights are read as they are",
+        );
+        // Read by a reader that says it; refused by one that would keep only the system, as before.
+        let (crs, note) = read_wkt(grid).unwrap();
+        assert_eq!(note, None);
+        assert_eq!(read_wkt(&prj).unwrap_err(), TEXT_FOLLOWS);
+        assert_eq!(crs_from_wkt(&prj).unwrap_err(), TEXT_FOLLOWS);
+        assert!(parses(&prj));
+        assert_eq!(vertical_note(&prj), Some(said.clone()));
+        assert_eq!(vertical_note(grid), None);
+        assert_eq!(read_wkt_noted(&prj), Ok((crs, vec![said.clone()])));
+        // With a code beside it, the text is read as without the heights, which the caller says.
+        assert_eq!(read_wkt_over_code(&prj, 2326), read_wkt_over_code(grid, 2326));
+        // Beside another loss, each keeps its own code (a datum without a shift to WGS 84).
+        let unshifted = r#"GEOGCS["g",DATUM["Unheard_Of",SPHEROID["Clarke 1880",6378249.145,293.465]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]"#;
+        let (_, alone) = read_wkt_noted(unshifted).unwrap();
+        // After another body's system, it is refused by each reader.
+        let mars = r#"GEOGCS["Mars_2015_Ocentric",DATUM["D_Mars_2015",SPHEROID["Mars_2015",3396190.0,0]],PRIMEM["Reference_Meridian",0.0],UNIT["Degree",0.0174532925199433]]"#;
+        assert!(read_wkt_noted(mars).is_ok_and(|(crs, _)| crs.is_planetary()));
+        assert_eq!(read_wkt_noted(&format!("{mars}{heights}")).unwrap_err(), TEXT_FOLLOWS);
+        assert_eq!(read_wkt_over_code(&format!("{mars}{heights}"), 4326), Some(Err(TEXT_FOLLOWS.to_string())));
+        let (_, both) = read_wkt_noted(&format!("{unshifted}{heights}")).unwrap();
+        assert!(alone.len() == 1 && alone[0].loss.is_some_and(|c| c != LossCode::DroppedVerticalCrs), "{alone:?}");
+        assert_eq!(both, [alone, vec![said]].concat());
+        // The grid's false origin, in Hong Kong.
+        let ll = crs.transformer().unwrap().to_lonlat(Coord::new(836_694.05, 819_069.8)).unwrap();
+        assert!((ll.x - 114.18).abs() < 0.01 && (ll.y - 22.31).abs() < 0.01, "{ll:?}");
+        for bad in [
+            format!("{grid},"),
+            format!("{grid}{heights} trailing"),
+            format!("{grid}{heights}{heights}"),
+            format!("{grid},{GEOG_4326}"),
+            format!("{grid},VERTCS["),
+        ] {
+            assert_eq!(read_wkt_noted(&bad).unwrap_err(), TEXT_FOLLOWS, "{bad}");
+        }
+    }
+
+    /// A compound system (`COMPD_CS`, WKT2's `COMPOUNDCRS`) is read as its horizontal part, and a
+    /// reader that passes its notes on says its vertical part isn't kept (#4859), as for a vertical
+    /// system after the text's own.
+    #[test]
+    fn a_compound_systems_vertical_part_is_said_to_be_dropped() {
+        let said = |name: &str| {
+            Note::loss(
+                LossCode::DroppedVerticalCrs,
+                format!("its vertical system for heights ('{name}') isn't kept; heights are read as they are"),
+            )
+        };
+        let utm = to_wkt(Crs::Epsg(32631)).unwrap();
+        let vert_cs = r#"VERT_CS["NAVD88 height",VERT_DATUM["North American Vertical Datum 1988",2005],UNIT["metre",1],AXIS["Up",UP]]"#;
+        let wkt1 = format!(r#"COMPD_CS["UTM 31N + NAVD88 height",{utm},{vert_cs}]"#);
+        let rows = corpus();
+        let utm2 = rows.iter().find(|r| r.0 == "EPSG:32631").map(|r| r.2).unwrap();
+        let vertcrs = r#"VERTCRS["EGM2008 height",VDATUM["EGM2008 geoid"],CS[vertical,1],AXIS["gravity-related height (H)",up,LENGTHUNIT["metre",1]]]"#;
+        let wkt2 = format!(r#"COMPOUNDCRS["UTM 31N + EGM2008 height",{utm2},{vertcrs}]"#);
+        for (text, name) in [(wkt1.as_str(), "NAVD88 height"), (wkt2.as_str(), "EGM2008 height")] {
+            // Read as before by a reader that keeps only the system.
+            assert_eq!(read_wkt(text), Ok((Crs::Epsg(32631), None)), "{text}");
+            assert_eq!(vertical_note(text), Some(said(name)), "{text}");
+            assert_eq!(read_wkt_noted(text), Ok((Crs::Epsg(32631), vec![said(name)])), "{text}");
+        }
+        // A vertical part in a bound system, or a compound system as a bound system's source.
+        let bound_vertical = format!(r#"COMPOUNDCRS["c",{utm2},BOUNDCRS[SOURCECRS[{vertcrs}],TARGETCRS[{WGS84_WKT2}]]]"#);
+        assert_eq!(vertical_note(&bound_vertical), Some(said("EGM2008 height")));
+        let bound_compound = format!(r#"BOUNDCRS[SOURCECRS[{wkt2}],TARGETCRS[{WGS84_WKT2}]]"#);
+        assert_eq!(vertical_note(&bound_compound), Some(said("EGM2008 height")));
+        // Through as many bound systems as are read: two around the compound system, and the read
+        // says it as the bare one does.
+        let twice = format!(r#"BOUNDCRS[SOURCECRS[{bound_compound}],TARGETCRS[{WGS84_WKT2}]]"#);
+        assert_eq!(vertical_note(&twice), Some(said("EGM2008 height")));
+        let (crs, notes) = read_wkt_noted(&twice).unwrap();
+        assert!(notes.iter().any(|n| n.loss == Some(LossCode::DroppedVerticalCrs)), "{crs:?} {notes:?}");
+        // Without a vertical part, nothing is said.
+        for plain in [utm.as_str(), utm2, &format!(r#"COMPOUNDCRS["no heights",{utm2}]"#), GEOG_4326] {
+            assert_eq!(vertical_note(plain), None, "{plain}");
+            assert!(read_wkt_noted(plain).is_ok_and(|(_, notes)| notes.is_empty()), "{plain}");
+        }
+        // A custom system says it too: its kept WKT names the heights, but they aren't recorded
+        // (#4753), as beside a compound code.
+        let unshifted = r#"GEOGCS["g",DATUM["Unheard_Of",SPHEROID["Clarke 1880",6378249.145,293.465]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]"#;
+        let custom = format!(r#"COMPD_CS["g + NAVD88 height",{unshifted},{vert_cs}]"#);
+        let (crs, notes) = read_wkt_noted(&custom).unwrap();
+        assert!(crs.custom_def().is_some(), "{crs:?}");
+        let losses: Vec<_> = notes.iter().map(|n| n.loss).collect();
+        assert_eq!(losses, vec![Some(LossCode::ApproximatedDatum), Some(LossCode::DroppedVerticalCrs)], "{notes:?}");
+        // Another body's compound system says it too, beside its own note.
+        let mars = r#"GEOGCS["Mars_2015_Ocentric",DATUM["D_Mars_2015",SPHEROID["Mars_2015",3396190.0,0]],PRIMEM["Reference_Meridian",0.0],UNIT["Degree",0.0174532925199433]]"#;
+        let (crs, notes) = read_wkt_noted(&format!(r#"COMPD_CS["m",{mars},{vert_cs}]"#)).unwrap();
+        assert!(crs.is_planetary() && notes.iter().any(|n| n.loss == Some(LossCode::DroppedVerticalCrs)), "{notes:?}");
     }
 
     #[test]
@@ -6087,6 +6563,28 @@ pub(crate) mod tests {
         said(&planetary::refused(&long, planetary::PROJECTED), "it would land in the wrong place");
         said(&planetary::code_note(&long), "as if on the Earth");
         said(&planetary::export_error(crs, Crs::WebMercator).unwrap(), "or as longitude/latitude");
+    }
+
+    #[test]
+    fn esri_code_reads_wkt1_and_wkt2_and_rejects_modified_or_unknown() {
+        let wkt1 = r#"PROJCS["South_America_Albers_Equal_Area_Conic",GEOGCS["GCS_South_American_1969",DATUM["D_South_American_1969",SPHEROID["GRS_1967_Truncated",6378160,298.25]],PRIMEM["Greenwich",0],UNIT["Degree",0.017453292519943295]],PROJECTION["Albers"],PARAMETER["False_Easting",0],PARAMETER["False_Northing",0],PARAMETER["central_meridian",-60],PARAMETER["Standard_Parallel_1",-5],PARAMETER["Standard_Parallel_2",-42],PARAMETER["latitude_of_origin",-32],UNIT["Meter",1],AUTHORITY["ESRI","102033"]]"#;
+        let wkt2 = r#"PROJCRS["World_Robinson",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]]],CONVERSION["World_Robinson",METHOD["Robinson"],PARAMETER["Longitude of natural origin",0,ANGLEUNIT["degree",0.0174532925199433]],PARAMETER["False easting",0,LENGTHUNIT["metre",1]],PARAMETER["False northing",0,LENGTHUNIT["metre",1]]],CS[Cartesian,2],AXIS["(E)",east,ORDER[1],LENGTHUNIT["metre",1]],AXIS["(N)",north,ORDER[2],LENGTHUNIT["metre",1]],ID["ESRI",54030]]"#;
+        assert_eq!(esri_code(wkt1), Some(102033));
+        assert_eq!(esri_code(wkt2), Some(54030));
+        assert_eq!(esri_code(&wkt1.replace("102033", "999999")), None);
+        assert_eq!(
+            esri_code(&wkt1.replace(
+                "SPHEROID[\"GRS_1967_Truncated\",6378160,298.25]]",
+                "SPHEROID[\"GRS_1967_Truncated\",6378160,298.25],TOWGS84[500,500,500,0,0,0,0]]"
+            )),
+            None
+        );
+        assert_eq!(esri_code(&wkt1.replace("UNIT[\"Meter\",1],", "UNIT[\"Meter\",1],AXIS[\"X\",WEST],AXIS[\"Y\",NORTH],")), None);
+        assert_eq!(
+            esri_code(&wkt2.replace(r#"PARAMETER["Longitude of natural origin",0,"#, r#"PARAMETER["Longitude of natural origin",30,"#)),
+            None
+        );
+        assert_eq!(esri_code("+proj=robin +lon_0=0 +datum=WGS84 +units=m +no_defs"), None);
     }
 
     #[test]

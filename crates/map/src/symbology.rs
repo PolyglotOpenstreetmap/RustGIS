@@ -1200,6 +1200,14 @@ impl ClassMethod {
     }
 }
 
+/// Which of Unique Values' classes some kept row has, in the order of its classes, and whether
+/// some kept row has none of them ([`Renderer::used_classes`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct UsedClasses {
+    pub(crate) classes: Vec<bool>,
+    pub(crate) other: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Renderer {
     Single(Symbol),
@@ -1955,6 +1963,17 @@ impl Renderer {
         self.class_in(ds, row, &self.classer(ds, None))
     }
 
+    /// The class a row falls in, as a number for merging features class by class
+    /// ([`crate::merge`]): a class's place, `usize::MAX` for `<all other values>`, `None` for a
+    /// renderer without classes and a Graduated Colors row without a number (`c`, from
+    /// [`Renderer::classer`]).
+    pub fn class_key(&self, ds: &Dataset, row: usize, c: &Classer) -> Option<usize> {
+        match self.class_in(ds, row, c)? {
+            Slot::Class(i) => Some(i),
+            Slot::Other => Some(usize::MAX),
+        }
+    }
+
     /// [`Renderer::class_of`] with its class expression compiled (`c`, from [`Renderer::classer`]).
     fn class_in(&self, ds: &Dataset, row: usize, c: &Classer) -> Option<Slot> {
         match self {
@@ -1979,7 +1998,7 @@ impl Renderer {
                 // Text compares as it is; other values as they print.
                 let printed;
                 let v = match ds.value(row, fi) {
-                    rustgis_data::Value::Text(t) => t.as_str(),
+                    rustgis_data::ValueRef::Text(t) => t,
                     v => {
                         printed = v.to_string();
                         printed.as_str()
@@ -2275,6 +2294,14 @@ impl Renderer {
 
     /// Classes present among the kept rows at the drawing scale and page.
     pub fn legend_with(&self, ds: &Dataset, rows: &[bool], env: rustgis_data::query::Env) -> Vec<LegendEntry> {
+        self.legend_of_used(ds, || self.used_classes(ds, rows, env))
+    }
+
+    /// [`Renderer::legend_with`], with `used` giving the classes the kept rows hold
+    /// ([`Renderer::used_classes`]), asked only of Unique Values that can class every row: a
+    /// [`crate::Layer`] gives the ones it kept from its last legend, as long as nothing they were
+    /// found from has changed.
+    pub(crate) fn legend_of_used(&self, ds: &Dataset, used: impl FnOnce() -> UsedClasses) -> Vec<LegendEntry> {
         let Renderer::Unique { classes, other, class_labels, other_label, other_fills, other_strokes, class_strokes, class_fills, .. } =
             self
         else {
@@ -2286,20 +2313,7 @@ impl Renderer {
             all.retain(|e| visible || !e.fallback);
             return all;
         }
-        let mut used = vec![false; classes.len()];
-        let mut other_used = false;
-        // Distinct classes still unseen: once every class and "other" are in, the rest can't add any.
-        let mut unseen = classes.iter().map(|(k, _)| k.as_str()).collect::<std::collections::HashSet<_>>().len() + 1;
-        self.visit_unique(ds, rows, env, |class| {
-            let seen = match class.and_then(|i| used.get_mut(i)) {
-                Some(u) => std::mem::replace(u, true),
-                None => std::mem::replace(&mut other_used, true),
-            };
-            if !seen {
-                unseen -= 1;
-            }
-            unseen > 0
-        });
+        let UsedClasses { classes: used, other: other_used } = used();
         let mut v: Vec<LegendEntry> = self
             .class_order()
             .into_iter()
@@ -2340,6 +2354,28 @@ impl Renderer {
         let fills = polygon && other_fills.iter().any(|f| f.draws(other.fill));
         let sized = ds.geometry_type != GeometryType::Point || other.size > 0.0;
         other.draws(ds.geometry_type) || (sized && (strokes || fills))
+    }
+
+    /// Which of Unique Values' classes the kept `rows` hold, and whether one matches none of them:
+    /// one walk over the rows, which stops once every class and `<all other values>` are seen.
+    /// Nothing for the other renderers.
+    pub(crate) fn used_classes(&self, ds: &Dataset, rows: &[bool], env: rustgis_data::query::Env) -> UsedClasses {
+        let Renderer::Unique { classes, .. } = self else { return UsedClasses::default() };
+        let mut used = vec![false; classes.len()];
+        let mut other_used = false;
+        // Distinct classes still unseen: once every class and "other" are in, the rest can't add any.
+        let mut unseen = classes.iter().map(|(k, _)| k.as_str()).collect::<std::collections::HashSet<_>>().len() + 1;
+        self.visit_unique(ds, rows, env, |class| {
+            let seen = match class.and_then(|i| used.get_mut(i)) {
+                Some(u) => std::mem::replace(u, true),
+                None => std::mem::replace(&mut other_used, true),
+            };
+            if !seen {
+                unseen -= 1;
+            }
+            unseen > 0
+        });
+        UsedClasses { classes: used, other: other_used }
     }
 
     /// Gives `visit` the class of each kept row of Unique Values, as an index into `classes`
@@ -3449,8 +3485,14 @@ impl From<LabelingFile> for Labeling {
     /// names are kept as the commands keep them ([`label_class_name`]; Default's is "Default"
     /// when it has none), and at most [`MAX_LABEL_CLASSES`] classes, each named, by a name no
     /// class before it nor Default has (ASCII case aside). The others are dropped, since commands
-    /// and annotation classes (`"CLASS" = 'name'`) tell classes apart by name.
+    /// and annotation classes (`"CLASS" = 'name'`) tell classes apart by name. An order left
+    /// without a priority that read (#4826) goes with it: it ranks nothing. So does the dot of a
+    /// line whose fields didn't (#4825).
     fn from(mut f: LabelingFile) -> Self {
+        for c in std::iter::once(&mut f.default).chain(&mut f.classes) {
+            c.priority_reversed &= c.priority.is_some();
+            c.callout_dot &= c.callout_from.is_some();
+        }
         f.default.name = label_class_name(&f.default.name);
         if f.default.name.is_empty() {
             f.default.name = DEFAULT_LABEL_CLASS.into();
@@ -3512,7 +3554,8 @@ pub struct LabelClass {
     #[serde(default, deserialize_with = "de_flag", skip_serializing_if = "std::ops::Not::not")]
     pub other_positions: bool,
     /// A point's label that fits nowhere on one line tries the same places on two ([`stacked`],
-    /// #3779). Off by default: placed so, it may take the place another label has today.
+    /// #3779). A polygon's goes first where it is whole inside the polygon, on one line or else on
+    /// two (#4855). Off by default: placed so, it may take the place another label has today.
     #[serde(default, deserialize_with = "de_flag", skip_serializing_if = "std::ops::Not::not")]
     pub stack: bool,
     /// A point's or a polygon's label that fits nowhere at its size tries smaller ones down to this
@@ -3578,6 +3621,16 @@ pub struct LabelClass {
     /// equal weights keep the layer above and the class listed first ahead.
     #[serde(default = "default_label_weight", deserialize_with = "de_label_weight", skip_serializing_if = "is_default_label_weight")]
     pub weight: u8,
+    /// What ranks the class's own labels where they compete (#4826), such as a town's population:
+    /// an expression, or one field's name in quotes. The higher number wins, and a feature without
+    /// a number comes last. It orders the labels after the weight, the layer and the class, and
+    /// leaves none out.
+    #[serde(default, deserialize_with = "crate::label_by::de_text", skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
+    /// The lower [`priority`](LabelClass::priority) wins instead, as for a road's class. False
+    /// without a priority.
+    #[serde(default, deserialize_with = "de_flag", skip_serializing_if = "std::ops::Not::not")]
+    pub priority_reversed: bool,
     /// The room (points, within [`LABEL_CLEARANCE`], [`DEFAULT_LABEL_CLEARANCE`] by default) its
     /// labels' text keeps free of other labels; two labels keep both their clearances apart.
     #[serde(
@@ -3641,6 +3694,15 @@ pub struct LabelClass {
     /// size and colour above alone).
     #[serde(default, skip_serializing_if = "crate::label_by::LabelBy::is_empty", deserialize_with = "crate::label_by::de_label_by")]
     pub by: crate::label_by::LabelBy,
+    // (New fields go last: a class written as a list is read in this order.)
+    /// The line from [`callout_from`](Self::callout_from) starts at a dot: the annotation was made
+    /// of a polygon's label, whose line has one where no marker is (#4825).
+    #[serde(default, deserialize_with = "de_flag", skip_serializing_if = "std::ops::Not::not")]
+    pub callout_dot: bool,
+    /// How the line of a label moved off its feature, by a callout or a repel, meets its name
+    /// (#4825).
+    #[serde(default, deserialize_with = "de_callout_style", skip_serializing_if = "CalloutStyle::is_simple")]
+    pub line_style: CalloutStyle,
 }
 
 /// A label moved by hand: its feature's id, and where its text is centred, in the layer's
@@ -3782,6 +3844,9 @@ pub struct LabelRepel {
     /// at a fixed number of pairs of boxes (labels piled on one spot): the labels then still
     /// overlapping are left out, those the usual placement showed shown where it put them.
     pub max_iterations: u32,
+    /// The most lines a crowded label's text may be broken into, at its spaces, where that leaves
+    /// it nearer its feature or clear of others (within [`REPEL_BREAKS`]); 1 breaks none.
+    pub breaks: u8,
 }
 
 impl Default for LabelRepel {
@@ -3793,6 +3858,7 @@ impl Default for LabelRepel {
             max_overlaps: Some(10),
             min_segment: 4.0,
             max_iterations: 2000,
+            breaks: 3,
         }
     }
 }
@@ -3818,9 +3884,10 @@ impl LabelRepel {
             "maxOverlaps" => self.max_overlaps = if v.is_null() { None } else { Some(number(&REPEL_OVERLAPS, true)? as u32) },
             "minSegment" => self.min_segment = number(&REPEL_SEGMENT, false)? as f32,
             "maxIterations" => self.max_iterations = number(&REPEL_ITERATIONS, true)? as u32,
+            "breaks" => self.breaks = number(&REPEL_BREAKS, true)? as u8,
             _ => {
                 return Err(format!(
-                    "repel has no {key:?}: it takes boxPadding, pointPadding, direction, maxOverlaps, minSegment and maxIterations"
+                    "repel has no {key:?}: it takes boxPadding, pointPadding, direction, maxOverlaps, minSegment, maxIterations and breaks"
                 ));
             }
         }
@@ -3862,6 +3929,8 @@ pub const REPEL_OVERLAPS: std::ops::RangeInclusive<f64> = 0.0..=1000.0;
 pub const REPEL_SEGMENT: std::ops::RangeInclusive<f64> = 0.0..=500.0;
 /// How many steps repelled labels are moved in at most.
 pub const REPEL_ITERATIONS: std::ops::RangeInclusive<f64> = 1.0..=10_000.0;
+/// How many lines a repelled label's text may be broken into at most.
+pub const REPEL_BREAKS: std::ops::RangeInclusive<f64> = 1.0..=3.0;
 
 /// A project file's repel: settings ([`LabelRepel::read`]); anything else repels nothing.
 fn de_repel<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<LabelRepel>, D::Error> {
@@ -3934,31 +4003,59 @@ fn is_left(a: &crate::layout::TextAlign) -> bool {
 /// equals), the spaces there left out. None for text without a space between words, or already on
 /// several lines.
 pub fn stacked(text: &str) -> Option<String> {
+    broken(text, 2)
+}
+
+/// `text` on `lines` lines, broken at the spaces that leave the longest line shortest (as early in
+/// the text as that allows), the spaces there left out. None for text already on several lines, or
+/// that fewer lines leave as short: without as many words, or with one as long as the rest.
+pub fn broken(text: &str, lines: usize) -> Option<String> {
     let text = text.trim_matches(' ');
-    if text.contains('\n') {
+    if text.contains('\n') || lines < 2 {
         return None;
     }
-    let all = text.chars().count();
-    // (The first space of a run: both its lines are the same wherever in it the text breaks.)
-    let (mut at, mut longest, mut before, mut last) = (None, usize::MAX, 0, ' ');
-    let mut spaces = 0;
-    for (i, c) in text.char_indices() {
-        if c == ' ' {
-            spaces += 1;
-        } else {
-            if last == ' ' && spaces > 0 {
-                let long = (before - spaces).max(all - before);
-                if long < longest {
-                    (at, longest) = (Some(i), long);
-                }
+    // Each word: where it starts and ends, in bytes and in characters.
+    let mut words: Vec<([usize; 2], [usize; 2])> = Vec::new();
+    let mut last = ' ';
+    for (n, (i, c)) in text.char_indices().enumerate() {
+        if c != ' ' {
+            let end = ([i + c.len_utf8()], [n + 1]);
+            match words.last_mut().filter(|_| last != ' ') {
+                Some(w) => (w.0[1], w.1[1]) = (end.0[0], end.1[0]),
+                None => words.push(([i, end.0[0]], [n, end.1[0]])),
             }
-            spaces = 0;
         }
         last = c;
-        before += 1;
     }
-    let (first, second) = text.split_at_checked(at?)?;
-    Some(format!("{}\n{second}", first.trim_end_matches(' ')))
+    // The lines (first and last word) with none longer than `most`, filled from the last one back;
+    // none when a word is longer.
+    let fill = |most: usize| {
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        for (k, w) in words.iter().enumerate().rev() {
+            match out.last_mut().filter(|l| words[l.1].1[1] - w.1[0] <= most) {
+                Some(l) => l.0 = k,
+                None if w.1[1] - w.1[0] <= most => out.push((k, k)),
+                None => return None,
+            }
+        }
+        Some(out)
+    };
+    let all = words.last()?.1[1];
+    // The shortest the longest of at most `n` lines can be.
+    let shortest = |n: usize| {
+        let (mut lo, mut hi) = (1, all);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if fill(mid).is_some_and(|l| l.len() <= n) { hi = mid } else { lo = mid + 1 }
+        }
+        lo
+    };
+    let most = shortest(lines);
+    if most >= shortest(lines - 1) {
+        return None;
+    }
+    let out: Option<Vec<&str>> = fill(most)?.iter().rev().map(|&(a, b)| text.get(words[a].0[0]..words[b].0[1])).collect();
+    Some(out?.join("\n"))
 }
 
 /// `text` broken into lines as `wrap_char` and `wrap_length` say: at each wrap character (left
@@ -4369,6 +4466,28 @@ fn de_guide<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<LabelGuide>
         .filter(|g| !g.layer.is_empty()))
 }
 
+/// How a label's callout line meets its name ([`LabelClass::line_style`], #4825).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CalloutStyle {
+    /// It ends by the name's letters.
+    #[default]
+    Simple,
+    /// The name is underlined and the line ends at the underline, as in a technical drawing's
+    /// callouts; a name under its feature, turned, curved or with a background takes the simple one.
+    Underline,
+}
+
+impl CalloutStyle {
+    pub fn is_simple(&self) -> bool {
+        *self == CalloutStyle::Simple
+    }
+}
+
+fn de_callout_style<'de, D: serde::Deserializer<'de>>(d: D) -> Result<CalloutStyle, D::Error> {
+    Ok(lenient::<D, CalloutStyle>(d)?.unwrap_or_default())
+}
+
 /// How a label along a line fits the room the line gives ([`LabelClass::fit`], #2265).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -4617,11 +4736,15 @@ impl LabelClass {
             overrun: None,
             show_all: false,
             weight: DEFAULT_LABEL_WEIGHT,
+            priority: None,
+            priority_reversed: false,
             clearance: DEFAULT_LABEL_CLEARANCE,
             remove_duplicates: None,
             callout: None,
             repel: None,
             callout_from: None,
+            callout_dot: false,
+            line_style: CalloutStyle::Simple,
             square_to: None,
             guide: None,
             fit: LabelFit::Off,
@@ -4719,13 +4842,14 @@ impl Labeling {
     }
 
     /// Turns the labels off and starts the Default class again on `ds`'s first name-like field
-    /// (`LabelClass::default_for`), keeping its name, clause, visibility and expressions by
-    /// feature (#2147; those reading the deleted field are removed before): its field was deleted.
+    /// (`LabelClass::default_for`), keeping its name, clause, visibility, expressions by feature
+    /// and priority (#2147; those reading the deleted field are removed before): its field was deleted.
     /// (A service refresh keeps Default's text symbol instead, and clears its field.)
     pub fn restart_default(&mut self, ds: &Dataset) {
         self.enabled = false;
         let old = std::mem::replace(&mut self.default, LabelClass::default_for(ds));
         (self.default.name, self.default.visible, self.default.where_, self.default.by) = (old.name, old.visible, old.where_, old.by);
+        (self.default.priority, self.default.priority_reversed) = (old.priority, old.priority_reversed);
     }
 
     /// Points every class on a field `ds` doesn't have at the Default class's field, or the first
@@ -4787,6 +4911,65 @@ impl Labeling {
         self.in_order().filter(|c| c.callout_line_unread(ds)).map(|c| c.name.clone()).collect()
     }
 
+    /// How many classes have a priority `ds` can't give ([`Labeling::priority_unread`]).
+    pub fn priorities_unread(&self, ds: &Dataset) -> usize {
+        self.priority_unread(ds).filter(|unread| *unread).count()
+    }
+
+    /// Whether each class, in order, has a priority that doesn't read on `ds`, as by a field it
+    /// lacks, or that gives a date, which is no number, for a row with all its fields filled in, or
+    /// passes on only dates where another field's value picks them (#4826): kept, and the labels it
+    /// gives no number come after any it gives one.
+    pub fn priority_unread<'a>(&'a self, ds: &'a Dataset) -> impl Iterator<Item = bool> + 'a {
+        use rustgis_data::{
+            FieldType, Value,
+            query::{Env, given_field, parse_fields, reads_field, value},
+        };
+        // Worked out on such a row, as only then is it known which branch of an `if` or a
+        // `coalesce` is reached.
+        let mut filled = Dataset::new("", ds.geometry_type, ds.fields.clone());
+        let example = |f: &rustgis_data::Field| match f.ty {
+            FieldType::Date => Value::parse("2026-01-02", f.ty),
+            ty if ty.is_temporal() => Value::parse("2026-01-02T03:04:05", ty),
+            ty => Value::parse("1", ty),
+        };
+        let row = ds.fields.iter().map(example).collect();
+        filled.push(None, row);
+        let env = Env::default();
+        let date = |i: usize| ds.fields.get(i).is_some_and(|f| f.ty.is_temporal());
+        let unread = move |c: &LabelClass| match c.priority.as_deref().map(|by| parse_fields(by, ds)) {
+            Some(Ok(e)) => {
+                matches!(value(&e, &filled, 0, &env), Value::Date(_) | Value::DateTime(_))
+                    // The branch reached can hang on another field's value, which that row makes up.
+                    || (given_field(&e, &date).is_some()
+                        && given_field(&e, &|i| !date(i)).is_none()
+                        && (0..ds.fields.len()).any(|i| !date(i) && reads_field(&e, i)))
+            }
+            Some(Err(_)) => true,
+            None => false,
+        };
+        self.in_order().map(unread)
+    }
+
+    /// The note for classes whose priority reads a field that was a number in `was` and is text in
+    /// `now`: kept, and without a loss code, as text that holds numbers still ranks and the values
+    /// aren't read here to tell (#4826).
+    pub fn priorities_now_text_note(&self, was: &[rustgis_data::Field], now: &Dataset) -> Option<rustgis_data::loss::Note> {
+        use rustgis_data::query::{parse_fields, reads_field};
+        let text = |i: &usize| {
+            let f = &now.fields[*i];
+            f.ty == rustgis_data::FieldType::Text
+                && was.iter().find(|b| b.name.eq_ignore_ascii_case(&f.name)).is_some_and(|b| b.ty.is_numeric())
+        };
+        let texts: Vec<usize> = (0..now.fields.len()).filter(text).collect();
+        let turned = |c: &&LabelClass| {
+            let reads = c.priority.as_deref().and_then(|by| parse_fields(by, now).ok());
+            reads.is_some_and(|e| texts.iter().any(|&i| reads_field(&e, i)))
+        };
+        let n = self.in_order().filter(turned).count();
+        (n > 0).then(|| format!("{n} label class(es) have a priority by a field that holds text now, so labels whose text is no number may lose their rank; give a numeric field or an expression of one").into())
+    }
+
     /// The note for a layer whose callout line settings `ds` can't give, kept and drawn without a
     /// line until the fields return; none when every setting reads.
     pub fn callout_lines_note(&self, ds: &Dataset) -> Option<rustgis_data::loss::Note> {
@@ -4799,13 +4982,29 @@ impl Labeling {
         })
     }
 
+    /// The notes for label settings `ds` can't give, kept until the fields return: callout lines
+    /// ([`Labeling::callout_lines_note`]) and priorities (#4826).
+    pub fn unread_notes(&self, ds: &Dataset) -> impl Iterator<Item = rustgis_data::loss::Note> + use<> {
+        self.callout_lines_note(ds).into_iter().chain(Self::priorities_note(self.priorities_unread(ds)))
+    }
+
+    /// The note for `n` classes of [`Labeling::priorities_unread`]; none for 0.
+    pub fn priorities_note(n: usize) -> Option<rustgis_data::loss::Note> {
+        (n > 0).then(|| {
+            rustgis_data::loss::Note::loss(
+                rustgis_data::loss::LossCode::DroppedLabelPriority,
+                format!("{n} label class(es) have a priority that doesn't read on the fields the layer gives now, or gives dates, so labels it gives no number come after any it gives one"),
+            )
+        })
+    }
+
     /// Takes the callout line setting off every class `unread` says of, returning their names: it is
     /// saved data, so each one is said, whether or not the class draws lines at the moment.
     pub fn drop_callout_lines(&mut self, unread: impl Fn(&[String; 2]) -> bool) -> Vec<String> {
         let mut dropped = Vec::new();
         for c in std::iter::once(&mut self.default).chain(self.classes.iter_mut()) {
             if c.callout_from.as_ref().is_some_and(&unread) {
-                c.callout_from = None;
+                (c.callout_from, c.callout_dot) = (None, false);
                 dropped.push(c.name.clone());
             }
         }
@@ -5090,6 +5289,31 @@ mod tests {
             ("Km\u{a0}0", None),
         ] {
             assert_eq!(stacked(text).as_deref(), lines, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_text_is_broken_where_its_longest_line_is_shortest() {
+        for (text, two, three) in [
+            ("Conceição do Mato Dentro", Some("Conceição do\nMato Dentro"), Some("Conceição\ndo Mato\nDentro")),
+            ("Santa Maria de Itabira", Some("Santa Maria\nde Itabira"), Some("Santa\nMaria de\nItabira")),
+            // Two words make two lines.
+            ("Nova Era", Some("Nova\nEra"), None),
+            // A third line no shorter than the longest word isn't taken.
+            ("Itamarandiba do Sul", Some("Itamarandiba\ndo Sul"), None),
+            (" a  b   c ", Some("a  b\nc"), Some("a\nb\nc")),
+            ("Itabira", None, None),
+            ("", None, None),
+            ("  ", None, None),
+            // On several lines already, joined by a space that keeps its words together, and written
+            // without spaces.
+            ("Rio\nde Janeiro", None, None),
+            ("Km\u{a0}10\u{a0}Sul", None, None),
+            ("東京都港区", None, None),
+        ] {
+            assert_eq!(broken(text, 2).as_deref(), two, "{text:?}");
+            assert_eq!(broken(text, 3).as_deref(), three, "{text:?}");
+            assert_eq!([broken(text, 0), broken(text, 1)], [None, None], "{text:?}");
         }
     }
 

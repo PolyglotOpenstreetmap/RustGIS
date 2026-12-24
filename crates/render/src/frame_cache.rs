@@ -1485,6 +1485,61 @@ mod tests {
         assert_eq!(opacities(&scene), vec![100], "the raster, the squares and the points in one picture");
     }
 
+    #[test]
+    fn two_tiles_with_the_same_name_and_repair_report_once_each_across_frames() {
+        let (mut map, view, _, _) = map();
+        crate::tiles::tests::serve();
+        for (path, overlay) in [("repaired.json", false), ("other-repaired.json", true)] {
+            let mut tile = rustgis_map::TileLayer::new("Rows", rustgis_map::TileKind::Raster, format!("https://tiles.test/{path}"));
+            assert!(tile.id.is_empty());
+            tile.overlay = overlay;
+            map.tiles.push(tile);
+        }
+        crate::render_complete(&mut map, &view).expect("tiles loaded");
+        let _ = crate::approximations::take();
+        render(&mut map, &view).expect("first frame");
+        render(&mut map, &view).expect("second frame");
+        let repairs: Vec<_> = crate::approximations::take()
+            .into_iter()
+            .filter(|n| n.loss == Some(rustgis_data::loss::LossCode::ChangedRepaired))
+            .map(|n| n.text)
+            .collect();
+        assert_eq!(repairs, ["Rows: source raster: took minzoom -5 as 0"; 2]);
+    }
+
+    #[test]
+    fn a_kept_basemap_reports_the_same_source_repair_after_notices_are_taken() {
+        let (mut map, view, _, above) = map();
+        crate::tiles::tests::serve();
+        map.tiles.push(rustgis_map::TileLayer::new("Fixed", rustgis_map::TileKind::Raster, "https://tiles.test/repaired.json"));
+        map.tiles.push(rustgis_map::TileLayer::new("Clean", rustgis_map::TileKind::Raster, "https://tiles.test/red/{z}/{x}/{y}.png"));
+        crate::render_complete(&mut map, &view).expect("tiles loaded");
+        let repairs = || {
+            crate::approximations::take()
+                .into_iter()
+                .filter(|n| n.loss == Some(rustgis_data::loss::LossCode::ChangedRepaired))
+                .map(|n| n.text)
+                .collect::<Vec<_>>()
+        };
+        let _ = repairs();
+        PICTURES.with_borrow_mut(Vec::clear);
+        render(&mut map, &view).expect("cold frame");
+        let cold = repairs();
+        assert_eq!(cold, ["Fixed: source raster: took minzoom -5 as 0"]);
+        // Tiles arriving in another test invalidate the cache. Check an actual reuse.
+        for step in 0..50u8 {
+            let layer = map.layer_mut(above).unwrap();
+            layer.renderer = Renderer::Single(rustgis_map::Symbol { fill: Rgba::rgb(step, 200, 30), ..layer.symbol(0) });
+            render(&mut map, &view).expect("redrawn");
+            let current = repairs();
+            if STARTED.get() == Some(1) {
+                assert_eq!(current, cold);
+                return;
+            }
+        }
+        panic!("no frame reused the basemap");
+    }
+
     /// Drawing again gives no more of a tile layer whose server has none of its tiles in view, so a
     /// frame with one is kept: restyling a layer over it draws that layer, and the layer is still said.
     #[test]
@@ -1734,5 +1789,42 @@ mod tests {
         // `draw` asserts exact pixel parity against a cold render.
         assert_eq!(draw(&mut map, &view), Some(0));
         assert_eq!(REUSED_LAYERS.get(), 2, "only the two unchanged layers are reused; direct-drawn transparency redraws");
+    }
+
+    /// A layer made wholly transparent and shown again, by its transparency or a group's, draws
+    /// at once from a kept frame as from nothing, on the CPU (its picture kept apart) and on the
+    /// GPU: no picture kept while it showed nothing stands in for it.
+    #[test]
+    fn a_layer_shown_again_from_none_is_drawn_at_once() {
+        let (map, view, below, above) = over_a_raster();
+        let raster = map.layers.last().map(|l| l.id).expect("the raster");
+        for id in [raster, below, above] {
+            for grouped in [false, true] {
+                for gpu in [false, true] {
+                    let mut map = map.clone();
+                    PICTURES.take();
+                    for transparency in [0.0, 100.0, 50.0, 100.0, 0.0] {
+                        map.groups.clear();
+                        let own = if grouped {
+                            let mut g = rustgis_map::LayerGroup::new("g");
+                            g.children = vec![id];
+                            g.transparency = transparency;
+                            map.groups.push(g);
+                            0.0
+                        } else {
+                            transparency
+                        };
+                        if let Some(l) = map.layer_mut(id) {
+                            l.transparency = own;
+                        }
+                        if gpu {
+                            draw_gpu(&mut map, &view);
+                        } else {
+                            draw(&mut map, &view);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

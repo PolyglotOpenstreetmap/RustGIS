@@ -86,6 +86,30 @@ fn an_export_reads_the_layer_as_it_is_now() {
     assert_eq!(exported(&mut s, "png"), [want]);
 }
 
+/// Bars left out past the chart's limit are dropped features, so strict callers see the loss.
+#[test]
+fn bars_left_out_carry_their_loss_code() {
+    use rustgis_data::loss::LossCode;
+    let mut s = shops();
+    let mark = s.notice_mark();
+    chart(&mut s, json!({"bars": 2}));
+    let losses: Vec<_> = s.notices_since(mark).iter().filter(|n| n.loss().is_some()).map(|n| (n.text.clone(), n.loss())).collect();
+    assert_eq!(losses.len(), 1, "{losses:?}");
+    assert!(losses[0].0.contains("1 left out") && losses[0].1 == Some(LossCode::DroppedFeature), "{losses:?}");
+}
+
+/// Bars clipped at a fixed maximum lose chart shape, so strict callers see the loss.
+#[test]
+fn bars_drawn_short_carry_their_loss_code() {
+    use rustgis_data::loss::LossCode;
+    let mut s = shops();
+    let mark = s.notice_mark();
+    chart(&mut s, json!({"max": 0.5}));
+    let losses: Vec<_> = s.notices_since(mark).iter().filter(|n| n.loss().is_some()).map(|n| (n.text.clone(), n.loss())).collect();
+    assert_eq!(losses.len(), 1, "{losses:?}");
+    assert!(losses[0].0.contains("drawn to the end of its bars' room") && losses[0].1 == Some(LossCode::DroppedChartShape), "{losses:?}");
+}
+
 #[test]
 fn a_map_series_export_says_a_pages_losses_once() {
     let mut s = shops();
@@ -110,12 +134,12 @@ fn an_export_names_charts_with_the_same_notice_in_one() {
     let ids: Vec<_> = (0..12).map(|_| chart(&mut s, json!({"bars": 2}))).collect();
     let other = chart(&mut s, json!({"bars": 1}));
     let said = exported(&mut s, "png");
-    assert_eq!(said.len(), 2, "{said:?}");
+    assert_eq!(said.len(), 1, "{said:?}");
     let named = |id: u64| format!("\"{}\" ({id})", s.project.layouts[0].element(id as u32).unwrap().name);
     let listed: Vec<_> = ids[..10].iter().map(|id| named(*id)).collect();
     let want = format!("12 charts ({} and 2 more): the chart draws 2 of 3 bars", listed.join(", "));
     assert!(said[0].starts_with(&want), "{said:?}");
-    assert!(said[1].starts_with(&format!("Chart {}: the chart draws 1 of 3 bars", named(other))), "{said:?}");
+    assert!(said[0].contains(&format!("Chart {}: the chart draws 1 of 3 bars", named(other))), "{said:?}");
 }
 
 #[test]
@@ -297,7 +321,7 @@ fn a_charts_form_is_set_refused_and_let_go() {
     assert!(refused.contains("can't be drawn as a treemap"), "{refused}");
     for bad in [json!("pie"), json!(3), json!(true)] {
         let refused = s.run("layout.update", &json!({"element": tree, "form": bad})).unwrap_err();
-        assert!(refused.contains("form is \"bars\" or \"treemap\""), "{bad}: {refused}");
+        assert!(refused.contains("form is \"bars\", \"treemap\" or \"range\""), "{bad}: {refused}");
     }
     // Taking a mean, it is drawn as bars again, and says so.
     let t = said(&mut s, "layout.update", json!({"element": tree, "statistic": "mean"}));
@@ -575,4 +599,287 @@ fn percent_is_said_where_it_isnt_read() {
     assert!(s.run("layout.update", &json!({"element": tm, "percent": [1]})).unwrap_err().contains("percent must be true or false"));
     let rect = s.run("layout.addElement", &json!({"kind": "rectangle"})).unwrap()["element"].as_u64().unwrap();
     assert!(s.run("layout.update", &json!({"element": rect, "percent": true})).unwrap_err().contains("only charts"));
+}
+
+/// A layout "Ranges" over a map with the points layer "Biomes": `name`, `mar` and `sep`, one row
+/// with only `mar` and one with neither (#5314).
+fn biomes() -> Session {
+    let mut s = Session::new(sample::world_project());
+    let fields = vec![Field::new("name", FieldType::Text), Field::new("mar", FieldType::Double), Field::new("sep", FieldType::Double)];
+    let mut ds = Dataset::new("Biomes", GeometryType::Point, fields);
+    let n = |v: Option<f64>| v.map_or(Data::Null, Data::Float);
+    for (name, mar, sep) in [("A", Some(0.8), Some(0.4)), ("B", Some(0.6), Some(0.7)), ("C", Some(0.5), None), ("D", None, None)] {
+        ds.push(Some(Geometry::Point(rustgis_data::Coord::new(0.0, 0.0))), vec![Data::Text(name.into()), n(mar), n(sep)]);
+    }
+    s.map_mut().add_dataset(ds);
+    s.run("layout.new", &json!({"name": "Ranges"})).unwrap();
+    s
+}
+
+/// A range (#5314) is added with its second field and drawn in every export, its ends in their
+/// colours; it says the rows it leaves out with one value or none, and a row past its maximum. It
+/// is refused without a second field, with one that isn't a number or counting; the keys it
+/// doesn't read are named, kept for bars, and bars keep its own keys; without its second field it
+/// is drawn as bars again, and says so.
+#[test]
+fn a_range_draws_two_fields_and_says_what_it_leaves_out() {
+    let mut s = biomes();
+    let p = json!({"kind": "chart", "layer": "Biomes", "field": "mar", "field2": "sep", "label": "name", "form": "range",
+                   "values": true, "endColors": ["#FF0000", "#0000FF"], "w": 120, "h": 60});
+    let mark = s.notice_mark();
+    let id = s.run("layout.addElement", &p).unwrap()["element"].as_u64().unwrap();
+    // The rows and features it leaves out are one loss, with its code, so `--strict` sees it.
+    let t: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss())).collect();
+    let one = "1 row of the chart left out: has a value in only one of mar and sep";
+    let neither = "1 feature of Biomes with no number in either mar or sep left out of the chart";
+    let left_out = format!("{one}; {neither}");
+    assert_eq!(t, [(left_out.clone(), Some(rustgis_data::loss::LossCode::DroppedFeature))]);
+    // A row past its maximum isn't drawn in full: a loss of its shape.
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": id, "max": 0.75})).unwrap();
+    let past = "1 row of the chart runs past its maximum of 0.75: drawn to the end of its scale";
+    let t: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss())).collect();
+    assert!(t.contains(&(past.to_string(), Some(rustgis_data::loss::LossCode::DroppedChartShape))), "{t:?}");
+    for ext in ["png", "pdf", "svg"] {
+        assert_eq!(exported(&mut s, ext), [of(&s, id, &left_out), of(&s, id, past)], "{ext}");
+    }
+    // Its ends are drawn in their colours, through the same path as every other shape.
+    let dir = std::env::temp_dir().join(format!("rustgis-5314-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("range.svg");
+    s.run("layout.export", &json!({"path": path})).unwrap();
+    let svg = std::fs::read_to_string(&path).unwrap().to_lowercase();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(svg.contains("#ff0000") && svg.contains("#0000ff"), "both ends");
+    // Refused without a second field, with one that isn't a number, or counting.
+    let base = json!({"kind": "chart", "layer": "Biomes", "field": "mar", "form": "range"});
+    let refused = s.run("layout.addElement", &base).unwrap_err();
+    assert!(refused.contains("can't be drawn as a range: it has no second field (field2)"), "{refused}");
+    let mut text = base.clone();
+    text["field2"] = json!("name");
+    assert!(s.run("layout.addElement", &text).unwrap_err().contains("'name' isn't a numeric field"));
+    let mut count = text.clone();
+    (count["field2"], count["group"], count["statistic"]) = (json!("sep"), json!("name"), json!("count"));
+    assert!(s.run("layout.addElement", &count).unwrap_err().contains("a count of each group's features is the same"));
+    for bad in [json!(["#FF0000"]), json!("#FF0000"), json!(["#FF0000", 3])] {
+        assert!(
+            s.run("layout.update", &json!({"element": id, "endColors": bad})).unwrap_err().contains("endColors is two colours"),
+            "{bad}"
+        );
+    }
+    // What it doesn't read is named and kept, and a range's own keys are kept on bars.
+    let t = said(&mut s, "layout.update", json!({"element": id, "other": true, "mirror": true}));
+    assert!(t.iter().any(|t| t == "a range doesn't read other, mirror: kept for when the chart is drawn as bars"), "{t:?}");
+    let t = said(&mut s, "layout.update", json!({"element": id, "field2": ""}));
+    let again = "the chart is drawn as bars again, no longer as a range: it has no second field (field2) to draw each row to, \
+                 nor a group whose least and greatest values to draw";
+    let as_bars = [
+        again,
+        "1 feature of Biomes with no number in mar left out of the chart",
+        "1 bar of the chart runs past its maximum of 0.75: drawn to the end of its bars' room",
+    ];
+    assert_eq!(t, as_bars, "nothing said of a field2 taken away");
+    // Added with no second field, it says only what bars leave out.
+    let blank = json!({"kind": "chart", "layer": "Biomes", "field": "mar", "field2": ""});
+    assert_eq!(said(&mut s, "layout.addElement", blank), ["1 feature of Biomes with no number in mar left out of the chart"]);
+    let t = said(&mut s, "layout.update", json!({"element": id, "endColors": null, "field2": "sep"}));
+    assert!(t.iter().any(|t| t == "only a range reads field2: kept for when the chart is drawn as one"), "{t:?}");
+    s.run("layout.update", &json!({"element": id, "form": "range"})).unwrap();
+    let kind = &s.project.layouts[0].element(id as u32).unwrap().kind;
+    assert!(matches!(kind, rustgis_map::layout::ElementKind::Chart { end_colors: None, .. }) && kind.chart_uses_range());
+    assert_eq!(kind.chart_form(), Some(rustgis_map::layout::ChartForm::Range));
+}
+
+/// A range's scale (#5314) runs between a minimum and maximum of any two numbers, and its key takes
+/// names for its ends: each is refused when it isn't one, said when it isn't read or a row runs past
+/// it, and kept on bars; a name too wide is a loss. A maximum not above 0 goes with its second field.
+#[test]
+fn a_range_takes_a_minimum_a_maximum_and_names_for_its_ends() {
+    use rustgis_data::loss::LossCode;
+    use rustgis_map::layout::ElementKind;
+    let mut s = biomes();
+    let p = json!({"kind": "chart", "layer": "Biomes", "field": "mar", "field2": "sep", "form": "range", "orientation": "vertical",
+                   "min": 0.5, "max": 1, "endNames": ["March", ""], "w": 120, "h": 60});
+    let mark = s.notice_mark();
+    let id = s.run("layout.addElement", &p).unwrap()["element"].as_u64().unwrap();
+    let t: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss())).collect();
+    let past = "1 row of the chart runs past its minimum of 0.5: drawn to the start of its scale";
+    assert!(t.contains(&(past.to_string(), Some(LossCode::DroppedChartShape))), "{t:?}");
+    let kind = |s: &Session| s.project.layouts[0].element(id as u32).unwrap().kind.clone();
+    assert_eq!(kind(&s).chart_end_names(), Some(["March".to_string(), "sep".to_string()]));
+    let look = kind(&s).chart_look().unwrap();
+    assert_eq!((look.min, look.max, look.orientation), (Some(0.5), Some(1.0), rustgis_map::layout::Orientation::Vertical));
+    // One it doesn't take is said, and its scale is its rows' own.
+    let t = said(&mut s, "layout.update", json!({"element": id, "min": "auto", "max": -3}));
+    assert!(
+        t.iter().any(|t| t == "the chart's maximum of -3 isn't above its smallest value, 0.4: its scale ends at its rows' own"),
+        "{t:?}"
+    );
+    let t = said(&mut s, "layout.update", json!({"element": id, "min": 2, "max": null}));
+    assert!(
+        t.iter().any(|t| t == "the chart's minimum of 2 isn't below its largest value, 0.8: its scale starts at its rows' own"),
+        "{t:?}"
+    );
+    // Both ends past its values are taken together; one let go, by null too, leaves the other alone.
+    let alone = "the chart's minimum of 2 isn't below its largest value, 0.8: its scale starts at its rows' own";
+    let t = said(&mut s, "layout.update", json!({"element": id, "min": 2, "max": 3}));
+    assert!(!t.iter().any(|t| t == alone), "{t:?}");
+    let t = said(&mut s, "layout.update", json!({"element": id, "max": null}));
+    assert!(t.iter().any(|t| t == alone), "{t:?}");
+    for (bad, why) in [
+        (json!({"max": 1}), "a range's min is below its max: 2 isn't below 1"),
+        (json!({"min": "low"}), "min is a number"),
+        (json!({"max": "high"}), "max is a number, or"),
+        (json!({"endNames": ["March"]}), "endNames is two texts"),
+        (json!({"endNames": ["March", 9]}), "endNames is two texts"),
+        (json!({"endNames": ["x".repeat(101), ""]}), "endNames"),
+    ] {
+        let mut p = bad.clone();
+        p["element"] = json!(id);
+        let refused = s.run("layout.update", &p).unwrap_err();
+        assert!(refused.contains(why), "{bad}: {refused}");
+    }
+    // A name too wide for the chart is cut in its key, a loss.
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": id, "min": null, "endNames": ["W".repeat(100), "sep"], "w": 40})).unwrap();
+    let cut = "1 name of the chart's key is cut short with \"…\" to its width, until the chart is wider or the names shorter";
+    let t: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss())).collect();
+    assert!(t.iter().any(|(t, c)| t.contains(cut) && *c == Some(LossCode::DroppedChartShape)), "{t:?}");
+    // Kept on bars, where a notice says so; a maximum below 0 only a range draws to.
+    s.run("layout.update", &json!({"element": id, "min": -9, "max": -1})).unwrap();
+    s.run("layout.update", &json!({"element": id, "form": "bars"})).unwrap();
+    let t = said(&mut s, "layout.update", json!({"element": id, "min": -8, "endNames": ["a", "b"]}));
+    assert!(t.iter().any(|t| t == "only a range reads endNames, min: kept for when the chart is drawn as one"), "{t:?}");
+    assert!(s.run("layout.update", &json!({"element": id, "max": -1})).unwrap_err().contains("max is a number above 0"));
+    assert!(matches!(kind(&s), ElementKind::Chart { min: Some(-8.0), max: Some(-1.0), .. }));
+    let t = said(&mut s, "layout.update", json!({"element": id, "field2": ""}));
+    let gone = "the chart no longer ends at its maximum of -1: only a range's scale ends at one not above 0";
+    assert!(t.iter().any(|t| t == gone), "{t:?}");
+    s.run("layout.update", &json!({"element": id, "min": null, "endNames": null})).unwrap();
+    assert!(!kind(&s).chart_uses_range() && matches!(kind(&s), ElementKind::Chart { max: None, .. }));
+    // Only charts take the names; a profile keeps a `min` of its own.
+    let rect = s.run("layout.addElement", &json!({"kind": "rectangle"})).unwrap()["element"].as_u64().unwrap();
+    assert!(s.run("layout.update", &json!({"element": rect, "endNames": ["a", "b"]})).unwrap_err().contains("only charts"));
+}
+
+/// Grouped without a second field, a range (#5314) draws each group's least and greatest value: it
+/// says what they leave out and that it reads no statistic, takes a maximum below 0, and is refused
+/// for a field that isn't a number, which a count charts. Only a range orders by difference.
+#[test]
+fn a_range_of_one_grouped_field_says_what_it_reads() {
+    use rustgis_map::layout::{ChartForm, ChartOrder, ElementKind};
+    let mut s = biomes();
+    let p = json!({"kind": "chart", "layer": "Biomes", "field": "mar", "group": "name", "form": "range", "order": "difference"});
+    let t = said(&mut s, "layout.addElement", p);
+    assert_eq!(t, ["1 feature of Biomes with no number in mar left out of the minimum and maximum of mar"]);
+    let id = u64::from(s.project.layouts[0].elements.last().unwrap().id);
+    let kind = |s: &Session| s.project.layouts[0].element(id as u32).unwrap().kind.clone();
+    assert_eq!(kind(&s).chart_form(), Some(ChartForm::Range));
+    let t = said(&mut s, "layout.update", json!({"element": id, "statistic": "count"}));
+    let unread = "a range with no field2 draws each group's least and greatest value: its statistic is kept for when it has one";
+    assert!(t.iter().any(|t| t == unread), "{t:?}");
+    // A blank field2, from a hand-edited file, is as none.
+    let set = |s: &mut Session, to: Option<&str>| {
+        if let ElementKind::Chart { field2, .. } = &mut s.project.layouts[0].elements.last_mut().unwrap().kind {
+            *field2 = to.map(String::from);
+        }
+    };
+    set(&mut s, Some(" "));
+    let t = said(&mut s, "layout.update", json!({"element": id, "endNames": ["Least", ""], "max": 5}));
+    assert_eq!(t, ["1 feature of Biomes with no number in mar left out of the minimum and maximum of mar"]);
+    set(&mut s, None);
+    // A field2 can't come while it counts; with a mean it draws the means of both, and without it
+    // again the groups' own least and greatest values.
+    let counting = s.run("layout.update", &json!({"element": id, "field2": "sep", "form": "range"})).unwrap_err();
+    assert!(counting.contains("a count of each group's features is the same for both its fields"), "{counting}");
+    s.run("layout.update", &json!({"element": id, "field2": "sep", "statistic": "mean"})).unwrap();
+    assert_eq!(kind(&s).chart_title().as_deref(), Some("Mean of mar and sep by name"));
+    s.run("layout.update", &json!({"element": id, "field2": "", "max": -1})).unwrap();
+    assert_eq!(kind(&s).chart_title().as_deref(), Some("Minimum and maximum of mar by name"));
+    assert!(matches!(kind(&s), ElementKind::Chart { max: Some(-1.0), form: ChartForm::Range, .. }));
+    // As bars its maximum below 0 is let go, and said; the order is kept, and said.
+    let t = said(&mut s, "layout.update", json!({"element": id, "form": "bars"}));
+    assert!(t.iter().any(|t| t.starts_with("the chart no longer ends at its maximum of -1")), "{t:?}");
+    assert!(matches!(kind(&s), ElementKind::Chart { max: None, form: ChartForm::Bars, .. }));
+    let t = said(&mut s, "layout.update", json!({"element": id, "order": "difference"}));
+    let kept = "only a range orders by difference: bars go largest first, and the order is kept for when the chart is drawn as one";
+    assert!(t.iter().any(|t| t == kept), "{t:?}");
+    assert!(matches!(kind(&s), ElementKind::Chart { order: ChartOrder::Difference, .. }));
+    assert!(s.run("layout.update", &json!({"element": id, "order": "gap"})).unwrap_err().contains("category, layer or difference"));
+    // A count charts names; their least and greatest have no number.
+    s.run("layout.update", &json!({"element": id, "statistic": "count", "field": "name"})).unwrap();
+    let texts = s.run("layout.update", &json!({"element": id, "form": "range"})).unwrap_err();
+    assert!(texts.contains("'name' isn't a numeric field"), "{texts}");
+    assert_eq!(kind(&s).chart_form(), Some(ChartForm::Bars), "left as it was");
+}
+
+/// Grouped, a range (#5314) says the features each field's statistic leaves out, not the chart,
+/// and its rows past a number's range; a second field gone from its layer draws it as bars and
+/// says so, as does a stale second field kept on bars when it is made a range again.
+#[test]
+fn a_grouped_range_says_each_fields_losses_and_a_second_field_gone() {
+    let mut s = Session::new(sample::world_project());
+    let fields =
+        ["zone", "mar", "sep", "huge"].iter().map(|f| Field::new(*f, if *f == "zone" { FieldType::Text } else { FieldType::Double }));
+    let mut ds = Dataset::new("Zones", GeometryType::Point, fields.collect());
+    let n = |v: Option<f64>| v.map_or(Data::Null, Data::Float);
+    for (zone, mar, sep, huge) in
+        [("x", Some(1.0), Some(2.0), f64::MAX), ("x", Some(3.0), None, f64::MAX), ("y", None, None, 1.0), ("y", Some(4.0), Some(5.0), 2.0)]
+    {
+        ds.push(
+            Some(Geometry::Point(rustgis_data::Coord::new(0.0, 0.0))),
+            vec![Data::Text(zone.into()), n(mar), n(sep), Data::Float(huge)],
+        );
+    }
+    s.map_mut().add_dataset(ds);
+    s.run("layout.new", &json!({"name": "Zones"})).unwrap();
+    let p = json!({"kind": "chart", "layer": "Zones", "field": "mar", "field2": "sep", "group": "zone", "statistic": "mean",
+                   "form": "range", "w": 120, "h": 60});
+    use rustgis_data::loss::LossCode;
+    let coded = |s: &mut Session, command: &str, p: Value| {
+        let mark = s.notice_mark();
+        s.run(command, &p).unwrap();
+        s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss())).collect::<Vec<_>>()
+    };
+    let t = coded(&mut s, "layout.addElement", p.clone());
+    let (mar, sep) = (
+        "1 feature of Zones with no number in mar left out of the mean of mar",
+        "2 features of Zones with no number in sep left out of the mean of sep",
+    );
+    assert_eq!(t, [(format!("{mar}; {sep}"), Some(LossCode::DroppedFeature))]);
+    let mut sum = p.clone();
+    (sum["field"], sum["statistic"]) = (json!("huge"), json!("sum"));
+    let t = coded(&mut s, "layout.addElement", sum);
+    let past = "1 row of the chart left out: its statistic is past a number's range";
+    // Joined with the other features it leaves out, of the same code.
+    assert!(t.iter().any(|(t, c)| t.contains(past) && *c == Some(LossCode::DroppedFeature)), "{t:?}");
+    // Past its limit of rows, those left out are a loss too, said with the others of their code.
+    let one_row = json!({"kind": "chart", "layer": "Zones", "field": "mar", "field2": "sep", "form": "range", "bars": 1});
+    let t = coded(&mut s, "layout.addElement", one_row);
+    let limit = "the chart draws 1 of 2 rows: 1 left out (\"bars\" draws up to 100)";
+    assert!(t.iter().any(|(t, c)| t.starts_with(limit) && *c == Some(LossCode::DroppedFeature)), "{t:?}");
+    // Its second field gone from the layer, it is drawn as bars and says so; a stale one kept on
+    // bars made a range again says so too.
+    let ungrouped = json!({"kind": "chart", "layer": "Zones", "field": "mar", "field2": "sep", "form": "range"});
+    let id = s.run("layout.addElement", &ungrouped).unwrap()["element"].as_u64().unwrap();
+    s.run("layout.update", &json!({"element": id, "form": "bars"})).unwrap();
+    // A treemap keeping a second field reads it as a treemap still once it is gone.
+    let treemap = json!({"kind": "chart", "layer": "Zones", "field": "mar", "field2": "sep", "form": "treemap"});
+    let tm = s.run("layout.addElement", &treemap).unwrap()["element"].as_u64().unwrap();
+    s.run("edit.deleteField", &json!({"layer": "Zones", "field": "sep"})).unwrap();
+    let t = said(&mut s, "layout.update", json!({"element": tm, "orientation": "vertical"}));
+    assert!(t.iter().any(|t| t.starts_with("a treemap doesn't read orientation")), "{t:?}");
+    s.run("layout.removeElement", &json!({"element": tm})).unwrap();
+    let t = coded(&mut s, "layout.update", json!({"element": id, "form": "range"}));
+    let gone = "the chart is drawn as bars, not as a range: Zones has no field 'sep' to draw each row to";
+    assert!(t.iter().any(|(t, c)| t == gone && *c == Some(LossCode::DroppedChartShape)), "{t:?}");
+    // Drawn as bars, it reads its orientation: no notice says a range doesn't.
+    let t = said(&mut s, "layout.update", json!({"element": id, "orientation": "vertical"}));
+    assert!(!t.iter().any(|t| t.contains("doesn't read")), "{t:?}");
+    // Its maximum below 0 is a range's: its bars take their own, and none is said to run past it.
+    let t = said(&mut s, "layout.update", json!({"element": id, "max": -1}));
+    assert!(t.iter().any(|t| t == gone) && !t.iter().any(|t| t.contains("past its maximum")), "{t:?}");
+    let e = exported(&mut s, "png");
+    // Said on export too, joined with the other charts whose field2 is gone.
+    assert!(e.iter().any(|t| t.starts_with("4 charts") && t.ends_with(gone)), "{e:?}");
 }

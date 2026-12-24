@@ -173,97 +173,68 @@ pub fn commands() -> Vec<C> {
             Ok(json!({"keyframes": m.animation.len()}))
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .params(r#"{"index"?: number (the last one when omitted), "all"?: bool}"#),
-        C::new("animation.export", "Export Animation", "View › Animation", |s, p| {
-            let written = s.notice_mark();
-            // As the Export Animation button says: its frames are drawn on the one thread the
-            // browser has.
-            if s.downloads_files() {
-                return Err("exporting animations needs the desktop app".into());
-            }
-            let path = ps(p, "path").ok_or("path is required (a .zip of PNG frames)")?.to_string();
-            if !path.to_ascii_lowercase().ends_with(".zip") {
-                return Err("path must end in .zip (PNG frames); video and GIF aren't written by animation.export".into());
-            }
-            let (bytes, middle) = animation_zip(s, p)?;
-            rustgis_data::io::write_atomic(std::path::Path::new(&path), &bytes).map_err(|e| format!("{path}: {e}"))?;
-            // Said of a file written.
-            if let Some(note) = middle {
-                s.say(note);
-            }
-            s.retain_written_notices(written);
-            Ok(json!({"path": path, "bytes": bytes.len()}))
-        }).inputs(map_render_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+        C::new("animation.export", "Export Animation", "View › Animation", |s, p| super::exports::write_here(s, p, "animation.export"))
+        .inputs(map_render_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+        .export("Export Animation", animation_work)
         .view()
         .params(r#"{"path": "*.zip", "fps"?: 1..30, "width"?: px (64 to 1920, 640 by default), "height"?: px (64 to 1080, 400 by default)} (a value outside its range is refused; the map view at its current size, at each keyframe's centre, scale, bearing and pitch, is fitted into each frame, as share.exportMap does)"#),
         // Profiles.
         C::new("profile.create", "Create Profile", "View › Profile Viewing", |s, p| {
             let pts = points(p)?;
-            profile(s, p, &pts)
-        }).roles(&[]).effects(crate::policy::Effects::NONE)
+            profile(s, p, &pts, "Create Profile")
+        }).read_ahead("Create Profile", true, |s, p, _| Ok(profile_ahead(s, "profile.create", p).into()))
+        .roles(&[]).effects(crate::policy::Effects::NONE)
         .view()
-        .params(r#"{"layer": elevation raster name|id, "points": [[lon, lat], …], "samples"?: number}"#),
+        .params(r#"{"layer": elevation raster name|id, "points": [[lon, lat], …], "samples"?: whole number 2 to 10000 (default 200; above 10000 is capped at 10000, with a notice)}"#),
         C::new("profile.autoComplete", "Auto-complete Profile", "View › Profile Viewing", |s, p| {
-            // Continue the line from its first point through its second to the raster's edge.
-            let pts = points(p)?;
-            let (a, b2) = (pts.first().copied().ok_or("give two points")?, pts.get(1).copied().ok_or("give two points")?);
-            let r = dem(s, p)?;
-            let e = r.extent();
-            let (dx, dy) = (b2.x - a.x, b2.y - a.y);
-            if dx == 0.0 && dy == 0.0 {
-                return Err("the two points are the same".into());
-            }
-            let mut t = 1.0;
-            while t < 1e4 && e.contains(Coord::new(a.x + dx * t * 1.1, a.y + dy * t * 1.1)) {
-                t *= 1.1;
-            }
-            profile(s, p, &[a, Coord::new(a.x + dx * t, a.y + dy * t)])
-        }).roles(&[]).effects(crate::policy::Effects::NONE)
+            let path = auto_complete_path(s, p)?;
+            profile(s, p, &path, "Auto-complete Profile")
+        }).read_ahead("Auto-complete Profile", true, |s, p, _| Ok(profile_ahead(s, "profile.autoComplete", p).into()))
+        .roles(&[]).effects(crate::policy::Effects::NONE)
         .view()
-        .params(r#"{"layer": elevation raster name|id, "samples"?: number (default 200), "points": [[lon, lat], [lon, lat]] (a start and a direction)}"#),
+        .params(r#"{"layer": elevation raster name|id, "samples"?: whole number 2 to 10000 (default 200; above 10000 is capped at 10000, with a notice), "points": [[lon, lat], [lon, lat]] (a start and a direction)}"#),
         C::new("profile.crossSection", "Cross Section", "View › Profile Viewing", |s, p| {
-            // Across a line at a point: perpendicular, `width` metres long.
-            let pts = points(p)?;
-            let (a, b2) =
-                (pts.first().copied().ok_or("give the line's two points")?, pts.get(1).copied().ok_or("give the line's two points")?);
-            let t = f(p, "at").unwrap_or(0.5).clamp(0.0, 1.0);
-            let mid = Coord::new(a.x + (b2.x - a.x) * t, a.y + (b2.y - a.y) * t);
-            let k = mid.y.to_radians().cos().max(0.01);
-            let (dx, dy) = ((b2.x - a.x) * k, b2.y - a.y);
-            let len = (dx * dx + dy * dy).sqrt().max(1e-12);
-            let half_deg = f(p, "width").unwrap_or(2000.0).clamp(1.0, 1e6) / 2.0 / 111_320.0;
-            let (nx, ny) = (-dy / len * half_deg / k, dx / len * half_deg);
-            profile(s, p, &[Coord::new(mid.x - nx, mid.y - ny), Coord::new(mid.x + nx, mid.y + ny)])
-        }).roles(&[]).effects(crate::policy::Effects::NONE)
+            let path = cross_section_path(p)?;
+            profile(s, p, &path, "Cross Section")
+        }).read_ahead("Cross Section", true, |s, p, _| Ok(profile_ahead(s, "profile.crossSection", p).into()))
+        .roles(&[]).effects(crate::policy::Effects::NONE)
         .view()
         .params(
-            r#"{"layer": elevation raster name|id, "samples"?: number (default 200), "points": [[lon, lat], [lon, lat]] (the line crossed), "at"?: 0..1 along it, "width"?: metres}"#,
+            r#"{"layer": elevation raster name|id, "samples"?: whole number 2 to 10000 (default 200; above 10000 is capped at 10000, with a notice), "points": [[lon, lat], [lon, lat]] (the line crossed), "at"?: 0..1 along it, "width"?: metres}"#,
         ),
         C::new("profile.alongLine", "Profile Along a Line", "View › Profile Viewing", |s, p| {
-            let (lines, _) = selected_lines(s, p, false)?;
+            let (lines, _) = selected_lines(s, p, false, Some(1))?;
             let first = lines.into_iter().next().ok_or("no line")?;
-            profile(s, p, &first)
-        }).inputs(profile_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
+            profile(s, p, &first, "Profile Along a Line")
+        }).read_ahead("Profile Along a Line", true, |s, p, _| Ok(profile_ahead(s, "profile.alongLine", p).into()))
+        .inputs(profile_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
         .view()
-        .params(r#"{"layer": elevation raster name|id, "samples"?: number (default 200), "lines": line layer, "row"?: number (the first selected when omitted)}"#),
+        .params(r#"{"layer": elevation raster name|id, "samples"?: whole number 2 to 10000 (default 200; above 10000 is capped at 10000, with a notice), "lines": line layer, "row"?: number (the first selected when omitted)}"#),
         C::new("profile.alongSelected", "Profile Along Selected Lines", "View › Profile Viewing", |s, p| {
-            let (lines, unplaced) = selected_lines(s, p, true)?;
+            let (samples, clamped_samples) = profile_samples(p)?;
+            let (lines, unplaced) = selected_lines(s, p, true, None)?;
             // The lines past the first 50 get no profile, and that is said (#1896).
             if lines.len() > MAX_PROFILED_LINES {
                 s.notify(format!("Profile Along Selected Lines: the first {MAX_PROFILED_LINES} of the {} lines are profiled", lines.len()), false);
             }
-            let out: Vec<Value> = lines.iter().take(MAX_PROFILED_LINES).map(|l| profile(s, p, l)).collect::<Result<_, _>>()?;
-            if unplaced > 0 {
-                s.say(rustgis_data::loss::Note::loss(
-                    rustgis_data::loss::LossCode::DroppedCalculationResult,
-                    format!(
-                        "Profile Along Selected Lines: {unplaced} line(s) have a place that can't be given in longitude/latitude, so they get no profile"
-                    ),
-                ));
-            }
+            let profiled: Vec<&[Coord]> = lines.iter().take(MAX_PROFILED_LINES).map(Vec::as_slice).collect();
+            // The ground under all of them read once, and said once.
+            let r = ground(s, p, &profiled, "Profile Along Selected Lines")?;
+            let read: Vec<(Value, (usize, usize))> = profiled.iter().map(|l| profile_on(&r, samples, l)).collect::<Result<_, _>>()?;
+            say_profile_samples(s, "Profile Along Selected Lines", clamped_samples);
+            let of_all = read.iter().fold((0, 0), |(none, of), (_, n)| (none + n.0, of + n.1));
+            let along = if read.len() == 1 { "the line" } else { "the lines" };
+            let out = read.into_iter().map(|(out, _)| out).collect();
+            // What has no elevation, points and whole lines, in one notice.
+            let unplaced = (unplaced > 0)
+                .then(|| format!("{unplaced} line(s) have a place that can't be given in longitude/latitude, so they get no profile"));
+            let said: Vec<String> = no_elevation(s, p, along, of_all, SUMMARY_LEAVES_OUT).into_iter().chain(unplaced).collect();
+            say_missing(s, "Profile Along Selected Lines", &said);
             Ok(Value::Array(out))
-        }).inputs(profile_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
+        }).read_ahead("Profile Along Selected Lines", true, |s, p, _| Ok(profile_ahead(s, "profile.alongSelected", p).into()))
+        .inputs(profile_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
         .view()
-        .params(r#"{"layer": elevation raster name|id, "samples"?: number (default 200), "lines": line layer}"#),
+        .params(r#"{"layer": elevation raster name|id, "samples"?: whole number 2 to 10000 (default 200; above 10000 is capped at 10000, with a notice), "lines": line layer}"#),
         // Infographics and diagnostics.
         C::new("info.infographic", "Infographics", "Home › Inspect", infographic).roles(&[]).effects(crate::policy::Effects::NONE)
             .view()
@@ -292,7 +263,7 @@ pub fn commands() -> Vec<C> {
                 let (area, bytes, notes) = super::field::package_output(s, p)?;
                 if let Err(e) = rustgis_data::io::write_atomic(std::path::Path::new(&path), &bytes) {
                     super::field::forget_new_areas(s, had);
-                    return Err(format!("{path}: {e}"));
+                    return Err(super::exports::io_error(&e, &path));
                 }
                 for note in notes { s.say(note); }
                 // A return written spends its package (only a field project's own identity).
@@ -458,6 +429,9 @@ pub fn commands() -> Vec<C> {
                 for (code, text) in crate::project::label_losses::effect_notices(m.layers.iter()) {
                     s.notify_loss(code, text);
                 }
+                for notice in m.tiles.iter().filter_map(super::tiles::ignored_tms) {
+                    s.notify(notice, false);
+                }
                 s.project.maps.push(m);
                 s.project.active_map = s.project.maps.len() - 1;
                 // Nor their generalisations out of range (#3145), which are set and said here.
@@ -551,7 +525,7 @@ pub(crate) fn places_in(m: &rustgis_map::Map, e: Extent, steps: u32) -> impl Ite
     let at = move |min: f64, side: f64, i: u32| min + side * f64::from(i) / f64::from(steps);
     (0..=steps)
         .flat_map(move |i| (0..=steps).map(move |j| Coord::new(at(e.min_x, e.width(), i), at(e.min_y, e.height(), j))))
-        .filter_map(move |c| m.to_lonlat(c))
+        .filter_map(move |c| m.to_lonlat_unnoted(c))
 }
 
 /// Connects active-map rendering to the common layer and raw tile route bindings.
@@ -600,14 +574,155 @@ fn dem(s: &Session, p: &Value) -> Result<std::sync::Arc<rustgis_data::raster::Ra
     super::raster::pixels_of(l.raster.as_ref(), &l.name, || format!("no raster layer '{}'", l.name))
 }
 
-/// An elevation profile with its summary.
-fn profile(s: &Session, p: &Value, path: &[Coord]) -> CmdResult {
+/// `profile.autoComplete`'s line: from its first point through its second on to the raster's edge.
+fn auto_complete_path(s: &Session, p: &Value) -> Result<[Coord; 2], String> {
+    let pts = points(p)?;
+    let (a, b2) = (pts.first().copied().ok_or("give two points")?, pts.get(1).copied().ok_or("give two points")?);
+    let e = dem(s, p)?.extent();
+    let (dx, dy) = (b2.x - a.x, b2.y - a.y);
+    if dx == 0.0 && dy == 0.0 {
+        return Err("the two points are the same".into());
+    }
+    let mut t = 1.0;
+    while t < 1e4 && e.contains(Coord::new(a.x + dx * t * 1.1, a.y + dy * t * 1.1)) {
+        t *= 1.1;
+    }
+    Ok([a, Coord::new(a.x + dx * t, a.y + dy * t)])
+}
+
+/// `profile.crossSection`'s line: across its two points' line at `at`, perpendicular, `width`
+/// metres long.
+fn cross_section_path(p: &Value) -> Result<[Coord; 2], String> {
+    let pts = points(p)?;
+    let (a, b2) = (pts.first().copied().ok_or("give the line's two points")?, pts.get(1).copied().ok_or("give the line's two points")?);
+    let t = f(p, "at").unwrap_or(0.5).clamp(0.0, 1.0);
+    let mid = Coord::new(a.x + (b2.x - a.x) * t, a.y + (b2.y - a.y) * t);
+    let k = mid.y.to_radians().cos().max(0.01);
+    let (dx, dy) = ((b2.x - a.x) * k, b2.y - a.y);
+    let len = (dx * dx + dy * dy).sqrt().max(1e-12);
+    let half_deg = f(p, "width").unwrap_or(2000.0).clamp(1.0, 1e6) / 2.0 / 111_320.0;
+    let (nx, ny) = (-dy / len * half_deg / k, dx / len * half_deg);
+    Ok([Coord::new(mid.x - nx, mid.y - ny), Coord::new(mid.x + nx, mid.y + ny)])
+}
+
+/// The read a profile `command` makes with `p` before it runs on the app's window thread, which
+/// doesn't wait for a file (#4740): for a layer read in place from a file, the part of its file
+/// under the line or lines the command profiles ([`super::workflows::ground_ahead`]), so that
+/// [`ground`] takes it. `None` for any other layer, for lines it can't make (the command says why
+/// as it runs), and in the browser.
+fn profile_ahead(s: &Session, command: &str, p: &Value) -> Option<super::reads::ReadWork> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let layer = super::given_layer(s.map(), p, "layer")?.ok()?;
+        let input = super::workflows::Input::of_layer(layer).ok()?;
+        input.file()?;
+        // Each line as the command itself reads it, named as it says what it read.
+        let (name, paths): (&'static str, Vec<Vec<Coord>>) = match command {
+            "profile.create" => ("Create Profile", vec![points(p).ok()?]),
+            "profile.autoComplete" => ("Auto-complete Profile", vec![auto_complete_path(s, p).ok()?.to_vec()]),
+            "profile.crossSection" => ("Cross Section", vec![cross_section_path(p).ok()?.to_vec()]),
+            "profile.alongLine" => ("Profile Along a Line", selected_lines(s, p, false, Some(1)).ok()?.0),
+            "profile.alongSelected" => ("Profile Along Selected Lines", selected_lines(s, p, true, Some(MAX_PROFILED_LINES)).ok()?.0),
+            _ => return None,
+        };
+        let paths: Vec<&[Coord]> = paths.iter().map(Vec::as_slice).collect();
+        if paths.is_empty() || paths.iter().any(|path| path.iter().any(|c| !c.is_finite())) {
+            return None;
+        }
+        super::workflows::ground_ahead(input, super::workflows::Along::of(&paths), name)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (s, command, p);
+        None
+    }
+}
+
+/// Whether the desktop app reads a file before profile `command` runs with `p` ([`profile_ahead`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn profile_reads_ahead(s: &Session, command: &str, p: &Value) -> bool {
+    profile_ahead(s, command, p).is_some()
+}
+
+/// The elevation raster `layer` names under `paths`, as [`super::workflows::ground_along`] reads it
+/// for `command`: for a layer read in place from a file, the part of its file under them (#4597).
+pub(super) fn ground(s: &mut Session, p: &Value, paths: &[&[Coord]], command: &str) -> Result<super::workflows::Read, String> {
+    if paths.iter().any(|path| path.iter().any(|c| !c.is_finite())) {
+        return Err("a coordinate is not a number".into());
+    }
+    let layer = super::given_layer(s.map(), p, "layer").ok_or("layer (an elevation raster) is required")??;
+    let input = super::workflows::Input::of_layer(layer)?;
+    super::workflows::ground_along(s, &input, &super::workflows::Along::of(paths), command)
+}
+
+/// Sample count for `profile.*`: a whole number from 2 to `MAX_PROFILE_SAMPLES` (default 200);
+/// above the cap it returns the cap and the asked count so the caller says so once the profile succeeds.
+fn profile_samples(p: &Value) -> Result<(usize, Option<u64>), String> {
+    let max = rustgis_analysis::rasterops::MAX_PROFILE_SAMPLES;
+    match p.get("samples").filter(|v| !v.is_null() && v.as_str().is_none_or(|t| !t.trim().is_empty())) {
+        None => Ok((200, None)),
+        Some(v) => {
+            let asked = super::whole_u64(v).filter(|&n| n >= 2).ok_or_else(|| format!("samples must be a whole number from 2 to {max}"))?;
+            if asked > max as u64 { Ok((max, Some(asked))) } else { Ok((asked as usize, None)) }
+        }
+    }
+}
+
+/// Emits one notice when `profile.*` capped `samples` to `MAX_PROFILE_SAMPLES`.
+fn say_profile_samples(s: &mut Session, command: &str, asked: Option<u64>) {
+    if let Some(asked) = asked {
+        let max = rustgis_analysis::rasterops::MAX_PROFILE_SAMPLES;
+        s.notify_text(
+            crate::notice_text::NoticeText::format(
+                "{command}: samples {asked} is above the most it takes (2 to {max}): using {max}",
+                [("command", command.to_string().into()), ("asked", asked.to_string().into()), ("max", max.to_string().into())],
+            ),
+            false,
+        );
+    }
+}
+
+/// An elevation profile along `path`, read for `command` ([`ground`]).
+fn profile(s: &mut Session, p: &Value, path: &[Coord], command: &str) -> CmdResult {
+    let (samples, clamped_samples) = profile_samples(p)?;
+    let r = ground(s, p, &[path], command)?;
+    let (out, read) = profile_on(&r, samples, path)?;
+    say_profile_samples(s, command, clamped_samples);
+    let said = no_elevation(s, p, "the line", read, SUMMARY_LEAVES_OUT);
+    say_missing(s, command, said.as_slice());
+    Ok(out)
+}
+
+/// What a profile's summary does with points that have no elevation ([`no_elevation`]).
+const SUMMARY_LEAVES_OUT: &str = "the minimum, maximum, gain and loss leave them out";
+
+/// How many points read along the line or lines (`along`) of a command run with `p` (a profile, or
+/// a distance over the surface) have no elevation (#4593), when any has none: `read` is how many
+/// have none, and how many there are ([`profile_on`]); `then` is what the command does with them.
+pub(super) fn no_elevation(s: &Session, p: &Value, along: &str, (none, of): (usize, usize), then: &str) -> Option<String> {
+    if none == 0 {
+        return None;
+    }
+    let layer = super::given_layer(s.map(), p, "layer").and_then(Result::ok).map_or_else(String::new, |l| format!(" {}", l.name));
+    Some(format!(
+        "{none} of {of} points along {along} are off the elevation raster{layer} or on no-data, so they have no elevation, and {then}"
+    ))
+}
+
+/// Says in one notice what `command` has no elevation for, if anything.
+pub(super) fn say_missing(s: &mut Session, command: &str, said: &[String]) {
+    if !said.is_empty() {
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedCalculationResult, format!("{command}: {}", said.join("; ")).into());
+    }
+}
+
+/// An elevation profile of `r` along `path`, with its summary, and how many of its points have no
+/// elevation, of how many ([`no_elevation`]).
+fn profile_on(r: &rustgis_data::raster::Raster, samples: usize, path: &[Coord]) -> Result<(Value, (usize, usize)), String> {
     if path.iter().any(|c| !c.is_finite()) {
         return Err("a coordinate is not a number".into());
     }
-    let r = dem(s, p)?;
-    let samples = p.get("samples").and_then(Value::as_u64).unwrap_or(200) as usize;
-    let prof = rustgis_analysis::rasterops::profile(&r, 0, path, samples);
+    let prof = rustgis_analysis::rasterops::profile(r, 0, path, samples);
     let zs: Vec<f64> = prof.iter().filter_map(|x| x.2).collect();
     if zs.is_empty() {
         return Err("the line doesn't cross the raster".into());
@@ -620,12 +735,14 @@ fn profile(s: &Session, p: &Value, path: &[Coord]) -> CmdResult {
         }
     }
     let rows: Vec<Value> = prof.iter().map(|(d, c, z)| json!({"distance": d, "lon": c.x, "lat": c.y, "elevation": z})).collect();
-    Ok(json!({"length": prof.last().map_or(0.0, |x| x.0), "min": lo, "max": hi, "gain": gain, "loss": loss, "samples": rows}))
+    let out = json!({"length": prof.last().map_or(0.0, |x| x.0), "min": lo, "max": hi, "gain": gain, "loss": loss, "samples": rows});
+    Ok((out, (prof.len() - zs.len(), prof.len())))
 }
 
 /// The chosen lines of the line layer `lines` names, in longitude/latitude, and how many of them
-/// were left out as a place of theirs can't be given there. Refused when none is left.
-fn selected_lines(s: &Session, p: &Value, all: bool) -> Result<(Vec<Vec<Coord>>, usize), String> {
+/// were left out as a place of theirs can't be given there. Refused when none is left. When `limit`
+/// is given, stops once that many usable lines have been collected.
+fn selected_lines(s: &Session, p: &Value, all: bool, limit: Option<usize>) -> Result<(Vec<Vec<Coord>>, usize), String> {
     let n = profile_lines(p)?;
     let l =
         s.map().layer_by_name(n).filter(|l| l.geometry_type() == GeometryType::Polyline).ok_or_else(|| format!("no line layer '{n}'"))?;
@@ -640,6 +757,9 @@ fn selected_lines(s: &Session, p: &Value, all: bool) -> Result<(Vec<Vec<Coord>>,
     let mut unplaced = 0usize;
     let to = l.dataset.lonlat_conversion().map_err(|e| format!("{n}: {e}"))?;
     for f in rows.iter().filter_map(|r| l.dataset.features.row(*r)) {
+        if limit.is_some_and(|max| out.len() >= max) {
+            break;
+        }
         let Some(g) = f.geometry().filter(|g| matches!(g, Geometry::Line(_))) else { continue };
         let Some(g) = rustgis_data::Dataset::converted_to_lonlat(&to, g) else {
             unplaced += 1;
@@ -659,9 +779,20 @@ fn selected_lines(s: &Session, p: &Value, all: bool) -> Result<(Vec<Vec<Coord>>,
     }
 }
 
-/// Every keyframe-to-keyframe move rendered as PNG frames in a zip.
-fn animation_zip(s: &mut Session, p: &Value) -> Result<(Vec<u8>, Option<rustgis_data::loss::Note>), String> {
-    let keys = s.map().animation.clone();
+/// Draws every keyframe-to-keyframe move as PNG frames in a zip. The frames are drawn from a copy
+/// of the map, as an orbit's are ([`super::view::orbit_work`]), so the view never moves: the app
+/// draws them on a thread of its own, with a frame a step of progress and Cancel between frames
+/// (#4600), and a script where it is called ([`super::exports::write_here`]).
+fn animation_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
+    // As the Export Animation button says: its frames are drawn on the one thread the browser has.
+    if s.downloads_files() {
+        return Err("exporting animations needs the desktop app".into());
+    }
+    let path = ps(p, "path").ok_or("path is required (a .zip of PNG frames)")?.to_string();
+    if !path.to_ascii_lowercase().ends_with(".zip") {
+        return Err("path must end in .zip (PNG frames); video and GIF aren't written by animation.export".into());
+    }
+    let keys = &s.map().animation;
     if keys.len() < 2 {
         return Err("add at least two keyframes".into());
     }
@@ -675,93 +806,99 @@ fn animation_zip(s: &mut Session, p: &Value) -> Result<(Vec<u8>, Option<rustgis_
     if count > 3000 || count as f64 * w * h > 1.5e9 {
         return Err(format!("the animation would have {count} frames at {w:.0} × {h:.0}; lower the fps, the durations or the size"));
     }
-    let saved = s.map().camera;
-    // Each frame is the map view at its current size, at the keyframe's centre, scale, bearing
-    // and pitch, fitted
-    // into the frame (as an exported map is: `share::map_png_unsaid`), not the middle of the view
-    // at the keyframe's scale (#4225).
-    let mut frames = Vec::new();
-    let mut n = 0;
+    let (mut map, view_size) = (s.map().detached(), s.view_size);
+    // What the layers read in place had still to say stays with the session; what the frames' reads
+    // note goes back to it as the export lands.
+    map.layers.iter_mut().filter_map(|l| l.source.as_mut()).for_each(rustgis_map::source::SourceLayer::leave_unsaid);
+    let cameras = animation_cameras(&mut map, fps)?;
     // The least of the view's width and height a frame holds ([`super::share::view_held`]), said
     // once.
-    let view_size = s.view_size;
-    let (mut least_wide, mut least_high) = (1.0f64, 1.0f64);
-    // A centre the map's projection can't place ends the export (#4600): drawn at the last centre
-    // placed, the frame would be off the keyframes' path. `between` names the keyframes.
-    let unplaced = |c: Coord, between: String| {
-        format!(
-            "the map's projection can't place the centre of a frame {between} ({:.4}, {:.4}): set the keyframes where the projection holds the path between them, or show the map in a world projection",
-            c.x, c.y
-        )
-    };
-    let mut render = |s: &mut Session, mc: Coord, scale: f64, (bearing, pitch): (f64, f64)| -> Result<(), String> {
-        let m = s.map_mut();
-        m.camera.center = mc;
-        m.set_scale(scale);
-        m.camera.set_bearing(bearing);
-        m.camera.set_pitch(pitch);
-        let (wide, high) = super::share::view_held(m.camera, view_size, Some(w), Some(h));
-        least_wide = least_wide.min(wide);
-        least_high = least_high.min(high);
-        let png = super::share::map_png_unsaid(s, Some(w), Some(h), Some(96.0))?;
-        n += 1;
-        frames.push((format!("frame_{n:04}.png"), png));
-        Ok(())
-    };
-    // What the frames say of their cast shadows and credits is said once, about the animation.
-    let result = super::share::saying_shadows(s, "The animation", |s| {
-        let mut result = Ok(());
-        'frames: for (k, pair) in keys.windows(2).enumerate() {
-            let [a, b2] = pair else { continue };
-            let steps = (b2.seconds * fps).round().max(1.0) as usize;
-            for i in 0..steps {
-                let t = i as f64 / steps as f64;
-                // Smooth in and out; scale changes geometrically.
-                let e = t * t * (3.0 - 2.0 * t);
-                let c = Coord::new(a.center.x + (b2.center.x - a.center.x) * e, a.center.y + (b2.center.y - a.center.y) * e);
-                let sc = rustgis_map::camera::scale_between(a.scale, b2.scale, e);
-                // Bearing and pitch eased as the centre is; a keyframe saved without them keeps
-                // the camera's (#4497).
-                let turn = Keyframe::turn_between(a, b2, e, (saved.bearing, saved.pitch));
-                let Some(mc) = s.map().to_map(c) else {
-                    // Counted from 1, with the indexes `animation.remove` takes, from 0.
-                    let between = if i == 0 {
-                        format!("at keyframe {} of {} (animation.remove's index {k})", k + 1, keys.len())
-                    } else {
-                        format!(
-                            "between keyframes {} and {} of {} (animation.remove's indexes {k} and {})",
-                            k + 1,
-                            k + 2,
-                            keys.len(),
-                            k + 1
-                        )
-                    };
-                    result = Err(unplaced(c, between));
-                    break 'frames;
-                };
-                if let Err(e) = render(s, mc, sc, turn) {
-                    result = Err(e);
-                    break 'frames;
-                }
-            }
-        }
-        if result.is_ok()
-            && let Some(last) = keys.last()
-        {
-            result = match s.map().to_map(last.center) {
-                Some(mc) => render(s, mc, last.scale, Keyframe::turn_between(last, last, 1.0, (saved.bearing, saved.pitch))),
-                None => {
-                    Err(unplaced(last.center, format!("at keyframe {0} of {0} (animation.remove's index {1})", keys.len(), keys.len() - 1)))
-                }
-            };
-        }
-        result
+    let least = cameras.iter().fold((1.0f64, 1.0f64), |(wide, high), camera| {
+        let held = super::share::view_held(*camera, view_size, Some(w), Some(h));
+        (wide.min(held.0), high.min(held.1))
     });
-    s.map_mut().camera = saved;
-    result?;
     let into = format!("{w:.0} × {h:.0} frames at every keyframe");
-    let middle = super::share::middle_only("The animation", &into, "some frames show", (least_wide, least_high), true);
-    Ok((rustgis_data::zip::write(&frames)?, middle))
+    let middle = super::share::middle_only("The animation", &into, "some frames show", least, true);
+    Ok(Box::new(move || {
+        let mut shadows = Vec::new();
+        let written = (|| {
+            let mut frames = cameras.iter();
+            let (made, said) = rustgis_render::shadows_said(|| {
+                super::time::animate(cameras.len(), None, |_| {
+                    map.camera = *frames.next().ok_or("the animation has no more frames")?;
+                    // The map view at its current size fitted into the frame, as an exported map is,
+                    // not the middle of the view at the keyframe's scale (#4225).
+                    super::share::png_of(&mut map, view_size, Some(w), Some(h), Some(96.0), &rustgis_data::capped::Limit::none())
+                })
+            });
+            let bytes = made?;
+            // What the frames said of their cast shadows and credits, once for the export.
+            shadows = super::share::shadow_warnings("The animation", said);
+            shadows.extend(middle);
+            rustgis_data::io::write_atomic(std::path::Path::new(&path), &bytes).map_err(|e| super::exports::io_error(&e, &path))?;
+            Ok(json!({"path": path, "bytes": bytes.len()}))
+        })();
+        let mut wrote = super::exports::drawn_with_notes(std::slice::from_ref(&map), Vec::new(), shadows, written, path)?;
+        map.layers.retain(|l| l.source.is_some());
+        if let Some(then) = wrote.then.take() {
+            wrote.then = Some(Box::new(move |s: &mut Session, answer: &mut Value| {
+                s.take_noted(map.layers.iter_mut());
+                then(s, answer)
+            }));
+        }
+        Ok(wrote)
+    }))
+}
+
+/// The camera of each frame of `map`'s animation at `fps`, at the keyframes' centre, scale, bearing
+/// and pitch and between them, found on `map`, a copy to draw. A centre the map's projection can't
+/// place is refused, naming the keyframes (#4600): drawn at the last centre placed, the frame would
+/// be off their path.
+fn animation_cameras(map: &mut rustgis_map::Map, fps: f64) -> Result<Vec<rustgis_map::camera::Camera>, String> {
+    let keys = map.animation.clone();
+    let saved = map.camera;
+    let mut cameras = Vec::new();
+    let mut place = |c: Coord, scale: f64, (bearing, pitch): (f64, f64), at: &dyn Fn() -> String| {
+        map.camera.center = map.to_map(c).ok_or_else(|| {
+            format!(
+                "the map's projection can't place the centre of a frame {} ({:.4}, {:.4}): set the keyframes where the projection holds the path between them, or show the map in a world projection",
+                at(), c.x, c.y
+            )
+        })?;
+        map.set_scale(scale);
+        map.camera.set_bearing(bearing);
+        map.camera.set_pitch(pitch);
+        cameras.push(map.camera);
+        Ok::<_, String>(())
+    };
+    // A keyframe counted from 1, with the index `animation.remove` takes, from 0.
+    let at_keyframe = |k: usize| format!("at keyframe {} of {} (animation.remove's index {k})", k + 1, keys.len());
+    for (k, pair) in keys.windows(2).enumerate() {
+        let [a, b2] = pair else { continue };
+        let steps = (b2.seconds * fps).round().max(1.0) as usize;
+        for i in 0..steps {
+            let t = i as f64 / steps as f64;
+            // Smooth in and out; scale changes geometrically.
+            let e = t * t * (3.0 - 2.0 * t);
+            let c = Coord::new(a.center.x + (b2.center.x - a.center.x) * e, a.center.y + (b2.center.y - a.center.y) * e);
+            let sc = rustgis_map::camera::scale_between(a.scale, b2.scale, e);
+            // Bearing and pitch eased as the centre is; a keyframe saved without them keeps the
+            // camera's (#4497).
+            let turn = Keyframe::turn_between(a, b2, e, (saved.bearing, saved.pitch));
+            place(c, sc, turn, &|| {
+                if i == 0 {
+                    return at_keyframe(k);
+                }
+                let (from, to, of) = (k + 1, k + 2, keys.len());
+                format!("between keyframes {from} and {to} of {of} (animation.remove's indexes {k} and {from})")
+            })?;
+        }
+    }
+    if let Some(last) = keys.last() {
+        let turn = Keyframe::turn_between(last, last, 1.0, (saved.bearing, saved.pitch));
+        place(last.center, last.scale, turn, &|| at_keyframe(keys.len() - 1))?;
+    }
+    Ok(cameras)
 }
 
 /// The project's size and the session's state (Diagnostic Monitor). Read-only, so the monitor can
@@ -1052,7 +1189,7 @@ fn same_on(a: rustgis_data::RowRef<'_>, b: rustgis_data::RowRef<'_>, map: &[Opti
     a.geometry() == b.geometry()
         && a.values().enumerate().all(|(i, v)| match map.get(i).copied().flatten() {
             Some(j) => b.value(j) == v,
-            None => !strict || *v == rustgis_data::Value::Null,
+            None => !strict || v == rustgis_data::Value::Null,
         })
 }
 
@@ -1196,7 +1333,7 @@ pub(crate) fn sync_area(s: &mut Session, ai: usize, edited: &rustgis_map::Map, p
                     b.geometry() != x.geometry()
                         || to_source.iter().enumerate().any(|(i, j)| {
                             j.is_some_and(|j| {
-                                to_base.get(i).copied().flatten().map_or(&rustgis_data::Value::Null, |k| b.value(k)) != x.value(j)
+                                to_base.get(i).copied().flatten().map_or(rustgis_data::ValueRef::Null, |k| b.value(k)) != x.value(j)
                             })
                         })
                 })
@@ -1248,10 +1385,11 @@ pub(crate) fn sync_area(s: &mut Session, ai: usize, edited: &rustgis_map::Map, p
                 let keep = !had.contains(&x.id()) || now_ids.contains(&x.id());
                 // Deleted offline but changed in the source meanwhile, a value in a field only the
                 // source has included.
-                if !keep && (changed_at_home(x) || source_only.iter().any(|&j| *x.value(j) != rustgis_data::Value::Null)) {
+                if !keep && (changed_at_home(x) || source_only.iter().any(|&j| x.value(j) != rustgis_data::Value::Null)) {
                     conflicts.push(tag(&lname, x.id()));
                     // The map's feature lost: every value it held, and its shape.
-                    let values = home_fields.iter().zip(x.values()).filter(|(_, v)| !v.is_null()).map(|(f, v)| (f.name.clone(), v.clone()));
+                    let values =
+                        home_fields.iter().zip(x.values()).filter(|(_, v)| !v.is_null()).map(|(f, v)| (f.name.clone(), v.to_value()));
                     lost.push(conflict(
                         package,
                         sl_id,
@@ -1294,7 +1432,7 @@ pub(crate) fn sync_area(s: &mut Session, ai: usize, edited: &rustgis_map::Map, p
                                     .enumerate()
                                     .filter_map(|(i, j)| j.map(|j| (j, f.value(i))))
                                     .filter(|(j, new)| x.value(*j) != *new)
-                                    .filter_map(|(j, _)| sl.dataset.fields.get(j).map(|h| (h.name.clone(), x.value(j).clone())))
+                                    .filter_map(|(j, _)| sl.dataset.fields.get(j).map(|h| (h.name.clone(), x.value(j).to_value())))
                                     .collect();
                                 let shape = (x.geometry() != f.geometry()).then(|| x.geometry().cloned());
                                 lost.push(conflict(package, sl_id, &lname, fid, ConflictKind::Replaced, values, shape));
@@ -1302,7 +1440,7 @@ pub(crate) fn sync_area(s: &mut Session, ai: usize, edited: &rustgis_map::Map, p
                             sl.dataset.features.set_geometry(r, f.geometry().cloned());
                             for (i, j) in to_source.iter().enumerate() {
                                 if let Some(j) = *j {
-                                    sl.dataset.features.set_value(r, j, f.value(i).clone());
+                                    sl.dataset.features.set_value(r, j, f.value(i).to_value());
                                 }
                             }
                             written.insert(fid);
@@ -1323,9 +1461,9 @@ pub(crate) fn sync_area(s: &mut Session, ai: usize, edited: &rustgis_map::Map, p
                                 .enumerate()
                                 .filter(|(i, (_, v))| {
                                     let old = was.and_then(|b| to_base.get(*i).copied().flatten().map(|k| b.value(k)));
-                                    old.unwrap_or(&rustgis_data::Value::Null) != *v
+                                    old.unwrap_or(rustgis_data::ValueRef::Null) != *v
                                 })
-                                .map(|(_, (h, v))| (h.name.clone(), v.clone()))
+                                .map(|(_, (h, v))| (h.name.clone(), v.to_value()))
                                 .collect();
                             let shape = was.is_none_or(|b| b.geometry() != f.geometry()).then(|| f.geometry().cloned());
                             lost.push(conflict(package, sl_id, &lname, fid, ConflictKind::Dropped, values, shape));
@@ -1342,7 +1480,7 @@ pub(crate) fn sync_area(s: &mut Session, ai: usize, edited: &rustgis_map::Map, p
                     let mut attrs = vec![rustgis_data::Value::Null; sl.dataset.fields.len()];
                     for (i, j) in to_source.iter().enumerate() {
                         if let Some(cell) = j.and_then(|j| attrs.get_mut(j)) {
-                            *cell = f.value(i).clone();
+                            *cell = f.value(i).to_value();
                         }
                     }
                     at.insert(id, sl.dataset.features.len());

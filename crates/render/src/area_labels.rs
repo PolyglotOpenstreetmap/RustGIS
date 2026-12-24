@@ -328,6 +328,11 @@ pub(super) fn glyphs(
 /// polygon with its outer ring wholly behind is left out, holes and all, as is a hole wholly
 /// behind. `None` when none is left.
 pub(super) fn screen_rings(ctx: &super::Ctx<'_>, polys: &[Vec<Vec<Coord>>]) -> Option<Vec<Vec<(f32, f32)>>> {
+    Some(screen_parts(ctx, polys)?.into_iter().flatten().collect())
+}
+
+/// [`screen_rings`], by part: each its outer ring, then its holes.
+fn screen_parts(ctx: &super::Ctx<'_>, polys: &[Vec<Vec<Coord>>]) -> Option<Vec<Vec<Vec<(f32, f32)>>>> {
     let near = |ring: &Vec<Coord>| {
         let mut e = Extent::EMPTY;
         ring.iter().for_each(|c| e.expand(*c));
@@ -338,18 +343,31 @@ pub(super) fn screen_rings(ctx: &super::Ctx<'_>, polys: &[Vec<Vec<Coord>>]) -> O
     let thinned = |ring: &Vec<Coord>| thin(ring, how, |c| (c.x, c.y));
     let Some(globe) = &ctx.globe else {
         let project = |c| ctx.screen(c).map(|(x, y)| (x as f32, y as f32));
-        return candidates.into_iter().flatten().map(|ring| thinned(ring).into_iter().map(project).collect()).collect();
+        let ring = |ring| thinned(ring).into_iter().map(project).collect();
+        return candidates.into_iter().map(|poly| poly.iter().map(ring).collect()).collect();
     };
     let cut = |ring: &Vec<Coord>| globe_outline(globe, thinned(ring));
-    let mut rings = Vec::new();
+    let mut parts = Vec::new();
     for poly in candidates {
         let mut cuts = poly.iter().map(cut);
         if let Some(outer) = cuts.next().filter(|outer| !outer.is_empty()) {
-            rings.push(outer);
-            rings.extend(cuts.filter(|hole| !hole.is_empty()));
+            parts.push(std::iter::once(outer).chain(cuts.filter(|hole| !hole.is_empty())).collect());
         }
     }
-    (!rings.is_empty()).then_some(rings)
+    (!parts.is_empty()).then_some(parts)
+}
+
+/// The outline of a whole polygon on the screen, near the view, for how much of its name is over it
+/// (#4825): each part's rings as [`screen_rings`] gives them, cut a little past the view.
+pub(super) fn ground(ctx: &super::Ctx<'_>, polys: &[Vec<Vec<Coord>>]) -> Option<crate::label_line::Ground> {
+    let past = f64::from(super::LabelGrid::MARGIN);
+    let near = Extent { min_x: -past, min_y: -past, max_x: ctx.view.width + past, max_y: ctx.view.height + past };
+    let cut = |ring: Vec<(f32, f32)>| {
+        let ring: Vec<(f64, f64)> = ring.into_iter().map(|(x, y)| (f64::from(x), f64::from(y))).collect();
+        super::clip_ring(&ring, &near)
+    };
+    let parts = screen_parts(ctx, polys)?;
+    crate::label_line::Ground::of(parts.into_iter().map(|rings| rings.into_iter().map(cut).collect()))
 }
 
 /// A thinned ring's outline on the globe, in points, cut at the horizon. Closed first (thinning
@@ -421,6 +439,35 @@ pub(super) fn holds(mut rings: Vec<Vec<(f32, f32)>>, (w, h): (f32, f32)) -> impl
     move |(x, y)| rustgis_tiles::symbols::signed_distance((x / aspect, y), &rings) >= reach
 }
 
+/// Whether an upright box `w` by `h` centred on a point lies whole inside `rings`, holes kept out
+/// (#4855): no edge runs into it, and its centre is inside. Unlike [`holds`], a box that only just
+/// fits is inside, and the rings are read where they are: one pass over them for each place and
+/// size. Inside the rings as given, thinned as [`holds`] says.
+pub(super) fn box_inside(rings: &[Vec<(f32, f32)>], (x, y): (f32, f32), (w, h): (f32, f32)) -> bool {
+    #[cfg(test)]
+    BOXED.with(|n| n.set(n.get() + 1));
+    let (w, h) = (w / 2.0, h / 2.0);
+    let mut inside = false;
+    for ring in rings {
+        for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+            let ((ax, ay), (bx, by)) = ((a.0 - x, a.1 - y), (b.0 - x, b.1 - y));
+            // Apart from the box across, down or square to the edge: else the edge is in it.
+            let apart = ax.max(bx) <= -w
+                || ax.min(bx) >= w
+                || ay.max(by) <= -h
+                || ay.min(by) >= h
+                || (ax * by - ay * bx).abs() >= w * (by - ay).abs() + h * (bx - ax).abs();
+            if !apart {
+                return false;
+            }
+            if (ay > 0.0) != (by > 0.0) && ax - ay * (bx - ax) / (by - ay) > 0.0 {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
 /// The rings of `g`'s label part as [`pole`] searches them, in the points of the view the frame is
 /// `shown` in (none: the frame's own), cut to the frame and that view with `clip`.
 pub(super) fn shown_rings(
@@ -483,6 +530,8 @@ thread_local! {
     pub(super) static THINNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The containment tests [`holds`] built on this thread.
     pub(super) static HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The boxes [`box_inside`] tested on this thread.
+    pub(super) static BOXED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// [`glyphs`]' characters `advances` wide and `height` tall, as [`Line::curved`] takes them.

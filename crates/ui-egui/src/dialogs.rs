@@ -105,8 +105,24 @@ pub struct Dialogs {
     /// Add From Database: load the PostgreSQL table whole, to be edited and saved back.
     pub edit: bool,
     pub mode: &'static str,
+    /// The box of a dialog drawn by [`name_box`], which a refused name gives the focus back.
+    pub(crate) name_box: Option<egui::Id>,
     /// Export Features' GeoPackage destination: one of [`GPKG_MODES`]' codes (empty: a new file).
     pub gpkg_mode: &'static str,
+    /// Export Features' GeoParquet version: one of [`GEOPARQUET_VERSIONS`]' codes (empty: 1.1).
+    pub geoparquet: &'static str,
+    /// Export Features' choice to reorder a GeoParquet's rows by location (`None`: the version's
+    /// default, on for 2.0).
+    pub spatial_order: Option<bool>,
+    /// Export Orbit's file picker is open: the button stays disabled until it answers.
+    pub orbit_picking: bool,
+    /// The request id owning `orbit_picking`, so a stale answer cannot clear a newer picker.
+    #[cfg_attr(target_arch = "wasm32", expect(dead_code, reason = "the browser has no system file picker"))]
+    pub(crate) orbit_request: Option<u64>,
+    /// Export Features' or Export Table's file picker is open: the button waits for it.
+    pub export_picking: bool,
+    /// The request id owning `export_picking`, so a stale answer cannot clear a newer picker.
+    pub(crate) export_request: Option<u64>,
     /// The layer Export Features was opened on (its id and instance), exported whatever is
     /// selected while the dialog stays open.
     pub export_layer: Option<(u32, u64)>,
@@ -122,6 +138,10 @@ pub struct Dialogs {
     pub list: Vec<String>,
     /// The database or GeoPackage file whose tables were last listed.
     pub listed: Option<String>,
+    /// The package whose tables are being listed off the frame (#4650), and where its own answer
+    /// lands: a newer listing replaces it, so an older one's answer is never taken for it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub listing: Option<(String, crate::Slot<crate::Landed>)>,
     /// Add Delimited Text's file, picked before the dialog opens.
     pub csv: Option<CsvFile>,
     /// Explicit column selections survive coordinate-system changes, including a pick of None.
@@ -140,6 +160,7 @@ pub struct Dialogs {
 }
 
 /// A file picked for Add Delimited Text.
+#[derive(Clone)]
 pub struct CsvFile {
     pub name: String,
     pub source: CsvSource,
@@ -147,9 +168,71 @@ pub struct CsvFile {
 
 /// Where a file picked for Add Delimited Text is: on disk, or (in the browser) its bytes, kept
 /// until it is added.
+#[derive(Clone)]
 pub enum CsvSource {
     Path(String),
     Bytes(Vec<u8>),
+}
+
+/// Saved Add Delimited Text dialog inputs carried across a desktop background `readjob` so a
+/// failed read restores the file, explicit column picks, coordinate system, and separator.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub(crate) struct CsvRetry {
+    opened: u64,
+    file: CsvFile,
+    a: String,
+    b: String,
+    c: String,
+    text: String,
+    mode: &'static str,
+    list: Vec<String>,
+    csv_picked: bool,
+}
+
+/// Handles completion of a desktop Add Delimited Text `readjob`: remembers a valid CRS on success,
+/// and restores the dialog with its file, picks, and error on failure (never on Cancel or after a
+/// project switch, and never overwriting a newer dialog).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn csv_add_landed(app: &mut RustGisApp, retry: CsvRetry, result: crate::Landed) {
+    match result {
+        crate::Landed::Ran(Ok(_)) => {
+            app.remember_crs_if_listed(retry.text.trim());
+        }
+        crate::Landed::Ran(Err(e)) => {
+            // Command failures are already recorded as session notices by `run_with_prepared_inner`
+            // (`command_failed`), so declining to overwrite another open dialog never drops the error silently.
+            if app.dialogs.open.is_none() {
+                app.dialogs.replace_with(Dialogs {
+                    open: Some("addCsv"),
+                    csv: Some(retry.file),
+                    a: retry.a,
+                    b: retry.b,
+                    c: retry.c,
+                    text: retry.text,
+                    mode: retry.mode,
+                    list: retry.list,
+                    csv_picked: retry.csv_picked,
+                    csv_crs_dirty: false,
+                    error: Some(e),
+                    reset_collapse: true,
+                    ..Dialogs::default()
+                });
+            } else if app.dialogs.open == Some("addCsv") && app.dialogs.opened == retry.opened {
+                app.dialogs.csv = Some(retry.file);
+                app.dialogs.a = retry.a;
+                app.dialogs.b = retry.b;
+                app.dialogs.c = retry.c;
+                app.dialogs.text = retry.text;
+                app.dialogs.mode = retry.mode;
+                app.dialogs.list = retry.list;
+                app.dialogs.csv_picked = retry.csv_picked;
+                app.dialogs.csv_crs_dirty = false;
+                app.dialogs.error = Some(e);
+            }
+        }
+        crate::Landed::NotRun(_) => {}
+    }
 }
 
 /// A drawing picked for Import DXF.
@@ -166,6 +249,13 @@ pub enum DxfSource {
 }
 
 impl Dialogs {
+    /// Replaces the whole dialog state with `next`, advancing the opening generation from this
+    /// one so a picker answering for the old dialog cannot match the replacement.
+    pub(crate) fn replace_with(&mut self, mut next: Self) {
+        next.opened = self.opened.wrapping_add(1);
+        *self = next;
+    }
+
     /// Opens Add Field, Calculate Field or Export Table (`which`) on standalone table `id`.
     pub fn open_on_table(&mut self, which: &str, s: &Session, id: u32) -> Result<(), String> {
         // The name kept is a `&'static str`, as `open` keeps it.
@@ -326,6 +416,8 @@ impl Dialogs {
             "exportLayer" => {
                 self.mode = "geojson";
                 self.gpkg_mode = "newFile";
+                self.geoparquet = "1.1";
+                self.spatial_order = None;
                 self.export_layer = active.map(|l| (l.id, l.instance_id()));
                 // The GeoPackage table's name.
                 self.text = active.map(|l| l.name.clone()).unwrap_or_default();
@@ -751,7 +843,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                     Some((text, said)) if text == typed => said,
                     _ if !committed => None,
                     _ => {
-                        let said = match (!typed.is_empty()).then(|| rustgis_engine::data::raster::Crs::parse(&typed)) {
+                        let said = match (!typed.is_empty()).then(|| rustgis_engine::data::raster::Crs::parse_typed(&typed)) {
                             Some(Ok(crs)) => rustgis_engine::cmd::navigate::map_projection_for(crs)
                                 .err()
                                 .map(|why| (i18n::fmt("New maps stay in Web Mercator: {why}", &[("why", &why)]), false)),
@@ -866,7 +958,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 // A file picker cancelled keeps the dialog open, the values typed still in it:
                 // `ui.exportOrbit` answers null when no file was picked.
                 let mut picked = true;
-                close = buttons(app, ui, "Export…", |app| {
+                close = buttons_enabled(app, ui, "Export…", !app.dialogs.orbit_picking, |app| {
                     // Empty keeps the command's default; anything else must be a number, which
                     // the command checks against its range.
                     let mut p = json!({});
@@ -998,7 +1090,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 match reads {
                     Some(Err(e)) => {
                         let t = Tokens::get(ui.ctx());
-                        ui.label(egui::RichText::new(crate::i18n::fmt("Invalid: {error}", &[("error", &e)])).small().color(t.red));
+                        crate::diagnosticlog::invalid_expression(ui, &e, &t);
                     }
                     Some(Ok(Some(preview))) if !preview.is_empty() => {
                         ui.label(egui::RichText::new(calculation_preview(&preview)).small());
@@ -1027,8 +1119,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
             "saveProject" => close = save_project(app, ui),
             // `a` is the map or layout being renamed; an empty or unchanged name just closes.
             "renameMap" | "renameLayout" => {
-                let input_label = ui.label(tl!("Name"));
-                ui.add(egui::TextEdit::singleline(&mut app.dialogs.text).desired_width(f32::INFINITY)).labelled_by(input_label.id);
+                name_box(app, ui, tl!("Name"));
                 close = buttons(app, ui, "Rename", |app| {
                     let (old, new) = (app.dialogs.a.clone(), app.dialogs.text.trim().to_string());
                     if new.is_empty() || new == old {
@@ -1043,30 +1134,33 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 });
             }
             "renameServiceGroup" => {
-                let input_label = ui.label(tl!("Name"));
-                ui.add(egui::TextEdit::singleline(&mut app.dialogs.text).desired_width(f32::INFINITY)).labelled_by(input_label.id);
+                name_box(app, ui, tl!("Name"));
                 close = buttons(app, ui, "Rename", |app| {
                     let group = app.dialogs.layer.parse::<u32>().map_err(|e| e.to_string())?;
                     app.run("service.group", json!({"group":group,"name":app.dialogs.text})).map(|_| ())
                 });
             }
             "renameGroup" => {
-                let input_label = ui.label(tl!("Name"));
-                ui.add(egui::TextEdit::singleline(&mut app.dialogs.text).desired_width(f32::INFINITY)).labelled_by(input_label.id);
+                name_box(app, ui, tl!("Name"));
                 close = buttons(app, ui, "Rename", |app| {
                     let group = app.dialogs.layer.parse::<u32>().map_err(|e| e.to_string())?;
                     app.run("group.set", json!({"group": group, "name": app.dialogs.text})).map(|_| ())
                 });
             }
             _ => {
-                let input_label = ui.label(tl!("Name"));
-                ui.add(egui::TextEdit::singleline(&mut app.dialogs.text).desired_width(f32::INFINITY)).labelled_by(input_label.id);
+                name_box(app, ui, tl!("Name"));
                 close = buttons(app, ui, "Rename", |app| app.run("layer.rename", json!({"name": app.dialogs.text})).map(|_| ()));
             }
         }
         if let Some(e) = &app.dialogs.error {
-            let translated = i18n::file_size_error(e, i18n::fmt);
-            ui.label(egui::RichText::new(translated.as_deref().unwrap_or(e)).color(t.red));
+            match i18n::file_size_error(e, i18n::fmt) {
+                Some(translated) => {
+                    ui.label(egui::RichText::new(translated).color(t.red));
+                }
+                None => {
+                    ui.push_id("dialog_error", |ui| crate::diagnosticlog::error_line(ui, e, |text| text.color(t.red)));
+                }
+            }
         }
         if let Some(i) = &app.dialogs.info {
             ui.label(egui::RichText::new(i).color(t.green));
@@ -1092,6 +1186,11 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
         if which == "addCsv" {
             app.dialogs.csv = None;
         }
+        // A package's listing still on its way: its answer is dropped with the dialog.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            app.dialogs.listing = None;
+        }
         if which == "addDxf" {
             app.dialogs.dxf = None;
         }
@@ -1105,19 +1204,42 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
     }
 }
 
+/// The dialog's one-line box for a name, `label` above it. As the dialog opens the box takes the
+/// focus with its text selected, so typing replaces the name (#5374).
+fn name_box(app: &mut RustGisApp, ui: &mut egui::Ui, label: &str) {
+    // Command Search opened in the same frame is over the dialog and keeps the focus.
+    let ask = app.ui.command_search.is_none();
+    let dialogs = &mut app.dialogs;
+    let label = ui.label(label);
+    let mut edit = egui::TextEdit::singleline(&mut dialogs.text).desired_width(f32::INFINITY).show(ui);
+    dialogs.name_box = Some(edit.response.id);
+    if matches!(dialogs.mode, "new" | "refused") {
+        // Spent once the box is seen with the focus, not when it asks: on the frame of the click
+        // that opened the dialog, a pane drawn later can read the box's response, and egui then
+        // takes the focus off it. The box's own focus, not the window's: behind another window it
+        // would never be seen.
+        if ui.memory(|m| m.has_focus(edit.response.id)) {
+            dialogs.mode = "";
+        } else if ask {
+            edit.response.request_focus();
+            // A refused name keeps its cursor, to be corrected.
+            if dialogs.mode == "new" {
+                let end = dialogs.text.chars().count();
+                edit.state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(end))));
+                edit.state.store(ui.ctx(), edit.response.id);
+            }
+            ui.ctx().request_repaint();
+        }
+    }
+    edit.response.response.labelled_by(label.id);
+}
+
 /// Save Project As in the browser, which has no save dialog: the file name to download the
 /// project as. The browser decides where downloads go.
 fn save_project(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
-    ui.label(tl!("File name"));
-    let mut edit = egui::TextEdit::singleline(&mut app.dialogs.text).desired_width(f32::INFINITY).show(ui);
-    // Opened: the name is selected, so typing replaces it.
-    if app.dialogs.mode == "new" {
-        app.dialogs.mode = "";
-        edit.response.request_focus();
-        let end = app.dialogs.text.chars().count();
-        edit.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(end))));
-        edit.state.store(ui.ctx(), edit.response.id);
-    }
+    name_box(app, ui, tl!("File name"));
     let place = tl!("The project downloads as this file, to the folder your browser saves downloads in.");
     ui.label(egui::RichText::new(place).small().weak());
     buttons(app, ui, "Save", |app| {
@@ -1126,9 +1248,67 @@ fn save_project(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
     })
 }
 
+/// The dialogs that rename something: Escape cancels them (`chrome::shortcuts`).
+pub(crate) const RENAMES: [&str; 5] = ["renameLayer", "renameMap", "renameLayout", "renameGroup", "renameServiceGroup"];
+
+/// Opens the Rename dialog `which` as the app does, making what it renames where the sample has
+/// none; gives the name it offers. For tests.
+#[cfg(test)]
+pub(crate) fn open_rename_for_tests(app: &mut RustGisApp, which: &str) -> String {
+    let group = match which {
+        "renameLayout" => {
+            app.run("layout.new", json!({"name": "Sheet"})).unwrap();
+            None
+        }
+        "renameGroup" => {
+            app.run("group.add", json!({"name": "Water", "layers": ["Rivers"]})).unwrap();
+            app.session.map().groups.last().map(|g| (g.id, g.name.clone()))
+        }
+        "renameServiceGroup" => {
+            let layer = app.session.map().layer_by_name("Rivers").unwrap().id;
+            let child = rustgis_engine::map::ServiceChild { layer, collection: "rivers".into(), source_url: String::new() };
+            let id = app.session.map_mut().add_service_group(rustgis_engine::map::ServiceGroup {
+                id: 0,
+                name: "Service".into(),
+                url: String::new(),
+                kind: "wms".into(),
+                anonymous: false,
+                expanded: true,
+                children: vec![child],
+            });
+            Some((id, "Service".to_string()))
+        }
+        _ => None,
+    };
+    app.run("ui.dialog", json!({"name": which})).unwrap();
+    // As the Layers pane's menus do.
+    if let Some((id, name)) = group {
+        app.dialogs.layer = id.to_string();
+        app.dialogs.text = name;
+    }
+    app.dialogs.text.clone()
+}
+
+/// The name now of what [`open_rename_for_tests`] opened `which` on.
+#[cfg(test)]
+pub(crate) fn renamed_for_tests(app: &RustGisApp, which: &str) -> String {
+    let (s, m) = (&app.session, app.session.map());
+    match which {
+        "renameMap" => m.name.clone(),
+        "renameLayout" => s.project.layouts[s.active_layout.unwrap()].name.clone(),
+        "renameGroup" => m.groups.last().unwrap().name.clone(),
+        "renameServiceGroup" => m.service_groups.last().unwrap().name.clone(),
+        _ => m.layer(s.active_layer.unwrap()).unwrap().name.clone(),
+    }
+}
+
 /// Where Export Features puts a GeoPackage's table: (`share.exportLayer` mode, label shown).
 pub const GPKG_MODES: &[(&str, &str)] =
     &[("newFile", "A new GeoPackage"), ("addTable", "A new table in a GeoPackage"), ("replaceTable", "A table replaced in a GeoPackage")];
+
+/// The GeoParquet versions Export Features writes: (`share.exportLayer` `geoparquet`, label shown).
+pub const GEOPARQUET_VERSIONS: &[(&str, &str)] =
+    &[("1.1", "GeoParquet 1.1, read by more programs"), ("2.0", "GeoParquet 2.0, faster to read by area")];
 
 /// The formats Export Features offers, in dialog order. Format names are not translated.
 pub(crate) fn export_formats(web: bool) -> impl Iterator<Item = (&'static str, &'static str)> {
@@ -1253,6 +1433,28 @@ fn export_data(app: &mut RustGisApp, ui: &mut egui::Ui, table: bool) -> bool {
                 ui.end_row();
             }
         }
+        if app.dialogs.mode == "parquet" && !table {
+            let version_label = ui.label(tl!("Version"));
+            let shown =
+                GEOPARQUET_VERSIONS.iter().find(|(v, _)| *v == app.dialogs.geoparquet).map_or(GEOPARQUET_VERSIONS[0].1, |(_, l)| *l);
+            egui::ComboBox::from_id_salt("export_geoparquet")
+                .selected_text(tl!(shown))
+                .width(220.0)
+                .show_ui(ui, |ui| {
+                    for (version, label) in GEOPARQUET_VERSIONS {
+                        ui.selectable_value(&mut app.dialogs.geoparquet, *version, tl!(*label));
+                    }
+                })
+                .response
+                .labelled_by(version_label.id);
+            ui.end_row();
+            ui.label("");
+            let mut reorder = app.dialogs.spatial_order.unwrap_or(app.dialogs.geoparquet == "2.0");
+            if ui.checkbox(&mut reorder, tl!("Reorder rows by location, for faster reads by area")).changed() {
+                app.dialogs.spatial_order = Some(reorder);
+            }
+            ui.end_row();
+        }
     });
     if app.dialogs.mode == "shp" && web {
         ui.label(egui::RichText::new(tl!("The Shapefile's files download as one zip.")).small().weak());
@@ -1261,7 +1463,11 @@ fn export_data(app: &mut RustGisApp, ui: &mut egui::Ui, table: bool) -> bool {
     if into_existing {
         ui.label(egui::RichText::new(tl!("Pick the GeoPackage next. Its other tables are kept.")).small().weak());
     }
-    buttons(app, ui, if web { "Download" } else { "Export…" }, |app| {
+    let mut started = false;
+    let mut submitted = false;
+    let clicked = buttons_enabled(app, ui, if web { "Download" } else { "Export…" }, !app.dialogs.export_picking, |app| {
+        submitted = true;
+        app.dialogs.error = None;
         let mut p = json!({"format": app.dialogs.mode});
         let (command, key, target) = if table {
             ("ui.exportTable", "table", app.dialogs.export_table)
@@ -1276,8 +1482,17 @@ fn export_data(app: &mut RustGisApp, ui: &mut egui::Ui, table: bool) -> bool {
             p["mode"] = json!(app.dialogs.gpkg_mode);
             p["tableName"] = json!(app.dialogs.text);
         }
-        app.run(command, p).map(|_| ())
-    })
+        if app.dialogs.mode == "parquet" && !table && !app.dialogs.geoparquet.is_empty() {
+            p["geoparquet"] = json!(app.dialogs.geoparquet);
+            if let Some(reorder) = app.dialogs.spatial_order {
+                p["spatialOrder"] = json!(reorder);
+            }
+        }
+        let result = app.run(command, p)?;
+        started = web || !result.is_null();
+        Ok(())
+    });
+    clicked && (started || !submitted)
 }
 
 /// Add Delimited Text's separators: (code, name).
@@ -1542,6 +1757,7 @@ fn map_crs(p: &rustgis_engine::map::Projection) -> String {
     match p {
         Projection::WebMercator => "EPSG:3857".into(),
         Projection::Globe => "EPSG:4326".into(),
+        Projection::Engineering => "ENGINEERING".into(),
         Projection::Custom(code) => {
             let up = code.trim().to_ascii_uppercase();
             if up.starts_with("EPSG:") {
@@ -1640,14 +1856,18 @@ fn csv_columns(file: &CsvFile, separator: &str, crs: &str) -> Result<Value, Stri
     }
 }
 
-/// Puts the columns read (`info.fileColumns`' answer) in the dialog, the ones found picked; an
-/// error leaves none.
+/// Puts the columns read (`info.fileColumns`' answer) in the dialog. When the user has not made
+/// explicit column picks (`!d.csv_picked`), the suggestions are filled in (or cleared on error);
+/// explicit picks (`d.csv_picked`) survive both failed column reads (such as an invalid or partial
+/// CRS) and separator changes so Add never silently falls back to automatic columns.
 fn show_columns(d: &mut Dialogs, found: Result<Value, String>) {
     let text = |v: &Value| v.as_str().unwrap_or("").to_string();
     match found {
         Ok(v) => {
             d.list = v["columns"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
-            (d.a, d.b, d.c) = (text(&v["x"]), text(&v["y"]), text(&v["wkt"]));
+            if !d.csv_picked {
+                (d.a, d.b, d.c) = (text(&v["x"]), text(&v["y"]), text(&v["wkt"]));
+            }
             if let Some((code, _)) = SEPARATORS.iter().find(|(c, _)| v["delimiter"].as_str() == Some(*c)) {
                 d.mode = *code;
             }
@@ -1655,26 +1875,11 @@ fn show_columns(d: &mut Dialogs, found: Result<Value, String>) {
         }
         Err(e) => {
             d.list.clear();
-            (d.a, d.b, d.c) = (String::new(), String::new(), String::new());
-            // Nothing picked is left, so a corrected coordinate system finds the columns again.
-            d.csv_picked = false;
+            if !d.csv_picked {
+                (d.a, d.b, d.c) = (String::new(), String::new(), String::new());
+            }
             d.error = Some(e);
         }
-    }
-}
-
-/// After the columns are read again: the x/y columns (or the WKT column) picked before stay picked
-/// when the file still has them; otherwise the ones found are.
-fn keep_picked(d: &mut Dialogs, [x, y, wkt]: [String; 3]) {
-    let has = |c: &String| !c.is_empty() && d.list.contains(c);
-    let (xy, w) = (has(&x) && has(&y), has(&wkt));
-    if xy {
-        (d.a, d.b, d.c) = (x, y, String::new());
-    } else if w {
-        (d.a, d.b, d.c) = (String::new(), String::new(), wkt);
-    } else {
-        // The picks are gone with the old columns, so later defaults may follow the CRS again.
-        d.csv_picked = false;
     }
 }
 
@@ -1699,6 +1904,7 @@ fn add_csv(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
     );
     let mut reread = false;
     let mut crs_committed = false;
+    let mut crs_enter = false;
     egui::Grid::new("csv").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
         let columns = app.dialogs.list.clone();
         for (i, label) in ["X column", "Y column", "WKT column"].into_iter().enumerate() {
@@ -1717,22 +1923,38 @@ fn add_csv(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
             } else {
                 v.clone()
             };
+            let mut chose_auto = false;
             let menu = egui::ComboBox::from_id_salt(("csv_column", i)).selected_text(selected).width(240.0).show_ui(ui, |ui| {
-                let mut picked = ui.selectable_value(v, String::new(), tl!("None")).clicked();
+                let mut picked = false;
+                if ui.selectable_label(!d.csv_picked, tl!("Automatic")).clicked() {
+                    chose_auto = true;
+                }
+                picked |= ui.selectable_label(d.csv_picked && v.is_empty(), tl!("None")).clicked();
+                if picked {
+                    v.clear();
+                }
                 for c in &columns {
-                    picked |= ui.selectable_value(v, c.clone(), c.as_str()).clicked();
+                    if ui.selectable_label(d.csv_picked && *v == *c, c.as_str()).clicked() {
+                        *v = c.clone();
+                        picked = true;
+                    }
                 }
                 picked
             });
             menu.response.labelled_by(input_label.id);
-            // Selecting the suggested name also pins it as an explicit choice.
-            d.csv_picked |= menu.inner.unwrap_or(false);
-            // x/y columns or a WKT column, not both.
-            if *v != before && !v.is_empty() {
-                if i == 2 {
-                    (d.a, d.b) = (String::new(), String::new());
-                } else {
-                    d.c.clear();
+            if chose_auto {
+                d.csv_picked = false;
+                reread = true;
+            } else if menu.inner.unwrap_or(false) {
+                // Selecting any explicit entry (including None or a suggested column) pins it.
+                d.csv_picked = true;
+                // x/y columns or a WKT column, not both.
+                if *v != before && !v.is_empty() {
+                    if i == 2 {
+                        (d.a, d.b) = (String::new(), String::new());
+                    } else {
+                        d.c.clear();
+                    }
                 }
             }
             ui.end_row();
@@ -1752,6 +1974,8 @@ fn add_csv(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
             &Tokens::get(ui.ctx()),
         );
         let response = response.labelled_by(input_label.id);
+        // Pressing Enter in the coordinate-system box commits the CRS edit without running Add.
+        crs_enter = (response.has_focus() || response.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
         app.dialogs.csv_crs_dirty |= response.changed() || taken;
         if (response.lost_focus() || taken) && app.dialogs.csv_crs_dirty {
             app.dialogs.csv_crs_dirty = false;
@@ -1773,25 +1997,20 @@ fn add_csv(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
                 })
                 .response
                 .labelled_by(input_label.id);
-            reread = app.dialogs.mode != before;
+            reread |= app.dialogs.mode != before;
             ui.end_row();
         }
     });
-    // Only untouched defaults follow a committed CRS edit (Enter also ends a single-line edit).
-    // Parsing a PROJ string registers it, so never parse while the user is still typing.
-    // Another separator keeps explicit picks when their columns still exist.
+    // Only untouched defaults follow a committed CRS edit; explicit picks survive failed reads
+    // and separator changes so Add never silently falls back to automatic columns.
     let crs = app.dialogs.text.trim();
     if (reread || (crs_committed && !app.dialogs.csv_picked))
         && let Some(file) = &app.dialogs.csv
     {
         let found = csv_columns(file, app.dialogs.mode, crs);
-        let picked = [app.dialogs.a.clone(), app.dialogs.b.clone(), app.dialogs.c.clone()];
         show_columns(&mut app.dialogs, found);
-        if reread && app.dialogs.csv_picked {
-            keep_picked(&mut app.dialogs, picked);
-        }
     }
-    buttons(app, ui, "Add", |app| {
+    buttons_with_enter(app, ui, "Add", true, !crs_enter, |app| {
         let mut p = json!({});
         if app.dialogs.csv_picked {
             for (key, v) in [("x", &app.dialogs.a), ("y", &app.dialogs.b), ("wkt", &app.dialogs.c)] {
@@ -1807,21 +2026,51 @@ fn add_csv(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
             p["delimiter"] = json!(app.dialogs.mode);
         }
         let file = app.dialogs.csv.take().ok_or("choose a file first")?;
-        let r = match &file.source {
+        match &file.source {
             CsvSource::Path(path) => {
                 p["path"] = json!(path);
-                add_data_file(app, p)
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let retry = CsvRetry {
+                        opened: app.dialogs.opened,
+                        file: file.clone(),
+                        a: app.dialogs.a.clone(),
+                        b: app.dialogs.b.clone(),
+                        c: app.dialogs.c.clone(),
+                        text: app.dialogs.text.clone(),
+                        mode: app.dialogs.mode,
+                        list: app.dialogs.list.clone(),
+                        csv_picked: app.dialogs.csv_picked,
+                    };
+                    let r = crate::readjob::run_delimited_text(app, p, retry);
+                    if r.is_err() {
+                        app.dialogs.csv = Some(file);
+                    }
+                    r.map(|_| ())
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let r = add_data_file(app, p);
+                    if r.is_err() {
+                        app.dialogs.csv = Some(file);
+                    } else {
+                        let crs = app.dialogs.text.trim().to_string();
+                        app.remember_crs_if_listed(&crs);
+                    }
+                    r.map(|_| ())
+                }
             }
-            CsvSource::Bytes(bytes) => app.open_bytes_with(&file.name, bytes, Some(p)),
-        };
-        // Kept for another try; a system is remembered once its import has started.
-        if r.is_err() {
-            app.dialogs.csv = Some(file);
-        } else {
-            let crs = app.dialogs.text.trim().to_string();
-            app.remember_crs_if_listed(&crs);
+            CsvSource::Bytes(bytes) => {
+                let r = app.open_bytes_with(&file.name, bytes, Some(p));
+                if r.is_err() {
+                    app.dialogs.csv = Some(file);
+                } else {
+                    let crs = app.dialogs.text.trim().to_string();
+                    app.remember_crs_if_listed(&crs);
+                }
+                r.map(|_| ())
+            }
         }
-        r.map(|_| ())
     })
 }
 
@@ -2069,7 +2318,7 @@ fn add_service(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
     if let Some(conn) = &app.ui.service {
         ui.separator();
         if let Some(e) = &conn.error {
-            ui.colored_label(t.red, e);
+            ui.push_id("service_error", |ui| crate::diagnosticlog::error_line(ui, e, |text| text.color(t.red)));
         }
         // A refused or failed request: plainly, with what the server said folded below (#509).
         if let Some(f) = &conn.failure {
@@ -2126,7 +2375,7 @@ fn add_service(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
                             Some(crate::i18n::fmt("Searching all {total} layers…", &[("total", &total)]))
                         }
                         Some(Err(e)) => {
-                            ui.colored_label(t.red, e);
+                            ui.push_id("search_error", |ui| crate::diagnosticlog::error_line(ui, e, |text| text.color(t.red)));
                             None
                         }
                         // The search's own notes, beside the listing's: more matches than it
@@ -2193,6 +2442,33 @@ fn add_service(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
             if !grouped && layers.iter().any(|l| l["offer"]["type"] == "features") {
                 ui.checkbox(&mut browse.area, tl!("Only the map's area"))
                     .on_hover_text(tl!("Feature layers: ask the service only for the features that cross the map's view"));
+            }
+            // Map tile layers can be added masked by one of the map's polygon layers (#2530).
+            // (In the listing, or found by the search shown, as the rows below are.)
+            let found =
+                searched(conn, &browse.filter).and_then(|v| v.get("layers")).and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+            if let Some(polygons) = crate::serviceui::mask_offer(app.session.map(), &mut browse.mask, layers, found) {
+                let enabled = !polygons.is_empty() || browse.mask.is_some();
+                ui.add_enabled_ui(enabled, |ui| {
+                    ui.horizontal(|ui| {
+                        let input_label = ui.label(tl!("Mask"));
+                        let shown = browse.mask.as_deref().map_or_else(|| tl!("No mask").to_string(), crate::i18n::shaped);
+                        egui::ComboBox::from_id_salt("service_mask")
+                            .selected_text(shown)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut browse.mask, None, tl!("No mask"));
+                                for name in polygons {
+                                    let text = crate::i18n::shaped(&name);
+                                    ui.selectable_value(&mut browse.mask, Some(name), text);
+                                }
+                            })
+                            .response
+                            .labelled_by(input_label.id);
+                    });
+                })
+                .response
+                .on_hover_text(tl!("Map tile layers added from here (WMS, WMTS, OGC API map tiles, map services) are drawn only inside this polygon layer's shapes. Other layers (features, coverages, styles, vector tiles) can't be masked: they are refused while a mask is chosen."))
+                .on_disabled_hover_text(tl!("Add a polygon layer to the map to mask map tile layers with it"));
             }
             if grouped && layers.iter().any(|l| l["offer"]["type"] == "features") {
                 ui.horizontal(|ui| {
@@ -2344,6 +2620,14 @@ fn add_service(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
             Err(e) => app.dialogs.error = Some(e),
         }
     }
+    // Import All adds feature collections, which can't be given a mask (#2530).
+    let import = match crate::serviceui::mask_refused(app.ui.service_browse.mask.as_deref(), None) {
+        Err(e) if import.is_some() => {
+            app.dialogs.error = Some(e);
+            None
+        }
+        _ => import,
+    };
     if let Some(mut p) = import {
         let connection = app.ui.service.as_ref().and_then(|source| source.connection.clone());
         let url = p.get("url").and_then(Value::as_str).unwrap_or("");
@@ -2404,7 +2688,8 @@ fn add_service(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
         // way then lands without it, so it can't hide this add's error.
         app.dialogs.info = None;
         app.dialogs.error = None;
-        match area.and_then(|area| crate::serviceui::add_layer(app, &src, &l, &time, area, true)) {
+        let mask = app.ui.service_browse.mask.clone();
+        match area.and_then(|area| crate::serviceui::add_layer(app, &src, &l, &time, area, true, mask.as_deref())) {
             Ok(line) => app.dialogs.info = Some(line),
             Err(e) => app.dialogs.error = Some(e),
         }
@@ -2695,6 +2980,22 @@ fn add_for_editing(app: &mut RustGisApp, address: String) -> Result<(), String> 
     app.run("pg.addLayer", p).map(|_| ())
 }
 
+/// Picks the GeoPackage file to add a feature table from.
+#[cfg(not(target_arch = "wasm32"))]
+fn pick_gpkg_file(app: &mut RustGisApp) {
+    let opened = app.dialogs.opened;
+    let _ = app.ask_open_file(None, &["gpkg"], Some(tl!("GeoPackage")), move |app, picked| {
+        if let Some(path) = picked {
+            if app.dialogs.open != Some("gpkgAddLayer") || app.dialogs.opened != opened {
+                crate::stale_pick(app, crate::tl!("the dialog"));
+                return Ok(Value::Null);
+            }
+            app.dialogs.a = path;
+        }
+        Ok(Value::Null)
+    });
+}
+
 /// Load one GeoPackage feature table whole, to be edited and saved back to its file.
 fn gpkg_add_layer(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
     ui.label(egui::RichText::new(tl!("Loads one feature table of a GeoPackage on this computer (up to 100,000 rows) so its edits can be saved back to that table with Edit › Save to GeoPackage. It needs an INTEGER PRIMARY KEY.")).weak());
@@ -2704,10 +3005,8 @@ fn gpkg_add_layer(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
         ui.horizontal(|ui| {
             ui.add(egui::TextEdit::singleline(&mut app.dialogs.a).desired_width(260.0)).labelled_by(input_label.id);
             #[cfg(not(target_arch = "wasm32"))]
-            if ui.button(tl!("Browse…")).clicked()
-                && let Some(path) = pick_open(&["gpkg"], tl!("GeoPackage"))
-            {
-                app.dialogs.a = path;
+            if ui.button(tl!("Browse…")).clicked() {
+                pick_gpkg_file(app);
             }
         });
         ui.end_row();
@@ -2736,9 +3035,15 @@ fn gpkg_add_layer(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
         app.dialogs.c.clear();
         app.dialogs.info = None;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.dialogs.listing.as_ref().is_some_and(|(path, _)| path != app.dialogs.a.trim()) {
+        app.dialogs.listing = None;
+    }
     // Listed here, on the frame: a GeoPackage's tables in place, without reading their features;
     // a file of several layers (a KML, a zip) only within the size every computer reads, as
     // before #2408, as it is read whole to list it.
+    #[cfg(not(target_arch = "wasm32"))]
+    tables_landed(app);
     let path = app.dialogs.a.trim().to_string();
     // Only a file of several layers is refused past the floor: it is read whole to list it. Others
     // are listed as before #2408 (a Shapefile or FlatGeobuf by name, a spreadsheet by its sheets).
@@ -2750,6 +3055,14 @@ fn gpkg_add_layer(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
     };
     #[cfg(target_arch = "wasm32")]
     let too_large = || false;
+    if list {
+        // Any new List Tables request supersedes a package listing still on its way, including
+        // synchronous listings, size refusals and admission failures.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            app.dialogs.listing = None;
+        }
+    }
     if list && too_large() {
         app.dialogs.listed = None;
         app.dialogs.list.clear();
@@ -2760,20 +3073,23 @@ fn gpkg_add_layer(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
             &[("limit", &(rustgis_engine::data::io::BYTES_FLOOR >> 20).to_string())],
         ));
     } else if list {
-        match app.run("info.fileLayers", json!({"path": path})) {
-            Ok(v) => {
-                app.dialogs.list = v["layers"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(str::to_string)).collect();
-                app.dialogs.listed = Some(path.clone());
-                app.dialogs.error = None;
-                app.dialogs.info = Some(crate::i18n::fmt("{n} tables with geometry", &[("n", &app.dialogs.list.len().to_string())]));
+        let p = json!({"path": path});
+        // An ArcGIS package is unpacked and listed off the frame (#4650); what lands fills the list.
+        #[cfg(not(target_arch = "wasm32"))]
+        if app.reads_off_frame && rustgis_engine::cmd::layer::lists_package_ahead(&p) {
+            let slot = crate::Slot::default();
+            match crate::readjob::run_with_reply(app, "info.fileLayers", p, slot.clone()) {
+                Ok(_) => app.dialogs.listing = Some((path.clone(), slot)),
+                Err(e) => tables_listed(app, &path, Err(e)),
             }
-            Err(e) => {
-                app.dialogs.listed = None;
-                app.dialogs.list.clear();
-                app.dialogs.c.clear();
-                app.dialogs.info = None;
-                app.dialogs.error = Some(e);
-            }
+        } else {
+            let listed = app.run("info.fileLayers", p);
+            tables_listed(app, &path, listed);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let listed = app.run("info.fileLayers", p);
+            tables_listed(app, &path, listed);
         }
     }
     buttons(app, ui, "Load", |app| {
@@ -2944,6 +3260,40 @@ fn osm_google_source(app: &RustGisApp, url: &str, name: &str, credit: &str) -> b
     }
 }
 
+/// Picks a PMTiles or MBTiles archive for Add Tile Layer.
+#[cfg(not(target_arch = "wasm32"))]
+fn pick_tile_archive(app: &mut RustGisApp) {
+    let opened = app.dialogs.opened;
+    let _ = app.ask_open_file(None, &["pmtiles", "mbtiles"], Some(tl!("Tile archive")), move |app, picked| {
+        if let Some(path) = picked {
+            if app.dialogs.open != Some("addTiles") || app.dialogs.opened != opened {
+                crate::stale_pick(app, crate::tl!("the dialog"));
+                return Ok(Value::Null);
+            }
+            app.dialogs.mode = if path.to_ascii_lowercase().ends_with(".mbtiles") { "mbtiles" } else { "pmtiles" };
+            app.dialogs.text = path;
+        }
+        Ok(Value::Null)
+    });
+}
+
+/// Picks a saved MapLibre style file for Add Tile Layer.
+#[cfg(not(target_arch = "wasm32"))]
+fn pick_style_file(app: &mut RustGisApp) {
+    let opened = app.dialogs.opened;
+    let _ = app.ask_open_file(None, &["json"], Some(tl!("MapLibre style")), move |app, picked| {
+        if let Some(path) = picked {
+            if app.dialogs.open != Some("addTiles") || app.dialogs.opened != opened {
+                crate::stale_pick(app, crate::tl!("the dialog"));
+                return Ok(Value::Null);
+            }
+            app.dialogs.mode = "style";
+            app.dialogs.text = path;
+        }
+        Ok(Value::Null)
+    });
+}
+
 /// Add Tile Layer: an XYZ/TMS/WMS template, vector tiles or a MapLibre style by address.
 fn add_tiles(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
     use rustgis_engine::map::TileKind;
@@ -2958,21 +3308,15 @@ fn add_tiles(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
             );
             // A PMTiles or MBTiles file on this computer (the web app reads PMTiles archives from
             // web addresses, and MBTiles files through Add Data).
-            if !cfg!(target_arch = "wasm32")
-                && ui.button(tl!("Tile Archive File…")).clicked()
-                && let Some(path) = pick_open(&["pmtiles", "mbtiles"], tl!("Tile archive"))
-            {
-                app.dialogs.mode = if path.to_ascii_lowercase().ends_with(".mbtiles") { "mbtiles" } else { "pmtiles" };
-                app.dialogs.text = path;
+            #[cfg(not(target_arch = "wasm32"))]
+            if ui.button(tl!("Tile Archive File…")).clicked() {
+                pick_tile_archive(app);
             }
             // A MapLibre style saved on this computer, such as one exported from a style editor
             // (#2388): its tiles still come from the web addresses it names.
-            if !cfg!(target_arch = "wasm32")
-                && ui.button(tl!("Style File…")).on_hover_text(tl!("A MapLibre style (.json) on this computer.")).clicked()
-                && let Some(path) = pick_open(&["json"], tl!("MapLibre style"))
-            {
-                app.dialogs.mode = "style";
-                app.dialogs.text = path;
+            #[cfg(not(target_arch = "wasm32"))]
+            if ui.button(tl!("Style File…")).on_hover_text(tl!("A MapLibre style (.json) on this computer.")).clicked() {
+                pick_style_file(app);
             }
         });
         ui.end_row();
@@ -3087,8 +3431,21 @@ pub(crate) fn buttons_enabled(
     enabled: bool,
     f: impl FnOnce(&mut RustGisApp) -> Result<(), String>,
 ) -> bool {
+    buttons_with_enter(app, ui, ok, enabled, true, f)
+}
+
+/// OK/Cancel row where Enter submission can be suppressed when a child field (such as a CRS input)
+/// consumes Enter to commit its own edit.
+fn buttons_with_enter(
+    app: &mut RustGisApp,
+    ui: &mut egui::Ui,
+    ok: &str,
+    enabled: bool,
+    allow_enter: bool,
+    f: impl FnOnce(&mut RustGisApp) -> Result<(), String>,
+) -> bool {
     let mut close = false;
-    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift) && enter_is_the_dialogs(ui);
+    let enter = allow_enter && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift) && enter_is_the_dialogs(ui);
     ui.add_space(4.0);
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
         let t = Tokens::get(ui.ctx());
@@ -3096,7 +3453,15 @@ pub(crate) fn buttons_enabled(
         if enabled && (submit.clicked() || enter) {
             match f(app) {
                 Ok(()) => close = true,
-                Err(e) => app.dialogs.error = Some(e),
+                Err(e) => {
+                    app.dialogs.error = Some(e);
+                    // Enter or the click took the focus: the next key is for the name, not the pane
+                    // behind. `name_box` asks again if a pane drawn later takes it off.
+                    if let Some(name) = app.dialogs.name_box {
+                        app.dialogs.mode = "refused";
+                        ui.memory_mut(|m| m.request_focus(name));
+                    }
+                }
             }
         }
         if crate::widgets::dialog_button(ui, tl!("Cancel"), None, vec2(84.0, 28.0)).clicked() {
@@ -3300,7 +3665,7 @@ fn select_by_attributes(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) -> 
             );
         }
         Some(crate::matchcount::Shown::Invalid(e)) => {
-            ui.label(egui::RichText::new(crate::i18n::fmt("Invalid: {error}", &[("error", &e)])).small().color(t.red));
+            crate::diagnosticlog::invalid_expression(ui, &e, t);
         }
         Some(crate::matchcount::Shown::Failed(e)) => {
             ui.label(egui::RichText::new(e).small().color(t.red));
@@ -3681,9 +4046,108 @@ fn calculation_preview(rows: &[rustgis_engine::cmd::edit::CalculationPreview]) -
     crate::i18n::fmt("Preview: {values}", &[("values", &values.join(" · "))])
 }
 
+/// Puts List Tables' answer for the file at `path` in the dialog: its tables, or why there are none.
+fn tables_listed(app: &mut RustGisApp, path: &str, listed: Result<Value, String>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        app.dialogs.listing = None;
+    }
+    match listed {
+        Ok(v) => {
+            app.dialogs.list = v["layers"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(str::to_string)).collect();
+            app.dialogs.listed = Some(path.to_string());
+            app.dialogs.error = None;
+            app.dialogs.info = Some(crate::i18n::fmt("{n} tables with geometry", &[("n", &app.dialogs.list.len().to_string())]));
+        }
+        Err(e) => {
+            app.dialogs.listed = None;
+            app.dialogs.list.clear();
+            app.dialogs.c.clear();
+            app.dialogs.info = None;
+            app.dialogs.error = Some(e);
+        }
+    }
+}
+
+/// List Tables' answer for a package, once it has landed off the frame (#4650): the answer to
+/// the latest listing asked for ([`Dialogs::listing`]), put in the dialog only when it still
+/// matches the current path.
+#[cfg(not(target_arch = "wasm32"))]
+fn tables_landed(app: &mut RustGisApp) {
+    let Some((path, slot)) = &app.dialogs.listing else { return };
+    if path != app.dialogs.a.trim() {
+        app.dialogs.listing = None;
+        return;
+    }
+    let Some(landed) = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() else { return };
+    let Some((path, _)) = app.dialogs.listing.take() else { return };
+    let listed = match landed {
+        crate::Landed::Ran(listed) => listed,
+        crate::Landed::NotRun(why) => Err(why),
+    };
+    tables_listed(app, &path, listed);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// List Tables' package listing lands off the frame (#4650): it fills the list for the package
+    /// it was asked for, says why when it failed, and an older listing's answer is dropped when a
+    /// newer package, a synchronous file listing, or a path edit supersedes it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn list_tables_fills_its_list_when_a_package_listing_lands() {
+        let landed = |slot: &crate::Slot<crate::Landed>, l: crate::Landed| *slot.lock().unwrap() = Some(l);
+        let mut app = RustGisApp::with_sample();
+        let (first, second): (crate::Slot<crate::Landed>, crate::Slot<crate::Landed>) = Default::default();
+        app.dialogs.a = "/data/A.lpkx".into();
+        app.dialogs.listing = Some(("/data/A.lpkx".into(), first.clone()));
+        // B asked for while A is still being listed: A's answer, landing first, isn't B's.
+        app.dialogs.a = "/data/B.lpkx".into();
+        app.dialogs.listing = Some(("/data/B.lpkx".into(), second.clone()));
+        landed(&first, crate::Landed::Ran(Ok(json!({"layers": ["a/one.shp"]}))));
+        tables_landed(&mut app);
+        assert!(app.dialogs.list.is_empty() && app.dialogs.listed.is_none(), "{:?}", app.dialogs.list);
+        tables_landed(&mut app);
+        assert!(app.dialogs.listing.is_some(), "still waiting for B");
+        landed(&second, crate::Landed::Ran(Ok(json!({"layers": ["p20/towns.shp", "p20/roads.shp"]}))));
+        tables_landed(&mut app);
+        assert_eq!(app.dialogs.list, ["p20/towns.shp", "p20/roads.shp"]);
+        assert_eq!(app.dialogs.listed.as_deref(), Some("/data/B.lpkx"));
+        assert_eq!(app.dialogs.info.as_deref(), Some("2 tables with geometry"));
+        assert!(app.dialogs.listing.is_none() && app.dialogs.error.is_none());
+        // Stopped before it ran: why, and no list.
+        let third: crate::Slot<crate::Landed> = Default::default();
+        app.dialogs.listing = Some(("/data/B.lpkx".into(), third.clone()));
+        landed(&third, crate::Landed::NotRun("Cancelled".into()));
+        tables_landed(&mut app);
+        assert!(app.dialogs.list.is_empty() && app.dialogs.listed.is_none());
+        assert_eq!(app.dialogs.error.as_deref(), Some("Cancelled"));
+        // Synchronous non-package listing while a package is pending: the older package's late
+        // answer does not replace or clear the GeoPackage's tables.
+        let fourth: crate::Slot<crate::Landed> = Default::default();
+        app.dialogs.a = "/data/A.lpkx".into();
+        app.dialogs.listing = Some(("/data/A.lpkx".into(), fourth.clone()));
+        app.dialogs.a = "/data/G.gpkg".into();
+        tables_listed(&mut app, "/data/G.gpkg", Ok(json!({"layers": ["roads"]})));
+        assert!(app.dialogs.listing.is_none());
+        landed(&fourth, crate::Landed::NotRun("Cancelled".into()));
+        tables_landed(&mut app);
+        assert_eq!(app.dialogs.list, ["roads"]);
+        assert_eq!(app.dialogs.listed.as_deref(), Some("/data/G.gpkg"));
+        assert!(app.dialogs.error.is_none());
+        // Editing the path while a package is pending drops the pending reply instead of showing
+        // its result or error beside the new path.
+        let fifth: crate::Slot<crate::Landed> = Default::default();
+        app.dialogs.a = "/data/A.lpkx".into();
+        app.dialogs.listing = Some(("/data/A.lpkx".into(), fifth.clone()));
+        app.dialogs.a = "/data/C.gpkg".into();
+        landed(&fifth, crate::Landed::NotRun("Failed".into()));
+        tables_landed(&mut app);
+        assert!(app.dialogs.listing.is_none());
+        assert!(app.dialogs.error.is_none());
+    }
 
     /// Export Table's picker tells apart standalone tables that share a name, which the project
     /// allows, so the one written is the one meant; a name used once stays as it is.
@@ -4026,6 +4490,10 @@ mod tests {
         use egui_kittest::kittest::Queryable;
         let mut h = sba_ready();
         counted(&mut h);
+        h.state_mut().dialogs.text = "(1".into();
+        h.step();
+        h.get_by_label("Invalid: The expression is missing a closing parenthesis.");
+        assert_eq!(h.state().dialogs.matching.starts, 1, "syntax rejection starts no worker");
         h.state_mut().dialogs.text = "nope = 1".into();
         h.step();
         assert!(h.query_by_label("Invalid: no field named 'nope'").is_some(), "said in the frame that sees it");
@@ -4224,6 +4692,108 @@ mod tests {
         assert_eq!(h.state().session.map().layer(id).unwrap().name, "Renamed");
     }
 
+    /// A Rename dialog opens with the name selected, as Save Project As does: typing replaces it,
+    /// with no click first, and Enter renames (#5374).
+    #[test]
+    fn a_rename_box_opens_with_the_name_selected() {
+        for which in RENAMES.into_iter().chain(["saveProject"]) {
+            let mut app = RustGisApp::with_sample();
+            app.run("layer.select", json!({"layer": "Cities"})).unwrap();
+            let old = open_rename_for_tests(&mut app, which);
+            assert_ne!(old, "Towns", "{which}");
+            let mut h = app_harness(app);
+            h.run_steps(3);
+            h.event(egui::Event::Text("Towns".into()));
+            h.run_steps(2);
+            assert_eq!(h.state().dialogs.text, "Towns", "{which}: typing replaces the name");
+            // Only as it opens: what is typed next adds to it.
+            h.event(egui::Event::Text("hip".into()));
+            h.run_steps(2);
+            assert_eq!(h.state().dialogs.text, "Township", "{which}");
+            if which == "saveProject" {
+                continue;
+            }
+            h.key_press(egui::Key::Enter);
+            h.run_steps(2);
+            assert_eq!(h.state().dialogs.open, None, "{which}: Enter renames");
+            assert_eq!(renamed_for_tests(h.state(), which), "Township", "{which}");
+        }
+    }
+
+    /// A name refused, by Enter or by the button, gives the name box the focus back with the text and
+    /// the cursor as they were: what is typed next goes on from there, and Enter renames (#5374).
+    #[test]
+    fn a_refused_name_gives_the_box_the_focus_back() {
+        use egui_kittest::kittest::Queryable;
+        for which in RENAMES.into_iter().chain(["saveProject"]) {
+            // Save Project As takes a long name, but no folder.
+            let bad = if which == "saveProject" { "a/b".to_string() } else { "é".repeat(201) };
+            for (typed, button) in [("", false), ("", true), (bad.as_str(), false), (bad.as_str(), true)] {
+                // A map or a layout closes on an empty name.
+                if typed.is_empty() && matches!(which, "renameMap" | "renameLayout") {
+                    continue;
+                }
+                let case = format!("{which}, {} characters, button {button}", typed.chars().count());
+                let mut app = RustGisApp::with_sample();
+                app.run("layer.select", json!({"layer": "Cities"})).unwrap();
+                let old = open_rename_for_tests(&mut app, which);
+                let mut h = app_harness(app);
+                h.run_steps(3);
+                h.key_press(egui::Key::Backspace);
+                h.run_steps(2);
+                h.event(egui::Event::Text(typed.into()));
+                h.run_steps(2);
+                // Before the last letter, where typing goes on.
+                h.key_press(egui::Key::ArrowLeft);
+                h.run_steps(2);
+                let (before, after) = typed.split_at(typed.char_indices().next_back().map_or(0, |(i, _)| i));
+                if button {
+                    h.get_by_role_and_label(egui::accesskit::Role::Button, if which == "saveProject" { "Save" } else { "Rename" }).click();
+                } else {
+                    h.key_press(egui::Key::Enter);
+                }
+                h.run_steps(3);
+                assert!(h.state().dialogs.error.is_some(), "{case}: refused");
+                assert_eq!((h.state().dialogs.open, h.state().dialogs.text.as_str()), (Some(which), typed), "{case}");
+                h.event(egui::Event::Text("ab".into()));
+                h.run_steps(2);
+                assert_eq!(h.state().dialogs.text, format!("{before}ab{after}"), "{case}: typing goes on in the box");
+                if which == "saveProject" {
+                    continue;
+                }
+                assert_eq!(renamed_for_tests(h.state(), which), old, "{case}");
+                // Cut back to 200 characters, or the one letter left.
+                for _ in 0..if typed.is_empty() { 1 } else { 3 } {
+                    h.key_press(egui::Key::Backspace);
+                    h.run_steps(2);
+                }
+                h.key_press(egui::Key::Enter);
+                h.run_steps(2);
+                assert_eq!(h.state().dialogs.open, None, "{case}: Enter renames");
+                let new = if typed.is_empty() { "a".to_string() } else { "é".repeat(200) };
+                assert_eq!(renamed_for_tests(h.state(), which), new, "{case}");
+            }
+        }
+    }
+
+    /// A Rename box opened while the window is behind another asks for the focus once, not in every
+    /// frame until the window comes forward (#5374).
+    #[test]
+    fn a_rename_box_behind_another_window_takes_the_focus_once() {
+        let mut app = RustGisApp::with_sample();
+        app.run("layer.select", json!({"layer": "Cities"})).unwrap();
+        let mut h = app_harness(app);
+        h.input_mut().focused = false;
+        h.run_steps(2);
+        open_rename_for_tests(h.state_mut(), "renameLayer");
+        h.run_steps(4);
+        assert!(!h.ctx.input(|i| i.focused), "the window is behind");
+        let focused = h.ctx.memory(|m| m.focused()).expect("the box has the focus");
+        h.ctx.memory_mut(|m| m.surrender_focus(focused));
+        h.run_steps(3);
+        assert_eq!(h.ctx.memory(|m| m.focused()), None, "the box took the focus again");
+    }
+
     /// Enter that another pane's one-line box takes in the very first frame drawing a dialog,
     /// before the focus recorder has run once, doesn't run the dialog (#2599).
     #[test]
@@ -4236,6 +4806,7 @@ mod tests {
         app.dialogs.text = "Renamed".into();
         let ctx = egui::Context::default();
         let (mut other, other_id) = (String::new(), egui::Id::unique("cold_other_box"));
+        let mut took_enter = false;
         ctx.memory_mut(|m| m.request_focus(other_id));
         let enter =
             egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
@@ -4243,14 +4814,14 @@ mod tests {
         let input = egui::RawInput { screen_rect, events: vec![enter], ..Default::default() };
         ctx.run_ui(input, |ui| {
             egui::Area::new(egui::Id::unique("cold_other_pane")).show(ui.ctx(), |ui| {
-                ui.add(egui::TextEdit::singleline(&mut other).id(other_id));
+                took_enter |= ui.add(egui::TextEdit::singleline(&mut other).id(other_id)).lost_focus();
             });
             super::show(&mut app, ui.ctx());
         })
         // Nothing renders this pass: its textures are dropped.
         .textures_delta
         .clear();
-        assert_eq!(ctx.memory(|m| m.focused()), None, "the box took the Enter");
+        assert!(took_enter, "the box took the Enter");
         assert_eq!(app.dialogs.open, Some("renameLayer"), "the dialog didn't run");
         assert_eq!(app.session.map().layer(id).unwrap().name, old);
     }
@@ -4710,6 +5281,50 @@ mod tests {
         assert_eq!(h.state().dialogs.open, Some("calculateField"), "Escape took the list, not the dialog");
     }
 
+    // The long stand-in language is only built on Linux.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn calculate_field_keeps_long_diagnostic_copy_reachable() {
+        use egui_kittest::kittest::Queryable;
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::i18n::pseudo::set(self.0);
+            }
+        }
+        let _restore = Restore(crate::i18n::pseudo::on());
+        crate::i18n::pseudo::set(true);
+        for size in [vec2(1280.0, 720.0), vec2(900.0, 560.0), vec2(360.0, 760.0)] {
+            let mut app = RustGisApp::new(Session::new(rustgis_engine::Project::default()));
+            app.run("layer.addDataText", json!({"fileName": "pops.csv", "text": "pop_est,name\n1,a\n"})).unwrap();
+            app.run("edit.enable", json!({"on": true})).unwrap();
+            let id = app.session.project.tables[0].id;
+            app.run("ui.dialog", json!({"name": "calculateField", "table": id})).unwrap();
+            let steps = app.session.undo_depth();
+            let mut h = app_harness(app);
+            h.set_size(size);
+            h.run_steps(3);
+            h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("cf_expression")));
+            h.run();
+            let expression = format!("1 {}", "x".repeat(6000));
+            h.event(egui::Event::Text(expression.clone()));
+            h.run();
+            h.get_by_label(crate::i18n::t("Technical details")).click();
+            h.run();
+            let copy = h.get_by_label(crate::i18n::t("Copy diagnostics")).rect();
+            assert!(h.ctx.content_rect().contains_rect(copy), "Copy diagnostics {copy:?} must fit {size:?}");
+            let original =
+                rustgis_engine::data::query::parse_with_diagnostics(&expression, &h.state().session.project.tables[0].dataset).unwrap_err();
+            h.get_by_label(crate::i18n::t("Copy diagnostics")).click();
+            let copied = (0..8).any(|_| {
+                h.step();
+                h.output().platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == &original))
+            });
+            assert!(copied, "copy preserves the complete original at {size:?}");
+            assert_eq!(h.state().session.undo_depth(), steps, "invalid typing changes no data");
+        }
+    }
+
     /// A call's signature floats over the box, so the error under it stays in view: `sqrt()`
     /// shows both, apart.
     #[test]
@@ -4734,6 +5349,29 @@ mod tests {
         let input = h.get_by_role(Role::TextInput).rect();
         assert!(!signature.intersects(error), "the signature {signature:?} covers the error {error:?}");
         assert!(signature.bottom() <= input.top(), "the signature {signature:?} floats over the box {input:?}");
+    }
+
+    /// Live validation and the stored submission error in Calculate Field keep separate
+    /// Technical details disclosures so toggling one does not toggle the other.
+    #[test]
+    fn calculate_field_live_and_stored_diagnostics_toggle_independently() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::new(Session::new(rustgis_engine::Project::default()));
+        app.run("layer.addDataText", json!({"fileName": "pops.csv", "text": "pop_est,name\n1,a\n"})).unwrap();
+        app.run("edit.enable", json!({"on": true})).unwrap();
+        let id = app.session.project.tables[0].id;
+        app.run("ui.dialog", json!({"name": "calculateField", "table": id})).unwrap();
+        app.dialogs.text = "1 +".into();
+        app.dialogs.error = Some("[error.memory-budget-exceeded] Trace Network: too many points. Select fewer points".into());
+        let mut h = app_harness(app);
+        h.run_steps(3);
+        assert_eq!(h.query_all_by_label("Technical details").count(), 2, "live validation and stored error each show Technical details");
+        assert!(h.query_by_label("Trace Network: too many points. Select fewer points").is_some());
+        assert!(h.query_by_label_contains("[error.").is_none());
+        h.query_all_by_label("Technical details").nth(1).unwrap().click();
+        h.run();
+        assert_eq!(h.query_all_by_label("Copy diagnostics").count(), 1, "only the clicked disclosure opens");
+        assert!(h.query_by_label_contains("[error.memory-budget-exceeded]").is_some());
     }
 
     /// Select By Attributes' box of several lines suggests as it is typed: Enter takes the field
@@ -5259,8 +5897,9 @@ mod tests {
             h.run_steps(2);
             let expected = if pick.is_none() { ("X", "Y") } else { (before.0.as_str(), before.1.as_str()) };
             assert_eq!((&*h.state().dialogs.a, &*h.state().dialogs.b), expected, "pick {pick:?}");
-            // Enter also confirms Add through the dialog's usual OK/Cancel row.
-            assert_eq!(h.state().dialogs.open, if pick == Some("None") { Some("addCsv") } else { None });
+            // Pressing Enter in the coordinate-system box commits the CRS edit without submitting Add.
+            assert_eq!(h.state().dialogs.open, Some("addCsv"));
+            assert!(h.state().session.map().layers.is_empty());
             assert!(h.state().dialogs.error.is_none());
         }
     }
@@ -5569,17 +6208,15 @@ mod tests {
         assert!(first.contains("/FeatureServer/0?") && !first.contains("/query"), "{asked:?}");
     }
 
-    /// A JPEG's address added with Advanced's scan ticked is a raster to georeference; unticked it
-    /// stays a geotagged photo, and the tick isn't sent for another address (#3682).
+    /// A geotagged JPEG's address added with Advanced's scan ticked is a raster to georeference; unticked it
+    /// stays a photo, and the tick isn't sent for another address (#3682).
     #[test]
     fn add_data_from_url_can_open_a_jpeg_as_a_scan() {
-        use base64::Engine as _;
         use egui_kittest::kittest::Queryable;
         const SCAN: &str = "Open as a scan (a picture with no coordinates)";
-        // A grey pixel with no EXIF, so no GPS position.
-        const PIXEL: &str = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAFA3PEY8MlBGQUZaVVBfeMiCeG5uePWvuZHI////////////////////////////////////////////////////wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAABP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8Aa//Z";
         let _turn = crate::fetching::turn();
-        let pixel = base64::engine::general_purpose::STANDARD.decode(PIXEL).unwrap();
+        // A JPEG with a GPS position: one without opens as a scan with no tick (#4857).
+        let pixel = rustgis_engine::data::photo::example(true, (43.467_157, "N"), (11.885_126, "E"));
         let point = br#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[0,0]}}]}"#;
         rustgis_engine::render::rustgis_tiles::cache::set_fetcher_with_origin(move |url, ceiling, done, _| {
             use rustgis_engine::render::rustgis_tiles::{address::Origin, cache};
@@ -5618,10 +6255,8 @@ mod tests {
             if scan {
                 assert_eq!(georeferenced, Some(false), "{added}: {said:?}");
             } else if added == jpeg {
-                assert!(
-                    layer.is_none() && said.iter().any(|t| t.contains("photo left out")),
-                    "{added}: a photo without a position is left out: {said:?}"
-                );
+                let is_photos = layer.is_some_and(|l| rustgis_engine::data::photo::is_photo_layer(&l.dataset));
+                assert!(is_photos, "{added}: a photo with a position is a layer of photos: {said:?}");
             } else {
                 // `"as": "scan"` would refuse a GeoJSON: the leftover tick isn't sent.
                 assert!(layer.is_some(), "{added}: {:?} {said:?}", h.state().dialogs.error);
@@ -5950,7 +6585,8 @@ mod tests {
         );
         h.state_mut().run("tool.set", json!({"tool":"measure"})).unwrap();
         h.run_steps(3);
-        let at = h.state().map.view_rect.unwrap().0.right_bottom() - vec2(80.0, 80.0);
+        // Above the toasts in the map's corner.
+        let at = h.state().map.view_rect.unwrap().0.right_center() - vec2(80.0, 0.0);
         h.event(egui::Event::PointerMoved(at));
         for pressed in [true, false] {
             h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
@@ -6102,6 +6738,221 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(h.state().session.map().layer_by_name("points").is_some());
+    }
+
+    /// A failed desktop background `readjob` for Add Delimited Text reopens the dialog with the
+    /// file, explicit column picks, coordinate system, separator, and error intact.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn add_csv_background_failure_restores_file_picks_and_error() {
+        use egui_kittest::kittest::Queryable;
+
+        let dir = tempfile::tempdir().unwrap();
+        let csv_path = dir.path().join("points.csv");
+        std::fs::write(&csv_path, "lon,lat,name\n10,20,Alpha\n").unwrap();
+        let path_str = csv_path.display().to_string();
+
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        open_csv(&mut app, &path_str, CsvSource::Path(path_str.clone())).unwrap();
+        app.dialogs.csv_picked = true;
+        app.dialogs.a = "lon".into();
+        app.dialogs.b = "lat".into();
+        app.dialogs.text = "EPSG:99999999".into();
+        app.dialogs.mode = ",";
+        let mut h = app_harness(app);
+        h.run_steps(2);
+        h.get_by_label("Add").click();
+        h.run_steps(2);
+        assert!(h.state().background_busy());
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while crate::readjob::land(h.state_mut()) {
+            assert!(std::time::Instant::now() < end, "background CSV read never landed");
+            std::thread::yield_now();
+        }
+        let d = &h.state().dialogs;
+        assert_eq!(d.open, Some("addCsv"), "failed background read should reopen Add Delimited Text");
+        assert!(d.csv.as_ref().is_some_and(|f| f.name == path_str), "file must be restored");
+        assert!(d.csv_picked && d.a == "lon" && d.b == "lat", "explicit picks must be restored: {} {}", d.a, d.b);
+        assert_eq!(d.text, "EPSG:99999999");
+        assert_eq!(d.mode, ",");
+        assert!(d.error.is_some(), "failure reason must be shown in the dialog");
+    }
+
+    /// Explicit X/Y/WKT picks survive both a failed column read (invalid CRS) and a separator
+    /// change, never quietly resetting `csv_picked` to Automatic.
+    #[test]
+    fn add_csv_preserves_explicit_picks_across_bad_crs_and_separator_change() {
+        let mut d = Dialogs { csv_picked: true, a: "east".into(), b: "north".into(), ..Dialogs::default() };
+        show_columns(&mut d, Err("unknown CRS".into()));
+        assert!(d.csv_picked && d.a == "east" && d.b == "north", "failed read must keep explicit picks");
+        assert!(d.list.is_empty() && d.error.as_deref() == Some("unknown CRS"));
+
+        show_columns(&mut d, Ok(json!({"columns": ["a;b"], "x": "", "y": "", "wkt": "", "delimiter": ";"})));
+        assert!(d.csv_picked && d.a == "east" && d.b == "north", "separator change must keep explicit picks");
+        assert_eq!(d.mode, ";");
+    }
+
+    /// Pressing Enter inside Add Delimited Text's coordinate-system box commits the CRS edit
+    /// without submitting Add.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn add_csv_enter_in_crs_box_commits_without_running_add() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+
+        let dir = tempfile::tempdir().unwrap();
+        let csv_path = dir.path().join("points.csv");
+        std::fs::write(&csv_path, "X,Y,Longitude,Latitude\n1000000,200000,-74,40\n").unwrap();
+        let path_str = csv_path.display().to_string();
+
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        open_csv(&mut app, &path_str, CsvSource::Path(path_str.clone())).unwrap();
+        let mut h = app_harness(app);
+        h.run_steps(2);
+        assert_eq!((&*h.state().dialogs.a, &*h.state().dialogs.b), ("Longitude", "Latitude"));
+        h.get_by_role_and_label(Role::TextInput, "Coordinate system").click();
+        h.run_steps(2);
+        h.event(egui::Event::Text("EPSG:2263".into()));
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(2);
+        assert_eq!(h.state().dialogs.open, Some("addCsv"), "Enter in CRS box must not submit Add");
+        assert!(!h.state().background_busy(), "Enter in CRS box must not queue layer.addData");
+        assert!(!h.state().dialogs.csv_crs_dirty, "Enter in CRS box must commit the CRS edit");
+        assert_eq!((&*h.state().dialogs.a, &*h.state().dialogs.b), ("X", "Y"), "committed CRS must refresh automatic columns");
+    }
+
+    /// Selecting Automatic after an explicit column pick rereads suggestions even when the
+    /// separator does not change.
+    #[test]
+    fn add_csv_choosing_automatic_refreshes_inferred_columns() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = RustGisApp::new(Session::new(rustgis_engine::Project::default()));
+        open_csv(&mut app, "points.csv", CsvSource::Bytes(b"Longitude,Latitude,chosen_x,chosen_y\n-74,40,10,20\n".to_vec())).unwrap();
+        let mut h = app_harness(app);
+        h.run_steps(3);
+        assert_eq!((&*h.state().dialogs.a, &*h.state().dialogs.b), ("Longitude", "Latitude"));
+
+        h.get_by_role_and_label(Role::ComboBox, "X column").click();
+        h.run_steps(2);
+        h.get_by_role_and_label(Role::Button, "chosen_x").click();
+        h.run_steps(2);
+        assert!(h.state().dialogs.csv_picked && h.state().dialogs.a == "chosen_x");
+
+        h.get_by_role_and_label(Role::ComboBox, "X column").click();
+        h.run_steps(2);
+        h.get_by_role_and_label(Role::Button, "Automatic").click();
+        h.run_steps(2);
+        assert!(!h.state().dialogs.csv_picked, "choosing Automatic must clear explicit picks");
+        assert_eq!(
+            (&*h.state().dialogs.a, &*h.state().dialogs.b),
+            ("Longitude", "Latitude"),
+            "choosing Automatic must refresh inferred columns"
+        );
+    }
+
+    /// A failed desktop background read never overwrites a newer Add Delimited Text dialog or
+    /// another open dialog, while still reporting the failure as a session notice.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn add_csv_background_failure_does_not_overwrite_newer_dialog_and_notifies() {
+        use egui_kittest::kittest::Queryable;
+
+        let dir = tempfile::tempdir().unwrap();
+        let csv_a = dir.path().join("first.csv");
+        let csv_b = dir.path().join("second.csv");
+        std::fs::write(&csv_a, "lon,lat,name\n10,20,A\n").unwrap();
+        std::fs::write(&csv_b, "lon,lat,name\n30,40,B\n").unwrap();
+        let path_a = csv_a.display().to_string();
+        let path_b = csv_b.display().to_string();
+
+        // Case 1: newer addCsv dialog opened while first read is in flight.
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        open_csv(&mut app, &path_a, CsvSource::Path(path_a.clone())).unwrap();
+        app.dialogs.text = "EPSG:99999999".into();
+        let mut h = app_harness(app);
+        h.run_steps(2);
+        h.get_by_label("Add").click();
+        h.run_steps(2);
+        assert!(h.state().background_busy());
+        open_csv(h.state_mut(), &path_b, CsvSource::Path(path_b.clone())).unwrap();
+        let mark = h.state().session.notice_mark();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while crate::readjob::land(h.state_mut()) {
+            assert!(std::time::Instant::now() < end, "background CSV read never landed");
+            std::thread::yield_now();
+        }
+        assert_eq!(h.state().dialogs.open, Some("addCsv"));
+        assert!(h.state().dialogs.csv.as_ref().is_some_and(|f| f.name == path_b), "stale failure must not overwrite newer addCsv dialog");
+        assert!(h.state().session.notices_since(mark).iter().any(|n| n.error), "failure must still emit an error notice");
+
+        // Case 2: unrelated dialog opened while read is in flight.
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        open_csv(&mut app, &path_a, CsvSource::Path(path_a.clone())).unwrap();
+        app.dialogs.text = "EPSG:99999999".into();
+        let mut h = app_harness(app);
+        h.run_steps(2);
+        h.get_by_label("Add").click();
+        h.run_steps(2);
+        assert!(h.state().background_busy());
+        h.state_mut().run("ui.dialog", json!({"name": "bookmark"})).unwrap();
+        let mark = h.state().session.notice_mark();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while crate::readjob::land(h.state_mut()) {
+            assert!(std::time::Instant::now() < end, "background CSV read never landed");
+            std::thread::yield_now();
+        }
+        assert_eq!(h.state().dialogs.open, Some("bookmark"), "stale failure must not overwrite another open dialog");
+        assert!(h.state().session.notices_since(mark).iter().any(|n| n.error), "failure must still emit an error notice");
+    }
+
+    /// Add Delimited Text submitted while `project.open` is in progress waits for the incoming
+    /// project and lands there (with its completion preserved).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn add_csv_submitted_during_project_open_follows_opened_project() {
+        use egui_kittest::kittest::Queryable;
+
+        let dir = tempfile::tempdir().unwrap();
+        let proj_path = dir.path().join("incoming.rgis");
+        {
+            let mut s = Session::new(rustgis_engine::Project::new("Incoming"));
+            s.run("project.save", &json!({"path": proj_path.display().to_string()})).unwrap();
+        }
+        let csv_path = dir.path().join("points.csv");
+        std::fs::write(&csv_path, "lon,lat,name\n10,20,Alpha\n").unwrap();
+        let path_str = csv_path.display().to_string();
+
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        app.run("project.open", json!({"path": proj_path.display().to_string()})).unwrap();
+        open_csv(&mut app, &path_str, CsvSource::Path(path_str.clone())).unwrap();
+        app.dialogs.text = "EPSG:3857".into();
+        let mut h = app_harness(app);
+        h.run_steps(2);
+        h.get_by_label("Add").click();
+        h.run_steps(2);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while crate::readjob::land(h.state_mut()) {
+            assert!(std::time::Instant::now() < end, "deferred CSV read never landed");
+            std::thread::yield_now();
+        }
+        assert_eq!(h.state().session.project.name, "incoming");
+        assert!(
+            h.state().session.map().layer_by_name("points").is_some(),
+            "CSV submitted during project.open should land in the incoming project: {:?}",
+            h.state().session.notices
+        );
+        assert!(
+            h.state().ui.recent_crs.iter().any(|c| c == "EPSG:3857"),
+            "deferred CSV completion should still remember the chosen CRS on success"
+        );
     }
 
     /// Helper to attach an editable PostGIS layer with a known table name and baseline versions.

@@ -93,7 +93,7 @@ fn convert_row(
                 }
             }
             if !parts.is_empty() {
-                out.push_next(Some(Geometry::Line(parts)), f.values().cloned().collect());
+                out.push_next(Some(Geometry::Line(parts)), f.values().map(|v| v.to_value()).collect());
             }
         }
         (Conversion::PolygonToLine, _) => {
@@ -108,7 +108,7 @@ fn convert_row(
             }
             let a = Coord::new(e.min_x, e.min_y);
             let ring = vec![a, Coord::new(e.max_x, e.min_y), Coord::new(e.max_x, e.max_y), Coord::new(e.min_x, e.max_y), a];
-            out.push_next(Some(Geometry::Polygon(vec![vec![ring]])), f.values().cloned().collect());
+            out.push_next(Some(Geometry::Polygon(vec![vec![ring]])), f.values().map(|v| v.to_value()).collect());
         }
     }
     Ok(())
@@ -119,6 +119,7 @@ fn converted_dataset(ds: &Dataset, p: &Json, suffix: &str, kind: GeometryType) -
     let mut out = copy_schema(ds, out_name(p, format!("{}_{suffix}", ds.name)), kind);
     out.crs = ds.crs;
     out.crs_incomplete = ds.crs_incomplete;
+    out.polygon_on_left = ds.polygon_on_left;
     out.zm_dropped = ds.zm_dropped;
     out
 }
@@ -180,7 +181,7 @@ fn check_segment_room(n: usize, need: u64, has_room: impl FnOnce(u64) -> bool) -
 fn segment_feature<'a>(
     id: u64,
     pair: &[Coord],
-    own: impl IntoIterator<Item = &'a Value>,
+    own: impl IntoIterator<Item = rustgis_data::ValueRef<'a>>,
     width: usize,
 ) -> Result<Feature, TryReserveError> {
     let mut coords = Vec::new();
@@ -194,7 +195,7 @@ fn segment_feature<'a>(
 }
 
 /// Copies schema-width attributes fallibly, including text, and pads missing values with null.
-fn clone_attrs<'a>(own: impl IntoIterator<Item = &'a Value>, width: usize) -> Result<Vec<Value>, TryReserveError> {
+fn clone_attrs<'a>(own: impl IntoIterator<Item = rustgis_data::ValueRef<'a>>, width: usize) -> Result<Vec<Value>, TryReserveError> {
     let mut attrs = Vec::new();
     attrs.try_reserve_exact(width)?;
     for v in own.into_iter().take(width) {
@@ -337,7 +338,7 @@ fn finish(out: Dataset, skipped: usize, tool: &str) -> Result<ToolResult, String
             text: format!("{tool}: skipped {skipped} empty or degenerate features/parts"),
         }]
     };
-    Ok(ToolResult { losses, output: Output::Layer(out), messages: Vec::new() })
+    Ok(ToolResult { findings: None, losses, output: Output::Layer(out), messages: Vec::new() })
 }
 
 /// Hashes exact coordinates, normalizing signed zero to match coordinate equality.

@@ -4,7 +4,7 @@
 //!
 //! The data is made here, small enough that the whole file runs in well under a second.
 
-use rustgis_engine::data::{Dataset, Value as Field, io};
+use rustgis_engine::data::{Dataset, Value as Field, error::ErrorCode, io};
 use rustgis_engine::{Project, Session};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -518,7 +518,7 @@ fn rows(ds: &Dataset, key: &str) -> std::collections::BTreeMap<String, Vec<(Stri
     let k = ds.field_index(key).unwrap_or_else(|| panic!("{}: no field '{key}'", ds.name));
     (0..ds.features.len())
         .map(|r| {
-            let fields = ds.fields.iter().enumerate().map(|(i, f)| (f.name.clone(), ds.value(r, i).clone())).collect();
+            let fields = ds.fields.iter().enumerate().map(|(i, f)| (f.name.clone(), ds.value(r, i).to_value())).collect();
             (ds.value(r, k).to_string(), fields)
         })
         .collect()
@@ -599,7 +599,7 @@ fn join_overlay_summarise_map_save_reopen_and_share() {
     let (id, value) = (zoned.field_index("parcel_id").unwrap(), zoned.field_index("value_usd").unwrap());
     let split = (0..zoned.features.len()).filter(|&r| zoned.value(r, id).to_string() == "00103").collect::<Vec<_>>();
     assert_eq!(split.len(), 2, "the overlay splits 00103");
-    assert!(split.iter().all(|&r| zoned.value(r, value) == &Field::Null), "00103 has no assessment");
+    assert!(split.iter().all(|&r| zoned.value(r, value) == Field::Null), "00103 has no assessment");
 
     let png = dir.path("map.png");
     s.run("share.exportMap", &json!({"path": png, "width": 320, "height": 200})).unwrap();
@@ -623,7 +623,8 @@ fn join_overlay_summarise_map_save_reopen_and_share() {
     reopened.run("share.exportLayer", &json!({"layer": "zoned", "path": gpkg})).unwrap();
     let (back, _) = io::read_path(&gpkg).unwrap();
     assert_eq!(check_values(&back), 13, "values survive the GeoPackage");
-    let ids = |ds: &Dataset| (0..ds.features.len()).map(|r| ds.value(r, ds.field_index("parcel_id").unwrap()).clone()).collect::<Vec<_>>();
+    let ids =
+        |ds: &Dataset| (0..ds.features.len()).map(|r| ds.value(r, ds.field_index("parcel_id").unwrap()).to_value()).collect::<Vec<_>>();
     assert_eq!(ids(&back), ids(&zoned), "parcel ids, leading zeros included");
     let area =
         |ds: &Dataset| -> f64 { (0..ds.features.len()).filter_map(|r| ds.value(r, ds.field_index("area_km2").unwrap()).as_f64()).sum() };
@@ -696,6 +697,57 @@ fn a_bad_input_stops_the_job_and_leaves_the_data_untouched() {
     let err = s.run("layer.addDataBytes", &json!({"fileName": "broken.csv", "data": "//79/A=="})).unwrap_err();
     assert!(err.contains("broken.csv"), "the message names the file: {err}");
     assert_eq!(strip(serde_json::to_value(&s.project).unwrap()), strip(with_model));
+}
+
+/// Model wrappers keep a tool's typed failure at the front, while an ordinary model still runs.
+#[test]
+fn model_steps_and_graph_keep_typed_tool_errors() {
+    let points = json!({"type": "FeatureCollection", "features": [
+        {"type": "Feature", "properties": {"value": 1}, "geometry": {"type": "Point", "coordinates": [-1, -1]}},
+        {"type": "Feature", "properties": {"value": 2}, "geometry": {"type": "Point", "coordinates": [1, 1]}}
+    ]})
+    .to_string();
+    let step = |pixel_size| {
+        json!({"tool": "idwInterpolation", "params": {
+            "input": "Points", "field": "value", "pixelSize": pixel_size, "output": "Surface"
+        }})
+    };
+    let graph = |pixel_size| {
+        json!({"nodes": [
+            {"id": "input", "kind": "input", "layer": "Points"},
+            {"id": "idw", "kind": "tool", "tool": "idwInterpolation", "params": {"field": "value", "pixelSize": pixel_size}},
+            {"id": "output", "kind": "output", "name": "Surface"}
+        ], "edges": [
+            {"from": "input", "fromPort": "out", "to": "idw", "toPort": "input"},
+            {"from": "idw", "fromPort": "out", "to": "output", "toPort": "in"}
+        ]})
+    };
+    let layer_identities = |s: &Session| s.map().layers.iter().map(|layer| (layer.id, layer.dataset.name.clone())).collect::<Vec<_>>();
+
+    for (name, mut definition, context) in [
+        ("Steps", json!({"steps": [step(0.00001)]}), "step 1 (idwInterpolation)"),
+        ("Graph", json!({"graph": graph(0.00001)}), "IDW Interpolation"),
+    ] {
+        let mut s = Session::new(Project::new(name));
+        s.run("layer.addDataText", &json!({"fileName": "Points.geojson", "text": points})).unwrap();
+        definition["name"] = json!(name);
+        s.run("model.new", &definition).unwrap();
+        let (layers_before, undo_before) = (layer_identities(&s), s.undo_depth());
+        let error = s.run("model.run", &json!({"name": name})).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::MemoryBudgetExceeded), "{error}");
+        assert!(error.contains(context), "{error}");
+        assert_eq!(layer_identities(&s), layers_before, "{name} refusal changed the layers");
+        assert_eq!(s.undo_depth(), undo_before, "{name} refusal added an undo step");
+    }
+
+    for (name, mut definition) in [("Accepted steps", json!({"steps": [step(0.5)]})), ("Accepted graph", json!({"graph": graph(0.5)}))] {
+        let mut accepted = Session::new(Project::new(name));
+        accepted.run("layer.addDataText", &json!({"fileName": "Points.geojson", "text": points})).unwrap();
+        definition["name"] = json!(name);
+        accepted.run("model.new", &definition).unwrap();
+        accepted.run("model.run", &json!({"name": name})).unwrap();
+        assert!(accepted.map().layer_by_name("Surface").is_some(), "{name}");
+    }
 }
 
 /// The Census files the nightly build downloads (see `.github/workflows/nightly.yml`), in the folder
@@ -796,4 +848,76 @@ fn network_routes_report_invalid_segments_but_clean_networks_are_quiet() {
             }
         }
     }
+}
+
+/// `layer.addSql` prepares off the window thread directly, inside `task.run`, and inside
+/// `script.run`, landing the same layer in step order with one Undo step (#4846).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn task_and_script_add_sql_run_off_window_in_step_order() {
+    use rustgis_engine::analysis::control::Control;
+    use rustgis_engine::cmd::reads::{read_ahead, read_land};
+
+    let sql = "SELECT ST_Point(1, 2) AS geom, 1 AS id";
+    let add_params = json!({"sql": sql, "name": "SqlPts", "stream": false});
+
+    // Direct read_ahead + Cancel works even without DuckDB installed.
+    let mut s = Session::new(Project::default());
+    let ahead = read_ahead(&mut s, "layer.addSql", &add_params).unwrap();
+    assert!(ahead.reads());
+    let control = Control::cancelled_once_started();
+    let err = ahead.run(&control).err().expect("cancelled addSql must fail");
+    assert!(err.contains("cancelled"), "{err}");
+    assert!(control.looked() > 0);
+
+    // Task containing `layer.addSql` + following step.
+    s.run(
+        "task.new",
+        &json!({
+            "name": "SqlWorkflow",
+            "steps": [
+                {"title": "Query", "command": "layer.addSql", "params": add_params},
+                {"title": "Hide", "command": "layer.visibility", "params": {"layer": "SqlPts", "visible": false}}
+            ]
+        }),
+    )
+    .unwrap();
+    let task_ahead = read_ahead(&mut s, "task.run", &json!({"task": "SqlWorkflow"})).unwrap();
+    assert!(task_ahead.reads());
+    let control = Control::cancelled_once_started();
+    assert!(task_ahead.run(&control).err().is_some_and(|e| e.contains("cancelled")));
+    assert!(control.looked() > 0);
+
+    // Script containing `layer.addSql` + following step.
+    let script = format!("layer.addSql {add_params}\nlayer.visibility {{\"layer\":\"SqlPts\",\"visible\":false}}");
+    let script_ahead = read_ahead(&mut s, "script.run", &json!({"script": script})).unwrap();
+    assert!(script_ahead.reads());
+    let control = Control::cancelled_once_started();
+    assert!(script_ahead.run(&control).err().is_some_and(|e| e.contains("cancelled")));
+    assert!(control.looked() > 0);
+
+    if !rustgis_engine::data::source::duckdb::test_runs().unwrap() {
+        return;
+    }
+
+    let mut direct = Session::new(Project::default());
+    direct.run("layer.addSql", &add_params).unwrap();
+    direct.run("layer.visibility", &json!({"layer": "SqlPts", "visible": false})).unwrap();
+    let expected = direct.map().layer_by_name("SqlPts").unwrap();
+
+    let depth = s.undo_depth();
+    let done = read_ahead(&mut s, "task.run", &json!({"task": "SqlWorkflow"})).unwrap().run(&Control::stoppable()).unwrap();
+    read_land(&mut s, done).unwrap();
+    assert_eq!(s.undo_depth(), depth + 1);
+    let from_task = s.map().layer_by_name("SqlPts").unwrap();
+    assert!(!from_task.visible);
+    assert_eq!(from_task.dataset.features, expected.dataset.features);
+
+    let mut s2 = Session::new(Project::default());
+    let done = read_ahead(&mut s2, "script.run", &json!({"script": script})).unwrap().run(&Control::stoppable()).unwrap();
+    read_land(&mut s2, done).unwrap();
+    assert_eq!(s2.undo_depth(), 1);
+    let from_script = s2.map().layer_by_name("SqlPts").unwrap();
+    assert!(!from_script.visible);
+    assert_eq!(from_script.dataset.features, expected.dataset.features);
 }

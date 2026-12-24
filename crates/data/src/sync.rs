@@ -61,7 +61,7 @@ pub struct FileStamp {
 }
 
 /// A layer kept in the project that was read whole from a file it can be written back to (a
-/// Shapefile or GeoJSON file), as it and the file were at their last sync, when it was read: so
+/// Shapefile, GeoJSON file or GeoParquet), as it and the file were at their last sync, when it was read: so
 /// it can tell whether it has edits the file lacks and whether the file changed since.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Synced {
@@ -98,15 +98,27 @@ impl Synced {
         if self.native.is_some() { native_digest(ds) } else { rows_digest(ds) }
     }
 
+    /// [`Synced::digest_of`] `ds` with each row's geometry as `rewrite` gives it when it gives one
+    /// (a GeoParquet's rings wound as its metadata says), without a copy of the layer.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn digest_of_rewritten(&self, ds: &crate::Dataset, rewrite: Rewrite<'_>) -> crate::Result<u64> {
+        let native = self.native.is_some() && ds.coord_crs() != crate::raster::Crs::LonLat;
+        let (rows, held) = hashes(ds, !native, native, None, Some(rewrite))?;
+        Ok(if native { held } else { rows }.unwrap_or_default())
+    }
+
     /// [`Synced::digest_of`] `ds` with its fields, and each row's values, in `order` (indices of
     /// its fields), read through that order rather than copied: a GeoJSON file as a reader before
     /// #4196 gave its fields, which a record saved then holds.
     pub fn digest_of_in(&self, ds: &crate::Dataset, order: &[usize]) -> crate::Result<u64> {
         let native = self.native.is_some() && ds.coord_crs() != crate::raster::Crs::LonLat;
-        let (rows, held) = hashes(ds, !native, native, Some(order))?;
+        let (rows, held) = hashes(ds, !native, native, Some(order), None)?;
         Ok(if native { held } else { rows }.unwrap_or_default())
     }
 }
+
+/// A row's geometry rewritten for a digest, `None` to keep it as it is.
+pub(crate) type Rewrite<'a> = &'a dyn Fn(&crate::Geometry) -> Option<crate::Geometry>;
 
 /// A hash of what a dataset holds: its fields, coordinate system, and each row's geometry and
 /// attributes in order (FNV-1a over their JSON, written to the hash as it is made). Not its name
@@ -117,7 +129,7 @@ impl Synced {
 /// does. Its work grows with the rows: each is counted as progress ([`crate::progress`]), and it
 /// stops once the run is cancelled; the desktop app runs it off the UI thread.
 pub fn rows_digest(ds: &crate::Dataset) -> crate::Result<u64> {
-    Ok(hashes(ds, true, false, None)?.0.unwrap_or_default())
+    Ok(hashes(ds, true, false, None, None)?.0.unwrap_or_default())
 }
 
 /// The digests [`Synced::record`] keeps of `ds`: its [`rows_digest`], and its [`native_digest`]
@@ -126,7 +138,7 @@ pub fn digests(ds: &crate::Dataset) -> crate::Result<(u64, Option<u64>)> {
     if ds.coord_crs() == crate::raster::Crs::LonLat {
         return Ok((rows_digest(ds)?, None));
     }
-    let (rows, native) = hashes(ds, true, true, None)?;
+    let (rows, native) = hashes(ds, true, true, None, None)?;
     Ok((rows.unwrap_or_default(), native))
 }
 
@@ -137,13 +149,20 @@ pub fn native_digest(ds: &crate::Dataset) -> crate::Result<u64> {
     if ds.coord_crs() == crate::raster::Crs::LonLat {
         return rows_digest(ds);
     }
-    Ok(hashes(ds, false, true, None)?.1.unwrap_or_default())
+    Ok(hashes(ds, false, true, None, None)?.1.unwrap_or_default())
 }
 
 /// The digests of `ds`: its [`rows_digest`] (its geometry in longitude/latitude) when `lonlat`,
 /// and its [`native_digest`] (as held) when `native`, in one pass over the rows; its fields and
-/// values in `order` when one is given ([`Synced::digest_of_in`]).
-fn hashes(ds: &crate::Dataset, lonlat: bool, native: bool, order: Option<&[usize]>) -> crate::Result<(Option<u64>, Option<u64>)> {
+/// values in `order` when one is given ([`Synced::digest_of_in`]), and a row's geometry as `rewrite`
+/// gives it when it gives one ([`Synced::digest_of_rewritten`]).
+fn hashes(
+    ds: &crate::Dataset,
+    lonlat: bool,
+    native: bool,
+    order: Option<&[usize]>,
+    rewrite: Option<Rewrite<'_>>,
+) -> crate::Result<(Option<u64>, Option<u64>)> {
     /// FNV-1a over the bytes written to it.
     struct Fnv(u64);
     impl std::io::Write for Fnv {
@@ -162,9 +181,9 @@ fn hashes(ds: &crate::Dataset, lonlat: bool, native: bool, order: Option<&[usize
         h.0 = (h.0 ^ 0xff).wrapping_mul(0x0100_0000_01b3);
     }
     /// The rows' values past their geometry: a number that isn't finite by its bits.
-    fn non_finite<'a>(h: &mut Fnv, attrs: impl Iterator<Item = &'a crate::Value>) {
+    fn non_finite<'a>(h: &mut Fnv, attrs: impl Iterator<Item = crate::ValueRef<'a>>) {
         for (index, value) in attrs.enumerate() {
-            if let crate::Value::Float(number) = value
+            if let crate::ValueRef::Float(number) = value
                 && !number.is_finite()
             {
                 put(h, &("non-finite", index, number.to_bits()));
@@ -211,7 +230,9 @@ fn hashes(ds: &crate::Dataset, lonlat: bool, native: bool, order: Option<&[usize
         put(&mut b, &("held in", &held));
     }
     // A digest, not data placed: not a missing grid's loss ([`crate::raster::Reprojection::unnoted`]).
-    let to = if lonlat {
+    // A local engineering drawing has no longitude/latitude (#1971), and no release before it
+    // held one: its rows as held.
+    let to = if lonlat && held != crate::raster::Crs::Engineering {
         Some(ds.lonlat_conversion().map(crate::raster::Reprojection::unnoted).map_err(crate::DataError::Format)?)
     } else {
         None
@@ -219,15 +240,18 @@ fn hashes(ds: &crate::Dataset, lonlat: bool, native: bool, order: Option<&[usize
     let converts = to.as_ref().filter(|t| !t.is_identity());
     crate::progress::begin(ds.features.len());
     for f in ds.features.rows() {
+        // Only a row whose geometry is rewritten is copied, and only for its own hash.
+        let rewritten = rewrite.and_then(|r| f.geometry().and_then(r));
+        let geometry = rewritten.as_ref().or(f.geometry());
         if lonlat {
             match converts {
-                Some(to) => put(&mut a, &(&f.geometry().map(|g| to.geometry(g)), Saved(f, order))),
-                None => put(&mut a, &(f.geometry(), Saved(f, order))),
+                Some(to) => put(&mut a, &(&geometry.map(|g| to.geometry(g)), Saved(f, order))),
+                None => put(&mut a, &(geometry, Saved(f, order))),
             }
             non_finite_in(&mut a, f, order);
         }
         if native {
-            put(&mut b, &(f.geometry(), Saved(f, order)));
+            put(&mut b, &(geometry, Saved(f, order)));
             non_finite_in(&mut b, f, order);
         }
         crate::progress::step(1)?;
@@ -235,12 +259,12 @@ fn hashes(ds: &crate::Dataset, lonlat: bool, native: bool, order: Option<&[usize
     Ok((lonlat.then_some(a.0), native.then_some(b.0)))
 }
 
-/// Whether `path` names a source whose files a [`FileSync`] records: a Shapefile or a
-/// `.geojson` file. A `.json` file isn't one yet: it may hold a city model or a topology, which
-/// can't be written back as they were read.
+/// Whether `path` names a source whose files a [`FileSync`] records: a Shapefile, a `.geojson`
+/// file or a GeoParquet. A `.json` file isn't one yet: it may hold a city model or a topology,
+/// which can't be written back as they were read.
 pub fn is_syncable(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    [".shp", ".geojson"].iter().any(|e| lower.ends_with(e))
+    [".shp", ".geojson", ".parquet", ".geoparquet"].iter().any(|e| lower.ends_with(e))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -528,6 +552,18 @@ mod native {
 
         /// As [`FileSync::changed`], with the source's parts as [`FileSync::parts_of`] gives them.
         pub(crate) fn changed_among(&self, now: &[(String, PathBuf)]) -> Result<Vec<String>> {
+            self.changed_among_inner(now, false)
+        }
+
+        /// As [`FileSync::changed`], but returns an I/O error instead of counting an unreadable
+        /// file as differing: used by the desktop watcher so a temporary content-read failure
+        /// reports unreadable and retries on the next scan rather than recording a lasting
+        /// mismatch.
+        pub fn try_changed(&self, path: &Path) -> Result<Vec<String>> {
+            self.changed_among_inner(&parts(path), true)
+        }
+
+        fn changed_among_inner(&self, now: &[(String, PathBuf)], err_on_io: bool) -> Result<Vec<String>> {
             let mut changed = Vec::new();
             let (pairs, theirs) = pair(self, now);
             // Files there now that aren't the record's; not a name `parts` gives for a part that
@@ -562,8 +598,10 @@ mod native {
                     (Some(was), Ok(Some(len))) if len == was.len => match sha256(p) {
                         Ok(hash) => hash == was.sha256,
                         Err(DataError::Cancelled) => return Err(DataError::Cancelled),
+                        Err(e @ DataError::Io(_)) if err_on_io => return Err(e),
                         Err(_) => false,
                     },
+                    (_, Err(e @ DataError::Io(_))) if err_on_io => return Err(e),
                     _ => false,
                 };
                 if !same {
@@ -883,5 +921,29 @@ mod tests {
         assert!(!geojson.every_spelling);
         assert!(!serde_json::to_string(&geojson).unwrap().contains("every spelling"));
         assert!(FileSync::read(&dir.path().join("b.shp")).unwrap().every_spelling);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn try_changed_reports_io_error_while_changed_keeps_conservative_diff() {
+        use std::os::unix::fs::PermissionsExt;
+        struct Restore(std::path::PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o644));
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.geojson");
+        std::fs::write(&path, r#"{"type":"FeatureCollection","features":[]}"#).unwrap();
+        let record = FileSync::read(&path).unwrap();
+        let _restore = Restore(path.clone());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&path).is_ok() {
+            // Running as root bypasses 0o000 permissions.
+            return;
+        }
+        assert!(matches!(record.try_changed(&path), Err(crate::DataError::Io(_))));
+        assert_eq!(record.changed(&path).unwrap(), vec!["a.geojson"]);
     }
 }

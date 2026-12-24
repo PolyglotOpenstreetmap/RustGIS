@@ -277,8 +277,22 @@ pub(in crate::cmd::layout) enum ShadowParam {
     Set(Shadow),
 }
 
-/// Said when a shadow is given to a kind that doesn't draw one yet.
-pub(in crate::cmd::layout) const NO_SHADOW: &str = "only a rectangle or an ellipse casts a shadow so far";
+/// Said when a shadow is given to a kind that doesn't draw one.
+pub(in crate::cmd::layout) const NO_SHADOW: &str =
+    "only a rectangle, an ellipse, a map frame, a picture or a text with a background casts a shadow";
+
+/// Said when a shadow is given to a text without a background (#3458).
+pub(in crate::cmd::layout) const NO_TEXT_SHADOW: &str =
+    "a text casts the shadow of its background: give it a background first, or in the same call";
+
+/// Said when a text's background is taken away and its shadow with it (#3458).
+pub(in crate::cmd::layout) const SHADOW_TAKEN_WITH_BACKGROUND: &str =
+    "Layout element: its shadow was removed with its background, as a text casts the shadow of its background";
+
+/// Why an element of `kind` can't be given a shadow: a text needs a background first.
+pub(in crate::cmd::layout) fn no_shadow(kind: &ElementKind) -> &'static str {
+    if matches!(kind, ElementKind::Text { .. }) { NO_TEXT_SHADOW } else { NO_SHADOW }
+}
 
 /// An element's `shadow` from `p` (#3458): `null` for none, else `{"dx"?, "dy"?, "blur"?, "color"?,
 /// "opacity"?}` over `current`, the keys it doesn't give keeping theirs (a new one is 1.5 mm right,
@@ -385,6 +399,8 @@ pub(in crate::cmd::layout) enum Shape {
     Rectangle,
     Ellipse,
     Line,
+    /// A picture, whose `radius` rounds its corners when it is cut to a rounded rectangle (#5200).
+    Picture,
 }
 
 impl Shape {
@@ -393,6 +409,7 @@ impl Shape {
             ElementKind::Rectangle { .. } => Some(Shape::Rectangle),
             ElementKind::Ellipse { .. } => Some(Shape::Ellipse),
             ElementKind::Line { .. } => Some(Shape::Line),
+            ElementKind::Picture { .. } => Some(Shape::Picture),
             _ => None,
         }
     }
@@ -402,6 +419,7 @@ impl Shape {
             "rectangle" => Some(Shape::Rectangle),
             "ellipse" | "circle" => Some(Shape::Ellipse),
             "line" | "arrow" => Some(Shape::Line),
+            "picture" => Some(Shape::Picture),
             _ => None,
         }
     }
@@ -421,11 +439,11 @@ pub(in crate::cmd::layout) fn held_to_limits(p: &Value, shape: Option<Shape>) ->
         }
     };
     if let Some(shape) = shape {
-        if let Some(w) = f(p, "width") {
+        if let Some(w) = f(p, "width").filter(|_| shape != Shape::Picture) {
             let (least, most) = if shape == Shape::Line { LINE_WIDTH } else { SHAPE_WIDTH };
             hold("width", w, w.clamp(least, most), &format!("{least} to {most} points"));
         }
-        if shape == Shape::Rectangle
+        if matches!(shape, Shape::Rectangle | Shape::Picture)
             && let Some(r) = p.get("radius").and_then(Value::as_f64).filter(|r| r.is_finite() && *r >= 0.0)
         {
             hold("radius", r, r.min(MAX_CORNER_RADIUS), &format!("up to {MAX_CORNER_RADIUS} mm"));
@@ -521,7 +539,8 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
         }
         return add_profile(s, p);
     }
-    if !matches!(kind, "legend" | "scaleBar" | "table" | "colorbar") && p.get("textSize").is_some_and(|v| !v.is_null()) {
+    only_bivariate(p, kind)?;
+    if !matches!(kind, "legend" | "scaleBar" | "table" | "colorbar" | "bivariate") && p.get("textSize").is_some_and(|v| !v.is_null()) {
         return Err(ONLY_LAYOUT_TEXT_SIZE.into());
     }
     if kind != "table" && TABLE_ONLY_KEYS.iter().any(|k| gives(p, k)) {
@@ -593,13 +612,22 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     if kind != "legend" && gives(p, "hiddenClasses") {
         return Err(ONLY_LEGEND_HIDDEN_CLASSES.into());
     }
+    if kind != "legend" && gives(p, "headings") {
+        return Err(ONLY_LEGEND_HEADINGS.into());
+    }
+    if kind != "legend" && gives(p, "patches") {
+        return Err(ONLY_LEGEND_PATCHES.into());
+    }
     // A family is a text's: refused elsewhere, as a legend's left-out layers are, so a script
     // doesn't take it as applied.
     if !matches!(kind, "text" | "dynamicText" | "northArrow" | "scaleBar" | "legend") && gives_font(p) {
         return Err(ONLY_TEXT_FONT.into());
     }
-    if kind != "rectangle" && p.get("radius").is_some_and(|v| !v.is_null()) {
+    if !matches!(kind, "rectangle" | "picture") && p.get("radius").is_some_and(|v| !v.is_null()) {
         return Err(ONLY_RECTANGLE_RADIUS.into());
+    }
+    if kind != "picture" && gives(p, "clip") {
+        return Err(ONLY_PICTURE_CLIP.into());
     }
     // `null` too: on a line it means solid, so elsewhere it is refused rather than ignored.
     if !matches!(kind, "line" | "arrow" | "section" | "rectangle" | "ellipse" | "circle") && p.get("dash").is_some() {
@@ -650,6 +678,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             | "colorbar"
             | "table"
             | "chart"
+            | "bivariate"
     ) && gives(p, "color")
     {
         return Err(ONLY_COLOR_ADDED.into());
@@ -669,6 +698,16 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     if gives(p, "outline") && !shape && !text {
         return Err(ONLY_OUTLINE.into());
     }
+    // Its soft shadow (#3458), refused on a kind that casts none before its keys are: a text casts
+    // the shadow of the background the same call gives it.
+    let shadow = match element_shadow(p, None)? {
+        ShadowParam::Set(_) if matches!(kind, "text" | "dynamicText") && !gives(p, "background") => return Err(NO_TEXT_SHADOW.into()),
+        ShadowParam::Set(_) if !matches!(kind, "rectangle" | "ellipse" | "circle" | "picture" | "text" | "dynamicText") => {
+            return Err(NO_SHADOW.into());
+        }
+        ShadowParam::Set(sh) => Some(sh),
+        ShadowParam::Absent | ShadowParam::Remove => None,
+    };
     // A key the kind doesn't read is refused before anything is read or added (#3074), as a grid's
     // and an extent indicator's are (#2890).
     if let Some((what, keys)) = added_keys(kind) {
@@ -692,6 +731,9 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     };
     // A picture's image, read and checked to draw before anything is added.
     let picture = if kind == "picture" { Some(picture_given(p)?.ok_or(NO_PICTURE)?) } else { None };
+    // Its shape (#5200), checked before anything is added.
+    let unclipped = (rustgis_map::layout::PictureClip::Rectangle, 0.0);
+    let (clip, radius) = if kind == "picture" { picture_clip_param(p, unclipped)?.unwrap_or(unclipped) } else { unclipped };
     let unremembered = picture.as_ref().is_some_and(|g| g.unremembered);
     let l = s.project.layouts.get(i).ok_or("no layout")?;
     let (pw, ph) = (l.width, l.height);
@@ -728,6 +770,11 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                 Some(given) => with_hidden_classes(&HiddenClasses::default(), given)?,
                 None => HiddenClasses::default(),
             };
+            let headings = LegendHeadings::new(legend_headings(s, (l, frame), &[], p)?.unwrap_or_default());
+            let patches = match legend_patches(s, (l, frame), &LegendPatches::NONE, p)? {
+                Some(given) => with_patches(&LegendPatches::default(), given)?,
+                None => LegendPatches::default(),
+            };
             let text_size =
                 text_size_param(p, "textSize", rustgis_map::layout::LEGEND_TEXT_PT)?.unwrap_or(rustgis_map::layout::LEGEND_TEXT_PT);
             let fit = legend_fit_param(p)?.unwrap_or_default();
@@ -741,6 +788,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             let wrap_width = legend_wrap_width_param(p)?.flatten();
             let one_row = legend_one_row_param(p)?.unwrap_or(false);
             columns_set_elsewhere(one_row, (&column_breaks, true), (columns, true), (fit, true))?;
+            headings_beside_breaks(!headings.is_empty(), one_row, &column_breaks)?;
             let (font, font_name) = text_font(p, (rustgis_map::layout::FontFamily::Sans, None))?;
             let styles = legend_styles_param(p, Default::default())?;
             let halo = text_halo(p, TextHalo::default())?;
@@ -765,6 +813,8 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                     show_layer_names,
                     class_labels,
                     hidden_classes,
+                    headings,
+                    patches,
                     show_counts,
                     subtitle,
                     sizes,
@@ -781,7 +831,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
         }
         "colorbar" => {
             let frame = frame_of(l, p)?;
-            let named = given_layer_in(frame_map(s, l, frame)?, p, "a raster layer's name")?;
+            let named = given_layer_in(frame_map(s, l, frame)?, p, COLORBAR_LAYER_NAMES)?;
             let layer = colorbar_layer(s, l, frame, named)?;
             let title = match given_name(p, "title", "text")? {
                 Some(t) => crate::cmd::within("title", "a colorbar's title", t, 200)?,
@@ -808,13 +858,17 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             };
             ("Colorbar", place(p, l, rect)?, k)
         }
+        "bivariate" => {
+            let key = new_bivariate(s, l, p)?;
+            ("Bivariate Key", place(p, l, (15.0, ph - 65.0, 50.0, 50.0))?, ElementKind::Bivariate(key))
+        }
         "text" | "dynamicText" => {
             let default = if kind == "text" { "Text" } else { "{map} · {scale} · {date}" };
             let text =
                 crate::cmd::within("text", "a text element's text", ps(p, "text").unwrap_or(default), rustgis_map::layout::MAX_TEXT_CHARS)?;
             let fonts = rustgis_map::graphics::FONT_SIZE;
             let size = f(p, "size").unwrap_or(12.0).clamp(*fonts.start(), *fonts.end());
-            let (italic, align, letter_spacing) = text_style(p, false, TextAlign::Left, 0.0)?;
+            let (italic, (align, justify), letter_spacing) = text_style(p, false, (TextAlign::Left, Some(false)), 0.0)?;
             let (font, font_name) = text_font(p, (FontFamily::Sans, None))?;
             let rotation = turn.unwrap_or(0.0);
             let wrap = text_wrap(p)?.unwrap_or(false);
@@ -828,6 +882,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                 bold: b(p, "bold").unwrap_or(false),
                 italic,
                 align,
+                justify,
                 letter_spacing,
                 font,
                 font_name,
@@ -844,7 +899,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
         }
         "picture" => {
             let GivenPicture { image, source, .. } = picture.ok_or(NO_PICTURE)?;
-            ("Picture", place(p, l, (pw - 60.0, ph - 50.0, 45.0, 35.0))?, ElementKind::Picture { image, source })
+            ("Picture", place(p, l, (pw - 60.0, ph - 50.0, 45.0, 35.0))?, ElementKind::Picture { image, source, clip, radius })
         }
         "table" => {
             let frame = frame_of(l, p)?;
@@ -930,6 +985,10 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                 bar_outline: o.bar_outline,
                 form: o.form,
                 percent: o.percent,
+                field2: o.field2,
+                end_colors: o.end_colors,
+                end_names: o.end_names,
+                min: o.min,
             };
             ("Chart Frame", place(p, l, (pw * 0.55, ph * 0.6, pw * 0.4, ph * 0.35))?, k)
         }
@@ -1113,6 +1172,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     if let Some(e) = l.element_mut(id) {
         e.background = background;
         e.anchor = anchor;
+        e.shadow = shadow;
         if let Some(turn) = turn {
             e.set_rotation(turn);
         }
@@ -1137,6 +1197,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     {
         say_text_fit(s, i, id, true);
     }
+    super::text::say_justify_unwrapped(s, i, id, p);
     say_fit_unread(s, i, id, p);
     // An element placed past the page's edge, which an export cuts (#3389).
     say_off_page(s, i, id);
@@ -1144,6 +1205,8 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     if let Some(said) = empty_colorbar {
         s.warn(said);
     }
+    say_colorbar_classes_off(s, i, id);
+    say_bivariate(s, i, id, p);
     if unremembered {
         s.notify(picture_unremembered(), false);
     }
@@ -1385,18 +1448,17 @@ pub(in crate::cmd::layout) fn element_dash(p: &Value) -> Result<Option<Option<Da
     }
 }
 
-/// Rounded corners are a rectangle's: refused elsewhere, as a family is, so a script doesn't take
-/// them as applied.
-pub(in crate::cmd::layout) const ONLY_RECTANGLE_RADIUS: &str = "only a rectangle rounds its corners";
+/// Rounded corners are a rectangle's, and a picture's cut to a rounded rectangle (#5200): refused
+/// elsewhere, as a family is, so a script doesn't take them as applied.
+pub(in crate::cmd::layout) const ONLY_RECTANGLE_RADIUS: &str = "only a rectangle or a picture rounds its corners";
 
 /// Colours are refused for the elements that don't draw them, as a family is, so a script doesn't
 /// take them as applied: "color" is a text's, a line's, an arrow's, a scale bar's or a shape's
 /// outline (a rectangle's or an ellipse's), a legend's, colorbar's, table's or chart's ink (#2257),
 /// and, when adding, also an extent indicator's or a grid's.
 pub(in crate::cmd::layout) const ONLY_COLOR_ADDED: &str = "only text, lines, arrows, rectangles, ellipses, circles, extent indicators, grids, sections, \
-scale bars, legends, colorbars, tables and charts take a color";
-pub(in crate::cmd::layout) const ONLY_COLOR_UPDATED: &str =
-    "only text, lines, arrows, rectangles, ellipses, circles, scale bars, legends, colorbars, tables and charts take a color";
+scale bars, legends, colorbars, tables, charts and bivariate keys take a color";
+pub(in crate::cmd::layout) const ONLY_COLOR_UPDATED: &str = "only text, lines, arrows, rectangles, ellipses, circles, scale bars, legends, colorbars, tables, charts and bivariate keys take a color";
 /// A refusal that names the keys the kind does take (#3393), ahead of the general ones.
 pub(in crate::cmd::layout) const NORTH_ARROW_NO_COLOR: &str = "a north arrow takes fill and outline, not color";
 pub(in crate::cmd::layout) const SCALE_BAR_NO_OUTLINE: &str = "a scale bar takes color and fill, not outline";
@@ -1518,8 +1580,8 @@ pub(in crate::cmd::layout) const ADD_GRID_KEYS: &[&str] = &[
 const ADD_ACCEPTED_KEYS: &[&str] = &["frame", "name", "anchor"];
 
 /// Whether `layout.addElement` reads a `frame` for an element of `kind`: a north arrow, scale bar,
-/// legend, colorbar, table, chart, grid, extent indicator, section or profile does; the others
-/// ignore one, and say so.
+/// legend, colorbar, table, chart, bivariate key, grid, extent indicator, section or profile
+/// does; the others ignore one, and say so.
 pub fn add_element_reads_frame(kind: &str) -> bool {
     added_keys(kind).is_none_or(|(_, keys)| keys.contains(&"frame"))
 }
@@ -1603,6 +1665,8 @@ const ADD_LEGEND_KEYS: &[&str] = &[
     "labels",
     "classLabels",
     "hiddenClasses",
+    "headings",
+    "patches",
     "textSize",
     "fit",
     "showLayerNames",
@@ -1679,10 +1743,12 @@ const ADD_TEXT_KEYS: &[&str] = &[
     "haloWidth",
     "outline",
     "fill",
+    "shadow",
 ];
 
 /// Keys read by `layout.addElement` for a picture (#3074).
-const ADD_PICTURE_KEYS: &[&str] = &["layout", "kind", "x", "y", "w", "h", "background", "rotation", "image", "path"];
+const ADD_PICTURE_KEYS: &[&str] =
+    &["layout", "kind", "x", "y", "w", "h", "background", "rotation", "image", "path", "clip", "radius", "shadow"];
 
 /// Keys read by `layout.addElement` for a table (#3074).
 const ADD_TABLE_KEYS: &[&str] = &[
@@ -1741,15 +1807,19 @@ const ADD_CHART_KEYS: &[&str] = &[
     "barOutline",
     "form",
     "percent",
+    "field2",
+    "endColors",
+    "endNames",
+    "min",
 ];
 
 /// Keys read by `layout.addElement` for a rectangle (#3074).
 const ADD_RECTANGLE_KEYS: &[&str] =
-    &["layout", "kind", "x", "y", "w", "h", "background", "rotation", "fill", "outline", "color", "width", "radius", "dash"];
+    &["layout", "kind", "x", "y", "w", "h", "background", "rotation", "fill", "outline", "color", "width", "radius", "dash", "shadow"];
 
 /// Keys read by `layout.addElement` for an ellipse or a circle (#3074).
 const ADD_ELLIPSE_KEYS: &[&str] =
-    &["layout", "kind", "x", "y", "w", "h", "background", "rotation", "fill", "outline", "color", "width", "dash"];
+    &["layout", "kind", "x", "y", "w", "h", "background", "rotation", "fill", "outline", "color", "width", "dash", "shadow"];
 
 /// Keys read by `layout.addElement` for a line or an arrow (#3074).
 const ADD_LINE_KEYS: &[&str] =
@@ -1764,6 +1834,7 @@ fn added_keys(kind: &str) -> Option<(&'static str, &'static [&'static str])> {
         "scaleBar" => ("a scale bar", ADD_SCALE_BAR_KEYS),
         "legend" => ("a legend", ADD_LEGEND_KEYS),
         "colorbar" => ("a colorbar", ADD_COLORBAR_KEYS),
+        "bivariate" => ("a bivariate key", ADD_BIVARIATE_KEYS),
         "text" => ("a text", ADD_TEXT_KEYS),
         "dynamicText" => ("a dynamic text", ADD_TEXT_KEYS),
         "picture" => ("a picture", ADD_PICTURE_KEYS),
@@ -2062,6 +2133,9 @@ mod tests {
     /// A layout on the sample's map (it has the layers a table and a chart name), and its frame.
     fn sample_layout() -> (Session, u32) {
         let mut s = Session::new(crate::sample::world_project());
+        // Classes of two variables, which a bivariate key needs.
+        let two = "case when pop_est < 5000000 then '1' else '2' end || '-' || case when name < 'K' then '1' else '2' end";
+        s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "expression": two})).unwrap();
         s.run("layout.new", &json!({"name": "L", "template": "map"})).unwrap();
         let frame = s.project.layouts[0].first_frame().unwrap();
         (s, frame)
@@ -2075,6 +2149,7 @@ mod tests {
             ("scaleBar", json!({}), "a scale bar"),
             ("legend", json!({}), "a legend"),
             ("colorbar", json!({}), "a colorbar"),
+            ("bivariate", json!({}), "a bivariate key"),
             ("text", json!({"text": "a"}), "a text"),
             ("dynamicText", json!({}), "a dynamic text"),
             ("picture", json!({"image": PNG}), "a picture"),
@@ -2098,11 +2173,12 @@ mod tests {
         let before_undo = s.undo_depth();
 
         // One key per call: the keys are checked in alphabetical order, so several would hide which one is told.
-        let unread: [(&str, &[(&str, Value)]); 14] = [
+        let unread: [(&str, &[(&str, Value)]); 15] = [
             ("northArrow", &[("bold", json!(true)), ("step", json!(5)), ("text", json!("hi"))]),
             ("scaleBar", &[("bold", json!(true)), ("step", json!(5)), ("text", json!("hi"))]),
             ("legend", &[("step", json!(5)), ("type", json!("measured")), ("bold", json!(true))]),
             ("colorbar", &[("text", json!("hi")), ("bold", json!(true)), ("step", json!(5))]),
+            ("bivariate", &[("text", json!("hi")), ("bold", json!(true)), ("step", json!(5))]),
             ("text", &[("step", json!(5)), ("divisions", json!(4)), ("ticks", json!(3)), ("angle", json!(20)), ("head", json!("end"))]),
             ("dynamicText", &[("step", json!(5)), ("layer", json!("Countries"))]),
             ("picture", &[("bold", json!(true)), ("step", json!(5))]),
@@ -2126,8 +2202,11 @@ mod tests {
                 p[*key] = val.clone();
                 let err = s.run("layout.addElement", &p).unwrap_err();
                 // Only a kind with a frame to read lists `frame`; none lists `name`, which is only ignored.
-                let frame =
-                    if matches!(kind, "northArrow" | "scaleBar" | "legend" | "colorbar" | "table" | "chart") { "frame, " } else { "" };
+                let frame = if matches!(kind, "northArrow" | "scaleBar" | "legend" | "colorbar" | "bivariate" | "table" | "chart") {
+                    "frame, "
+                } else {
+                    ""
+                };
                 let told = format!("layout.addElement: {what} takes no \"{key}\" (it reads layout, kind, {frame}x, y, w, h, background, ");
                 assert!(err.starts_with(&told), "{kind} {key}: {err}");
                 assert_eq!(s.project.layouts[0], before_layout, "{kind} {key} mutated layout");
@@ -2145,7 +2224,7 @@ mod tests {
         let err = s.run("layout.addElement", &json!({"kind": "rectangle", "angle": 30})).unwrap_err();
         assert_eq!(
             err,
-            "layout.addElement: a rectangle takes no \"angle\" (it reads layout, kind, x, y, w, h, background, rotation, fill, outline, color, width, radius, dash)"
+            "layout.addElement: a rectangle takes no \"angle\" (it reads layout, kind, x, y, w, h, background, rotation, fill, outline, color, width, radius, dash, shadow)"
         );
 
         // A picture's file is not read for a call that is refused anyway.
@@ -2184,7 +2263,9 @@ mod tests {
             let ignored = s.notices_since(mark).iter().any(|n| n.text.contains("ignores \"frame\""));
             assert_eq!(ignored, !super::add_element_reads_frame(kind), "{kind}");
         }
-        for kind in ["northArrow", "scaleBar", "legend", "colorbar", "table", "chart", "grid", "extentIndicator", "section", "profile"] {
+        for kind in
+            ["northArrow", "scaleBar", "legend", "colorbar", "bivariate", "table", "chart", "grid", "extentIndicator", "section", "profile"]
+        {
             assert!(super::add_element_reads_frame(kind), "{kind}");
         }
         for kind in ["text", "dynamicText", "picture", "rectangle", "ellipse", "circle", "line", "arrow"] {
@@ -2210,6 +2291,7 @@ mod tests {
             json!({"kind": "northArrow", "layout": 0, "frame": frame, "x": 10, "y": 10, "w": 15, "h": 20, "style": "compass", "fill": "#112233", "outline": "#445566", "font": "sans", "fallback": null, "background": {"fill": "#FFFFFF"}}),
             json!({"kind": "scaleBar", "frame": frame, "x": 10, "y": 10, "w": 60, "h": 12, "style": "stepped", "units": "miles", "divisions": 3, "subdivisions": 2, "divisionsBeforeZero": 1, "labelPosition": "below", "unitLabel": "mi", "unitLabelPosition": "afterBar", "fit": "adjustWidth", "decimals": 1, "textSize": 9, "color": "#112233", "fill": "#FFFFFF", "font": "sans", "fallback": null}),
             json!({"kind": "legend", "frame": frame, "title": "T", "allClasses": true, "hideOther": true, "showNoData": true, "exclude": [], "layerOrder": [], "columns": 2, "labels": {}, "textSize": 8, "fit": "adjustSize", "showLayerNames": false, "showCounts": true, "sizes": "nested", "patchWidth": 20, "patchHeight": 12, "patchShape": "circle", "wrapWidth": 30, "titleBold": false, "titleColor": "#112233", "layerNameBold": true, "layerNameColor": "#112233", "labelBold": true, "labelColor": "#112233", "titleSizeFactor": 2, "layerNameSizeFactor": 1.5, "labelSizeFactor": 0.5, "color": "#112233"}),
+            json!({"kind": "bivariate", "frame": frame, "x": 10, "y": 10, "w": 40, "h": 40, "layer": "Countries", "xTitle": "X", "yTitle": "Y", "xClasses": [2, 1], "yClasses": ["1", "2"], "shares": true, "color": "#112233", "textSize": 9, "rotation": 15, "background": {"fill": "#FFFFFF"}}),
             json!({"kind": "colorbar", "frame": frame, "title": "T", "orientation": "vertical", "ticks": 3, "tickSide": "left", "reverse": true, "color": "#112233"}),
             json!({"kind": "text", "text": "A", "size": 14, "color": "#112233", "bold": true, "italic": true, "align": "center", "letterSpacing": 1, "font": "Some Family", "fallback": "serif", "rotation": 90, "wrap": true, "valign": "middle", "lineSpacing": 1.5, "case": "upper", "name": "ignored"}),
             json!({"kind": "dynamicText", "text": "{map}", "size": 10}),

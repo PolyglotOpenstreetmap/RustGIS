@@ -61,6 +61,8 @@ pub struct ReviewDetail {
     pub targets: Vec<String>,
     pub places: Vec<String>,
 }
+/// An explanation's template, and the text that goes in it.
+pub type Explanation = (&'static str, Vec<(&'static str, String)>);
 #[derive(Clone, Debug)]
 pub struct Review {
     pub what: String,
@@ -74,7 +76,10 @@ pub struct Review {
     /// Sanitized initial active/selected names, separate from execution identity.
     pub defaults: Option<(Option<String>, Vec<String>)>,
     /// Stable explanation template and sanitized substitutions for translated cards.
-    pub explanation: (&'static str, Vec<(&'static str, String)>),
+    pub explanation: Explanation,
+    /// The same for each step that saves words as the user's (an Exclude's reason), but one that
+    /// `explanation` already gives.
+    pub words: Vec<Explanation>,
     /// Script line numbers and command ids needing review, for translated reason prefixes.
     pub lines: Vec<(usize, String)>,
     /// What is shown has secrets taken out (a key, a password, a `CREATE SECRET`'s options), which
@@ -251,8 +256,13 @@ impl ToolPin {
     }
     /// Resolves once, pairing plugin schema with its exact manifest owner before inputs are read.
     pub(super) fn resolve(name: &str) -> Result<Self, String> {
-        let resolved = rustgis_analysis::resolve_published(name)
-            .ok_or_else(|| format!("no tool '{name}' is published; locate or reload external tools from the native app first"))?;
+        let resolved = rustgis_analysis::resolve_published(name).ok_or_else(|| {
+            rustgis_data::error::ErrorCode::UnknownTool.message(format!(
+                "no tool '{}' is published{}; locate or reload external tools from the native app first",
+                crate::project_log::log_identifier(name),
+                rustgis_analysis::tool_suggestions(name)
+            ))
+        })?;
         let plugin = if resolved.source() == Some(rustgis_plugins::tools::SOURCE) {
             let (id, _) = rustgis_plugins::split_id(resolved.spec().id).ok_or("invalid plugin tool id")?;
             Some(PluginPin(rustgis_plugins::get(id).filter(|p| p.enabled).ok_or("the plugin is disabled or no longer loaded")?))
@@ -342,6 +352,9 @@ pub(crate) struct Node {
     pub(super) file_places: Option<Vec<std::path::PathBuf>>,
     /// The file the call names ([`crate::cmd::Inputs::file_given`]).
     pub(super) file_given: Option<std::path::PathBuf>,
+    /// A file the call reads whole ([`crate::cmd::Inputs::file_read`]); its open guard binds it,
+    /// but it does not affect the decision or its message.
+    pub(super) file_read: Option<std::path::PathBuf>,
     /// Why `file_places` is `None` ([`crate::cmd::Inputs::unlisted`]).
     pub(super) unlisted: crate::cmd::Unlisted,
     pub(super) display: ReviewDetail,
@@ -369,7 +382,7 @@ impl PartialEq for OpenGuard {
 }
 /// An in-memory layer incarnation qualified by its owning map; numeric ids repeat across maps.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct LayerKey {
+pub(crate) struct LayerKey {
     pub map: u64,
     pub id: u32,
     pub instance: u64,
@@ -411,6 +424,18 @@ impl Node {
             Op::Adapter(what) => what,
         }
     }
+    /// The one layer it is run on, when it names one and nothing else.
+    pub(super) fn only_layer(&self) -> Option<LayerKey> {
+        // Bound from a `layer` the command ignores.
+        if matches!(&self.op, Op::Command(spec) if spec.inputs.is_none() && !crate::failure::reads_layer(spec)) {
+            return None;
+        }
+        match self.targets.as_slice() {
+            [Target::Layer { key, .. }] => Some(*key),
+            [Target::LayerInMap { map, id, instance, .. }] => Some(LayerKey { map: *map, id: *id, instance: *instance }),
+            _ => None,
+        }
+    }
     /// Rejects a withdrawn load or reloaded schema before a new stage begins.
     pub(crate) fn current(&self) -> Result<(), String> {
         if self.auth.as_ref().is_some_and(|a| a.restored_since()) {
@@ -446,6 +471,9 @@ struct Builder<'a> {
     dataset_outputs: std::collections::BTreeMap<String, (u16, u64)>,
     /// Whether the caller is an agent, for its relative paths ([`Session::given_paths`]).
     agent: bool,
+    /// PostGIS connection in effect for subsequent planned steps, updated by `pg.connect` and
+    /// `pg.disconnect` in strict multi-step scripts so `pg.connect` -> `pg.exportLayer` verifies.
+    planned_postgis: Option<String>,
 }
 impl Session {
     /// Expands a bounded ordered plan and binds project/defaults, namespaces and private identities.
@@ -466,6 +494,7 @@ impl Session {
             table_outputs: Default::default(),
             dataset_outputs: Default::default(),
             agent: scope.kind.is_agent(),
+            planned_postgis: self.postgis.clone(),
         };
         b.charge(&self.connections)?;
         let accounts = self.policy_accounts();
@@ -523,6 +552,7 @@ impl Session {
             table_outputs: Default::default(),
             dataset_outputs: Default::default(),
             agent: self.policy_agent(),
+            planned_postgis: self.postgis.clone(),
         }
         .call(scope, call)
         .map_err(String::from)
@@ -545,9 +575,21 @@ impl Session {
             table_outputs: Default::default(),
             dataset_outputs: Default::default(),
             agent: self.policy_agent(),
+            planned_postgis: self.postgis.clone(),
         }
         .command(id, params, 0)
         .map_err(String::from)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn planned_child_places(&self, scope: &Scope, call: &Call, child: usize) -> Result<Vec<Value>, String> {
+        let plan = self.plan(scope, call).map_err(String::from)?;
+        Ok(plan.root.children.get(child).map(|n| n.places.clone()).unwrap_or_default())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn command_places(&self, id: &str, params: &Value) -> Result<Vec<Value>, String> {
+        self.command_node(id, params).map(|n| n.places)
     }
     /// Resolves a single checked tool stage from its immutable runtime schema.
     pub(super) fn tool_node(&self, name: &str, params: &Value) -> Result<Node, String> {
@@ -567,6 +609,7 @@ impl Session {
             table_outputs: Default::default(),
             dataset_outputs: Default::default(),
             agent: self.policy_agent(),
+            planned_postgis: self.postgis.clone(),
         }
         .tool(name, params)
         .map_err(String::from)
@@ -657,6 +700,7 @@ impl<'a> Builder<'a> {
             places: Vec::new(),
             file_places: None,
             file_given: None,
+            file_read: None,
             unlisted: crate::cmd::Unlisted::Unknown,
             display: ReviewDetail { operation: String::new(), targets: Vec::new(), places: Vec::new() },
             children: Vec::new(),
@@ -676,7 +720,9 @@ impl<'a> Builder<'a> {
             .into_iter()
             .map(|(line, id, p)| {
                 let mut node = self.command(&id, &p, depth + 1).map_err(|error| match error {
-                    PlanError::Refused(why) => PlanError::Refused(format!("line {line} ({id}): {why}")),
+                    PlanError::Refused(why) => {
+                        PlanError::Refused(rustgis_data::error::ErrorCode::with_context(&why, format!("line {line} ({id})")))
+                    }
                     PlanError::TooLarge => error,
                 })?;
                 node.line = Some(line);
@@ -698,16 +744,15 @@ impl<'a> Builder<'a> {
             self.bind(&mut n, params, None)?;
             return Ok(n);
         }
-        let spec = *self
-            .s
-            .registry
-            .get(id)
-            .ok_or_else(|| rustgis_data::error::ErrorCode::UnknownCommand.message(format!("unknown command '{id}'")))?;
+        let spec = *self.s.registry.get(id).ok_or_else(|| self.s.unknown_command(id))?;
         // `~` and a relative path are resolved first, so the node's effects, its bound files and
         // the access check all see the file the command will use (#3390).
         let resolved = self.s.given_paths(self.agent, id, params)?;
         let params = &*resolved;
-        if self.strict && self.selection.names_changed && (spec.inputs.is_some() || params.get("map").is_some()) {
+        // Add Tile Layer, Add Service Layer and Identify WMS Layer bind a layer by name only
+        // through a mask (#2530).
+        let names_layers = spec.inputs.is_some() && !crate::cmd::tiles::binds_no_name(self.context().map(), spec.id, params);
+        if self.strict && self.selection.names_changed && (names_layers || params.get("map").is_some()) {
             return Err(
                 "a later map selector follows a rename whose namespace cannot be frozen; split the request or run it yourself".into()
             );
@@ -719,13 +764,19 @@ impl<'a> Builder<'a> {
         match id {
             "gp.bufferPoint" => n.fixed_tool = Some(ToolPin::resolve("buffer")?),
             "gp.run" => {
-                let tool = params.get("tool").and_then(Value::as_str).ok_or("tool is required")?;
+                let tool = params
+                    .get("tool")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| rustgis_data::error::ErrorCode::MissingParameter.message("tool is required"))?;
                 n.children.push(self.tool(tool, params.get("params").unwrap_or(&Value::Null))?);
             }
             // The batch's items aren't expanded here: it declares Files and Automation, and adds
             // what its tool reaches beyond a built-in's (a plugin's code, an unreviewed runner).
             "gp.batch" => {
-                let tool = params.get("tool").and_then(Value::as_str).ok_or("tool is required")?;
+                let tool = params
+                    .get("tool")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| rustgis_data::error::ErrorCode::MissingParameter.message("tool is required"))?;
                 n.effects = n.effects.union(batch_tool_effects(tool)?);
             }
             "gp.spatialJoin" => n.children.push(self.tool("spatialJoin", params)?),
@@ -778,6 +829,15 @@ impl<'a> Builder<'a> {
         {
             self.outputs.insert((self.context().map().instance_id(), name.trim().to_ascii_lowercase()));
             self.table_outputs.insert(name.trim().to_ascii_lowercase());
+        }
+        if self.strict {
+            if id == "pg.connect"
+                && let Ok(dsn) = crate::cmd::pg::planned_connection(params)
+            {
+                self.planned_postgis = Some(dsn);
+            } else if id == "pg.disconnect" {
+                self.planned_postgis = None;
+            }
         }
         if self.strict
             && let Some(transition) = spec.transition
@@ -894,7 +954,8 @@ impl<'a> Builder<'a> {
                     continue;
                 }
                 use rustgis_analysis::ParamKind::*;
-                if matches!(p.kind, Layer | PolygonLayer | PointLayer | VectorLayer | RasterLayer | VectorLayers | RasterLayers) {
+                if matches!(p.kind, Layer | PolygonLayer | PointLayer | LineLayer | VectorLayer | RasterLayer | VectorLayers | RasterLayers)
+                {
                     let names: Vec<&str> = match params.get(p.name) {
                         Some(Value::String(v)) => v.split(';').map(str::trim).filter(|s| !s.is_empty()).collect(),
                         Some(Value::Array(v)) => {
@@ -972,16 +1033,15 @@ impl<'a> Builder<'a> {
                         self.charge(&path.to_string_lossy())?;
                     }
                     n.file_places = inputs.file_places;
-                    if let crate::cmd::Unlisted::Style { files: Some(files), .. } = &inputs.unlisted {
-                        for path in files {
-                            self.charge(&path.to_string_lossy())?;
-                        }
-                    }
                 }
                 // Why the files aren't listed holds for an unresolved call too (its resolver's
                 // refusal); a wired call's paths are known only when it runs.
                 if n.wires.is_empty() {
                     n.file_given = inputs.file_given;
+                    if let Some(path) = &inputs.file_read {
+                        self.charge(&path.to_string_lossy())?;
+                    }
+                    n.file_read = inputs.file_read;
                     n.unlisted = inputs.unlisted;
                 }
                 let uses_default = inputs.uses_default;
@@ -1132,6 +1192,24 @@ impl<'a> Builder<'a> {
             let path = crate::cmd::sharing::locator_path(self.s, params)?;
             n.display.places.push(path.clone());
             n.places.push(json!({"locator":path}));
+        }
+        if n.id() == "pg.exportLayer" {
+            if let Some(dsn) = &self.planned_postgis {
+                let lower = dsn.trim().to_ascii_lowercase();
+                let shown = if lower.starts_with("postgresql://") || lower.starts_with("postgres://") {
+                    rustgis_data::source::pgconn::public_label(dsn)
+                } else {
+                    rustgis_data::source::pgconn::public_label(&format!("postgres:{dsn}"))
+                }
+                .ok_or_else(|| {
+                    "the active PostGIS connection could not be identified for approval; connect again with pg.connect".to_string()
+                })?;
+                self.charge(&shown)?;
+                n.display.places.push(shown.clone());
+                n.places.push(json!({"postgis": shown}));
+            } else {
+                n.places.push(json!({"postgis": Value::Null}));
+            }
         }
         if crate::cmd::time::follows_sources(n.id()) {
             n.targets.push(Target::TimeSources(
@@ -1450,8 +1528,12 @@ impl Node {
             // Report the actual pinned child operation before its vehicle's broad effects.
             // Both decisions still finish before the vehicle's first effect.
             for c in &n.children {
-                let child = visit(s, &scope, c, context)
-                    .map_err(|e| c.line.map_or_else(|| e.clone(), |line| format!("line {line} ({}): {e}", c.id())))?;
+                let child = visit(s, &scope, c, context).map_err(|e| {
+                    c.line.map_or_else(
+                        || e.clone(),
+                        |line| rustgis_data::error::ErrorCode::with_context(&e, format!("line {line} ({})", c.id())),
+                    )
+                })?;
                 d = d.max(child);
             }
             Ok(d.max(own?))
@@ -1559,16 +1641,31 @@ impl Plan {
             n.children.iter().fold(n.effects, |e, c| e.union(all_effects(c)))
         }
         let all = all_effects(&self.root);
+        /// What each step that saves words as the user's saves, in order: every one is shown, as
+        /// a task's steps are nowhere else on the card.
+        fn users_words(n: &Node, out: &mut Vec<Explanation>, secrets_hidden: &mut bool) {
+            if decide::users_word(n.id()) {
+                *secrets_hidden |= n.masks_reason();
+                out.push(n.explanation(n.effects));
+            }
+            for c in &n.children {
+                users_words(c, out, secrets_hidden);
+            }
+        }
+        let mut words = Vec::new();
+        users_words(&self.root, &mut words, &mut secrets_hidden);
+        let only_edits = all.iter().all(|e| matches!(e, Effect::Edits | Effect::History));
         // At full access, an effect alone may not explain why approval is needed.
         let explanation = match full_access {
+            _ if only_edits && !words.is_empty() => words.remove(0),
             true if all.contains(Effect::Replaces) => (decide::reason(Effects::NONE.with(Effect::Replaces)), vec![]),
             true => ("this operation needs approval at Full access", vec![]),
             false => self.root.explanation(all),
         };
-        let mut why = explanation.0.to_string();
-        for (key, value) in &explanation.1 {
-            why = why.replace(&format!("{{{key}}}"), value);
-        }
+        let filled = |(template, fields): &Explanation| {
+            fields.iter().fold(template.to_string(), |text, (key, value)| text.replace(&format!("{{{key}}}"), value))
+        };
+        let mut why = filled(&explanation);
         // Both reason-only callers and translated cards use the same frozen script locations.
         let lines = self
             .root
@@ -1584,17 +1681,20 @@ impl Plan {
             let locations = lines.iter().map(|(line, id)| format!("line {line} ({id})")).collect::<Vec<_>>();
             why = format!("{}: {why}", locations.join("; "));
         }
-        if bounded_size(&(&what, &why, &steps, &details, &defaults, &explanation, &lines), MAX_REVIEW).is_err() {
+        for word in &words {
+            why = format!("{why}; {}", filled(word));
+        }
+        if bounded_size(&(&what, &why, &steps, &details, &defaults, &explanation, &words, &lines), MAX_REVIEW).is_err() {
             return Err("too long to show in full; run it yourself or ask for a smaller request".into());
         }
-        Ok(Review { what, why, steps, remember, edits, defaults, explanation, details, lines, secrets_hidden })
+        Ok(Review { what, why, steps, remember, edits, defaults, explanation, words, details, lines, secrets_hidden })
     }
 }
 
 /// Identifies schema roles that can carry model output wires.
 fn layer_kind(kind: rustgis_analysis::ParamKind) -> bool {
     use rustgis_analysis::ParamKind::*;
-    matches!(kind, Layer | PolygonLayer | PointLayer | VectorLayer | RasterLayer | VectorLayers | RasterLayers)
+    matches!(kind, Layer | PolygonLayer | PointLayer | LineLayer | VectorLayer | RasterLayer | VectorLayers | RasterLayers)
 }
 /// Rejects nested/external interpolation that cannot be resolved to a dataset wire.
 fn dynamic(v: &Value, depth: usize) -> bool {
@@ -1764,8 +1864,27 @@ fn laid_out(text: &str) -> String {
 }
 
 impl Node {
+    /// Refuses each exclusion this or a step of it asks for that the command would refuse, and one
+    /// that leaves its layer to whichever is active, which the card couldn't name.
+    pub(super) fn exclusions_asked(&self) -> Result<(), String> {
+        if decide::users_word(self.id()) {
+            // The command reads any other value (a list, say) as the active layer.
+            if !matches!(self.params.get("layer"), Some(Value::String(_) | Value::Number(_))) {
+                return Err(rustgis_data::error::ErrorCode::MissingParameter
+                    .message("layer is required: give one layer's name or id, which the user is shown when asked"));
+            }
+            crate::attention::exclusions::asked(&self.params)?;
+        }
+        self.children.iter().try_for_each(Self::exclusions_asked)
+    }
+    /// Whether this or a step of it saves words as the user's that a card can't show whole.
+    pub(super) fn masks_reason(&self) -> bool {
+        let reason = self.params.get("reason").and_then(Value::as_str).filter(|_| decide::users_word(self.id()));
+        reason.is_some_and(|r| rustgis_data::diagnostics::Redacted::new(r).into_string() != r)
+            || self.children.iter().any(Self::masks_reason)
+    }
     /// Preserves the established operation-specific explanation; values are display-only.
-    fn explanation(&self, effects: Effects) -> (&'static str, Vec<(&'static str, String)>) {
+    fn explanation(&self, effects: Effects) -> Explanation {
         let clean = |v: &str| rustgis_data::diagnostics::Redacted::new(v).into_string();
         match self.id() {
             "layer.addSql" | "sql.query" => match self.params.get("database").and_then(Value::as_str).filter(|d| !d.trim().is_empty()) {
@@ -1782,11 +1901,38 @@ impl Node {
             "project.importGeolibre" => ("it adds the files and web addresses a GeoLibre project names", vec![]),
             "project.importQgis" => ("it adds the files and web addresses a QGIS project names", vec![]),
             "layer.addDownload" => ("it completes a download that may import a project and its referenced sources", vec![]),
+            // What it excludes and the reason it saves as the user's; the layer is in the card's
+            // target details.
+            "attention.exclude" => {
+                match (self.params.get("scope").and_then(Value::as_str), self.params.get("reason").and_then(Value::as_str).map(str::trim)) {
+                    (Some("layer"), Some(reason)) => (
+                        "it takes the whole layer out of Needs attention and saves this as your reason: {reason}",
+                        vec![("reason", clean(reason))],
+                    ),
+                    (_, Some(reason)) => {
+                        // Each fingerprint is a shape: features with the same shape share one. Read as
+                        // the command reads them, so one written two ways counts once.
+                        let shapes = crate::attention::exclusions::asked(&self.params).ok().and_then(|a| a.3).map_or(0, |f| f.len());
+                        if shapes == 1 {
+                            return (
+                                "it takes the features with 1 shape out of Needs attention and saves this as your reason: {reason}",
+                                vec![("reason", clean(reason))],
+                            );
+                        }
+                        (
+                            "it takes the features with {count} shapes out of Needs attention and saves this as your reason: {reason}",
+                            vec![("count", shapes.to_string()), ("reason", clean(reason))],
+                        )
+                    }
+                    _ => ("it saves a reason as yours", vec![]),
+                }
+            }
             _ => match &self.op {
                 Op::Plugin(..) => ("it runs a plugin's command", vec![]),
                 Op::Tool(pin) if pin.plugin.is_some() => ("it runs a plugin's tool ({tool})", vec![("tool", clean(pin.spec().id))]),
                 _ => {
-                    for child in &self.children {
+                    // What saves words as the user's is shown apart, each one.
+                    for child in self.children.iter().filter(|c| !decide::users_word(c.id())) {
                         let reason = child.explanation(child.effects);
                         if reason.0 != decide::reason(child.effects) {
                             return reason;

@@ -334,7 +334,7 @@ pub(crate) fn add_from(
     }
     match (source, child.get("layer").filter(|l| l.is_object())) {
         (Some(source), Some(layer)) => {
-            serviceui::add_layer_from(app, source, layer, "", None, false, origin, connection)?;
+            serviceui::add_layer_from(app, source, layer, "", None, false, origin, connection, None)?;
         }
         _ => match command {
             "layer.addUrl" => {
@@ -583,7 +583,7 @@ fn level(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, c: &Connection, node: &s
             });
         }
         Some(Err(Some(e))) => {
-            ui.label(RichText::new(crate::connectionui::translated(&e)).small().color(t.red));
+            crate::diagnosticlog::error_line(ui, &crate::connectionui::translated(&e), |text| text.small().color(t.red));
             ui.horizontal(|ui| {
                 if ui.small_button(tl!("Retry")).clicked() {
                     app.ui.connection_tree.entries.remove(&key);
@@ -1075,7 +1075,7 @@ mod tests {
         app.dialogs.connection = two["id"].as_str().map(str::to_string);
         let src = wms(&url);
         let feature = json!({"name":"points", "offer":{"type":"features", "url":format!("{base}/points.geojson")}});
-        serviceui::add_layer(app, &src, &feature, "", None, true).unwrap();
+        serviceui::add_layer(app, &src, &feature, "", None, true, None).unwrap();
         until(&mut h, |app| app.session.map().layer_by_name("points").is_some());
         assert_eq!(h.state().session.map().layer_by_name("points").unwrap().connection, one["id"].as_str().unwrap());
     }
@@ -1293,7 +1293,7 @@ mod tests {
                 let clean = cache::split_download_limit(&url).0.to_string();
                 log.lock().unwrap().push((clean.clone(), ceiling));
                 let body = if clean.contains("10.0.") { &collections } else { &landing };
-                let origin = Origin::with_observed_reach(&clean, observed.min(ceiling)).unwrap();
+                let origin = Origin::with_observed_reach(&clean, observed.narrow(ceiling)).unwrap();
                 done(Ok(cache::Fetched { validators: Default::default(), bytes: body.clone().into_bytes(), origin }));
             });
             let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
@@ -1334,6 +1334,7 @@ mod tests {
             *slot.lock().unwrap() = Some(Err("unreachable".to_string()));
             let params = json!({"url": api, "layer": "relief (map tiles)", "text": tiled, "name": "Relief"});
             let resolve = crate::TilesResolve {
+                owner: None,
                 params,
                 list: "l".into(),
                 doc: "l".into(),

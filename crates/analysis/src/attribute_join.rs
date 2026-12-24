@@ -4,7 +4,7 @@
 //! Conforms to RustGIS zero-panic architecture: bounded allocations, typed error handling,
 //! preservation of target ordering, schema preservation, and deterministic collision handling.
 
-use rustgis_data::{Dataset, Field, FieldType, Value};
+use rustgis_data::{Dataset, Field, FieldType, Value, ValueRef};
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -48,22 +48,23 @@ impl JoinKey {
     /// Extracts a comparable [`JoinKey`] from a [`Value`].
     /// Returns `None` for null or non-finite floating-point numbers (NaN, infinity),
     /// ensuring that `NULL` never matches `NULL` and `NaN` never matches `NaN`.
-    pub fn from_value(v: &Value) -> Option<Self> {
+    pub fn from_value<'a>(v: impl Into<ValueRef<'a>>) -> Option<Self> {
+        let v = v.into();
         match v {
-            Value::Null => None,
-            Value::Int(i) => Some(JoinKey::Int(*i)),
-            Value::Text(s) => Some(JoinKey::Text(s.clone())),
-            Value::Bool(b) => Some(JoinKey::Bool(*b)),
+            ValueRef::Null => None,
+            ValueRef::Int(i) => Some(JoinKey::Int(i)),
+            ValueRef::Text(s) => Some(JoinKey::Text(s.to_owned())),
+            ValueRef::Bool(b) => Some(JoinKey::Bool(b)),
             // Dates match as their ISO text, so a date key also matches the same text.
-            Value::Date(_) | Value::DateTime(_) => Some(JoinKey::Text(v.to_string())),
-            Value::Float(f) => {
+            ValueRef::Date(_) | ValueRef::DateTime(_) => Some(JoinKey::Text(v.to_string())),
+            ValueRef::Float(f) => {
                 if !f.is_finite() {
                     return None;
                 }
                 // Normalize whole-number floats to Int so that 10.0 and 10 match across numeric types
-                if f.fract() == 0.0 && *f >= (i64::MIN as f64) && *f < (i64::MAX as f64) {
-                    let as_int = *f as i64;
-                    if (as_int as f64) == *f {
+                if f.fract() == 0.0 && f >= (i64::MIN as f64) && f < (i64::MAX as f64) {
+                    let as_int = f as i64;
+                    if (as_int as f64) == f {
                         return Some(JoinKey::Int(as_int));
                     }
                 }
@@ -74,7 +75,8 @@ impl JoinKey {
 
     /// Extracts a [`JoinKey`] for the given comparison: under [`KeyComparison::NumberAsText`] a
     /// whole number is written out in full (`47157000100`, `-5`), so it equals the same digits as text.
-    pub(crate) fn from_value_compared(v: &Value, comparison: KeyComparison) -> Option<Self> {
+    pub(crate) fn from_value_compared<'a>(v: impl Into<ValueRef<'a>>, comparison: KeyComparison) -> Option<Self> {
+        let v = v.into();
         match (comparison, Self::from_value(v)?) {
             (KeyComparison::NumberAsText, JoinKey::Int(i)) => Some(JoinKey::Text(i.to_string())),
             (KeyComparison::Instant, _) => v.temporal_key().map(JoinKey::Instant),
@@ -162,7 +164,8 @@ pub struct JoinFieldReport {
     /// Unmatched target records whose key equals a source key once leading zeros are dropped
     /// (`"01001"` against `1001`): compared as written, they don't match.
     pub leading_zero_mismatches: usize,
-    /// The first such pair as written, target key then source key (`"01001"`, `1001`).
+    /// The first such pair as written, target key then source key (`"01001"`, `1001`); a text key
+    /// longer than [`SAMPLE_KEY_CHARS`] is cut to its start and its length.
     pub leading_zero_example: Option<(String, String)>,
     /// Rows of the join table (after any selection).
     pub source_records: usize,
@@ -371,15 +374,24 @@ fn without_leading_zeros(s: &str) -> Option<&str> {
     Some(if rest.is_empty() { "0" } else { rest })
 }
 
-/// A key value as the user wrote it: text quoted, numbers bare.
-fn written(v: &Value) -> String {
-    JoinKey::from_value(v).map(|k| k.display()).unwrap_or_default()
+/// A key value as the user wrote it: text quoted, numbers bare ([`written_key`]).
+fn written(v: ValueRef<'_>) -> String {
+    JoinKey::from_value(v).as_ref().map(written_key).unwrap_or_default()
+}
+
+/// A key as the user wrote it: text quoted and cut by [`sample_key`] past [`SAMPLE_KEY_CHARS`],
+/// other keys as [`JoinKey::display`] gives them.
+fn written_key(key: &JoinKey) -> String {
+    match key {
+        JoinKey::Text(s) => format!("\"{}\"", sample_key(s)),
+        other => other.display(),
+    }
 }
 
 /// A key value as a note lists it: the text itself (cut by [`sample_key`] past
 /// [`SAMPLE_KEY_CHARS`]), a number written out, "" for no key.
-fn key_label(v: &Value) -> String {
-    if let Value::Text(text) = v {
+fn key_label(v: ValueRef<'_>) -> String {
+    if let ValueRef::Text(text) = v {
         return sample_key(text);
     }
     match JoinKey::from_value(v) {
@@ -519,6 +531,7 @@ pub(crate) fn join_field_prepared(
     let mut out = Dataset::new(opts.output_name.clone(), target.geometry_type, target.fields.clone());
     out.crs = target.crs;
     out.crs_incomplete = target.crs_incomplete;
+    out.polygon_on_left = target.polygon_on_left;
     out.windowed = false;
 
     // Helper: generate a unique field name in `out`
@@ -562,7 +575,7 @@ pub(crate) fn join_field_prepared(
                         DuplicateStrategy::Error => {
                             return Err(format!(
                                 "duplicate key {} found in source table under Error duplicate strategy",
-                                occ.key().display()
+                                written_key(occ.key())
                             ));
                         }
                         DuplicateStrategy::First => {}
@@ -585,7 +598,7 @@ pub(crate) fn join_field_prepared(
     if comparison == KeyComparison::NumberAsText {
         for (s_idx, s_feat) in source.features.rows().enumerate() {
             crate::control::check()?;
-            if let Value::Text(text) = s_feat.value(source_key_idx)
+            if let ValueRef::Text(text) = s_feat.value(source_key_idx)
                 && let Some(digits) = without_leading_zeros(text)
             {
                 zero_padded_sources.entry(digits.to_string()).or_insert(s_idx);
@@ -653,10 +666,10 @@ pub(crate) fn join_field_prepared(
             if unmatched_target_keys.len() < KEY_LIST_CAP {
                 unmatched_target_keys.push(key_label(t_val));
             }
-            if let (Value::Text(text), Some(JoinKey::Text(_))) = (t_val, &t_key) {
+            if let (ValueRef::Text(text), Some(JoinKey::Text(_))) = (t_val, &t_key) {
                 let key = loose(text);
                 if let Some(rows) = unmatched_target_loose.get_mut(&key) {
-                    let known = rows.iter().any(|&r| matches!(target.features.value(r, target_key_idx), Value::Text(s) if s == text));
+                    let known = rows.iter().any(|&r| matches!(target.features.value(r, target_key_idx), ValueRef::Text(s) if s == text));
                     if known {
                         // The same key again: already held.
                     } else if rows.len() < SAME_LOOSE_CAP {
@@ -673,7 +686,7 @@ pub(crate) fn join_field_prepared(
             }
         }
         for (column, &src_field_idx) in joined.iter_mut().zip(&transfer_indices) {
-            column.push(s_feat.map(|f| f.value(src_field_idx)).cloned().unwrap_or(Value::Null));
+            column.push(s_feat.map(|f| f.value(src_field_idx)).map_or(Value::Null, ValueRef::to_value));
         }
         crate::control::advance(1);
     }
@@ -702,20 +715,20 @@ pub(crate) fn join_field_prepared(
         if unmatched_join_keys.len() < KEY_LIST_CAP {
             unmatched_join_keys.push(key_label(val));
         }
-        if let Value::Text(text) = val
+        if let ValueRef::Text(text) = val
             && !unmatched_target_loose.is_empty()
             && let Some(rows) = unmatched_target_loose.get(&loose(text))
-            && !near_miss_seen.contains(text.as_str())
+            && !near_miss_seen.contains(text)
         {
             // The set of join keys already compared is bounded like the target lookup.
             if near_miss_seen.len() >= LOOSE_KEYS_CAP {
                 near_miss_join_unexamined += 1;
                 continue;
             }
-            near_miss_seen.insert(text.as_str());
+            near_miss_seen.insert(text);
             let before = near_misses;
             for &t_idx in rows {
-                if let Value::Text(target_key) = target.features.value(t_idx, target_key_idx)
+                if let ValueRef::Text(target_key) = target.features.value(t_idx, target_key_idx)
                     && target_key != text
                 {
                     near_misses += 1;
@@ -1184,6 +1197,38 @@ mod tests {
         assert_eq!(rep.duplicate_keys, 1);
         let err = join_field(&target, &source, &key_opts(DuplicateStrategy::Error)).unwrap_err();
         assert!(err.contains("duplicate key \"42\""), "{err}");
+    }
+
+    /// The leading-zero warning cuts a long key as the other notes do: its start and its length
+    /// (#4569).
+    #[test]
+    fn long_keys_are_cut_in_the_leading_zero_warning() {
+        let target = make_table("target", vec![("GEOID", FieldType::Text)], vec![vec![Value::Text(format!("{}1", "0".repeat(499)))]]);
+        let source = make_table(
+            "source",
+            vec![("GEOID", FieldType::Integer), ("tag", FieldType::Text)],
+            vec![vec![Value::Int(1), Value::Text("one".into())]],
+        );
+        let (_, rep) = join_field(&target, &source, &key_opts(DuplicateStrategy::First)).unwrap();
+        let cut = format!("\"{}… (500 characters)\"", "0".repeat(SAMPLE_KEY_CHARS));
+        assert_eq!(rep.leading_zero_example, Some((cut.clone(), "1".into())));
+        let notice = rep.leading_zero_notice().unwrap();
+        assert!(notice.contains(&format!("(first: target key {cut}, source key 1)")), "{notice}");
+    }
+
+    /// So does the duplicate-key error (#4569).
+    #[test]
+    fn long_keys_are_cut_in_the_duplicate_key_error() {
+        let long = "x".repeat(500);
+        let target = make_table("target", vec![("GEOID", FieldType::Text)], vec![vec![Value::Text("a".into())]]);
+        let source = make_table(
+            "source",
+            vec![("GEOID", FieldType::Text), ("tag", FieldType::Text)],
+            vec![vec![Value::Text(long.clone()), Value::Text("first".into())], vec![Value::Text(long), Value::Text("second".into())]],
+        );
+        let err = join_field(&target, &source, &key_opts(DuplicateStrategy::Error)).unwrap_err();
+        let cut = format!("\"{}… (500 characters)\"", "x".repeat(SAMPLE_KEY_CHARS));
+        assert_eq!(err, format!("duplicate key {cut} found in source table under Error duplicate strategy"));
     }
 
     #[test]
@@ -1834,10 +1879,10 @@ mod tests {
     #[test]
     fn sample_keys_are_bounded() {
         let long = format!("{}A", " ".repeat(1 << 20));
-        let kept = key_label(&Value::Text(long));
+        let kept = key_label(ValueRef::Text(&long));
         assert!(kept.ends_with(&format!("… ({} characters)", (1 << 20) + 1)), "{}", kept.len());
         assert!(kept.chars().count() < SAMPLE_KEY_CHARS + 40);
-        assert_eq!(key_label(&Value::Text("Delta".into())), "Delta");
+        assert_eq!(key_label(ValueRef::Text("Delta")), "Delta");
         assert_eq!(sample_key(&"é".repeat(SAMPLE_KEY_CHARS)), "é".repeat(SAMPLE_KEY_CHARS));
     }
 

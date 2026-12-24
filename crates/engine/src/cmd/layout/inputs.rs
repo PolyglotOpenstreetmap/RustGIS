@@ -54,21 +54,26 @@ pub(in crate::cmd::layout) fn frame_zoom_inputs(input: &crate::cmd::InputContext
         _ => crate::cmd::Inputs::layers(std::iter::empty()),
     };
     inputs.maps.push(map.instance_id());
-    inputs.state = json!({"layout":index(input,p)?,"frame":frame});
+    inputs.state = json!({"layout":index(input,p)?,"instance":layout.instance_id(),"frame":frame});
     Ok(inputs)
 }
 /// Binds a new series to its actual frame map, unless the call only turns it off.
 pub(in crate::cmd::layout) fn series_inputs(input: &crate::cmd::InputContext<'_>, p: &Value) -> Result<crate::cmd::Inputs, String> {
     let s = input;
     if b(p, "off") == Some(true) {
-        return Ok(crate::cmd::Inputs::layers(std::iter::empty()));
+        // Turning it off clears this layout's series: bound to the layout, not to a place.
+        let mut inputs = crate::cmd::Inputs::layers(std::iter::empty());
+        if let Some(layout) = index(input, p).ok().and_then(|i| s.project.layouts.get(i).map(|l| (i, l))) {
+            inputs.state = json!({"layout":layout.0,"instance":layout.1.instance_id()});
+        }
+        return Ok(inputs);
     }
     let layout = s.project.layouts.get(index(input, p)?).ok_or("no layout")?;
     let frame = frame_of(layout, p)?;
     let map = frame_map(input, layout, frame)?;
     let mut inputs = crate::cmd::Inputs::given(map, p, "layer")?.ok_or("layer is required")?;
     inputs.maps.push(map.instance_id());
-    inputs.state = json!({"layout":index(input,p)?,"frame":frame});
+    inputs.state = json!({"layout":index(input,p)?,"instance":layout.instance_id(),"frame":frame});
     Ok(inputs)
 }
 /// Binds the stored series frame/layer before changing its current page.
@@ -79,7 +84,7 @@ pub(in crate::cmd::layout) fn series_page_inputs(input: &crate::cmd::InputContex
     let mut inputs = crate::cmd::Inputs::layers(
         s.project.maps.iter().flat_map(|m| m.layers.iter().filter(|l| std::ptr::eq(*l, layer)).map(move |l| (m, l))),
     );
-    inputs.state = json!({"layout":li,"series":s.project.layouts.get(li).and_then(|l|l.series.as_ref())});
+    inputs.state = json!({"layout":li,"instance":s.project.layouts.get(li).map(|l|l.instance_id()),"series":s.project.layouts.get(li).and_then(|l|l.series.as_ref())});
     Ok(inputs)
 }
 /// Collects only the selectors the requested surround validates, including chart field precedence.
@@ -130,10 +135,10 @@ fn element_reads(input: &crate::cmd::InputContext<'_>, p: &Value, kind: &str) ->
         let name = added_profile_layer(map, p)?;
         let mut inputs = crate::cmd::Inputs::named(map, [name.as_str()])?;
         inputs.maps.push(map.instance_id());
-        inputs.state = json!({"layout":index(input,p)?,"frame":frame});
+        inputs.state = json!({"layout":index(input,p)?,"instance":layout.instance_id(),"frame":frame});
         return Ok(inputs);
     }
-    if !matches!(kind, "table" | "chart" | "colorbar" | "legend") {
+    if !matches!(kind, "table" | "chart" | "colorbar" | "bivariate" | "legend") {
         let mut inputs = object_inputs(input, p)?;
         if matches!(kind, "northArrow" | "scaleBar" | "extentIndicator" | "grid" | "section") {
             let layout = s.project.layouts.get(index(input, p)?).ok_or("no layout")?;
@@ -150,9 +155,15 @@ fn element_reads(input: &crate::cmd::InputContext<'_>, p: &Value, kind: &str) ->
         && legend_labels(input, layout, frame, p)?.is_none()
         && legend_class_labels(input, layout, frame, p)?.is_none()
         && legend_hidden_classes(input, (layout, frame), &HiddenClasses::NONE, p)?.is_none()
+        && legend_headings(input, (layout, frame), &[], p)?.is_none_or(|h| h.is_empty())
+        && legend_patches(input, (layout, frame), &LegendPatches::NONE, p)?.is_none()
     {
         let mut inputs = object_inputs(input, p)?;
         inputs.state["frame"] = json!(frame);
+        // No headings name no layer: no map to read, so one missing doesn't block it (#5196).
+        if p.get("headings").is_some_and(|v| !v.is_null()) {
+            inputs.state["selectors"] = json!({"headings": []});
+        }
         return Ok(inputs);
     }
     let map = frame_map(input, layout, frame)?;
@@ -160,19 +171,25 @@ fn element_reads(input: &crate::cmd::InputContext<'_>, p: &Value, kind: &str) ->
     if matches!(kind, "table" | "chart") {
         let name = frame_layer_name(input, layout, frame, p)?;
         inputs.extend(crate::cmd::Inputs::named(map, [name.as_str()])?);
+    } else if kind == "bivariate" {
+        inputs.extend(crate::cmd::Inputs::named(map, [added_bivariate_layer(map, p)?.as_str()])?);
     } else if kind == "colorbar" {
-        if let Some(name) = colorbar_layer(input, layout, frame, given_layer_in(map, p, "a raster layer's name")?)? {
+        if let Some(name) = colorbar_layer(input, layout, frame, given_layer_in(map, p, COLORBAR_LAYER_NAMES)?)? {
             inputs.extend(crate::cmd::Inputs::named(map, [name.as_str()])?);
         }
     } else {
         let (names, labels) = (legend_exclude(input, layout, frame, p)?, legend_labels(input, layout, frame, p)?);
         let (order, breaks) = (legend_layer_order(input, layout, frame, p)?, legend_column_breaks(input, layout, frame, p)?);
-        let classes =
-            (legend_class_labels(input, layout, frame, p)?, legend_hidden_classes(input, (layout, frame), &HiddenClasses::NONE, p)?);
+        let classes = (
+            legend_class_labels(input, layout, frame, p)?,
+            legend_hidden_classes(input, (layout, frame), &HiddenClasses::NONE, p)?,
+            legend_headings(input, (layout, frame), &[], p)?,
+            legend_patches(input, (layout, frame), &LegendPatches::NONE, p)?,
+        );
         legend_inputs(&mut inputs, map, names, [order, breaks], labels, classes);
     }
     inputs.maps.push(map.instance_id());
-    inputs.state = json!({"layout":index(input,p)?,"frame":frame,"selectors":inputs.state});
+    inputs.state = json!({"layout":index(input,p)?,"instance":layout.instance_id(),"frame":frame,"selectors":inputs.state});
     Ok(inputs)
 }
 /// Resolves the same active/name/index layout used by export before its dependency walk.
@@ -193,7 +210,7 @@ pub(crate) fn render_inputs_at(input: &impl crate::cmd::InputSource, li: usize) 
             inputs.extend(crate::cmd::tiles::render_inputs(map));
         }
     }
-    inputs.state = json!({"layout":li,"name":layout.name,"selectors":layout.elements.iter().filter_map(|e| element_selectors(&e.kind).map(|v|(e.id,v))).collect::<Vec<_>>(),"series":layout.series,"tiles":inputs.state});
+    inputs.state = json!({"layout":li,"name":layout.name,"instance":layout.instance_id(),"selectors":layout.elements.iter().filter_map(|e| element_selectors(&e.kind).map(|v|(e.id,v))).collect::<Vec<_>>(),"series":layout.series,"tiles":inputs.state});
     inputs
 }
 
@@ -317,12 +334,10 @@ fn update_reads(input: &crate::cmd::InputContext<'_>, p: &Value) -> Result<crate
     let id = element_id(input, p)?;
     let l = s.project.layouts.get(li).ok_or("no layout")?;
     let mut inputs = crate::cmd::Inputs::layers(std::iter::empty());
-    if let Some((name, _)) = checked_update(input, p, li, id)? {
-        let frame = match l.element(id).map(|e| &e.kind) {
-            Some(ElementKind::Table { frame, .. } | ElementKind::Chart { frame, .. }) => *frame,
-            _ => return Ok(inputs),
-        };
-        inputs.extend(crate::cmd::Inputs::named(frame_map(input, l, frame)?, [name.as_str()])?);
+    if let Some((name, _)) = checked_update(input, p, li, id)?
+        && let Some(ElementKind::Table { frame, .. } | ElementKind::Chart { frame, .. }) = l.element(id).map(|e| &e.kind)
+    {
+        inputs.extend(crate::cmd::Inputs::named(frame_map(input, l, *frame)?, [name.as_str()])?);
     }
     // A map frame's new shape from a layer's polygons (#3457), in its new map or its own.
     if let Some(ElementKind::MapFrame { .. }) = l.element(id).map(|e| &e.kind)
@@ -334,10 +349,17 @@ fn update_reads(input: &crate::cmd::InputContext<'_>, p: &Value) -> Result<crate
     match l.element(id).map(|e| &e.kind) {
         Some(ElementKind::MapFrame { .. }) if ps(p, "map").is_some() => inputs.maps.push(added_frame_map(input, p)?.instance_id()),
         Some(ElementKind::Colorbar { frame, .. }) if gives_layer(p) => {
-            let named = given_layer_in(frame_map(input, l, *frame)?, p, "a raster layer's name")?;
+            let named = given_layer_in(frame_map(input, l, *frame)?, p, COLORBAR_LAYER_NAMES)?;
             if let Some(name) = colorbar_layer(input, l, *frame, named)? {
                 inputs.extend(crate::cmd::Inputs::named(frame_map(input, l, *frame)?, [name.as_str()])?);
             }
+        }
+        // A bivariate key's new layer, or its own, whose classes a new order names, or null puts
+        // back in their usual order (#5197).
+        Some(ElementKind::Bivariate(key)) if gives(p, "layer") || p.get("xClasses").is_some() || p.get("yClasses").is_some() => {
+            let map = frame_map(input, l, key.frame)?;
+            let name = if gives(p, "layer") { added_bivariate_layer(map, p)? } else { key.layer.clone() };
+            inputs.extend(crate::cmd::Inputs::named(map, [name.as_str()])?);
         }
         // A profile's new raster (#2863 part 2).
         Some(ElementKind::Profile(profile)) if gives_layer(p) => {
@@ -345,21 +367,36 @@ fn update_reads(input: &crate::cmd::InputContext<'_>, p: &Value) -> Result<crate
             let name = added_profile_layer(map, p)?;
             inputs.extend(crate::cmd::Inputs::named(map, [name.as_str()])?);
         }
-        Some(ElementKind::Legend { frame, hidden_classes, .. }) => {
+        Some(ElementKind::Legend { frame, hidden_classes, headings, patches, .. }) => {
             let (names, labels) = (legend_exclude(input, l, *frame, p)?, legend_labels(input, l, *frame, p)?);
-            let classes = (legend_class_labels(input, l, *frame, p)?, legend_hidden_classes(input, (l, *frame), hidden_classes, p)?);
+            let classes = (
+                legend_class_labels(input, l, *frame, p)?,
+                legend_hidden_classes(input, (l, *frame), hidden_classes, p)?,
+                legend_headings(input, (l, *frame), &headings.list, p)?,
+                legend_patches(input, (l, *frame), patches, p)?,
+            );
             let lists = [legend_layer_order(input, l, *frame, p)?, legend_column_breaks(input, l, *frame, p)?];
-            if names.is_some() || lists.iter().any(Option::is_some) || labels.is_some() || classes.0.is_some() || classes.1.is_some() {
+            let others = names.is_some()
+                || lists.iter().any(Option::is_some)
+                || labels.is_some()
+                || classes.0.is_some()
+                || classes.1.is_some()
+                || classes.3.is_some();
+            if !others && classes.2.as_ref().is_some_and(Vec::is_empty) {
+                // Headings taken off name no layer: no map to read, so one deleted since doesn't block it.
+                inputs.state = json!({"headings": []});
+            } else if others || classes.2.is_some() {
                 legend_inputs(&mut inputs, frame_map(input, l, *frame)?, names, lists, labels, classes);
             }
         }
         _ => {}
     }
-    inputs.state = json!({"layout":li,"element":id,"kind":l.element(id).map(|e|e.kind.code()),"stored":l.element(id).and_then(|e|element_selectors(&e.kind)),"selectors":inputs.state});
+    inputs.state = json!({"layout":li,"instance":l.instance_id(),"element":id,"kind":l.element(id).map(|e|e.kind.code()),"stored":l.element(id).and_then(|e|element_selectors(&e.kind)),"selectors":inputs.state});
     Ok(inputs)
 }
 
-/// The layers a legend's `exclude`, `layerOrder`, `columnBreaks`, `labels`, `classLabels` and `hiddenClasses` name,
+/// The layers a legend's `exclude`, `layerOrder`, `columnBreaks`, `labels`, `classLabels`, `hiddenClasses`,
+/// `headings` and `patches` name,
 /// as inputs: every layer of a name, in any case, as the legend applies its lists, each once. Tile
 /// layers' names are stored selector text, not invented layer/table identities.
 pub(in crate::cmd::layout) fn legend_inputs(
@@ -368,7 +405,12 @@ pub(in crate::cmd::layout) fn legend_inputs(
     names: Option<Vec<String>>,
     [order, breaks]: [Option<Vec<String>>; 2],
     labels: Option<Vec<(String, Option<String>)>>,
-    (classes, hidden): (Option<GivenClassLabels>, Option<GivenHiddenClasses>),
+    (classes, hidden, headings, patches): (
+        Option<GivenClassLabels>,
+        Option<GivenHiddenClasses>,
+        Option<Vec<LegendHeading>>,
+        Option<GivenPatches>,
+    ),
 ) {
     let named = names
         .iter()
@@ -377,11 +419,13 @@ pub(in crate::cmd::layout) fn legend_inputs(
         .chain(breaks.iter().flatten())
         .chain(labels.iter().flatten().map(|(n, _)| n))
         .chain(classes.iter().flatten().map(|(n, _)| n))
-        .chain(hidden.iter().flatten().map(|(n, _)| n));
+        .chain(hidden.iter().flatten().map(|(n, _)| n))
+        .chain(headings.iter().flatten().flat_map(|h| h.layers.iter().chain(h.classes.keys())))
+        .chain(patches.iter().flatten().map(|(n, _)| n));
     // Walking the map's layers, not the names, binds a layer two lists name once.
     let reached = map.layers.iter().filter(|l| named.clone().any(|n| l.name.eq_ignore_ascii_case(n)));
     inputs.layers.extend(reached.map(|l| (map.instance_id(), l.id)));
-    inputs.state = json!({"exclude": names, "layerOrder": order, "columnBreaks": breaks, "labels": labels, "classLabels": classes, "hiddenClasses": hidden});
+    inputs.state = json!({"exclude": names, "layerOrder": order, "columnBreaks": breaks, "labels": labels, "classLabels": classes, "hiddenClasses": hidden, "headings": headings, "patches": patches});
 }
 
 /// Reference-only operations bind the actual chosen layout, without reading its stored maps.
@@ -390,7 +434,7 @@ pub(in crate::cmd::layout) fn object_inputs(input: &crate::cmd::InputContext<'_>
     let i = index(input, p)?;
     let layout = s.project.layouts.get(i).ok_or("no layout")?;
     let mut inputs = crate::cmd::Inputs::layers(std::iter::empty());
-    inputs.state = json!({"layout":i,"name":layout.name});
+    inputs.state = json!({"layout":i,"name":layout.name,"instance":layout.instance_id()});
     // A name is approved as the element that has it then.
     if p.get("element").is_some_and(Value::is_string) {
         inputs.state["element"] = json!(element_id(input, p).ok());
@@ -405,7 +449,8 @@ pub(in crate::cmd::layout) fn named_object_inputs(input: &crate::cmd::InputConte
 pub(in crate::cmd::layout) fn close_inputs(input: &crate::cmd::InputContext<'_>, _: &Value) -> Result<crate::cmd::Inputs, String> {
     let s = input;
     let mut inputs = crate::cmd::Inputs::layers(std::iter::empty());
-    inputs.state = json!({"activeLayout":s.active_layout});
+    let open = s.active_layout.and_then(|i| s.project.layouts.get(i));
+    inputs.state = json!({"activeLayout":s.active_layout,"instance":open.map(|l|l.instance_id())});
     Ok(inputs)
 }
 
@@ -420,10 +465,13 @@ pub(in crate::cmd::layout) fn element_selectors(kind: &ElementKind) -> Option<Va
         ElementKind::Chart { frame, layer, field, label, group, stack, .. } => {
             json!({"frame":frame,"layer":layer,"field":field,"label":label,"group":group,"stack":stack})
         }
-        ElementKind::Legend { frame, exclude, layer_order, column_breaks, labels, class_labels, hidden_classes, .. } => {
-            json!({"frame":frame,"exclude":exclude,"layerOrder":layer_order,"columnBreaks":column_breaks,"labels":labels,"classLabels":class_labels,"hiddenClasses":hidden_classes})
+        ElementKind::Legend {
+            frame, exclude, layer_order, column_breaks, labels, class_labels, hidden_classes, headings, patches, ..
+        } => {
+            json!({"frame":frame,"exclude":exclude,"layerOrder":layer_order,"columnBreaks":column_breaks,"labels":labels,"classLabels":class_labels,"hiddenClasses":hidden_classes,"headings":headings,"patches":patches})
         }
         ElementKind::Colorbar { frame, layer, .. } => json!({"frame":frame,"layer":layer}),
+        ElementKind::Bivariate(key) => json!({"frame":key.frame,"layer":key.layer}),
         ElementKind::Profile(p) => json!({"frame":p.frame,"layer":p.layer,"section":p.section}),
         ElementKind::NorthArrow { frame, .. } | ElementKind::ScaleBar { frame, .. } => json!({"frame":frame}),
         _ => return None,

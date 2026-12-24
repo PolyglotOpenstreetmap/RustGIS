@@ -25,63 +25,61 @@ impl Panel {
         self.editor.as_ref().is_some_and(|e| e.changes().len() != 0)
     }
 
-    pub(super) fn changes_window(&mut self, ctx: &egui::Context) {
+    pub(super) fn changes_panel(&mut self, ui: &mut egui::Ui) {
         let Some(editor) = self.editor.as_mut().and_then(Arc::get_mut) else { return };
         let count = editor.changes().len();
-        let ready = !self.basic.pending()
+        let ready = !self.confirm
+            && self.stops.is_none()
+            && !self.basic.pending()
             && self.review.is_none()
             && self.proposed.is_none()
             && self.vertices.is_empty()
             && self.operation.is_none();
         let mut select = None;
         let mut restore = false;
-        egui::Window::new(tl!("Working copy changes"))
-            .open(&mut self.changes_open)
-            .default_pos(egui::pos2(440., 235.))
-            .default_width(420.)
-            .show(ctx, |ui| {
-                ui.label(format!("Changes since opening or saving ({count})"));
-                if !ready {
-                    ui.weak(tl!("Finish or cancel the pending edit first."));
+        ui.scope(|ui| {
+            ui.label(format!("Changes since opening or saving ({count})"));
+            if !ready {
+                ui.weak(tl!("Finish or cancel the pending edit first."));
+            }
+            egui::ScrollArea::vertical().max_height(240.).show_rows(ui, ui.spacing().interact_size.y, count, |ui, range| {
+                for (id, before, after) in editor.changes().skip(range.start).take(range.len()) {
+                    let action = match (live(before), live(after)) {
+                        (false, true) => "Added",
+                        (true, false) => "Removed",
+                        _ => "Changed",
+                    };
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(ready && live(after), egui::Button::new(label(id))).clicked() {
+                            select = Some(id);
+                        }
+                        let mut parts = Vec::new();
+                        if let (Some(a), Some(b)) = (before, after) {
+                            if a.tags != b.tags {
+                                parts.push("tags");
+                            }
+                            if a.element != b.element {
+                                parts.push(match id {
+                                    ObjectId::Node(_) => "position",
+                                    ObjectId::Way(_) => "node list",
+                                    ObjectId::Relation(_) => "members",
+                                });
+                            }
+                            if a.metadata != b.metadata {
+                                parts.push("metadata");
+                            }
+                        }
+                        ui.label(format!("{action} {}", parts.join(", "))).on_hover_text(format!(
+                            "Before: {}\nNow: {}",
+                            summary(before),
+                            summary(after)
+                        ));
+                    });
                 }
-                egui::ScrollArea::vertical().max_height(240.).show_rows(ui, ui.spacing().interact_size.y, count, |ui, range| {
-                    for (id, before, after) in editor.changes().skip(range.start).take(range.len()) {
-                        let action = match (live(before), live(after)) {
-                            (false, true) => "Added",
-                            (true, false) => "Removed",
-                            _ => "Changed",
-                        };
-                        ui.horizontal(|ui| {
-                            if ui.add_enabled(ready && live(after), egui::Button::new(label(id))).clicked() {
-                                select = Some(id);
-                            }
-                            let mut parts = Vec::new();
-                            if let (Some(a), Some(b)) = (before, after) {
-                                if a.tags != b.tags {
-                                    parts.push("tags");
-                                }
-                                if a.element != b.element {
-                                    parts.push(match id {
-                                        ObjectId::Node(_) => "position",
-                                        ObjectId::Way(_) => "node list",
-                                        ObjectId::Relation(_) => "members",
-                                    });
-                                }
-                                if a.metadata != b.metadata {
-                                    parts.push("metadata");
-                                }
-                            }
-                            ui.label(format!("{action} {}", parts.join(", "))).on_hover_text(format!(
-                                "Before: {}\nNow: {}",
-                                summary(before),
-                                summary(after)
-                            ));
-                        });
-                    }
-                });
-                ui.weak(tl!("Restore affects all listed objects. One Undo brings the edits back."));
-                restore = ui.add_enabled(ready && count > 0, egui::Button::new(tl!("Restore last saved or opened copy"))).clicked();
             });
+            ui.weak(tl!("Restore affects all listed objects. One Undo brings the edits back."));
+            restore = ui.add_enabled(ready && count > 0, egui::Button::new(tl!("Restore last saved or opened copy"))).clicked();
+        });
         if restore {
             editor.restore_saved();
             self.stops = None;

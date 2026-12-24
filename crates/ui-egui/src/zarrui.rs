@@ -166,7 +166,7 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
             let typed = st.crs.trim().to_string();
             let crs = match typed.as_str() {
                 "" => Ok(None),
-                c => Crs::parse(c).map(Some),
+                c => Crs::parse_typed(c).map(Some),
             };
             let raster = crs.map_err(|e| e.to_string()).and_then(|crs| {
                 let store = st.store.as_ref().ok_or("the store is gone")?;
@@ -278,11 +278,20 @@ pub fn dialog(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
         let r = ui.add(egui::TextEdit::singleline(&mut app.ui.zarr.address).hint_text("https://…/store.zarr").desired_width(380.0));
         go |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         #[cfg(not(target_arch = "wasm32"))]
-        if ui.button(crate::tl!("Folder…")).clicked()
-            && let Some(d) = crate::filedialog::FileDialog::new().pick_folder()
-        {
-            app.ui.zarr.address = d.display().to_string();
-            go = true;
+        if ui.button(crate::tl!("Folder…")).clicked() {
+            let opened = app.dialogs.opened;
+            let _ = app.ask_folder(None, move |app, picked| {
+                if let Some(d) = picked {
+                    if app.dialogs.open != Some("zarr") || app.dialogs.opened != opened {
+                        crate::stale_pick(app, crate::tl!("the Zarr dialog"));
+                        return Ok(Value::Null);
+                    }
+                    app.ui.zarr.address = d;
+                    app.ui.zarr.title = None;
+                    connect(app);
+                }
+                Ok(Value::Null)
+            });
         }
         go |= ui.add_enabled(!app.ui.zarr.busy(), egui::Button::new(crate::tl!("Connect"))).clicked();
     });
@@ -314,7 +323,8 @@ pub fn picker(app: &mut RustGisApp, ui: &mut egui::Ui) {
         });
     }
     if let Some(e) = &app.ui.zarr.error {
-        ui.label(egui::RichText::new(e).color(ui.visuals().error_fg_color));
+        let red = ui.visuals().error_fg_color;
+        crate::diagnosticlog::error_line(ui, e, |text| text.color(red));
     }
     let Some(info) = app.ui.zarr.info.clone() else { return };
     let vars: Vec<Value> = info["variables"].as_array().cloned().unwrap_or_default();

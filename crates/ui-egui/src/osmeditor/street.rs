@@ -6,18 +6,20 @@ pub(super) use rustgis_horizontal_imagery::viewer::Viewer;
 
 impl super::Panel {
     pub(crate) fn open_street(&mut self) {
-        self.street.open = true;
+        self.imagery.street.open = true;
     }
 }
 
 pub(crate) fn show_street(app: &mut RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: &egui::Response) -> bool {
-    if !app.osm_editor.street.open {
+    if !app.osm_editor.imagery.street.open {
         return false;
     }
-    let mut viewer = std::mem::take(&mut app.osm_editor.street);
-    viewer.show(app, ui, rect);
+    let mut viewer = std::mem::take(&mut app.osm_editor.imagery.street);
+    if !app.osm_editor.active() {
+        viewer.show(app, ui, rect);
+    }
     let clicked = viewer.coverage(app, ui, rect, resp);
-    app.osm_editor.street = viewer;
+    app.osm_editor.imagery.street = viewer;
     clicked
 }
 

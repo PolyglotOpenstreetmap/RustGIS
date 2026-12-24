@@ -1,6 +1,6 @@
 //! Geometry: points, polylines and polygons (each possibly multi-part), plus hit testing.
 
-use rustgis_geom::{Coord, Extent, wgs84_length_m, wgs84_ring_perimeter_area_m2};
+use rustgis_geom::{Coord, Extent, wgs84_length_m, wgs84_ring_perimeter_area_m2, wgs84_ring_perimeter_area_sided_m2};
 use serde::{Deserialize, Serialize};
 
 /// Subdivisions of the label fallback grid; both endpoints are sampled.
@@ -21,17 +21,21 @@ pub fn ambiguous_area_message<G: std::borrow::Borrow<Geometry>>(geometries: impl
     ambiguous_area_counted(rings, features)
 }
 
+/// Why a ring has no single enclosed area ([`Geometry::ambiguous_area_rings`]).
+pub const AMBIGUOUS_WHY: &str = "a ring through both poles winds beyond one whole surface, or one around a pole has two sides each within 1% of half the Earth or winds around it more than 16 times";
+
 /// [`ambiguous_area_message`] for rings and features already counted.
 pub(crate) fn ambiguous_area_counted(rings: usize, features: usize) -> Option<String> {
-    (rings > 0).then(|| {
-        format!("area is ambiguous for {rings} ring(s) in {features} feature(s): a ring through both poles winds beyond one whole surface")
-    })
+    (rings > 0).then(|| format!("area is ambiguous for {rings} ring(s) in {features} feature(s): {AMBIGUOUS_WHY}"))
 }
 
 /// A counted explanation when features of `layers` have `rings` rings, in `features` features, that loop around
-/// a pole without being cut at ±180° ([`rustgis_geom::ring_pole_turns`]): taken the short way
-/// round in longitude, such a ring goes around the pole, but longitude and latitude read as x and
-/// y, as the analysis plane reads them, give another shape (a ring along one parallel, a line).
+/// a pole without being cut at ±180° ([`rustgis_geom::ring_pole_turns`]) and that the analysis
+/// couldn't read as the areas they enclose (#1354): their two sides are each within 1% of half the
+/// Earth, or they wind around more than [`rustgis_geom::MAX_LOOP_TURNS`] times
+/// ([`rustgis_geom::PoleLoop::Refused`]), so they're left as they are, where longitude and latitude
+/// read as x and y, as the analysis plane reads them, give another shape (a ring along one
+/// parallel, a line).
 pub fn pole_loop_message(layers: &[&str], rings: usize, features: usize) -> Option<String> {
     if rings == 0 {
         return None;
@@ -43,14 +47,15 @@ pub fn pole_loop_message(layers: &[&str], rings: usize, features: usize) -> Opti
         None => String::new(),
     };
     // Subject and object forms: "it goes … cut it", "they go … cut them".
-    let (rings_text, verb, they, them, encloses) = if rings == 1 {
-        ("1 ring".to_string(), "goes", "it", "it", "encloses")
+    let (rings_text, verb, is, them, encloses) = if rings == 1 {
+        ("1 ring".to_string(), "goes", "isn't read as an area", "it", "it encloses")
     } else {
-        (format!("{rings} rings"), "go", "they", "them", "enclose")
+        (format!("{rings} rings"), "go", "aren't read as areas", "them", "they enclose")
     };
     let features_text = if features == 1 { "1 feature".to_string() } else { format!("{features} features") };
+    let most = rustgis_geom::MAX_LOOP_TURNS;
     Some(format!(
-        "{names}: {rings_text} in {features_text} {verb} around a pole without reaching it, each step in longitude taken the short way; the analysis reads longitude and latitude as x and y, so it doesn't see the area {they} {encloses} (along one parallel, none at all); if {they} {verb} around the pole on purpose, cut {them} at ±180° and close {them} along the pole"
+        "{names}: {rings_text} in {features_text} {verb} around a pole without reaching it, and {is}: a ring of its polygon has two sides each within 1% of half the Earth, or winds around more than {most} times, so which side is inside can't be told; the analysis reads longitude and latitude as x and y, where {encloses} no area (along one parallel, none at all); cut {them} at ±180° and close {them} along the pole on the side meant"
     ))
 }
 
@@ -145,9 +150,16 @@ impl Measure {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum Geometry {
     Point(Coord),
-    MultiPoint(Vec<Coord>),
-    Line(Vec<Vec<Coord>>),
-    Polygon(Vec<Vec<Vec<Coord>>>),
+    MultiPoint(
+        #[serde(serialize_with = "crate::geometry_limit::write_points", deserialize_with = "crate::geometry_limit::points")] Vec<Coord>,
+    ),
+    Line(
+        #[serde(serialize_with = "crate::geometry_limit::write_parts", deserialize_with = "crate::geometry_limit::parts")] Vec<Vec<Coord>>,
+    ),
+    Polygon(
+        #[serde(serialize_with = "crate::geometry_limit::write_polygons", deserialize_with = "crate::geometry_limit::polygons")]
+        Vec<Vec<Vec<Coord>>>,
+    ),
 }
 
 impl Geometry {
@@ -191,10 +203,15 @@ impl Geometry {
         }
     }
 
-    /// Rings whose polar winding encloses no single area, including holes.
+    /// Rings whose polar winding encloses no single area, including holes: a ring through both
+    /// poles that winds beyond one whole surface, and one looping around a pole whose two sides are
+    /// each within 1% of half the Earth ([`rustgis_geom::ring_loop_is_refused`], #1354). Their
+    /// area is NaN ([`AMBIGUOUS_WHY`]).
     pub fn ambiguous_area_rings(&self) -> usize {
         match self {
-            Geometry::Polygon(polys) => polys.iter().flatten().filter(|r| rustgis_geom::ring_area_is_ambiguous(r)).count(),
+            Geometry::Polygon(polys) => {
+                polys.iter().flatten().filter(|r| rustgis_geom::ring_area_is_ambiguous(r) || rustgis_geom::ring_loop_is_refused(r)).count()
+            }
             _ => 0,
         }
     }
@@ -215,6 +232,19 @@ impl Geometry {
     /// an empty one, or one whose coordinates aren't longitudes and latitudes (a shape drawn or
     /// buffered across the antimeridian may run to ±360°).
     pub fn wgs84_measure(&self, m: Measure) -> Option<f64> {
+        self.wgs84_measure_sided(m, false)
+    }
+
+    /// [`Geometry::wgs84_measure`] of a geometry whose source says each polygon lies on the left
+    /// of its rings (`polygon_on_left`, [`crate::Dataset::polygon_on_left`]): a ring that loops
+    /// around a pole then encloses the side on its left, a hole the side on its right, rather than
+    /// the smaller side ([`rustgis_geom::LoopSide`], #1354).
+    pub fn wgs84_measure_sided(&self, m: Measure, polygon_on_left: bool) -> Option<f64> {
+        let (outer, hole) = if polygon_on_left {
+            (rustgis_geom::LoopSide::Left, rustgis_geom::LoopSide::Right)
+        } else {
+            (rustgis_geom::LoopSide::Smaller, rustgis_geom::LoopSide::Smaller)
+        };
         let mut valid = self.coord_count() > 0;
         self.for_each_coord(|c| valid &= c.is_finite() && c.x.abs() <= 360.0 && c.y.abs() <= 90.0);
         if !valid {
@@ -230,7 +260,13 @@ impl Geometry {
                         rings
                             .iter()
                             .enumerate()
-                            .map(|(i, r)| wgs84_ring_perimeter_area_m2(r).1 * if i == 0 { 1.0 } else { -1.0 })
+                            .map(|(i, r)| {
+                                if i == 0 {
+                                    wgs84_ring_perimeter_area_sided_m2(r, outer).1
+                                } else {
+                                    -wgs84_ring_perimeter_area_sided_m2(r, hole).1
+                                }
+                            })
                             .sum::<f64>()
                     })
                     .sum(),
@@ -240,6 +276,32 @@ impl Geometry {
             (Geometry::Line(parts), Measure::Length) => Some(parts.iter().map(|r| wgs84_length_m(r)).sum()),
             _ => None,
         }
+    }
+
+    /// `m` of this geometry on the plane of its own coordinates: a polygon's area (holes subtract)
+    /// or the length of its rings, or a line's length; `None` for another kind of geometry. How a
+    /// projected system's or a local engineering drawing's shapes are measured.
+    pub fn planar_measure(&self, m: Measure) -> Option<f64> {
+        let length = |r: &Vec<Coord>| r.windows(2).map(|w| (w[1].x - w[0].x).hypot(w[1].y - w[0].y)).sum::<f64>();
+        // A ring's area by the shoelace formula, closed whether or not its last point repeats its
+        // first; taken from its first point, as grid coordinates in the millions would cancel
+        // digits away.
+        let area = |r: &Vec<Coord>| {
+            let o = r.first().copied().unwrap_or(Coord::new(0.0, 0.0));
+            let cross = |a: &Coord, b: &Coord| (a.x - o.x) * (b.y - o.y) - (b.x - o.x) * (a.y - o.y);
+            (r.iter().zip(r.iter().cycle().skip(1)).map(|(a, b)| cross(a, b)).sum::<f64>() / 2.0).abs()
+        };
+        Some(match (self, m) {
+            (Geometry::Polygon(polys), Measure::Area) => {
+                polys.iter().map(|rings| rings.iter().enumerate().map(|(i, r)| if i == 0 { area(r) } else { -area(r) }).sum::<f64>()).sum()
+            }
+            (Geometry::Polygon(polys), Measure::Perimeter) => {
+                // A ring left open is closed back to its first point, as its area is.
+                polys.iter().flatten().map(|r| length(r) + r.first().zip(r.last()).map_or(0.0, |(a, b)| (a.x - b.x).hypot(a.y - b.y))).sum()
+            }
+            (Geometry::Line(parts), Measure::Length) => parts.iter().map(length).sum(),
+            _ => return None,
+        })
     }
 
     /// Upper bound for measuring this shape, including the transformed copy when needed.

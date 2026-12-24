@@ -204,7 +204,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                     ui.checkbox(&mut f.overwrite, tl!("Overwrite existing values"));
                 }
                 if let Some(error) = &f.error {
-                    ui.colored_label(t.red, error);
+                    crate::diagnosticlog::error_line(ui, error, |text| text.color(t.red));
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -224,11 +224,10 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
     if calculate && f.unit == "projected" && epsg.is_none() {
         f.error = Some(tl!("Enter an EPSG code as a number, such as 32650").to_string());
     } else if calculate {
-        match app.run("edit.calculateGeometry", params(&f, epsg)) {
-            Ok(result) => {
-                app.session.notify(crate::i18n::fmt("Calculated {rows} features", &[("rows", &result["rows"].to_string())]), false);
-                close = true;
-            }
+        match app.run_by_user("edit.calculateGeometry", params(&f, epsg)) {
+            // The count is said when the measures are written: at once where they are made here,
+            // or as they land from the desktop's worker (#4568).
+            Ok(_) => close = true,
             Err(error) => f.error = Some(error),
         }
     }

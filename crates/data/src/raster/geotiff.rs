@@ -23,6 +23,10 @@ fn err(e: impl std::fmt::Display) -> DataError {
     DataError::Format(format!("GeoTIFF: {e}"))
 }
 
+fn missing_georeferencing(detail: String) -> DataError {
+    DataError::MissingGeoreferencing(format!("GeoTIFF: {detail}"))
+}
+
 /// The GeoTIFF parts of a TIFF's first image.
 struct Geo {
     transform: GeoTransform,
@@ -41,8 +45,14 @@ struct Geo {
     /// `false` for a TIFF with no GeoTIFF tags at all: `transform` is then a stand-in.
     referenced: bool,
     /// The name of the local (engineering) system the keys describe, as GDAL writes a `LOCAL_CS`:
-    /// a citation and no model type or projection, which can't be placed on the map.
+    /// a citation and no model type or projection. Read as a local engineering system (#1971) in
+    /// metres; in another unit it can't be placed on the map.
     local: Option<String>,
+    /// The linear unit of a local system (ProjLinearUnitsGeoKey: 9001 for metres), when it gives one.
+    local_unit: Option<u16>,
+    /// Whether `local` is the GeoTIFF citation's, as a `LOCAL_CS` is written: a name only in the
+    /// geographic citation names a geographic system, never a local one.
+    local_cs: bool,
 }
 
 impl Geo {
@@ -58,11 +68,15 @@ impl Geo {
         }
         let mut replaced_crs = false;
         if let Some(crs) = pam.crs {
-            replaced_crs = self.crs.is_some_and(|embedded| embedded != crs) || self.unknown_epsg.is_some() || self.custom_error.is_some();
+            replaced_crs = self.crs.is_some_and(|embedded| embedded != crs)
+                || self.unknown_epsg.is_some()
+                || self.custom_error.is_some()
+                || (self.engineering() && crs != Crs::Engineering);
             self.crs = Some(crs);
             self.custom_error = None;
             self.unknown_epsg = None;
             self.local = None;
+            self.local_cs = false;
         }
         let replaced = match (replaced_grid, replaced_crs) {
             (true, true) => "its .aux.xml sidecar's transform and coordinate system override the GeoTIFF's embedded georeferencing",
@@ -108,6 +122,17 @@ pub fn read_image_grid_given<R: Read + Seek>(input: R, given: Option<Crs>) -> Re
     read_image_grid_with_pam(input, None, given)
 }
 
+/// Whether a GeoTIFF's own header tags describe a local engineering drawing (#1971), using the
+/// same key rules as a whole read.
+pub fn names_engineering<R: Read + Seek>(input: R) -> bool {
+    let mut limits = Limits::default();
+    limits.ifd_value_size = 1 << 20;
+    let Ok(mut dec) = Decoder::new(input) else { return false };
+    dec = dec.with_limits(limits);
+    let keys = read_geo_keys(&mut dec);
+    geo_tags_with_keys(&mut dec, &keys, None).is_ok_and(|geo| geo.referenced && geo.engineering())
+}
+
 pub(super) fn read_image_grid_with_pam<R: Read + Seek>(input: R, pam: Option<&super::pam::Pam>, given: Option<Crs>) -> Result<ImageGrid> {
     crate::progress::check()?;
     let result = (|| {
@@ -133,7 +158,9 @@ pub(super) fn read_image_grid_with_pam<R: Read + Seek>(input: R, pam: Option<&su
             return Err(err("image grid requires a pixel transform from the GeoTIFF or its .aux.xml sidecar"));
         }
         // The system the shown raster was placed in when the file's own doesn't place it.
-        let crs = geo.crs.or(given).ok_or_else(|| match geo.unknown_epsg {
+        // A local system in metres, or of no unit, is a local engineering drawing, as shown (#1971).
+        let engineering = geo.engineering().then_some(Crs::Engineering);
+        let crs = geo.crs.or(given).or(engineering).ok_or_else(|| match geo.unknown_epsg {
             Some(code) => err(super::crs::unusable_epsg(code)),
             None => err(geo.custom_error.as_deref().unwrap_or("image grid requires a recognised embedded coordinate system")),
         })?;
@@ -383,6 +410,8 @@ fn geo_tags_with_keys<R: Read + Seek>(dec: &mut Decoder<R>, keys: &[u16], pam: O
         .flatten()
         .map(|t| t.trim().trim_end_matches('|').trim().to_string())
         .filter(|t| !t.is_empty());
+    let local_unit = local.as_ref().and(key(3076));
+    let local_cs = local.is_some() && citation(1026).is_some();
     Ok(Geo {
         transform,
         affine,
@@ -393,6 +422,8 @@ fn geo_tags_with_keys<R: Read + Seek>(dec: &mut Decoder<R>, keys: &[u16], pam: O
         custom_error,
         referenced,
         local,
+        local_unit,
+        local_cs,
     })
 }
 
@@ -462,9 +493,21 @@ pub const IN_PARTS_NO_SCAN: &str = "the browser can't open a GeoTIFF this large 
 pub const IN_PARTS: &str = "open it in the desktop app or with the command line, with \"crs\" (such as EPSG:32633) or \"as\": \"scan\" (a GeoTIFF this large is read in the browser in parts, which take neither)";
 
 impl Geo {
+    /// Whether the keys describe a local engineering drawing (#1971): a `LOCAL_CS` named in the
+    /// GeoTIFF citation, in metres or of no unit.
+    fn engineering(&self) -> bool {
+        self.crs.is_none() && self.local_cs && self.local_unit.is_none_or(|u| u == 9001)
+    }
+
     /// Why the file's coordinate system doesn't place it, without a way out.
     fn why_unplaced(&self) -> String {
         match (&self.local, &self.custom_error, self.unknown_epsg) {
+            (Some(name), _, _) if self.local_cs && self.local_unit.is_none_or(|u| u == 9001) => {
+                format!("it names a local coordinate system (LOCAL_CS \"{name}\")")
+            }
+            (Some(name), _, _) if self.local_cs => {
+                format!("it names a local coordinate system (LOCAL_CS \"{name}\") in a unit other than metres, which RustGIS doesn't read")
+            }
             (Some(name), _, _) => format!("it names a local coordinate system (LOCAL_CS \"{name}\") that can't be placed on the map"),
             (None, Some(e), _) => {
                 format!("its own coordinate system can't be read ({})", e.strip_prefix("GeoTIFF: ").unwrap_or(e))
@@ -514,6 +557,8 @@ impl Geo {
             custom_error: None,
             referenced: false,
             local: None,
+            local_unit: None,
+            local_cs: false,
         }
     }
 }
@@ -527,13 +572,22 @@ pub(crate) struct CogGeo {
 }
 
 /// A cloud-optimised GeoTIFF's coordinate system, georeferencing and no-data value, from its first
-/// image (as [`read`] finds them); `None` for a rotated or skewed image, or one with no GeoTIFF
-/// tags (a scan), which is read whole.
-pub(crate) fn cog_geo<R: Read + Seek>(dec: &mut Decoder<R>, pam: Option<&super::pam::Pam>) -> Result<Option<CogGeo>> {
+/// image (as [`read`] finds them); for one read whole instead, why: a rotated or skewed image, one
+/// with no GeoTIFF tags (a scan), or a local engineering drawing.
+pub(crate) fn cog_geo<R: Read + Seek>(
+    dec: &mut Decoder<R>,
+    pam: Option<&super::pam::Pam>,
+) -> Result<std::result::Result<CogGeo, &'static str>> {
     let mut geo = geo_tags(dec, pam)?;
     let pam_override = geo.apply_pam_grid(pam);
     if geo.affine.is_some() || !geo.referenced {
-        return Ok(None);
+        return Ok(Err("a rotated image, or one without coordinates, is read whole"));
+    }
+    // A local engineering drawing (#1971) is read whole, as a drawing's features are: read in
+    // place, the map it goes to is chosen before its system is known, and a system given for it
+    // is taken only by a whole read.
+    if geo.engineering() || geo.crs == Some(Crs::Engineering) {
+        return Ok(Err(ENGINEERING_WHOLE));
     }
     let assumed = geo.crs.is_none() && geo.geographic_model;
     let crs = match geo.crs {
@@ -544,8 +598,11 @@ pub(crate) fn cog_geo<R: Read + Seek>(dec: &mut Decoder<R>, pam: Option<&super::
             None => return Err(geo.unplaced()),
         },
     };
-    Ok(Some(CogGeo { crs, transform: geo.transform, nodata: geo.nodata_exact, assumed, pam_override }))
+    Ok(Ok(CogGeo { crs, transform: geo.transform, nodata: geo.nodata_exact, assumed, pam_override }))
 }
+
+/// Why a GeoTIFF in a local engineering system isn't read in place (#1971).
+pub(crate) const ENGINEERING_WHOLE: &str = "a local engineering drawing, with no place on the globe, is read whole";
 
 /// What reading a geographic GeoTIFF without an EPSG code assumes, said whether it is read whole or
 /// in place.
@@ -2032,8 +2089,27 @@ pub fn unpack_rgba(grey: &Raster, bytes: &[u8]) -> Result<Option<Raster>> {
     unpack_rgba_within(grey, bytes, max_samples())
 }
 
+/// [`unpack_rgba`], additionally keeping extra transient memory during the check and split within
+/// `extra_bytes` (beyond `grey` and `bytes`, which are already held): checking decodes one packed
+/// `u32` band (4 bytes/pixel), and splitting allocates at most `split_bytes_per_pixel` extra bytes
+/// per pixel (at least 20 for unpacking `packed` + four `f32` bands, or higher when the caller
+/// also re-encodes the split raster).
+pub fn unpack_rgba_budgeted(grey: &Raster, bytes: &[u8], extra_bytes: u64, split_bytes_per_pixel: u64) -> Result<Option<Raster>> {
+    let sample_limit = max_samples();
+    let per_pixel = split_bytes_per_pixel.max(20);
+    let check_limit = sample_limit.min(usize::try_from(extra_bytes / 4).unwrap_or(usize::MAX));
+    let split_limit = sample_limit.min(usize::try_from((extra_bytes / per_pixel).saturating_mul(4)).unwrap_or(usize::MAX));
+    unpack_rgba_limits(grey, bytes, check_limit, split_limit)
+}
+
 /// [`unpack_rgba`] holding at most `limit` samples.
 fn unpack_rgba_within(grey: &Raster, bytes: &[u8], limit: usize) -> Result<Option<Raster>> {
+    unpack_rgba_limits(grey, bytes, limit, limit)
+}
+
+/// [`unpack_rgba`] checking at most `check_limit` pixels and splitting at most `split_limit`
+/// output samples (four per pixel).
+fn unpack_rgba_limits(grey: &Raster, bytes: &[u8], check_limit: usize, split_limit: usize) -> Result<Option<Raster>> {
     let [band] = &grey.bands[..] else { return Ok(None) };
     if grey.data_type != "UInt32" {
         return Ok(None);
@@ -2056,7 +2132,7 @@ fn unpack_rgba_within(grey: &Raster, bytes: &[u8], limit: usize) -> Result<Optio
     // isn't (IDs whose no-data value reads past every colour) is never refused as one. An image
     // too large to decode at all can't be told apart.
     // Said as unchecked, not as a loss: the band may not be colour at all.
-    if n > limit {
+    if n > check_limit {
         return Err(DataError::Unsupported(format!(
             "its {w} × {h} pixels are too many to check for packed colours: clip the tool's inputs to a smaller area first"
         )));
@@ -2078,7 +2154,7 @@ fn unpack_rgba_within(grey: &Raster, bytes: &[u8], limit: usize) -> Result<Optio
         return Err(err("it is rotated or skewed, which packed colours aren't split for"));
     }
     // An overview's pixels aren't the image's: its colours come from the whole image, as four bands.
-    if !same_grid || n.saturating_mul(4) > limit {
+    if !same_grid || n.saturating_mul(4) > split_limit {
         return Err(too_many());
     }
     // A file with no GeoTIFF tags has only a stand-in place, which the rebuilt raster would
@@ -2220,6 +2296,30 @@ pub fn stored_as<R: Read + Seek>(input: R) -> Option<Stored> {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn stored_at(path: &std::path::Path) -> Option<Stored> {
     stored_as(std::io::BufReader::new(crate::provenance::open(path).ok()?))
+}
+
+/// Uncompressed pixel bytes of the TIFF's first image (`width × height × bands × sample_bytes`,
+/// at least 4 bytes per sample because RustGIS holds each decoded band as `f32`), or the
+/// resampled north-up `f32` grid size when the TIFF carries a rotated/skewed affine transform
+/// (whichever is larger), read from the header alone without decoding pixels; `None` when the
+/// header can't be read.
+pub fn decoded_bytes<R: Read + Seek>(input: R) -> Option<u64> {
+    let mut l = Limits::default();
+    l.ifd_value_size = 1 << 20;
+    let mut dec = Decoder::new(reader(input).ok()?).ok()?.with_limits(l);
+    let (w, h) = dec.dimensions().ok()?;
+    let bands = samples(&mut dec);
+    let per_sample = sample_bytes(&mut dec).max(std::mem::size_of::<f32>()) as u64;
+    let stored = u64::from(w).saturating_mul(u64::from(h)).saturating_mul(bands as u64).saturating_mul(per_sample);
+    let turned = geo_tags(&mut dec, None)
+        .ok()
+        .and_then(|g| g.affine)
+        .and_then(|affine| super::north_up_size(w, h, bands, affine, max_samples()).ok())
+        .map(|(ow, oh, ..)| {
+            u64::from(ow).saturating_mul(u64::from(oh)).saturating_mul(bands as u64).saturating_mul(std::mem::size_of::<f32>() as u64)
+        })
+        .unwrap_or(0);
+    Some(stored.max(turned))
 }
 
 /// [`read`] from a file, decoding its strips or tiles on several threads.
@@ -2771,6 +2871,24 @@ fn read_image(
             placed_by_given = true;
             chosen
         }
+        // A local system in metres, or of no unit, is a local engineering drawing (#1971).
+        // A coverage asked for in a system is read in it, whatever its keys say.
+        (None, Some(Asked::Service(asked))) if geo.engineering() => {
+            assumed = Some(Note::plain(format!("{}: read in {}, the system it was asked for in", geo.why_unplaced(), asked.label())));
+            asked
+        }
+        (None, _) if geo.engineering() => {
+            if geo.local_unit.is_none() {
+                let name = geo.local.as_deref().unwrap_or_default();
+                assumed = Some(Note::loss(
+                    crate::loss::LossCode::AssumedEngineeringCrs,
+                    format!(
+                        "it names a local coordinate system (LOCAL_CS \"{name}\") without a unit: read as a local engineering system in metres"
+                    ),
+                ));
+            }
+            Crs::Engineering
+        }
         (None, asked) => {
             let asked = match asked {
                 Some(Asked::Service(c)) => Some(c),
@@ -2782,6 +2900,11 @@ fn read_image(
                 && [transform.origin_y, bottom].iter().all(|y| (-90.0..=90.0).contains(y));
             if let Some(code) = geo.unknown_epsg {
                 return Err(err(super::crs::unusable_epsg(code)));
+            }
+            // A `LOCAL_CS` in a unit other than metres is refused even when its numbers happen to
+            // fit in degrees, never assumed longitude/latitude (#1971).
+            if geo.local_cs {
+                return Err(geo.unplaced());
             }
             if geo.custom_error.is_some() && !degrees {
                 return Err(geo.unplaced());
@@ -2882,6 +3005,14 @@ pub(super) struct GeoKeys {
 }
 
 pub(super) fn geo_keys(r: &Raster) -> Result<GeoKeys> {
+    // A local engineering system (#1971) as GDAL writes a `LOCAL_CS`: its name as the citation,
+    // in metres, with no model type or projection.
+    if r.crs == Crs::Engineering {
+        const ASCII: &str = "Engineering|";
+        let keys = vec![1, 1, 0, 3, 1025, 0, 1, 1, 1026, 34737, ASCII.len() as u16, 0, 3076, 0, 1, 9001];
+        let custom = CustomCrs { geokeys: keys.clone(), ascii: ASCII.into(), ..CustomCrs::default() };
+        return Ok(GeoKeys { keys, custom: Some(std::sync::Arc::new(custom)) });
+    }
     let geographic = r.crs.is_geographic();
     // A file's own projection is written back as the keys it came in.
     let custom = r.crs.custom_def().map(|d| {
@@ -3106,7 +3237,14 @@ fn put_cells<T: Sync, const N: usize>(
     let per_row = img.w as usize * usize::from(img.spp);
     super::cogwrite::write_strips(img, out, |rows, buf| {
         let s = data.get(rows.start * per_row..rows.end * per_row).ok_or_else(|| err("the samples don't fill the image"))?;
-        buf.extend(s.iter().flat_map(&cell));
+        buf.reserve(s.len().saturating_mul(N));
+        if N == 1 {
+            buf.extend(s.iter().map(|v| cell(v).first().copied().unwrap_or(0)));
+        } else {
+            for v in s {
+                buf.extend_from_slice(&cell(v));
+            }
+        }
         Ok(())
     })
 }
@@ -3117,9 +3255,9 @@ fn put_cells<T: Sync, const N: usize>(
 /// prepare the strips in parallel: interleaving every band of a strip is one step, which for a
 /// row wider than 1,048,576 pixels (a strip holds at least one row) runs that row with no look.
 fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write + std::io::Seek)) -> Result<()> {
-    use super::cogwrite::{Sample, Strips, few_classes, geo_entries};
+    use super::cogwrite::{Sample, Strips, compressed_as_classes, geo_entries};
     // A scan's place is only where it was laid on the view: not coordinates to write into a file.
-    r.require_coordinates().map_err(err)?;
+    r.require_coordinates().map_err(missing_georeferencing)?;
     let gt = r.transform;
     if gt.pixel_height > 0.0 || gt.pixel_width < 0.0 {
         return Err(err("only north-up rasters can be exported for now"));
@@ -3142,7 +3280,7 @@ fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write +
     // names, and the first one's class names (the red band's, for a colour file), go to GDAL's
     // metadata tag, read back on open. Grey or RGB samples come first, then those `extra` says
     // what they are (unassociated alpha, 2, or data, 0). A single band of classes takes no
-    // predictor.
+    // predictor, unless it is unnamed bytes whose values compress as well with differences.
     // Set when no-data is written as NaN (see [`alpha_hits_no_data`]): the tag then says so.
     let nan_tag = std::cell::Cell::new(false);
     let nodata_tag = || if nan_tag.get() { Some("nan".to_string()) } else { r.nodata.map(|d| d.to_string()) };
@@ -3155,7 +3293,7 @@ fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write +
             sample,
             photometric: if rgb { 2 } else { u16::from(!r.white_is_zero) },
             extra,
-            classes: matches!(written, [b] if r.bands.get(*b).is_some_and(few_classes)),
+            classes: matches!(written, [b] if r.bands.get(*b).is_some_and(|b| compressed_as_classes(r, b, w as usize, sample == Sample::UInt8, r.nodata))),
             tags: geo_entries(r, &geo, written, nodata_tag()),
         })
     };
@@ -3266,13 +3404,24 @@ fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write +
         // only where no-data can mark it (as the multiband samples above); otherwise as floats.
         // A whole number from 0 to 255 is the one value a byte holds that converts back to itself.
         let byte = |v: &f32| if r.is_valid(*v) { f32::from(*v as u8) == *v } else { r.nodata.is_some() };
-        let all_bytes =
-            || super::on_runs(&b.data, super::threads_for(b.data.len()), |_, run| run.iter().all(byte)).iter().all(|&fits| fits);
+        let all_bytes = || {
+            if r.nodata.is_none() {
+                super::on_runs(&b.data, super::threads_for(b.data.len()), |_, run| run.iter().all(|&v| f32::from(v as u8) == v))
+                    .iter()
+                    .all(|&fits| fits)
+            } else {
+                super::on_runs(&b.data, super::threads_for(b.data.len()), |_, run| run.iter().all(byte)).iter().all(|&fits| fits)
+            }
+        };
         if r.data_type == "UInt8" && fits_bytes(r, band) && all_bytes() {
             crate::progress::check()?;
-            let nodata = r.nodata.map_or(0, |d| d as u8);
-            let cell = |v: &f32| [if r.is_valid(*v) { *v as u8 } else { nodata }];
-            put_cells(image(&[band], Sample::UInt8, Vec::new())?, &b.data, cell, out)?;
+            if let Some(nd) = r.nodata {
+                let nodata = nd as u8;
+                let cell = |v: &f32| [if r.is_valid(*v) { *v as u8 } else { nodata }];
+                put_cells(image(&[band], Sample::UInt8, Vec::new())?, &b.data, cell, out)?;
+            } else {
+                put_cells(image(&[band], Sample::UInt8, Vec::new())?, &b.data, |v| [*v as u8], out)?;
+            }
         } else {
             put(image(&[band], Sample::Float32, Vec::new())?, &b.data, f32::to_le_bytes, out)?;
         }
@@ -3351,8 +3500,8 @@ fn encode_as(
     options: super::ExportOptions,
     out: &mut (impl std::io::Write + std::io::Seek),
 ) -> Result<super::ExportSummary> {
-    use super::cogwrite::{Strips, few_classes, geo_entries, plan_export, rescale_alpha};
-    r.require_coordinates().map_err(err)?;
+    use super::cogwrite::{Strips, compressed_as_classes, geo_entries, plan_export, rescale_alpha};
+    r.require_coordinates().map_err(missing_georeferencing)?;
     // This writer has no colour table to write: a palette's colours would be lost without a word.
     if matches!(r.color, ColorHint::Palette(_)) {
         return Err(err("a palette raster keeps its colour table only in a cloud-optimised GeoTIFF (add cog), as UInt8"));
@@ -3418,7 +3567,7 @@ fn encode_as(
         sample: target,
         photometric: if rgb { 2 } else { u16::from(!r.white_is_zero) },
         extra,
-        classes: matches!(written.as_slice(), [b] if r.bands.get(*b).is_some_and(few_classes)),
+        classes: matches!(written.as_slice(), [b] if r.bands.get(*b).is_some_and(|b| compressed_as_classes(r, b, w as usize, target == super::PixelType::UInt8, summary.written_nodata))),
         tags: geo_entries(r, &geo, &written, nodata_tag),
     };
     let src_opaque = super::alpha_max(&r.data_type);
@@ -4019,21 +4168,117 @@ mod tests {
     }
 
     /// A 2 × 2 file placed as #4500's are, with no coordinate system (`keys` `None`), or with the
-    /// GeoKeys and citation GDAL writes for `LOCAL_CS["Drawing", …]`.
+    /// GeoKeys and citation GDAL writes for `LOCAL_CS["Drawing", …]` in feet, which can't be placed.
     fn issue_4500_tiff(local: bool) -> Vec<u8> {
+        local_tiff(local.then_some(Some(9002)))
+    }
+
+    /// [`issue_4500_tiff`]'s file with no coordinate system (`None`), or a `LOCAL_CS["Drawing", …]`
+    /// in the linear unit given (9001 for metres, 9002 for feet), or none (`Some(None)`).
+    fn local_tiff(local: Option<Option<u16>>) -> Vec<u8> {
+        local_tiff_at(local, (23_500.0, 269_500.0), 0.64)
+    }
+
+    /// [`local_tiff`] placed at `origin` with pixel size `scale`.
+    fn local_tiff_at(local: Option<Option<u16>>, (ox, oy): (f64, f64), scale: f64) -> Vec<u8> {
         use tiff::encoder::{TiffEncoder, colortype};
         let mut out = std::io::Cursor::new(Vec::new());
         let mut enc = TiffEncoder::new(&mut out).unwrap_or_else(|e| panic!("{e}"));
         let mut img = enc.new_image::<colortype::Gray8>(2, 2).unwrap_or_else(|e| panic!("{e}"));
-        img.encoder().write_tag(Tag::ModelPixelScaleTag, &[0.64, 0.64, 0.0][..]).unwrap_or_else(|e| panic!("{e}"));
-        img.encoder().write_tag(Tag::ModelTiepointTag, &[0.0f64, 0.0, 0.0, 23_500.0, 269_500.0, 0.0][..]).unwrap_or_else(|e| panic!("{e}"));
-        if local {
-            let keys: [u16; 16] = [1, 1, 0, 3, 1025, 0, 1, 1, 1026, 34737, 8, 0, 3076, 0, 1, 9001];
+        img.encoder().write_tag(Tag::ModelPixelScaleTag, &[scale, scale, 0.0][..]).unwrap_or_else(|e| panic!("{e}"));
+        img.encoder().write_tag(Tag::ModelTiepointTag, &[0.0f64, 0.0, 0.0, ox, oy, 0.0][..]).unwrap_or_else(|e| panic!("{e}"));
+        if let Some(unit) = local {
+            let mut keys: Vec<u16> = vec![1, 1, 0, 2, 1025, 0, 1, 1, 1026, 34737, 8, 0];
+            if let Some(unit) = unit {
+                keys[3] = 3;
+                keys.extend([3076, 0, 1, unit]);
+            }
             img.encoder().write_tag(Tag::GeoKeyDirectoryTag, &keys[..]).unwrap_or_else(|e| panic!("{e}"));
             img.encoder().write_tag(Tag::GeoAsciiParamsTag, "Drawing|").unwrap_or_else(|e| panic!("{e}"));
         }
         img.write_data(&[1u8, 2, 3, 4]).unwrap_or_else(|e| panic!("{e}"));
         out.into_inner()
+    }
+
+    /// A `LOCAL_CS` in metres is a local engineering drawing (#1971), read as one with nothing to
+    /// say; one with no unit too, which is said; written, it is read back as it was.
+    #[test]
+    fn an_engineering_local_cs_is_read_and_written_in_metres() {
+        let metres = read_4500(&local_tiff(Some(Some(9001))), None).unwrap();
+        assert_eq!((metres.crs, metres.transform.origin_x, metres.transform.origin_y), (Crs::Engineering, 23_500.0, 269_500.0));
+        assert!(metres.lost.is_empty() && !metres.crs_assumed, "{:?}", metres.lost);
+        let unitless = read_4500(&local_tiff(Some(None)), None).unwrap();
+        assert_eq!(unitless.crs, Crs::Engineering);
+        let codes: Vec<_> = unitless.lost.iter().map(|n| n.loss).collect();
+        assert_eq!(codes, [Some(LossCode::AssumedEngineeringCrs)], "{:?}", unitless.lost);
+        let grid = read_image_grid(std::io::Cursor::new(local_tiff(Some(Some(9001))))).unwrap();
+        assert_eq!(grid.crs(), Crs::Engineering);
+        let back = read_4500(&write(&metres, 0).unwrap(), None).unwrap();
+        assert_eq!((back.crs, back.transform.origin_x, back.transform.origin_y), (Crs::Engineering, 23_500.0, 269_500.0));
+        assert!(back.lost.is_empty(), "{:?}", back.lost);
+        // Written as a cloud-optimised GeoTIFF, it is read whole, not in place, where the map it
+        // goes to would be chosen before its system is known.
+        let cog = super::super::cogwrite::write(&metres, 0).unwrap();
+        match super::super::cog::layout(&Sparse::default().with_len(cog.len() as u64).with(0, cog.clone())).unwrap() {
+            super::super::cog::Parse::NotTiled(why) => assert_eq!(why, ENGINEERING_WHOLE),
+            super::super::cog::Parse::Done(l) => panic!("read in place in {}", l.crs.label()),
+            super::super::cog::Parse::Need(a, b) => panic!("asks for {a}..{b}"),
+        }
+        assert_eq!(read_4500(&cog, None).unwrap().crs, Crs::Engineering);
+        // A system given for it still wins.
+        let given = read_4500(&local_tiff(Some(Some(9001))), Some(Asked::Given(Crs::from_epsg(2056).unwrap()))).unwrap();
+        assert_eq!(given.crs, Crs::from_epsg(2056).unwrap());
+        // A coverage asked for in a system keeps it even when coordinates fit in degrees.
+        let asked = read_4500(&local_tiff_at(Some(Some(9001)), (0.0, 2.0), 1.0), Some(Asked::Service(Crs::WebMercator))).unwrap();
+        assert_eq!(asked.crs, Crs::WebMercator);
+        assert!(asked.lost.iter().any(|n| n.loss.is_none() && n.text.contains("the system it was asked for in")), "{:?}", asked.lost);
+        // A `LOCAL_CS` in feet is refused even when its numbers fit in degrees, never assumed LonLat.
+        let small_feet = read_4500(&local_tiff_at(Some(Some(9002)), (0.0, 2.0), 1.0), None).unwrap_err().to_string();
+        assert!(small_feet.contains("in a unit other than metres"), "{small_feet}");
+        // `names_engineering` matches the whole read even when GTRasterTypeGeoKey is user-defined.
+        let mut user_raster_type = std::io::Cursor::new(Vec::new());
+        {
+            use tiff::encoder::{TiffEncoder, colortype};
+            let mut enc = TiffEncoder::new(&mut user_raster_type).unwrap_or_else(|e| panic!("{e}"));
+            let mut img = enc.new_image::<colortype::Gray8>(2, 2).unwrap_or_else(|e| panic!("{e}"));
+            img.encoder().write_tag(Tag::ModelPixelScaleTag, &[1.0, 1.0, 0.0][..]).unwrap_or_else(|e| panic!("{e}"));
+            img.encoder().write_tag(Tag::ModelTiepointTag, &[0.0f64, 0.0, 0.0, 100.0, 200.0, 0.0][..]).unwrap_or_else(|e| panic!("{e}"));
+            let keys: [u16; 16] = [1, 1, 0, 3, 1025, 0, 1, 32767, 1026, 34737, 8, 0, 3076, 0, 1, 9001];
+            img.encoder().write_tag(Tag::GeoKeyDirectoryTag, &keys[..]).unwrap_or_else(|e| panic!("{e}"));
+            img.encoder().write_tag(Tag::GeoAsciiParamsTag, "Drawing|").unwrap_or_else(|e| panic!("{e}"));
+            img.write_data(&[1u8, 2, 3, 4]).unwrap_or_else(|e| panic!("{e}"));
+        }
+        let user_bytes = user_raster_type.into_inner();
+        assert_eq!(read_4500(&user_bytes, None).unwrap().crs, Crs::Engineering);
+        assert!(names_engineering(std::io::Cursor::new(&user_bytes)));
+        assert!(!names_engineering(std::io::Cursor::new(local_tiff(Some(Some(9002))))));
+        // An .aux.xml sidecar naming the same system says nothing; another overrides it, said.
+        for (srs, crs, said) in [("ENGINEERING", Crs::Engineering, false), ("EPSG:2056", Crs::from_epsg(2056).unwrap(), true)] {
+            let pam = super::super::pam::parse(&format!("<PAMDataset><SRS>{srs}</SRS></PAMDataset>"));
+            let r = read_with_pam(std::io::Cursor::new(local_tiff(Some(Some(9001)))), "g", pam.as_ref()).unwrap();
+            assert_eq!(r.crs, crs);
+            assert_eq!(r.lost.iter().any(|n| n.loss == Some(LossCode::DroppedGeoreference)), said, "{srs}: {:?}", r.lost);
+        }
+    }
+
+    /// A name only in the geographic citation names a geographic system, not a local engineering
+    /// drawing's (#1971): degrees are read as longitude/latitude, as before.
+    #[test]
+    fn a_geographic_citation_alone_is_no_engineering_drawing() {
+        use tiff::encoder::{TiffEncoder, colortype};
+        let mut out = std::io::Cursor::new(Vec::new());
+        let mut enc = TiffEncoder::new(&mut out).unwrap_or_else(|e| panic!("{e}"));
+        let mut img = enc.new_image::<colortype::Gray8>(2, 2).unwrap_or_else(|e| panic!("{e}"));
+        img.encoder().write_tag(Tag::ModelPixelScaleTag, &[0.01, 0.01, 0.0][..]).unwrap_or_else(|e| panic!("{e}"));
+        img.encoder().write_tag(Tag::ModelTiepointTag, &[0.0f64, 0.0, 0.0, 7.4, 47.0, 0.0][..]).unwrap_or_else(|e| panic!("{e}"));
+        img.encoder()
+            .write_tag(Tag::GeoKeyDirectoryTag, &[1u16, 1, 0, 2, 1025, 0, 1, 1, 2049, 34737, 7, 0][..])
+            .unwrap_or_else(|e| panic!("{e}"));
+        img.encoder().write_tag(Tag::GeoAsciiParamsTag, "WGS 84|").unwrap_or_else(|e| panic!("{e}"));
+        img.write_data(&[1u8, 2, 3, 4]).unwrap_or_else(|e| panic!("{e}"));
+        let r = read_4500(&out.into_inner(), None).unwrap();
+        assert_eq!(r.crs, Crs::LonLat);
+        assert!(r.lost.iter().all(|n| n.loss != Some(LossCode::AssumedEngineeringCrs)), "{:?}", r.lost);
     }
 
     fn read_4500(bytes: &[u8], asked: Option<Asked>) -> Result<Raster> {
@@ -4052,7 +4297,7 @@ mod tests {
         let local = read_4500(&issue_4500_tiff(true), None).unwrap_err().to_string();
         assert_eq!(
             local,
-            "it names a local coordinate system (LOCAL_CS \"Drawing\") that can't be placed on the map: give \"crs\" (such as EPSG:32633) or open it with \"as\": \"scan\""
+            "it names a local coordinate system (LOCAL_CS \"Drawing\") in a unit other than metres, which RustGIS doesn't read: give \"crs\" (such as EPSG:32633) or open it with \"as\": \"scan\""
         );
     }
 
@@ -4471,6 +4716,53 @@ mod tests {
         let bytes = out.into_inner();
         let grey = read(std::io::Cursor::new(bytes.clone()), "ids").unwrap();
         assert!(matches!(unpack_rgba_within(&grey, &bytes, 1), Err(DataError::Unsupported(_))));
+    }
+
+    /// `unpack_rgba_budgeted` bounds both the raw check decode (4 bytes/pixel) and the split peak
+    /// (20 extra bytes/pixel) without falsely refusing non-packed `UInt32` bands when the check fits.
+    #[test]
+    fn unpack_rgba_budgeted_bounds_check_and_split_peak() {
+        use tiff::encoder::{TiffEncoder, colortype};
+        // 2x2 = 4 pixels: check needs 16 extra bytes, split peak needs 80 extra bytes.
+        let mut packed_out = std::io::Cursor::new(Vec::new());
+        TiffEncoder::new(&mut packed_out)
+            .unwrap()
+            .write_image::<colortype::Gray32>(2, 2, &[0xFF0A_141E, 0xFF00_0001, 0, 0xFFFF_FFFF])
+            .unwrap();
+        let packed_bytes = packed_out.into_inner();
+        let mut packed_grey = read(std::io::Cursor::new(packed_bytes.clone()), "packed").unwrap();
+        packed_grey.georeferenced = true;
+
+        assert!(matches!(unpack_rgba_budgeted(&packed_grey, &packed_bytes, 15, 20), Err(DataError::Unsupported(_))));
+        let err = unpack_rgba_budgeted(&packed_grey, &packed_bytes, 79, 20).unwrap_err();
+        assert!(err.to_string().contains("too many to hold as four bands"), "{err}");
+        let split = unpack_rgba_budgeted(&packed_grey, &packed_bytes, 80, 20).unwrap().expect("splits at exact budget");
+        assert_eq!(split.band_count(), 4);
+
+        // Non-packed UInt32 that rounds to 0xFF00_0000 in f32 (so it passes the f32 pre-check and
+        // decodes raw u32s): returns Ok(None) when the 16-byte check fits, even below the 80-byte split peak.
+        let mut raw_out = std::io::Cursor::new(Vec::new());
+        TiffEncoder::new(&mut raw_out).unwrap().write_image::<colortype::Gray32>(2, 2, &[0xFEFF_FF80, 0, 0, 0]).unwrap();
+        let raw_bytes = raw_out.into_inner();
+        let raw_grey = read(std::io::Cursor::new(raw_bytes.clone()), "ids").unwrap();
+        assert!(unpack_rgba_budgeted(&raw_grey, &raw_bytes, 16, 20).unwrap().is_none());
+    }
+
+    /// `decoded_bytes` accounts for the resampled north-up grid when a GeoTIFF is rotated.
+    #[test]
+    fn decoded_bytes_counts_rotated_north_up_grid() {
+        use tiff::encoder::{TiffEncoder, colortype};
+        let mut out = std::io::Cursor::new(Vec::new());
+        let mut enc = TiffEncoder::new(&mut out).unwrap();
+        let mut img = enc.new_image::<colortype::Gray32Float>(2, 2).unwrap();
+        // ModelTransformationTag: affine (x0=10, xc=2, xr=0.5, y0=20, yc=0.5, yr=-2) -> 3x3 north-up grid.
+        let matrix = [2.0, 0.5, 0.0, 10.0, 0.5, -2.0, 0.0, 20.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        img.encoder().write_tag(Tag::ModelTransformationTag, &matrix[..]).unwrap();
+        img.write_data(&[1.0f32, 2.0, 3.0, 4.0]).unwrap();
+        let bytes = out.into_inner();
+        let loaded = read(std::io::Cursor::new(&bytes), "rot").unwrap();
+        assert_eq!((loaded.width, loaded.height), (3, 3));
+        assert_eq!(decoded_bytes(std::io::Cursor::new(&bytes)), Some(3 * 3 * 4));
     }
 
     /// An RGBA raster written as floats keeps how see-through each pixel is: its alpha is on the

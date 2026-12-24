@@ -201,7 +201,7 @@ pub fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     if unmeasured > 0 {
         msg.push_str(&format!("; {unmeasured} at the projection's edge or beyond it have none"));
     }
-    Ok(ToolResult { losses: Vec::new(), output: Output::Layer(out), messages: vec![msg] })
+    Ok(ToolResult { findings: None, losses: Vec::new(), output: Output::Layer(out), messages: vec![msg] })
 }
 
 #[cfg(test)]
@@ -251,7 +251,7 @@ mod tests {
     fn float(ds: &Dataset, row: usize, field: &str) -> f64 {
         let i = ds.fields.iter().position(|f| f.name == field).unwrap();
         match ds.value(row, i) {
-            Value::Float(v) => *v,
+            rustgis_data::ValueRef::Float(v) => v,
             v => panic!("{field}: {v:?}"),
         }
     }

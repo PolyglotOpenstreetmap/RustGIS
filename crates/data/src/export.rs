@@ -10,6 +10,7 @@ use crate::io::{CsvWriter, GeoJsonWriter, GpkgTable, GpkgWritten, check_projecte
 use crate::raster::Crs;
 use crate::rows::Query;
 use crate::source::FeatureSource;
+use crate::source::parquet::ParquetLayout;
 use crate::{DataError, Dataset, Feature, Field, GeometryType, Result, Value};
 
 /// The feature storage one chunk of an export holds.
@@ -78,6 +79,12 @@ pub struct Exported {
     /// Per field of the layer, date-times a GeoPackage holds rounded to the millisecond
     /// ([`crate::io::fine_dates`]; empty for the other formats).
     pub fine_dates: Vec<usize>,
+    /// Per field of the layer, non-date values written in date fields of a GeoPackage
+    /// ([`crate::io::text_in_dates`]; empty for the other formats).
+    pub text_in_dates: Vec<usize>,
+    /// Per field of the layer, values written empty in yes/no fields of a GeoPackage
+    /// ([`crate::io::unheld_yes_no_rows`]; empty for the other formats).
+    pub unheld_yes_no: Vec<usize>,
     /// Per field of the layer, the values a FlatGeobuf export wrote ([`crate::io::written_values`];
     /// empty for the other formats).
     pub written_values: Vec<usize>,
@@ -87,6 +94,9 @@ pub struct Exported {
     pub format_notes: crate::loss::Notes,
     /// Geographic extent of rows kept by the query, where the writer counts it.
     pub lonlat_extent: Option<rustgis_geom::Extent>,
+    /// The geometry type the file was written with: the layer's, or for one that declares none,
+    /// its first geometry's ([`GeometryType::None`] for a table). `None` before a write.
+    pub written_geometry: Option<GeometryType>,
     /// dBase column declaration changes when replacing a Shapefile.
     pub declaration_changes: crate::io::DeclarationChanges,
     /// What reading the source lost or assumed besides the counts above
@@ -103,7 +113,7 @@ pub struct QueryReport {
 
 /// Reads a stored query against the export schema. Blank queries are absent; unreadable queries
 /// leave all rows visible, as when drawing the layer, and carry the reason for the export notice.
-fn export_query(text: Option<&str>, ds: &Dataset) -> (Option<Query>, QueryReport) {
+pub(crate) fn export_query(text: Option<&str>, ds: &Dataset) -> (Option<Query>, QueryReport) {
     match Query::compile(text, ds) {
         Ok(query) => (query.is_filtered().then_some(query), QueryReport::default()),
         Err(error) => (None, QueryReport { filtered: 0, parse_error: Some(error) }),
@@ -120,20 +130,135 @@ pub fn write_source_in(src: &dyn FeatureSource, layer: &Dataset, path: &Path, cr
 }
 
 /// As [`write_source_in`], a GeoPackage's table placed as `gpkg` says (see
-/// [`crate::io::write_path_to`]), applying the layer's query before projecting or serializing each
-/// chunk: also returns the table written.
+/// [`crate::io::write_path_to`]) and a GeoParquet laid out as `layout` says, applying the layer's
+/// query before projecting or serializing each chunk: also returns the table written.
 pub fn write_source_filtered(
     src: &dyn FeatureSource,
     layer: &Dataset,
     path: &Path,
     crs: Crs,
     gpkg: &GpkgTable,
+    layout: ParquetLayout,
     definition_query: Option<&str>,
 ) -> Result<(Exported, Option<GpkgWritten>)> {
     let (query, report) = export_query(definition_query, layer);
-    let (mut exported, table) = write_chunks_to(src, layer, path, crs, gpkg, CHUNK_BYTES, query.as_ref())?;
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let (mut exported, table) = write_chunks_as(src, layer, path, crs, (gpkg, layout), &ext, (CHUNK_BYTES, query.as_ref()))?;
     exported.query.parse_error = report.parse_error;
     Ok((exported, table))
+}
+
+/// As [`write_source_filtered`], streaming an in-memory `Dataset` in bounded chunks so a
+/// definition query filters rows while writing instead of cloning the dataset. A GeoParquet in
+/// spatial order ([`ParquetLayout::spatial_order`]) takes the rows in Hilbert order
+/// ([`crate::hilbert::order`], 8 bytes a row), unless the query reads `@row_number`, whose rows are
+/// counted in the layer's order ([`spatial_order_kept_by`]).
+pub fn write_dataset_filtered(
+    ds: &Dataset,
+    path: &Path,
+    crs: Crs,
+    gpkg: &GpkgTable,
+    layout: ParquetLayout,
+    definition_query: Option<&str>,
+) -> Result<(Exported, Option<GpkgWritten>)> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let mut src = DatasetChunkSource::new(ds);
+    if matches!(ext.as_str(), "parquet" | "geoparquet")
+        && layout.spatial_order()
+        && ds.geometry_type != GeometryType::None
+        && !spatial_order_kept_by(definition_query)
+    {
+        src.order = Some(crate::hilbert::order(&ds.features)?);
+    }
+    write_source_filtered(&src, ds, path, crs, gpkg, layout, definition_query)
+}
+
+/// Whether a definition query keeps a GeoParquet's rows in the layer's order: one that reads
+/// `@row_number` picks rows by their place in the layer, which the chunks count in the order
+/// they're given.
+pub fn spatial_order_kept_by(definition_query: Option<&str>) -> bool {
+    definition_query.is_some_and(crate::query::reads_row_number)
+}
+
+/// Chunked [`FeatureSource`] adapter over a borrowed in-memory [`Dataset`]: materializes at most
+/// one bounded chunk at a time so filtered exports do not clone the dataset.
+struct DatasetChunkSource<'a> {
+    ds: &'a Dataset,
+    info: crate::source::SourceInfo,
+    /// The order the rows are given in, as their indexes (`None`: as they are held).
+    order: Option<Vec<usize>>,
+}
+
+impl<'a> DatasetChunkSource<'a> {
+    fn new(ds: &'a Dataset) -> Self {
+        let info = crate::source::SourceInfo {
+            name: ds.name.clone(),
+            format: "Memory",
+            geometry_type: ds.geometry_type,
+            fields: ds.fields.clone(),
+            extent: rustgis_geom::Extent::EMPTY,
+            count: Some(ds.features.len() as u64),
+            crs: ds.coord_crs().definition_text(),
+            indexed: false,
+            notes: crate::loss::Notes::new(),
+            zm_dropped: false,
+        };
+        Self { ds, info, order: None }
+    }
+}
+
+impl FeatureSource for DatasetChunkSource<'_> {
+    fn info(&self) -> &crate::source::SourceInfo {
+        &self.info
+    }
+
+    fn coord_crs(&self) -> Crs {
+        self.ds.coord_crs()
+    }
+
+    fn says_unplaced_at_open(&self) -> bool {
+        true
+    }
+
+    fn visits_chunks(&self) -> bool {
+        true
+    }
+
+    fn read(&self, _req: &crate::source::Request) -> Result<crate::source::Batch> {
+        Err(DataError::Unsupported("in-memory chunk adapter reads only via visit_chunks".into()))
+    }
+
+    fn visit_chunks(
+        &self,
+        _extent: Option<rustgis_geom::Extent>,
+        bytes: usize,
+        visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>,
+    ) -> Result<crate::source::Batch> {
+        // Keep each emitted chunk well below a full layer copy even on wide tables.
+        const MAX_CHUNK_ROWS: usize = 2_048;
+        const MAX_CHUNK_BYTES: usize = 4 << 20;
+        let limit = bytes.clamp(1, MAX_CHUNK_BYTES);
+        let mut chunk = Vec::new();
+        let mut held = 0usize;
+        let rows: Box<dyn Iterator<Item = crate::RowRef<'_>>> = match &self.order {
+            Some(order) => Box::new(order.iter().filter_map(|&i| self.ds.features.row(i))),
+            None => Box::new(self.ds.features.rows()),
+        };
+        for row in rows {
+            crate::progress::step(1)?;
+            let feature = row.to_feature();
+            held = held.saturating_add(crate::source::chunk_memory::feature_bytes(&feature));
+            chunk.push(feature);
+            if chunk.len() >= MAX_CHUNK_ROWS || held >= limit {
+                visit(std::mem::take(&mut chunk))?;
+                held = 0;
+            }
+        }
+        if !chunk.is_empty() {
+            visit(chunk)?;
+        }
+        Ok(crate::source::Batch { matched: self.ds.features.len() as u64, complete: true, ..crate::source::Batch::default() })
+    }
 }
 
 /// [`write_source_in`], `bytes` of features a chunk.
@@ -152,7 +277,7 @@ fn write_chunks_to(
     query: Option<&Query>,
 ) -> Result<(Exported, Option<GpkgWritten>)> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    write_chunks_as(src, layer, path, crs, gpkg, &ext, (bytes, query))
+    write_chunks_as(src, layer, path, crs, (gpkg, ParquetLayout::default()), &ext, (bytes, query))
 }
 
 /// Writes a source in the explicitly chosen format (ignoring case), regardless of the destination's
@@ -172,7 +297,8 @@ pub fn write_source_as_filtered(
 ) -> Result<Exported> {
     let format = format.to_ascii_lowercase();
     let (query, report) = export_query(definition_query, layer);
-    let (mut exported, _) = write_chunks_as(src, layer, path, crs, &GpkgTable::default(), &format, (CHUNK_BYTES, query.as_ref()))?;
+    let target = (&GpkgTable::default(), ParquetLayout::default());
+    let (mut exported, _) = write_chunks_as(src, layer, path, crs, target, &format, (CHUNK_BYTES, query.as_ref()))?;
     exported.query.parse_error = report.parse_error;
     Ok(exported)
 }
@@ -235,7 +361,7 @@ fn write_chunks_as(
     layer: &Dataset,
     path: &Path,
     crs: Crs,
-    gpkg: &GpkgTable,
+    (gpkg, layout): (&GpkgTable, ParquetLayout),
     ext: &str,
     (bytes, query): (usize, Option<&Query>),
 ) -> Result<(Exported, Option<GpkgWritten>)> {
@@ -259,6 +385,10 @@ fn write_chunks_as(
     if !src.visits_chunks() {
         return Err(DataError::Unsupported("a source that can't be read a chunk at a time".into()));
     }
+    // A local engineering drawing is written only in its own metres (#1971).
+    if let Some(e) = src.coord_crs().engineering_mismatch(crs) {
+        return Err(DataError::Format(format!("{}: {e}", layer.name)));
+    }
     if crs != Crs::LonLat {
         if !crate::io::holds_a_system(ext) {
             return Err(DataError::Unsupported(format!(".{ext} in {} (it holds longitude/latitude only)", crs.label())));
@@ -278,10 +408,11 @@ fn write_chunks_as(
     // Counts and an extent only, not the data written: not the missing-grid loss of the export.
     let to_lonlat = if held == Crs::LonLat { None } else { Some(held.to(Crs::LonLat).map_err(DataError::Format)?.unnoted()) };
     let shape_or_xml = matches!(ext, "shp" | "kml" | "kmz" | "gpx");
+    let track_extent = shape_or_xml || query.is_some();
     let count_read_places = shape_or_xml && to_lonlat.is_some() && !src.says_unplaced_at_open();
     let count_mercator = crs == Crs::WebMercator;
     // If reprojection is going to longitude/latitude, it supplies the extent below.
-    let count_extent = shape_or_xml && (t.is_none() || crs != Crs::LonLat);
+    let count_extent = track_extent && (t.is_none() || crs != Crs::LonLat);
     let mut lonlat_extent = rustgis_geom::Extent::EMPTY;
     let mut total = 0usize;
     let mut filtered = 0usize;
@@ -298,14 +429,23 @@ fn write_chunks_as(
     let mut not_utf8 = Vec::new();
     let mut utc_dates = Vec::new();
     let mut fine_dates = Vec::new();
+    let mut text_in_dates = Vec::new();
+    let mut unheld_yes_no = Vec::new();
     let mut written_values = Vec::new();
     // Measured ($area, $length) in the system the source gives its features in.
+    // Copy only schema metadata (not `layer.features`) so in-memory chunk exports hold no second reference.
     let mut scratch = query.map(|expr| {
-        let mut input = layer.clone();
+        let mut input = Dataset::new(layer.name.clone(), layer.geometry_type, layer.fields.clone());
+        input.crs = layer.crs;
         input.held_in = held;
+        // `$area` takes the side the source says is inside (#1354).
+        input.polygon_on_left = layer.polygon_on_left;
         (expr, Cow::<Dataset>::Owned(input))
     });
-    let mut feed = |add: &mut dyn FnMut(&[Feature]) -> Result<()>| -> Result<()> {
+    let mut feed_owned = |writing: bool, add: &mut dyn FnMut(Vec<Feature>) -> Result<()>| -> Result<()> {
+        // A pass that only measures the rows needn't place them.
+        let (count_read_places, count_extent, count_mercator) =
+            (writing && count_read_places, writing && count_extent, writing && count_mercator);
         // A writer that needs another pass feeds and counts the features again.
         total = 0;
         filtered = 0;
@@ -318,6 +458,8 @@ fn write_chunks_as(
         text = crate::io::TextLosses::default();
         utc_dates.clear();
         fine_dates.clear();
+        text_in_dates.clear();
+        unheld_yes_no.clear();
         written_values.clear();
         // The source counts scanned rows; nested writers only check Cancel, so rows count once.
         crate::progress::begin(src.info().count.map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX)));
@@ -386,7 +528,7 @@ fn write_chunks_as(
                 // The source already counts progress. Leave out a geometry that can't be placed.
                 let (lost, placed) = project_each_leaving_out(&mut chunk, t, false)?;
                 unplaced = unplaced.saturating_add(lost);
-                if shape_or_xml && crs == Crs::LonLat {
+                if track_extent && crs == Crs::LonLat {
                     lonlat_extent = lonlat_extent.union(&placed);
                 }
             }
@@ -405,6 +547,14 @@ fn write_chunks_as(
                     &mut fine_dates,
                     &crate::io::fine_dates(chunk.iter().map(crate::Feature::as_row), &layer.fields),
                 );
+                crate::source::add_unread_dates(
+                    &mut text_in_dates,
+                    &crate::io::text_in_dates(chunk.iter().map(crate::Feature::as_row), &layer.fields),
+                );
+                crate::source::add_unread_dates(
+                    &mut unheld_yes_no,
+                    &crate::io::unheld_yes_no_rows(chunk.iter().map(crate::Feature::as_row), &layer.fields),
+                );
             }
             if ext == "fgb" {
                 crate::source::add_unread_dates(
@@ -412,7 +562,7 @@ fn write_chunks_as(
                     &crate::io::written_values(chunk.iter().map(crate::Feature::as_row), &layer.fields),
                 );
             }
-            crate::progress::without_counting(|| add(&chunk))
+            crate::progress::without_counting(|| add(chunk))
         })?;
         skipped = batch.skipped;
         unread_dates = batch.unread_dates;
@@ -431,6 +581,7 @@ fn write_chunks_as(
         }
         Ok(())
     };
+    let mut feed = |add: &mut dyn FnMut(&[Feature]) -> Result<()>| feed_owned(true, &mut |chunk| add(&chunk));
     let mut table = None;
     let mut unfit = Vec::new();
     let mut date_messages = Vec::new();
@@ -438,7 +589,8 @@ fn write_chunks_as(
     let left_out = match ext {
         #[cfg(not(target_arch = "wasm32"))]
         "shp" => {
-            let written = crate::io::write_shapefile_chunks(layer, geometry_type, path, crs, &mut feed)?;
+            let written =
+                crate::io::write_shapefile_chunks(layer, geometry_type, path, crs, src.info().count, t.is_some(), &mut feed_owned)?;
             format_notes = written.notes.into();
             declaration_changes = written.declaration_changes;
             written.left_out
@@ -476,7 +628,8 @@ fn write_chunks_as(
             crate::source::fgb::write_features(&layer.name, geometry_type, &layer.fields, crs, out, &mut feed)
         })?,
         _ => write_atomic_with(path, |out| {
-            let (_, counts, messages) = crate::source::parquet::write_features(geometry_type, &layer.fields, crs, out, &mut feed)?;
+            let (_, counts, messages) =
+                crate::source::parquet::write_features_laid(layout, geometry_type, &layer.fields, crs, out, &mut feed)?;
             unfit = counts;
             date_messages = messages;
             Ok::<_, DataError>(0)
@@ -507,10 +660,13 @@ fn write_chunks_as(
             not_utf8_in: src.text_encoding(),
             utc_dates,
             fine_dates,
+            text_in_dates,
+            unheld_yes_no,
             written_values,
             date_messages,
             format_notes,
-            lonlat_extent: shape_or_xml.then_some(lonlat_extent),
+            lonlat_extent: track_extent.then_some(lonlat_extent),
+            written_geometry: Some(geometry_type),
             declaration_changes,
             read_notes,
         },
@@ -530,7 +686,7 @@ pub fn numbers_written_as_null<'a>(rows: impl IntoIterator<Item = crate::RowRef<
             v.is_non_finite()
                 || (ext == "gpkg"
                     && field.ty.is_numeric()
-                    && matches!(v, Value::Text(t) if Value::parse_source(t, field.ty).is_non_finite()))
+                    && matches!(v, crate::ValueRef::Text(t) if Value::parse_source(t, field.ty).is_non_finite()))
         })
         .count()
 }

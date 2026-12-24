@@ -23,6 +23,9 @@ to see what changed, or tap the arrow on a phone to open the details and confirm
 changes first. If Undo History no longer reaches the whole reply, the details explain why the
 action is unavailable. Once the whole reply is undone, the Redo arrow restores its edits.
 The details for a reply that uses files say “Any files this reply touched stay where they are.”
+A step that gives a command or tool a parameter it doesn't take is refused and changes nothing,
+so a misspelt key never leaves part of a change to undo; the assistant sees the parameters it
+takes and tries again.
 
 At the [**Ask** access level](#access), choose **Allow** or **Decline**
 when a command would read or write files, connect to an address on the internet, run a plugin,
@@ -66,8 +69,8 @@ From the command line, `rustgis-cli ask` sends one request (see
 | Level | Runs without asking | Still asks |
 | --- | --- | --- |
 | **Ask** | Project edits | Files, the internet, SQL, scripts, tasks, notebooks, models, plugins, app settings and replacing the project |
-| **Project folder** | Also Add Data with `"qgisStyle": false` (and listing a file's layers or columns) for files in the saved project's folder, and Export Map, Export Features and Export Table to new files there | Everything else Ask asks about: overwriting a file, files elsewhere, hidden or linked ones, every other file command, the internet, SQL, scripts and plugins |
-| **Full access, for this session** | Also file operations with known, ordinary inputs and destinations, the internet, scripts, tasks, notebooks, models and installed plugins | Protected file paths, operations whose file inputs or destinations RustGIS cannot fully identify in advance, SQL queries, and changes to plugins, the GeoLibre tools, connections, sign-ins, saved credentials or app settings. The session log, S3 bucket listings that use a connection, and replacing the project also require approval. |
+| **Project folder** | Also Add Data (and listing a file's layers or columns) for files in the saved project's folder, and Export Map, Export Features, Export Table and the geoprocessing history's code (`gp.historyScript`, `gp.historyCode` with a `.py`, `.sh` or `.txt` `path`) to new files there | Everything else Ask asks about: overwriting a file, files elsewhere, hidden or linked ones, every other file command, the internet, SQL, scripts and plugins |
+| **Full access, for this session** | Also file operations with known, ordinary inputs and destinations, the internet, scripts, tasks, notebooks, models and installed plugins | Protected file paths, operations whose file inputs or destinations RustGIS cannot fully identify in advance, SQL queries, and changes to plugins, the GeoLibre tools, connections, sign-ins, saved credentials or app settings. The session log and the session script, S3 bucket listings that use a connection, and replacing the project also require approval. |
 
 **Project folder** needs a saved project: it works in the folder holding the `.rgis` file, and the
 assistant is told that folder's path. An unsaved project (or one opened from a package) has no
@@ -78,10 +81,14 @@ might open, including a linked layer's source that an export reopens, must be id
 inside the tree. Protected app files and paths that cannot be identified need fresh approval.
 
 Add Data runs without approval for CSV, TSV, TXT, DAT, XLSX, GeoJSON, JSON, GPX, GeoPackage,
-FlatGeobuf and Parquet files within the folder. Formats with unresolved companion files or
-external references, such as Shapefile, GeoTIFF and KML, still ask. Saving a project directly in
+FlatGeobuf, Parquet, Shapefile and GeoTIFF files within the folder. Every file of the same name
+beside it (a Shapefile's `.shx`, `.dbf`, `.prj` and `.cpg`, a GeoTIFF's world file, `.aux.xml`,
+`.ovr` and `.prj`, the QGIS style) must be a plain file there too, not a link, and each is
+checked again as it is opened, also when a linked layer reads it later. The Assistant's add reads
+only the pictures embedded in that style, never one it names by file. Formats with unresolved
+companion files or external references, such as VRT and KML, still ask. Saving a project directly in
 Documents makes the whole Documents tree available for these operations. Checks are made just
-before the command runs. They exclude hard-linked files on Unix, and cannot prevent concurrent
+before the command runs. They exclude hard-linked files, and cannot prevent concurrent
 changes to files or links after the check. The desktop default changed from **Ask** to
 **Project folder** for profiles without a saved choice, including profiles from older versions.
 To go back to **Ask**, choose it in **Access** above the message box. RustGIS remembers an
@@ -94,9 +101,17 @@ assistant's next action on. On a phone, a warning and **Back to Ask** also appea
 when the assistant is idle and its sheet is closed. Subagents work at the same level.
 
 All levels ask before changing the default raster style (`raster.setDefaultStyle`), which is an
-app setting. When an operation still asks at Full access, it needs fresh approval even if you
-previously approved it in Ask. Import QGIS and GeoLibre projects yourself because the files and
-web addresses they name cannot be reviewed before opening them.
+app setting, and before excluding features from Needs attention (`attention.exclude`), as the reason
+is saved with the project as yours: the card shows it with the layer and how many shapes. When an
+operation still asks at Full access, it needs fresh approval even if you previously approved it in
+Ask. Import QGIS and GeoLibre projects yourself because the files and
+web addresses they name cannot be reviewed before opening them. If you approve an Assistant's
+QGIS style import, only the marker pictures embedded in the style are read, not those it names by
+file; a marker this leaves without its picture is reported as `dropped.style-picture`. A connected
+agent's QGIS project import can run under its explicit full grant and follows the same picture rule.
+A style passed with `layer.addDataText` or `layer.addDataBytes` as `qgisStyleText` has no folder,
+so a picture it names by file cannot be read for any caller and is reported as
+`dropped.marker-picture`; embed that picture instead.
 
 With full access, a layer or web page written to mislead the model can have it overwrite data
 files or send data out without asking. Use it with data and models you trust, and check what the
@@ -248,6 +263,8 @@ Click the model name or the gear to open the settings. The assistant works with:
 | Opper | A Swedish gateway to hundreds of models, built for keeping data in the EU. It doesn't store request content by default, but a model name without a route prefix may run outside the EU. | `claude-sonnet-5-5` | [platform.opper.ai](https://platform.opper.ai), or `OPPER_API_KEY` |
 | Mistral | Mistral AI's own API, from France. Paid API requests aren't used for training by default; on a free account, turn training off under Privacy in the admin panel. Labs and Preview models may train regardless of that setting. | `mistral-small-2603` | [console.mistral.ai](https://console.mistral.ai/api-keys), or `MISTRAL_API_KEY`; for [EU inference](https://docs.mistral.ai/inference/regional-inference), set **Address** to `https://api.eu.mistral.ai/v1` (supported models only; 10% surcharge) |
 | Ollama Cloud | Open models that Ollama runs in its cloud, mainly in the United States and at times in Europe. Ollama says it doesn't store or log prompts and responses and doesn't train on them; it keeps usage metadata. | `gpt-oss:120b` | [ollama.com](https://ollama.com/settings/keys), or `OLLAMA_API_KEY`; model names are the cloud catalog's, without `-cloud` |
+| Amazon Bedrock Runtime | Amazon Web Services (US) runs the models. Prompts and replies aren't used to train them. AWS may retain them for abuse checks depending on model and account settings. | `us.amazon.nova-lite-v1:0` | [AWS console](https://console.aws.amazon.com/bedrock/home#/api-keys), `AWS_BEARER_TOKEN_BEDROCK` or [AWS credentials](#amazon-bedrock) |
+| Amazon Bedrock Mantle | Amazon Web Services (US) runs the models. Prompts and replies aren't used to train them. AWS may retain them for abuse checks depending on model and account settings. | `openai.gpt-oss-20b` | [AWS console](https://console.aws.amazon.com/bedrock/home#/api-keys), `AWS_BEARER_TOKEN_BEDROCK` or [AWS credentials](#amazon-bedrock) |
 
 Last checked: November 2026. These descriptions apply to the presets' default addresses.
 If **Address** is changed, the chosen service's policy applies. These summaries aren't guarantees
@@ -270,6 +287,85 @@ only when you choose that provider. Saved settings win over the environment. The
 field changes the endpoint for providers other than ChatGPT; use the OpenAI-compatible API
 path (usually `/v1`) for local servers. Models that call tools well give the best results;
 small local models may stop early or skip steps.
+
+### Amazon Bedrock
+
+Select **Amazon Bedrock Runtime** for Converse or **Amazon Bedrock Mantle** for
+OpenAI Chat Completions. These presets are available on desktop, mobile and
+the command line. A Bedrock key alone never selects either provider.
+
+Enter the model ID as AWS gives it. Runtime also accepts an inference profile ID
+or ARN. On Runtime, Refresh lists active text models available on demand and
+active [inference profiles](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles.html)
+for those and other active text models. For a model that requires a profile,
+choose the full ID, such as `us.openai.gpt-5.4`. Check the routing scope before
+choosing a geographic or global profile. Refresh needs `bedrock:ListFoundationModels`
+and uses `bedrock:ListInferenceProfiles` to include profiles. If profile listing
+fails or reaches the limit of 100 pages or 2,000 model choices, RustGIS keeps
+the available choices and reports the cause, including the HTTP status and
+AWS request ID when available. Refresh again or enter a known profile ID
+or ARN manually. Mantle uses its own model list.
+A listing doesn't guarantee access or support for tools and pictures.
+For example, Mantle's `openai.gpt-oss-20b` takes text only. For pictures, try
+`openai.gpt-5.4` on Mantle or `us.amazon.nova-lite-v1:0` on Runtime.
+
+On Runtime, `view_map` needs a model that accepts pictures in tool results.
+RustGIS offers it for recognized Nova and Claude 3/4 IDs. Other IDs, including
+opaque application profile IDs, use text tool results. If you switch to
+one of these models, the Assistant tells you when it sends captions for
+earlier map pictures. You can still attach a picture to a model that
+accepts user images, such as
+[GPT-5.4](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-54.html).
+On Mantle, RustGIS sends the map picture in a separate user message after
+the tool's text result, linked by the call ID.
+
+Runtime hides leading thinking and reasoning sections from the answer and
+preview. Models that return signed reasoning need their previous messages
+unchanged. RustGIS keeps those blocks for the same model and address. Use
+**Compact** or start a new conversation before switching away from a signed
+conversation. If a long tool run exceeds the model's context and shortening
+the unsigned results isn't enough, the run stops. Use **Compact** while idle
+to replace the conversation, including signed turns, with a summary of the
+visible text.
+
+RustGIS rejects malformed JSON, non-object tool arguments, missing
+required fields and duplicate call IDs before running the batch;
+individual argument types are still checked when each call runs. A
+Runtime stream can retry a temporary capacity or
+throttling error before content starts. After content starts, a failed
+stream stops without running its calls. Keep the AWS request ID if shown
+when reporting an error.
+
+Set the region with `AWS_REGION` or `AWS_DEFAULT_REGION` before starting RustGIS.
+The default is `us-east-1`. **Address** overrides the region. Use the corresponding
+regional AWS address for each service.
+
+| Provider | Default address | Environment override |
+| --- | --- | --- |
+| Runtime | `https://bedrock-runtime.us-east-1.amazonaws.com` | `RUSTGIS_BEDROCK_URL` |
+| Mantle | `https://bedrock-mantle.us-east-1.api.aws/v1` | `RUSTGIS_BEDROCK_MANTLE_URL` |
+
+Mantle uses `/openai/v1` for hosted GPT-5 and GPT-6 models. Replies stream by
+default. Set `RUSTGIS_BEDROCK_STREAM=0` for a single reply.
+
+A Bedrock API key in settings or `AWS_BEARER_TOKEN_BEDROCK` takes precedence.
+To use an AWS identity, leave the key empty and unset that variable. Select the
+profile with `AWS_PROFILE` (default `default`) and choose one of these modes.
+
+- `RUSTGIS_BEDROCK_USE_AWS_CREDENTIALS=1` signs with `AWS_ACCESS_KEY_ID` and
+  `AWS_SECRET_ACCESS_KEY` first. Include `AWS_SESSION_TOKEN` for temporary
+  credentials. Without environment keys, RustGIS reads static keys from
+  `~/.aws/credentials` and `~/.aws/config`. The profile's endpoint is ignored.
+- `RUSTGIS_BEDROCK_USE_AWS_CREDENTIALS=cli` runs
+  `aws configure export-credentials --format process` for the selected profile
+  on each request. Install AWS CLI v2 and sign in first for SSO or configure
+  a role profile for AssumeRole. Use this mode only with a trusted CLI and profile.
+
+Requests can incur charges and send layer names, rows, tool results and
+pictures to AWS. Inference profiles can route across regions. Review
+[data protection](https://docs.aws.amazon.com/bedrock/latest/userguide/data-protection.html)
+and [retention settings](https://docs.aws.amazon.com/bedrock/latest/userguide/data-retention.html)
+for each service and region.
 
 ### Steps
 

@@ -32,6 +32,29 @@ pub enum LinkedFiles {
     Single,
     /// The database file and its SQLite sidecars.
     GeoPackage,
+    /// A Shapefile's parts beside it ([`shapefile_files`]).
+    Shapefile,
+}
+
+/// The files a read of the Shapefile at `path` opens: the `.shp` as given and as its folder
+/// spells it, and every entry its folder has for its `.shx`, `.dbf`, `.prj` and `.cpg`, in any
+/// case, found as its readers find them. Its spatial indexes and `.cst` aren't listed: they
+/// aren't read. Every one is named the `.shp`'s base name and a dot, beside it, so a run's open
+/// guard checks each again as it is opened ([`crate::open_guard`]), one made after this listing
+/// too. `None` when its folder holds more than `max` entries: it reads at most that many names.
+pub fn shapefile_files(path: &std::path::Path, max: usize) -> Option<Vec<std::path::PathBuf>> {
+    let (parts, past) = crate::sidecar::Sidecars::shapefile_within(path, max);
+    if past {
+        return None;
+    }
+    let mut files = vec![path.to_path_buf()];
+    let found = std::iter::once(parts.file()).chain(crate::sidecar::SHAPEFILE_COMPANIONS.iter().flat_map(|ext| parts.spellings(ext)));
+    for file in found {
+        if !files.iter().any(|listed| listed == file) {
+            files.push(file.to_path_buf());
+        }
+    }
+    Some(files)
 }
 
 /// Where RustGIS offers a vector writer.
@@ -172,6 +195,7 @@ pub const FORMATS: &[Format] = &[
         companions: &["dbf", "shx", "prj", "cpg", "cst"],
         write: Some(Write { dialog_order: Some(3), path: PathWriter::Special(vector_write::shapefile), ..ZIPPED_SHAPEFILE }),
         ask_link: true,
+        linked_files: LinkedFiles::Shapefile,
         batch: true,
         ..READ
     },
@@ -233,7 +257,7 @@ pub const FORMATS: &[Format] = &[
         name: "GeoParquet",
         extensions: &["parquet", "geoparquet"],
         read: Some(ReadBackend::Native(Reader::new(vector_read::provider, FirstLayer::Bytes).with_path(vector_read::provider_path))),
-        write: Some(Write { dialog_order: Some(2), crs: CrsSupport::Epsg, ..Write::binary(ByteWriter::Binary(vector_write::parquet)) }),
+        write: Some(Write { dialog_order: Some(2), crs: CrsSupport::Epsg, ..Write::binary(ByteWriter::Fed(vector_write::parquet)) }),
         source: true,
         ask_link: true,
         linked_files: LinkedFiles::Single,
@@ -244,7 +268,7 @@ pub const FORMATS: &[Format] = &[
         name: "FlatGeobuf",
         extensions: &["fgb"],
         read: Some(ReadBackend::Native(Reader::new(vector_read::provider, FirstLayer::Bytes).with_path(vector_read::provider_path))),
-        write: Some(Write { dialog_order: Some(4), ..Write::binary(ByteWriter::Binary(vector_write::flatgeobuf)) }),
+        write: Some(Write { dialog_order: Some(4), ..Write::binary(ByteWriter::Fed(vector_write::flatgeobuf)) }),
         source: true,
         ask_link: true,
         linked_files: LinkedFiles::Single,
@@ -326,6 +350,14 @@ pub const FORMATS: &[Format] = &[
         linked_files: LinkedFiles::Single,
         ..READ
     },
+    // A list of point cloud tiles: its files aren't known from its name, so none are bound.
+    Format {
+        name: "Virtual Point Cloud",
+        extensions: &["vpc"],
+        read: Some(ReadBackend::Native(Reader::path_only(vector_read::vpc_path, crate::vpc::NEEDS_ITS_TILES))),
+        source: true,
+        ..READ
+    },
     Format { name: "DWG", extensions: &["dwg"], read: Some(ReadBackend::Gdal), ..READ },
     Format { name: "File Geodatabase", extensions: &["gdb"], read: Some(ReadBackend::Gdal), ..READ },
     Format { name: "MapInfo TAB", extensions: &["tab"], read: Some(ReadBackend::Gdal), ..READ },
@@ -339,8 +371,8 @@ pub fn by_extension(ext: &str) -> Option<&'static Format> {
     FORMATS.iter().find(|format| format.extensions.contains(&ext))
 }
 
-/// Esri's packages, archives of data with the project, map or layer that uses it, which RustGIS
-/// recognises but doesn't read yet (#4159): each extension with what it names. ArcGIS Pro's are
+/// Esri's packages, archives of data with the project, map or layer that uses it, which Add Data
+/// unpacks on the desktop for the data inside and refuses in the browser (#4159): each extension with what it names. ArcGIS Pro's are
 /// 7z archives; ArcMap's are 7z or ZIP, so only what opens them is said.
 const ESRI_PACKAGES: &[(&str, &str)] = &[
     ("ppkx", "an ArcGIS Pro project package (a 7z archive)"),
@@ -472,5 +504,35 @@ mod package_tests {
         }
         // No readable format claims a package's extension.
         assert!(ESRI_PACKAGES.iter().all(|(ext, _)| by_extension(ext).is_none() && !is_companion(ext)));
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod shapefile_files_tests {
+    use super::*;
+
+    /// A Shapefile's listed files are its parts beside it, in whichever case the folder spells
+    /// them, and no file it doesn't read: not its spatial index, not another file's parts.
+    #[test]
+    fn shapefile_files_are_its_parts_in_any_case_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        for name in ["roads.shp", "roads.SHX", "roads.dbf", "Roads.prj", "roads.qix", "roads.qml", "rivers.dbf"] {
+            std::fs::write(at(name), b"").unwrap();
+        }
+        let files = shapefile_files(&at("roads.shp"), 10).unwrap();
+        let ignores_case = at("ROADS.SHP").exists();
+        for listed in ["roads.shp", "roads.SHX", "roads.dbf"] {
+            assert!(files.contains(&at(listed)), "{listed}: {files:?}");
+        }
+        // A part named in another case than the `.shp`'s stem is one of its parts only where the
+        // folder ignores case, as its reader takes it.
+        assert_eq!(files.contains(&at("Roads.prj")), ignores_case, "{files:?}");
+        for unread in ["roads.qix", "roads.qml", "rivers.dbf"] {
+            assert!(!files.contains(&at(unread)), "{unread}: {files:?}");
+        }
+        assert!(matches!(by_extension("shp").map(|f| f.linked_files), Some(LinkedFiles::Shapefile)));
+        // Seven entries: past a limit of six, nothing is listed.
+        assert_eq!(shapefile_files(&at("roads.shp"), 6), None);
     }
 }

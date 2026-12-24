@@ -86,7 +86,11 @@ fn run(app: &mut RustGisApp, id: &str, p: Value) -> Option<Value> {
 fn message(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     if let Some((m, err)) = &app.forms.message {
         let color = if *err { egui::Color32::from_rgb(0xC0, 0x30, 0x30) } else { t.text_dim };
-        ui.label(egui::RichText::new(m.as_str()).color(color).small());
+        if *err {
+            crate::diagnosticlog::error_line(ui, m, |text| text.color(color).small());
+        } else {
+            ui.label(egui::RichText::new(m.as_str()).color(color).small());
+        }
     }
 }
 
@@ -271,7 +275,16 @@ pub fn editing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         if ui.checkbox(&mut on, tl!("On")).changed() {
             run(app, "edit.snapping", json!({"on": on}));
         }
-        for (label, key, v) in [("Vertex", "vertex", sn.vertex), ("Edge", "edge", sn.edge), ("End", "end", sn.end)] {
+        for (label, key, v) in [
+            ("Vertex", "vertex", sn.vertex),
+            ("Edge", "edge", sn.edge),
+            ("End", "end", sn.end),
+            ("Midpoint", "midpoint", sn.midpoint),
+            ("Intersection", "intersection", sn.intersection),
+            ("Circle Center", "center", sn.center),
+            ("Quadrant", "quadrant", sn.quadrant),
+            ("Centroid", "geometricCenter", sn.geometric_center),
+        ] {
             let mut x = v;
             if ui.checkbox(&mut x, tl!(label)).changed() {
                 run(app, "edit.snapping", json!({"on": sn.enabled, key: x}));

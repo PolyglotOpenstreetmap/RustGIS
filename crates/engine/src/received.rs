@@ -28,7 +28,7 @@ impl Session {
     pub(crate) fn file_reach(&self, p: &Value) -> Reach {
         let supplied = ["text", "data"].iter().any(|k| p.get(k).is_some_and(Value::is_string));
         let given = if self.plugin_held() || (supplied && !self.policy_user()) { Reach::Public } else { Reach::Local };
-        self.received.map_or(given, |read| given.min(read.min(Reach::Local)))
+        self.received.map_or(given, |read| given.narrow(read))
     }
 
     /// Reads the files the commands run next open as downloaded from an address reached at
@@ -123,7 +123,7 @@ fn fetched_from(a: &str) -> Fetched {
 /// by what it is fetched from. Within the local network, nothing is recorded, and the addresses
 /// reach as before. Returns what the file names on this computer or the local network.
 pub(crate) fn hold(addresses: impl IntoIterator<Item = impl AsRef<str>>, reach: Reach) -> Named {
-    let received = reach == Reach::Public;
+    let received = reach != Reach::Local;
     let mut named = Named { received, ..Named::default() };
     // Recorded together: the cache forgets their earlier reads in one pass, not one per address.
     let mut held = Vec::new();
@@ -210,8 +210,8 @@ mod tests {
         let scope = Scope::agent(AgentAccess::Full, false, "mcp", None, std::sync::Arc::new(Live));
         let call = Call::command(id, p.clone());
         match s.review(&scope, &call) {
-            Outcome::NeedsApproval(permit) => s.run_permitted(scope, permit.allow(), &call),
-            Outcome::Allowed => s.run_scoped(scope, &call),
+            Outcome::NeedsApproval(permit) => s.run_permitted(scope, permit.allow(), &call).map_err(String::from),
+            Outcome::Allowed => s.run_scoped(scope, &call).map_err(String::from),
             Outcome::Refused(e) => panic!("{id} refused: {e}"),
         }
     }

@@ -121,3 +121,20 @@ fn numeric_comparisons_are_finite_and_numeric() -> Result<(), String> {
     assert!(Sheet::parse("way[width>NaN] {width:5}").is_err());
     Ok(())
 }
+
+#[test]
+fn transit_rules_match_only_loaded_direct_relation_members() -> Result<(), String> {
+    let e = walk()?;
+    let data = &e.document().snapshot;
+    let way = object(&e, ObjectId::Way(-2))?;
+    let transit = Sheet::parse(rustgis_osm_editor::mapcss::TRANSIT)?;
+    assert_eq!(transit.style_in(data, way, 15, false).width, None);
+    let bus = Sheet::parse(&rustgis_osm_editor::mapcss::TRANSIT.replace("route=bus", "route=foot"))?;
+    assert_eq!(bus.style_in(data, way, 15, false).width, Some(4.));
+    assert_eq!(bus.style(way, 15, false).width, None);
+    let node = object(&e, ObjectId::Node(NodeId(-3)))?;
+    let direct = Sheet::parse("relation[type=route] > * {width: 3;}")?;
+    assert_eq!(direct.style_in(data, node, 15, false).width, None);
+    assert!(Sheet::parse("relation[type=route] {width: 3;}").is_err());
+    Ok(())
+}

@@ -71,7 +71,6 @@ impl Panel {
             }
             "download" => self.download_dialog(bounds),
             "show" => {}
-            "mapcss" => self.styles.open = true,
             "josm" | "id" => {
                 let profile = if action == "josm" { Profile::Josm } else { Profile::Id };
                 if self.profile != profile {
@@ -80,9 +79,15 @@ impl Panel {
                 }
             }
             "select" => self.tool = Tool::Select,
-            "point" => self.tool = Tool::Point,
-            "polygon" => self.tool = Tool::Area,
-            "draw" => self.tool = Tool::Draw,
+            "point" | "polygon" | "draw" => {
+                // A context-menu pick can still be waiting for the Select inspector.
+                self.basic.request = None;
+                self.tool = match action {
+                    "point" => Tool::Point,
+                    "polygon" => Tool::Area,
+                    _ => Tool::Draw,
+                };
+            }
             "snap" => self.snap = !self.snap,
             "undo" | "redo" => self.history(action == "undo"),
             "changes" => self.changes_open = true,
@@ -101,7 +106,10 @@ impl Panel {
                     self.queued = Some(Queued::Output(path, false));
                 }
             }
-            "changeset" => self.publish.open = !self.publish.open,
+            "changeset" => {
+                self.inspector_hidden = false;
+                self.publish.open = !self.publish.open;
+            }
             "close" => {
                 if self.needs_save() {
                     self.confirm = true;
@@ -143,6 +151,18 @@ impl Panel {
     }
 }
 
+fn buttons(ui: &mut egui::Ui, app: &mut RustGisApp, actions: &[commands::Action]) {
+    for chunk in actions.chunks(3) {
+        col(ui, |ui| {
+            for cmd in chunk {
+                let why = app.osm_editor.why_not(cmd.id);
+                let checked = cmd.id == "changes" && app.osm_editor.changes_open;
+                small_checked_for(ui, app, cmd.icon, cmd.label, cmd.description, "ui.osmAction", json!({"action":cmd.id}), checked, why);
+            }
+        });
+    }
+}
+
 /// The tab's groups. A control that can't run now is drawn disabled, with the reason in its tooltip.
 pub(crate) fn tab(app: &mut RustGisApp, ui: &mut egui::Ui) {
     use interaction::Profile;
@@ -150,30 +170,9 @@ pub(crate) fn tab(app: &mut RustGisApp, ui: &mut egui::Ui) {
     let params = |action: &str| json!({"action": action});
     let why = |app: &RustGisApp, action: &str| app.osm_editor.why_not(action);
     group(ui, "Working Copy", |ui| {
-        col(ui, |ui| {
-            for (icon, label, desc, action) in [
-                ("add_data", "Open OSM file…", "Open an .osm XML file as a separate working copy.", "open"),
-                ("history", "Open OSM session…", "Reopen a saved session with its edit history.", "session"),
-                ("web_data", "Download OSM data…", "Fetch an object or an area from api.openstreetmap.org for local editing.", "download"),
-            ] {
-                let why = why(app, action);
-                small_checked_for(ui, app, icon, label, desc, run, params(action), false, why);
-            }
-        });
-        col(ui, |ui| {
-            let why = why(app, "area");
-            small_checked_for(
-                ui,
-                app,
-                "zoom_box",
-                "Open area of file…",
-                "Open a part of an .osm or .osm.pbf file of any size: pick the file, then drag a box on a map of where its data is.",
-                run,
-                params("area"),
-                false,
-                why,
-            );
-        });
+        if !app.osm_editor.active() {
+            buttons(ui, app, commands::OPEN);
+        }
         let why = why(app, "close");
         big_for(
             ui,
@@ -187,65 +186,81 @@ pub(crate) fn tab(app: &mut RustGisApp, ui: &mut egui::Ui) {
             why,
         );
     });
-    group(ui, "Tools", |ui| {
-        let profile = app.osm_editor.profile;
-        let on = |app: &RustGisApp, tool: Tool| app.osm_editor.tool == tool;
-        let (select, checked) = (why(app, "select"), on(app, Tool::Select));
-        big_for(
-            ui,
-            app,
-            "select",
-            "Select",
-            "Click a node or a way to select it. Drag the selected node to move it.",
-            run,
-            params("select"),
-            checked,
-            select,
-        );
-        if profile == Profile::Id {
-            let (point, checked) = (why(app, "point"), on(app, Tool::Point));
-            big_for(ui, app, "point_tool", "Point (1)", "Click to place a node.", run, params("point"), checked, point);
-        }
-        let (draw, checked) = (why(app, "draw"), on(app, Tool::Draw));
-        let label = if profile == Profile::Id { "Line (2)" } else { "Draw (A)" };
-        big_for(
-            ui,
-            app,
-            "line_tool",
-            label,
-            "Click vertices, then finish the way in the panel or with Enter.",
-            run,
-            params("draw"),
-            checked,
-            draw,
-        );
-        if profile == Profile::Id {
-            let why = why(app, "polygon");
-            let active = on(app, Tool::Area);
-            big_for(ui, app, "polygon_tool", "Area (3)", "Draw a closed way.", run, params("polygon"), active, why);
-        }
-        col(ui, |ui| {
-            let (snap, checked) = (why(app, "snap"), app.osm_editor.snap);
-            small_checked_for(
+    if !app.osm_editor.active() {
+        group(ui, "Tools", |ui| {
+            let profile = app.osm_editor.profile;
+            let on = |app: &RustGisApp, tool: Tool| app.osm_editor.tool == tool;
+            let (select, checked) = (why(app, "select"), on(app, Tool::Select));
+            big_for(
                 ui,
                 app,
-                "vertices",
-                "Snap",
-                "Reuse a nearby node or insert a shared vertex on a way. Hold Ctrl in JOSM or Alt in iD to bypass.",
+                "select",
+                "Select",
+                "Click a node or a way to select it. Drag the selected node to move it.",
                 run,
-                params("snap"),
+                params("select"),
                 checked,
-                snap,
+                select,
             );
+            if profile == Profile::Id {
+                let (point, checked) = (why(app, "point"), on(app, Tool::Point));
+                big_for(ui, app, "point_tool", "Point (1)", "Click to place a node.", run, params("point"), checked, point);
+            }
+            let (draw, checked) = (why(app, "draw"), on(app, Tool::Draw));
+            let label = if profile == Profile::Id { "Line (2)" } else { "Draw (A)" };
+            big_for(
+                ui,
+                app,
+                "line_tool",
+                label,
+                "Click vertices, then finish the way in the panel or with Enter.",
+                run,
+                params("draw"),
+                checked,
+                draw,
+            );
+            if profile == Profile::Id {
+                let why = why(app, "polygon");
+                let active = on(app, Tool::Area);
+                big_for(ui, app, "polygon_tool", "Area (3)", "Draw a closed way.", run, params("polygon"), active, why);
+            }
+            col(ui, |ui| {
+                let (snap, checked) = (why(app, "snap"), app.osm_editor.snap);
+                small_checked_for(
+                    ui,
+                    app,
+                    "vertices",
+                    "Snap",
+                    "Reuse a nearby node or insert a shared vertex on a way. Hold Ctrl in JOSM or Alt in iD to bypass.",
+                    run,
+                    params("snap"),
+                    checked,
+                    snap,
+                );
+            });
         });
-    });
+    }
+    if app.osm_editor.active() {
+        group(ui, "Workspace", |ui| {
+            col(ui, |ui| {
+                workspace::menus(&mut app.osm_editor, ui);
+            })
+        });
+        group(ui, "Edit", |ui| {
+            col(ui, |ui| {
+                let p = &mut app.osm_editor;
+                edit_menus(ui, p);
+            })
+        });
+    }
     group(ui, "Imagery", |ui| {
         ui.menu_button(tl!("Imagery"), |ui| {
             if ui.button(tl!("Street imagery…")).clicked() {
-                ui.close();
-                if let Err(e) = app.run("ui.streetImagery", Value::Null) {
-                    app.osm_editor.message = e.to_string();
+                if app.osm_editor.open() {
+                    app.osm_editor.reveal();
                 }
+                app.osm_editor.open_street();
+                ui.close();
             }
             ui.add_enabled_ui(app.osm_editor.editor.is_some() && app.osm_editor.job.is_none(), |ui| {
                 for (title, request) in
@@ -271,43 +286,48 @@ pub(crate) fn tab(app: &mut RustGisApp, ui: &mut egui::Ui) {
         });
     });
     group(ui, "Style", |ui| {
-        let reason = why(app, "mapcss");
-        let button = ui.add_enabled(reason.is_none(), egui::Button::new(tl!("MapCSS…")));
-        if let Some(reason) = reason {
-            button.on_disabled_hover_text(crate::i18n::t(reason));
-        } else if button.clicked()
-            && let Err(e) = app.run(run, params("mapcss"))
-        {
-            app.osm_editor.message = e.to_string();
+        if ui.button(tl!("MapCSS…")).clicked() {
+            if app.osm_editor.open() {
+                app.osm_editor.reveal();
+            }
+            app.osm_editor.styles.open = true;
         }
     });
     group(ui, "History", |ui| {
-        col(ui, |ui| {
-            for (icon, label, desc, action) in [
-                ("back", "Undo", "Undo the last change to the working copy.", "undo"),
-                ("run", "Redo", "Redo the change you undid.", "redo"),
-                ("history", "Changes", "Review the changes since the copy was opened or saved, and restore that copy.", "changes"),
-            ] {
-                let (why, checked) = (why(app, action), action == "changes" && app.osm_editor.changes_open);
-                small_checked_for(ui, app, icon, label, desc, run, params(action), checked, why);
-            }
-        });
+        buttons(ui, app, commands::HISTORY);
     });
     group(ui, "Save", |ui| {
-        col(ui, |ui| {
-            for (icon, label, desc, action) in [
-                ("save_as", "Save new copy…", "Write the working copy to a new .osm file, checked by reading it back.", "save"),
-                ("save", "Save session…", "Includes the working copy, original metadata and edit history.", "saveSession"),
-                ("export_layer", "Export changes…", "Includes pending OSM actions and temporary objects, even after saving XML.", "export"),
-            ] {
-                let why = why(app, action);
-                small_checked_for(ui, app, icon, label, desc, run, params(action), false, why);
-            }
-        });
+        buttons(ui, app, commands::SAVE);
     });
     group(ui, "OpenStreetMap", |ui| {
         let (why, checked) = (why(app, "changeset"), app.osm_editor.publish.open);
         let desc = "Sign in, write the changeset comment and preview the upload in the panel. Nothing is uploaded from here.";
         big_for(ui, app, "up", "Changeset", desc, run, params("changeset"), checked, why);
     });
+}
+
+fn edit_menus(ui: &mut egui::Ui, p: &mut Panel) {
+    let why = p.why_not("select").map(crate::i18n::t).or_else(|| {
+        (p.confirm || p.stops.is_some() || p.tool != Tool::Select || !matches!(p.id, Some(ObjectId::Node(_) | ObjectId::Way(_))))
+            .then_some(tl!("Select a node or way and finish pending reviews first."))
+    });
+    for (group, title) in [(commands::Group::Geometry, tl!("Geometry")), (commands::Group::Shape, tl!("Shape"))] {
+        let response = ui.add_enabled_ui(why.is_none(), |ui| {
+            ui.menu_button(title, |ui| {
+                for cmd in commands::commands(p.profile).into_iter().filter(|c| c.group == group) {
+                    let mut button = egui::Button::new(tl!(cmd.name));
+                    if let Some(shortcut) = cmd.shortcut {
+                        button = button.shortcut_text(ui.ctx().format_shortcut(&shortcut));
+                    }
+                    if ui.add(button).clicked() {
+                        p.basic.request = Some(cmd.name);
+                        ui.close();
+                    }
+                }
+            })
+        });
+        if let Some(reason) = why {
+            response.response.on_disabled_hover_text(reason);
+        }
+    }
 }

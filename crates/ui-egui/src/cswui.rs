@@ -196,7 +196,7 @@ pub fn form(app: &mut RustGisApp, ui: &mut egui::Ui, kinds: impl FnOnce(&mut Rus
         }
     }
     if let Some(e) = &app.ui.csw.error {
-        ui.colored_label(t.red, e);
+        crate::diagnosticlog::error_line(ui, e, |text| text.color(t.red));
     }
     records(app, ui);
 }
@@ -347,7 +347,7 @@ mod tests {
             cache::set_fetcher_with_origin(move |url, ceiling, done, _| {
                 let clean = cache::split_download_limit(&url).0.to_string();
                 log.lock().unwrap().push((clean.clone(), ceiling));
-                let origin = Origin::with_observed_reach(&clean, observed.min(ceiling)).unwrap();
+                let origin = Origin::with_observed_reach(&clean, observed.narrow(ceiling)).unwrap();
                 done(Ok(cache::Fetched { validators: Default::default(), bytes: answer.clone().into_bytes(), origin }));
             });
             let app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));

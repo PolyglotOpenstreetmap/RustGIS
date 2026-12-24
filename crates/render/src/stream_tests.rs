@@ -29,6 +29,7 @@ impl FeatureSource for Chunks {
             null_text: Vec::new(),
             notes: Default::default(),
             not_utf8: Vec::new(),
+            every_row: None,
         })
     }
     fn streams_chunks(&self) -> bool {
@@ -113,6 +114,7 @@ fn complete_chunks_preserve_painter_order_filters_transparency_labels_and_select
                 null_text: Vec::new(),
                 notes: Default::default(),
                 not_utf8: Vec::new(),
+                every_row: None,
             })
         }
         fn streams_chunks(&self) -> bool {
@@ -832,6 +834,8 @@ fn layout_export_keeps_all_drawn_legend_classes() {
             show_layer_names: rustgis_map::layout::LayerNames::Shown,
             class_labels: Default::default(),
             hidden_classes: Default::default(),
+            headings: Default::default(),
+            patches: Default::default(),
             show_counts: Default::default(),
             subtitle: Default::default(),
             sizes: Default::default(),
@@ -999,12 +1003,15 @@ fn chunked_label_compaction_keeps_late_priorities_stable_ties_and_nan_order() {
             )
                 .into()
         })
+        // The last to come rank highest among the few that rank at all (#4826).
+        .map(|c: Candidate| Candidate { rank: if c.key.1 % 1000 == 999 { (c.key.1 as f64).into() } else { Rank::NONE }, ..c })
         .collect();
     let expected = place_labels(candidates.clone(), vec![], 320.0, 240.0, false);
     let mut compacted = Vec::new();
+    let mut dropped = Vec::new();
     for batch in candidates.chunks(1001) {
         compacted.extend_from_slice(batch);
-        compact_label_candidates(&mut compacted);
+        compact_label_candidates(&mut compacted, &mut dropped);
     }
     let got = place_labels(compacted, vec![], 320.0, 240.0, false);
     assert_eq!(got.labels, expected.labels);
@@ -1190,6 +1197,7 @@ fn pitched_mixed_sources_keep_windows_and_pending_on_the_owner() {
                 null_text: Vec::new(),
                 notes: Default::default(),
                 not_utf8: Vec::new(),
+                every_row: None,
             })
         }
     }
@@ -2906,7 +2914,7 @@ fn streamed_row_number_refusal_survives_whole_draw() {
         let layer = map.layer(id).unwrap();
         assert_eq!(layer.source.as_ref().unwrap().read_error(), Some(error));
         assert_eq!(layer.selection, vec![0]);
-        assert_eq!(layer.query_rows(&layer.dataset), Some(vec![false]));
+        assert_eq!(layer.query_rows(&layer.dataset).as_deref(), Some(&[false][..]));
     }
 }
 
@@ -3002,7 +3010,7 @@ fn levels_drawn_a_batch_at_a_time_are_said() {
     m.layers[0].line_strokes = vec![mark(12.0), mark(4.0)];
     m.layers[0].stroke_levels = true;
     let view = View { width: 320.0, height: 240.0, pixels_per_point: 1.0, camera: m.camera, sky: false };
-    let said = |size: usize| {
+    let said_of = |m: &Map, size: usize| {
         let mut actual = m.clone();
         actual.layers[0] = streamed(&m.layers[0], size);
         crate::approximations::take();
@@ -3011,6 +3019,7 @@ fn levels_drawn_a_batch_at_a_time_are_said() {
             .iter()
             .any(|n| n.loss == Some(rustgis_data::loss::LossCode::ApproximatedLevels) && n.contains("a batch of features at a time"))
     };
+    let said = |size| said_of(&m, size);
     assert!(!said(100), "one batch");
     assert!(said(2), "three batches");
     // Room for one waiting in each batch of two: one past it in each, three said together.
@@ -3023,6 +3032,20 @@ fn levels_drawn_a_batch_at_a_time_are_said() {
     r.unwrap();
     let notes = crate::approximations::take();
     assert!(notes.iter().any(|n| n.contains("3 of its features are drawn a feature at a time")), "{notes:?}");
+    // A mixed layer's points in the batches after its polygon's draw at once, over its levels: said
+    // too (#4566). In the batches before it they end up under them, as in one batch.
+    let c = |x: f64, y: f64| Coord::new(x * 0.001, y * 0.001);
+    let polygon = Geometry::Polygon(vec![vec![vec![c(0.0, 0.0), c(5.0, 0.0), c(5.0, 1.0), c(0.0, 1.0), c(0.0, 0.0)]]]);
+    for (at, expected) in [(0, true), (5, false)] {
+        let mut ds = Dataset::new("mixed", GeometryType::Point, vec![]);
+        for i in 0..6 {
+            ds.push(Some(if i == at { polygon.clone() } else { Geometry::Point(c(i as f64, 0.0)) }), vec![]);
+        }
+        let mut mixed = Map::new("test");
+        mixed.add_dataset(ds);
+        (mixed.layers[0].stroke_levels, mixed.layers[0].fill_outline_level) = (true, Some(2));
+        assert_eq!(said_of(&mixed, 2), expected, "polygon at {at}");
+    }
 }
 
 /// Points of a layer read in place, drawn apart by Displacement with symbol levels on: their
@@ -3058,4 +3081,353 @@ fn displaced_marks_of_a_layer_read_in_place_are_said() {
     };
     assert!(said(true), "levels on");
     assert!(!said(false), "levels off");
+}
+
+/// A source read a view at a time, with no chunks to stream: all its features each read.
+struct Window {
+    info: SourceInfo,
+    ds: Dataset,
+}
+
+impl FeatureSource for Window {
+    fn info(&self) -> &SourceInfo {
+        &self.info
+    }
+    fn read(&self, _: &Request) -> rustgis_data::Result<Batch> {
+        let n = self.ds.features.len() as u64;
+        Ok(Batch { features: self.ds.features.iter().cloned().collect(), matched: n, complete: true, ..Default::default() })
+    }
+}
+
+/// `layer` read from a [`Window`] source, as a GeoPackage or GeoJSON file read in place is.
+fn windowed(layer: &Layer) -> Layer {
+    let ds = layer.dataset.clone();
+    let info = SourceInfo {
+        name: ds.name.clone(),
+        format: "test",
+        geometry_type: ds.geometry_type,
+        fields: ds.fields.clone(),
+        extent: ds.extent(),
+        count: Some(ds.features.len() as u64),
+        crs: "EPSG:4326".into(),
+        indexed: true,
+        notes: Default::default(),
+        zm_dropped: false,
+    };
+    let mut l = layer.clone();
+    l.dataset.features = ds.features.iter().take(1).cloned().collect::<Vec<_>>().into();
+    l.source = Some(SourceLayer::from_path("test.gpkg", None, Box::new(Window { info, ds })));
+    l
+}
+
+/// A layer read in place, set to merge its features, draws them apart and says so (#882 piece 8d):
+/// streamed a chunk at a time, or read a view at a time.
+#[test]
+fn a_layer_read_in_place_draws_its_features_apart_saying_so() {
+    for kind in ["streamed", "windowed"] {
+        let mut m = super::merge_tests::parcels("a", "a", true);
+        let layer = if kind == "streamed" { streamed(&m.layers[0], 1) } else { windowed(&m.layers[0]) };
+        m.layers[0] = layer;
+        let v = View { width: 200.0, height: 200.0, pixels_per_point: 1.0, camera: Camera::new(Coord::new(0.0, 0.0), 10.0), sky: false };
+        settle(&mut m, &v);
+        approximations::take();
+        let r = render(&mut m, &v).unwrap();
+        let edge = r.pixmap.pixels()[(100 * 200 + 100) as usize];
+        assert!(edge.alpha() > 200 && edge.red() < 80, "{kind}: outlined apart: {edge:?}");
+        let notes = approximations::take();
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.loss == Some(rustgis_data::loss::LossCode::ApproximatedMergedFeatures) && n.text.contains("read in place")),
+            "{kind}: {notes:?}"
+        );
+    }
+}
+
+/// A layer read in place, set to be filled outside its polygons, draws them as they are and says
+/// so (#882 piece 8d): streamed a chunk at a time (each chunk drawn from a copy without its
+/// source), or read a view at a time. Loaded, it says nothing.
+#[test]
+fn a_layer_read_in_place_draws_its_polygons_filled_saying_so() {
+    for kind in ["streamed", "windowed", "loaded"] {
+        let mut m = super::merge_tests::parcels("a", "a", false);
+        m.layers[0].inverted = true;
+        let layer = match kind {
+            "streamed" => streamed(&m.layers[0], 1),
+            "windowed" => windowed(&m.layers[0]),
+            _ => m.layers[0].clone(),
+        };
+        m.layers[0] = layer;
+        let v = View { width: 200.0, height: 200.0, pixels_per_point: 1.0, camera: Camera::new(Coord::new(0.0, 0.0), 10.0), sky: false };
+        settle(&mut m, &v);
+        approximations::take();
+        render(&mut m, &v).unwrap();
+        let notes = approximations::take();
+        let said = notes
+            .iter()
+            .any(|n| n.loss == Some(rustgis_data::loss::LossCode::ApproximatedPolygonsInverted) && n.text.contains("read in place"));
+        assert_eq!(said, kind != "loaded", "{kind}: {notes:?}");
+    }
+}
+
+/// Shadow reach in `crates/render` uses the renderer's own visibility (`Beneath::of`), pixel pad
+/// (`Pad::of`), directional margins and memory limit (`pad_fits`) (#4613).
+#[test]
+fn shadow_reach_matches_renderer_pad_visibility_and_memory() {
+    use rustgis_map::effects::{DropShadow, OuterGlow};
+    let map = Map::new("shadow reach");
+    let flat = map.flat();
+    let base_view =
+        View { width: 800.0, height: 450.0, pixels_per_point: 1.0, camera: Camera::new(Coord::new(0.0, 0.0), 10.0), sky: false };
+    let scale = map.ground_res_at(&base_view.camera) / rustgis_geom::PIXEL_M;
+    let base_own = view_own(&map, &base_view).unwrap();
+
+    // Transparent shadow and transparent glow (positive opacity, zero color alpha) have zero reach.
+    let mut layer = Layer::new(1, Dataset::new("pts", GeometryType::Point, vec![]));
+    layer.shadow = Some(DropShadow { dx: -40.0, dy: 0.0, blur: 10.0, color: Rgba::new(0, 0, 0, 0), opacity: 0.8 });
+    layer.glow = Some(OuterGlow { spread: 10.0, blur: 10.0, color: Rgba::new(255, 255, 255, 0), opacity: 0.9 });
+    assert!(shadow_pad_for(&layer, &base_view, scale).is_none());
+    assert!(grown_for_shadow(&flat, Some(base_own), &base_view, scale, &layer).is_none());
+
+    // Small blur (blur=1 at ppp=1): renderer pads 5 px (blur_reach=4 + 1), glow (spread=1, blur=1) pads 7 px.
+    layer.glow = None;
+    layer.shadow = Some(DropShadow { dx: 0.0, dy: 0.0, blur: 1.0, color: Rgba::rgb(0, 0, 0), opacity: 0.5 });
+    let blur_pad = shadow_pad_for(&layer, &base_view, scale);
+    assert_eq!(blur_pad, shadow::Pad { left: 5, top: 5, right: 5, bottom: 5 });
+
+    layer.shadow = None;
+    layer.glow = Some(OuterGlow { spread: 1.0, blur: 1.0, color: Rgba::rgb(255, 255, 255), opacity: 0.9 });
+    let glow_pad = shadow_pad_for(&layer, &base_view, scale);
+    assert_eq!(glow_pad, shadow::Pad { left: 7, top: 7, right: 7, bottom: 7 });
+
+    // Directional anisotropic reach on a 16:9 view: dx=-40 grows only max_x by 41 * map_per_px.
+    layer.glow = None;
+    layer.shadow = Some(DropShadow { dx: -40.0, dy: 0.0, blur: 0.0, color: Rgba::rgb(0, 0, 0), opacity: 0.5 });
+    let (_, grown_own) = grown_for_shadow(&flat, Some(base_own), &base_view, scale, &layer).expect("grown box");
+    let grown_own = grown_own.expect("projected box");
+    assert_eq!(grown_own.min_x, base_own.min_x);
+    assert_eq!(grown_own.min_y, base_own.min_y);
+    assert_eq!(grown_own.max_y, base_own.max_y);
+    assert!((grown_own.max_x - base_own.max_x - 41.0 * 10.0).abs() < 1e-6);
+
+    // Zero-size and non-finite views produce zero pad and no grown box.
+    for bad in [
+        View { width: 0.0, ..base_view },
+        View { height: 0.0, ..base_view },
+        View { pixels_per_point: 0.0, ..base_view },
+        View { camera: Camera::new(Coord::new(0.0, 0.0), f64::NAN), ..base_view },
+    ] {
+        assert!(grown_for_shadow(&flat, Some(base_own), &bad, scale, &layer).is_none());
+    }
+
+    // A pad exceeding the memory limit (such as a large reference-scale shadow) is skipped,
+    // matching `render_frame_attempt` which omits the shadow rather than reading an unbounded box.
+    struct RestorePadLimit(Option<usize>);
+    impl Drop for RestorePadLimit {
+        fn drop(&mut self) {
+            shadow::PAD_LIMIT.with(|c| c.set(self.0));
+        }
+    }
+    let _guard = RestorePadLimit(shadow::PAD_LIMIT.with(|c| c.replace(Some(1_000))));
+    assert!(shadow_pad_for(&layer, &base_view, scale).is_none());
+    assert!(grown_for_shadow(&flat, Some(base_own), &base_view, scale, &layer).is_none());
+}
+
+/// Recording windowed source in EPSG:4326 for shadow-reach sync tests (#4613).
+struct RecordingWindow {
+    info: SourceInfo,
+    ds: Dataset,
+    asked: std::sync::Arc<std::sync::Mutex<Vec<Option<Extent>>>>,
+    done: std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>,
+}
+
+impl FeatureSource for RecordingWindow {
+    fn info(&self) -> &SourceInfo {
+        &self.info
+    }
+    fn read(&self, req: &Request) -> rustgis_data::Result<Batch> {
+        self.asked.lock().unwrap().push(req.extent);
+        let features: Vec<_> = self
+            .ds
+            .features
+            .iter()
+            .filter(|f| req.extent.is_none_or(|e| f.geometry.as_ref().is_some_and(|g| g.extent().intersects(&e))))
+            .cloned()
+            .collect();
+        let n = features.len() as u64;
+        let (lock, cv) = &*self.done;
+        *lock.lock().unwrap() += 1;
+        cv.notify_all();
+        Ok(Batch { features, matched: n, complete: true, ..Default::default() })
+    }
+}
+
+/// Builds a map with one streamed EPSG:4326 point layer backed by [`RecordingWindow`].
+fn recording_stream_map(
+    points: &[(f64, f64)],
+    shadow: Option<rustgis_map::effects::DropShadow>,
+) -> (Map, std::sync::Arc<std::sync::Mutex<Vec<Option<Extent>>>>, std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>) {
+    let mut ds = Dataset::new("pts", GeometryType::Point, vec![]);
+    for &(lon, lat) in points {
+        ds.push(Some(Geometry::Point(Coord::new(lon, lat))), vec![]);
+    }
+    let info = SourceInfo {
+        name: ds.name.clone(),
+        format: "test",
+        geometry_type: ds.geometry_type,
+        fields: ds.fields.clone(),
+        extent: Extent::new(-180.0, -85.0, 180.0, 85.0),
+        count: Some(ds.features.len() as u64),
+        crs: "EPSG:4326".into(),
+        indexed: true,
+        notes: Default::default(),
+        zm_dropped: false,
+    };
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let done = std::sync::Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
+    let mut layer = Layer::new(1, Dataset::new("pts", GeometryType::Point, vec![]));
+    layer.shadow = shadow;
+    layer.source =
+        Some(SourceLayer::from_path("pts.gpkg", None, Box::new(RecordingWindow { info, ds, asked: asked.clone(), done: done.clone() })));
+    let mut map = Map::new("shadow pan");
+    map.basemap = rustgis_map::Basemap::Blank;
+    map.layers.push(layer);
+    (map, asked, done)
+}
+
+/// On a Mercator map, expanding the view in projected coordinates before converting to
+/// longitude/latitude keeps features whose upward shadows reach the view after a southward pan
+/// (#4613), and `sync_view` triggers a new read only when a visible shadow reaches past the window.
+#[test]
+fn streamed_shadow_mercator_pan_reads_features_casting_onto_view() {
+    use rustgis_geom::lonlat_to_merc;
+    use rustgis_map::effects::DropShadow;
+    let view_for_lats = |lat0: f64, lat1: f64| {
+        let y0 = lonlat_to_merc(Coord::new(0.0, lat0)).y;
+        let y1 = lonlat_to_merc(Coord::new(0.0, lat1)).y;
+        let res = (y1 - y0) / 600.0;
+        View { width: 800.0, height: 600.0, pixels_per_point: 1.0, camera: Camera::new(Coord::new(0.0, (y0 + y1) / 2.0), res), sky: false }
+    };
+    let initial = view_for_lats(59.5, 74.9521387508);
+    let panned = view_for_lats(50.0, 70.0);
+    let visible_shadow = DropShadow { dx: 0.0, dy: -100.0, blur: 0.0, color: Rgba::rgb(0, 0, 0), opacity: 0.5 };
+    let transparent_shadow = DropShadow { color: Rgba::new(0, 0, 0, 0), ..visible_shadow };
+
+    let sync_and_wait =
+        |map: &mut Map, view: &View, done: &std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>, expected_reads: usize| {
+            sync_view(map, view);
+            let (lock, cv) = &**done;
+            let guard = lock.lock().unwrap();
+            let (guard, _) = cv.wait_timeout_while(guard, std::time::Duration::from_secs(5), |n| *n < expected_reads).unwrap();
+            assert!(*guard >= expected_reads, "expected at least {expected_reads} reads");
+            drop(guard);
+            for _ in 0..10_000 {
+                if !sync_view(map, view) {
+                    return;
+                }
+                std::thread::yield_now();
+            }
+            panic!("async sync_view read did not install");
+        };
+
+    // With a visible upward shadow: initial read at [59.5, 74.95], then pan to [50, 70].
+    // The first window extends to ~46.16 deg (above lat 46, below naive lon/lat padding 46.63).
+    // Expanding in Mercator before converting to lon/lat reaches ~45.3 deg, so sync_view must
+    // read again and cover lat 46.
+    let (mut map, asked, done) = recording_stream_map(&[(0.0, 46.0), (0.0, 65.0)], Some(visible_shadow));
+    sync_and_wait(&mut map, &initial, &done, 1);
+    assert_eq!(asked.lock().unwrap().len(), 1);
+    let first_win = asked.lock().unwrap()[0].expect("first extent");
+    assert!(first_win.min_y > 46.0 && first_win.min_y < 46.63, "first window bounds: {first_win:?}");
+    assert_eq!(map.layers[0].dataset.features.len(), 1);
+
+    sync_and_wait(&mut map, &panned, &done, 2);
+    let second_win = asked.lock().unwrap()[1].expect("second extent");
+    assert!(second_win.min_y <= 46.0, "second read must cover lat 46: {second_win:?}");
+    assert_eq!(map.layers[0].dataset.features.len(), 2);
+
+    // Without a shadow (or with a transparent shadow), a pan whose bare view fits inside the
+    // cached window reuses it without issuing a second read.
+    for effect in [None, Some(transparent_shadow)] {
+        let (mut map, asked, done) = recording_stream_map(&[(0.0, 46.0), (0.0, 65.0)], effect);
+        let wide = view_for_lats(56.0, 72.0);
+        sync_and_wait(&mut map, &wide, &done, 1);
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        assert!(!sync_view(&mut map, &panned), "unshadowed or transparent layer reuses window");
+        assert_eq!(asked.lock().unwrap().len(), 1);
+    }
+}
+
+/// `render_frame_attempt` and `sync_tilted` both grow a shadowed streamed layer's read extent
+/// past the bare view while leaving an unshadowed layer unchanged (#4613).
+#[test]
+fn streamed_shadow_reaches_render_and_sync_tilted() {
+    use rustgis_map::effects::DropShadow;
+    let shadow = DropShadow { dx: -80.0, dy: 0.0, blur: 0.0, color: Rgba::rgb(0, 0, 0), opacity: 0.5 };
+    let flat_view =
+        View { width: 400.0, height: 300.0, pixels_per_point: 1.0, camera: Camera::new(Coord::new(0.0, 0.0), 1_000.0), sky: false };
+
+    // render_with_backend (blocking) goes through render_frame_attempt -> sync_view_sources.
+    let (mut shadowed, asked_s, _) = recording_stream_map(&[(0.0, 0.0)], Some(shadow));
+    let (mut plain, asked_p, _) = recording_stream_map(&[(0.0, 0.0)], None);
+    assert!(render_with_backend(&mut shadowed, &flat_view, true, Backend::Cpu).is_some());
+    assert!(render_with_backend(&mut plain, &flat_view, true, Backend::Cpu).is_some());
+    let ext_s = asked_s.lock().unwrap()[0].expect("shadowed render extent");
+    let ext_p = asked_p.lock().unwrap()[0].expect("plain render extent");
+    assert!(ext_s.max_x > ext_p.max_x, "shadowed render must read farther east: {ext_s:?} vs {ext_p:?}");
+
+    // sync_tilted (blocking) grows the extent for a shadowed streamed layer too.
+    let tilted_view = View { camera: Camera { pitch: 40.0, ..flat_view.camera }, ..flat_view };
+    let bands = tilted_view.camera.tilt_bands(tilted_view.width, tilted_view.height);
+    let (mut shadowed_t, asked_st, _) = recording_stream_map(&[(0.0, 0.0)], Some(shadow));
+    let (mut plain_t, asked_pt, _) = recording_stream_map(&[(0.0, 0.0)], None);
+    sync_tilted(&mut shadowed_t, &tilted_view, &bands, true, &Env::default());
+    sync_tilted(&mut plain_t, &tilted_view, &bands, true, &Env::default());
+    let ext_st = asked_st.lock().unwrap()[0].expect("shadowed tilted extent");
+    let ext_pt = asked_pt.lock().unwrap()[0].expect("plain tilted extent");
+    assert!(ext_st.max_x > ext_pt.max_x, "shadowed tilted sync must read farther: {ext_st:?} vs {ext_pt:?}");
+    assert_eq!(asked_st.lock().unwrap().len(), 1, "bands share one read for the same layer");
+}
+
+/// A streamed layer wholly transparent, unlabelled and unselected isn't read (a read of this one
+/// fails), as a hidden one isn't; one whose file is gone fails as reading it would; shown, it is
+/// read.
+#[test]
+fn a_streamed_layer_wholly_transparent_is_not_read() {
+    struct Gone(Chunks);
+    impl FeatureSource for Gone {
+        fn info(&self) -> &SourceInfo {
+            self.0.info()
+        }
+        fn read(&self, request: &Request) -> rustgis_data::Result<Batch> {
+            self.0.read(request)
+        }
+        fn streams_chunks(&self) -> bool {
+            true
+        }
+        fn same_as_opened(&self) -> rustgis_data::Result<bool> {
+            Err(rustgis_data::DataError::Format("the file is gone".into()))
+        }
+    }
+    let mut ds = Dataset::new("points", GeometryType::Point, vec![]);
+    ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![]);
+    let mut map = Map::new("transparent");
+    map.add_dataset(ds.clone());
+    map.layers[0] = streamed(&map.layers[0], 0);
+    map.layers[0].transparency = 100.0;
+    let view = View { width: 320.0, height: 240.0, pixels_per_point: 1.0, camera: map.camera, sky: false };
+    let tilted = View { camera: Camera { pitch: 60.0, ..map.camera }, ..view };
+    for backend in [Backend::Cpu, Backend::Gpu] {
+        assert!(render_with_backend(&mut map, &view, true, backend).is_some(), "{backend:?}");
+        assert!(map.layers[0].source.as_ref().unwrap().error.is_none(), "{backend:?}");
+    }
+    assert!(render(&mut map, &tilted).is_some(), "tilted view skips snapshot traversal");
+    assert!(map.layers[0].source.as_ref().unwrap().error.is_none(), "tilted view leaves no error");
+    map.layers[0].transparency = 50.0;
+    assert!(render(&mut map, &view).is_none(), "shown, it is read");
+    let info = map.layers[0].source.as_ref().unwrap().info().unwrap().clone();
+    map.layers[0].source = Some(SourceLayer::from_path("gone.shp", None, Box::new(Gone(Chunks { info, ds, size: 1 }))));
+    map.layers[0].transparency = 100.0;
+    assert!(render(&mut map, &view).is_none());
+    assert!(map.layers[0].source.as_ref().unwrap().error.as_ref().unwrap().contains("gone"));
 }

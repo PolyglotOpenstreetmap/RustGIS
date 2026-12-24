@@ -69,6 +69,14 @@ impl Decorations {
         }
     }
 
+    pub fn reserve_label(&mut self, pending: usize) -> bool {
+        if self.labels + pending > 250 {
+            self.skipped = true;
+            return false;
+        }
+        true
+    }
+
     pub fn label(&mut self, painter: &Painter, p: Pos2, style: &Style<'_>) {
         let Some(text) = style.text.filter(|v| !v.is_empty()) else { return };
         if self.labels >= 250 {

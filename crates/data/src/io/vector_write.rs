@@ -1,11 +1,17 @@
 //! Adapters for the vector format table.
 
 use super::*;
+use crate::source::parquet::ParquetLayout;
 
 #[derive(Clone, Copy)]
 pub(crate) enum ByteWriter {
     Text(TextWriter),
     Binary(fn(&Dataset, Crs, &Limit) -> Result<(Vec<u8>, usize)>),
+    /// Writes the layer's rows to the file as they are fed, a run at a time, each run put in the
+    /// file's system as it is reached ([`Placing`]): neither the file nor a converted copy of the
+    /// layer is held whole. Gives how many features the file couldn't hold.
+    /// A GeoParquet takes the layout it is written in ([`ParquetLayout`]); others pass it over.
+    Fed(fn(&Dataset, Crs, ParquetLayout, &mut Placing<'_>, &mut (dyn std::io::Write + Send)) -> Result<usize>),
     PathOnly,
 }
 
@@ -62,7 +68,7 @@ impl TextWriter {
 }
 
 fn geojson(input: TextInput<'_>, out: &mut dyn std::io::Write) -> Result<usize> {
-    write_geojson_of(input.ds, input.walk.rows(Some(input.tally)), false, out)?;
+    write_geojson_of(input.ds, input.walk.rows(Some(input.tally)), false, None, out)?;
     Ok(0)
 }
 
@@ -89,29 +95,63 @@ fn wkt(input: TextInput<'_>, mut out: &mut dyn std::io::Write) -> Result<usize> 
     Ok(0)
 }
 
-pub(crate) fn flatgeobuf(ds: &Dataset, crs: Crs, limit: &Limit) -> Result<(Vec<u8>, usize)> {
-    let mut out = limit.buffer();
-    let left_out = without_geometry(ds);
-    crate::source::fgb::write_features(&ds.name, ds.geometry_type, &ds.fields, crs, &mut out, &mut |add| {
-        ds.features.visit_row_chunks(add)
-    })?;
-    Ok((out.into_inner(), left_out))
+pub(crate) fn flatgeobuf(
+    ds: &Dataset,
+    crs: Crs,
+    _: ParquetLayout,
+    placing: &mut Placing<'_>,
+    out: &mut (dyn std::io::Write + Send),
+) -> Result<usize> {
+    crate::source::fgb::write_features(&ds.name, ds.geometry_type, &ds.fields, crs, out, &mut |add| placing.visit(ds, add))
 }
 
-pub(crate) fn parquet(ds: &Dataset, crs: Crs, limit: &Limit) -> Result<(Vec<u8>, usize)> {
-    let mut out = limit.buffer();
-    crate::source::parquet::write_features(ds.geometry_type, &ds.fields, crs, &mut out, &mut |add| {
-        ds.features.visit_rows_by(crate::source::parquet::WRITE_GROUP_ROWS, add)
-    })?;
-    Ok((out.into_inner(), 0))
+pub(crate) fn parquet(
+    ds: &Dataset,
+    crs: Crs,
+    layout: ParquetLayout,
+    placing: &mut Placing<'_>,
+    out: &mut (dyn std::io::Write + Send),
+) -> Result<usize> {
+    crate::source::parquet::write_layer(ds, crs, layout, placing, out)?;
+    Ok(0)
 }
 
 pub(crate) fn zipped_shapefile(ds: &Dataset, crs: Crs, limit: &Limit) -> Result<(Vec<u8>, usize)> {
-    let (parts, left_out, _) = shapefile_parts_within(ds, crs, None, limit)?;
-    let base: String = ds.name.chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | ' ') { c } else { '_' }).collect();
-    let base = if base.trim().is_empty() { "layer".to_string() } else { base };
+    zipped_shapefile_inner(ds, crs, limit, None).map(|(bytes, left_out, _)| (bytes, left_out))
+}
+
+pub(crate) fn zipped_shapefile_noted(
+    ds: &Dataset,
+    crs: Crs,
+    limit: &Limit,
+    target: &str,
+) -> Result<(Vec<u8>, usize, Vec<crate::loss::Note>)> {
+    zipped_shapefile_inner(ds, crs, limit, Some(target))
+}
+
+fn zipped_shapefile_inner(
+    ds: &Dataset,
+    crs: Crs,
+    limit: &Limit,
+    loss_target: Option<&str>,
+) -> Result<(Vec<u8>, usize, Vec<crate::loss::Note>)> {
+    let mut losses = loss_target.map(|_| super::shapefile_encode::RowLosses::new(&ds.fields));
+    let (parts, left_out, _) = shapefile_parts_within(ds, crs, None, limit, losses.as_mut())?;
+    let base = zipped_base(&ds.name);
     let entries: Vec<_> = parts.into_iter().map(|(ext, bytes)| (format!("{base}.{ext}"), bytes)).collect();
-    Ok((crate::zip::write_within(&entries, limit)?, left_out))
+    // Emit only `dbf_loss_notes` here (matching `shapefile_export::write_dataset`); `TextLosses`
+    // for `.zip` and `.shp` are emitted once by `export_losses_notes_in` in the caller.
+    let notes = match (loss_target, losses) {
+        (Some(target), Some(losses)) => super::dbf_loss_notes(&ds.fields, &losses.dbf, target),
+        _ => Vec::new(),
+    };
+    Ok((crate::zip::write_within(&entries, limit)?, left_out, notes))
+}
+
+/// The name a zipped Shapefile's parts take inside it, from the layer's `name`.
+pub(super) fn zipped_base(name: &str) -> String {
+    let base: String = name.chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | ' ') { c } else { '_' }).collect();
+    if base.trim().is_empty() { "layer".to_string() } else { base }
 }
 
 pub(crate) struct PathInput<'a> {
@@ -139,15 +179,29 @@ pub(crate) fn geopackage(input: PathInput<'_>) -> Result<PathWritten> {
 
 pub(crate) fn shapefile(input: PathInput<'_>) -> Result<PathWritten> {
     let PathInput { ds, path, crs, leaving_out, compare, .. } = input;
-    save_shapefile(path, crs, &ds.fields, leaving_out, compare, |files| {
-        crate::progress::begin(ds.features.len());
-        let (parts, left_out) = shapefile_parts_in(ds, crs)?;
-        let staged = parts
-            .into_iter()
-            .map(|(ext, bytes)| {
-                stage_at(files.path(ext), 8 << 10, |out| std::io::Write::write_all(out, &bytes)).map(|(stage, ())| (ext, stage))
-            })
-            .collect::<std::io::Result<Vec<_>>>()?;
-        Ok((staged, left_out))
-    })
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        shapefile_export::write_dataset(ds, path, crs, leaving_out, compare)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut losses = leaving_out.then(|| super::shapefile_encode::RowLosses::new(&ds.fields));
+        let mut written = save_shapefile(path, crs, &ds.fields, leaving_out, compare, |files| {
+            crate::progress::begin(ds.features.len());
+            let (parts, left_out, _) = shapefile_parts_within(ds, crs, None, &Limit::none(), losses.as_mut())?;
+            let staged = parts
+                .into_iter()
+                .map(|(ext, bytes)| {
+                    stage_at(files.path(ext), 8 << 10, |out| std::io::Write::write_all(out, &bytes)).map(|(stage, ())| (ext, stage))
+                })
+                .collect::<std::io::Result<Vec<_>>>()?;
+            Ok((staged, left_out))
+        })?;
+        if let Some(losses) = losses {
+            let target = path.to_string_lossy();
+            // Match `shapefile_export::write_dataset`: `TextLosses` come from `export_losses_notes_in`.
+            written.notes.extend(super::dbf_loss_notes(&ds.fields, &losses.dbf, &target));
+        }
+        Ok(written)
+    }
 }

@@ -36,6 +36,7 @@ struct Key {
 
 #[derive(Default)]
 pub(super) struct Background {
+    pub(super) street: super::street::Viewer,
     pub(super) picker: super::picker::Picker,
     pub(super) pending: bool,
     selected: Option<u64>,
@@ -63,124 +64,112 @@ fn adjust(bytes: &mut [u8], [brightness, contrast]: [f32; 2]) {
     }
 }
 
+fn sources(map: &Map) -> (Vec<(Source, u64, &str)>, bool) {
+    use rustgis_horizontal_imagery::street::google;
+    let mut excluded = false;
+    let mut sources = vec![];
+    for (i, t) in map.tiles.iter().enumerate() {
+        if t.visible && matches!(t.kind, TileKind::Raster | TileKind::Cog | TileKind::MbTiles | TileKind::PmTiles) {
+            if google(&t.url, &t.name, &t.attribution) {
+                excluded = true;
+                continue;
+            }
+            sources.push((Source::Tile(i), identity(("tile", &t.url, &t.name)), t.name.as_str()));
+        }
+    }
+    for (i, l) in map.layers.iter().enumerate() {
+        if l.visible
+            && let Some(r) = &l.raster
+        {
+            if google(r.path.as_deref().unwrap_or_default(), &l.name, "") {
+                excluded = true;
+                continue;
+            }
+            sources.push((Source::Raster(i), identity(("raster", &r.path, &l.name)), l.name.as_str()));
+        }
+    }
+    (sources, excluded)
+}
+
 impl Background {
-    pub(super) fn paint(&mut self, app: &mut RustGisApp, ui: &mut egui::Ui, rect: egui::Rect) {
-        self.pending = false;
+    pub(super) fn controls(&mut self, app: &mut RustGisApp, ui: &mut egui::Ui) {
         self.picker.preferences();
         let map = app.session.map();
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0., ui.visuals().extreme_bg_color);
-        use rustgis_horizontal_imagery::street::google;
-        let mut excluded = false;
-        let mut sources = vec![];
-        for (i, t) in map.tiles.iter().enumerate() {
-            if t.visible && matches!(t.kind, TileKind::Raster | TileKind::Cog | TileKind::MbTiles | TileKind::PmTiles) {
-                if google(&t.url, &t.name, &t.attribution) {
-                    excluded = true;
-                    continue;
-                }
-                sources.push((Source::Tile(i), identity(("tile", &t.url, &t.name)), t.name.as_str()));
-            }
-        }
-        for (i, l) in map.layers.iter().enumerate() {
-            if l.visible
-                && let Some(r) = &l.raster
-            {
-                if google(r.path.as_deref().unwrap_or_default(), &l.name, "") {
-                    excluded = true;
-                    continue;
-                }
-                sources.push((Source::Raster(i), identity(("raster", &r.path, &l.name)), l.name.as_str()));
-            }
-        }
+        let (sources, excluded) = sources(map);
         let center = map.to_lonlat(map.camera.center);
         let area = |id| center.map(|p| (id, (p.x * 10.).floor() as i32, (p.y * 10.).floor() as i32));
         let current = |id: Option<u64>| sources.iter().find(|(_, key, _)| Some(*key) == id).or_else(|| sources.first()).copied();
         let mut load = false;
         let mut add = None;
-        let window = egui::Id::unique("osm-imagery-picker");
-        if std::mem::take(&mut self.picker.expand) {
-            let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), window.with("collapsing"), false);
-            state.set_open(true);
-            state.store(ui.ctx());
-        }
-        egui::Window::new(tl!("OSM imagery"))
-            .id(window)
-            .vscroll(true)
-            .max_height((rect.height() - 56.).max(120.))
-            .default_open(false)
-            .default_pos(egui::pos2((rect.right() - 315.).max(rect.left()), rect.top() + 8.))
-            .default_width(290.)
-            .resizable(false)
-            .show(ui.ctx(), |ui| {
-                ui.weak(tl!("Verify tracing permission and attribution for each source."));
-                ui.add_enabled_ui(app.osm_editor.job.is_none(), |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .button(tl!("Find imagery"))
-                            .on_hover_text(tl!("Load JOSM and Editor Layer Index. Recheck after seven days."))
-                            .clicked()
-                        {
-                            self.picker.request = Some(false);
-                        }
-                        if ui.button(tl!("Refresh")).on_hover_text(tl!("Check both catalogues for updates now.")).clicked() {
-                            self.picker.request = Some(true);
-                        }
-                        load = ui.button(tl!("Local GeoJSON…")).clicked();
-                    });
+        ui.scope(|ui| {
+            ui.weak(tl!("Verify tracing permission and attribution for each source."));
+            ui.add_enabled_ui(app.osm_editor.job.is_none(), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button(tl!("Find imagery"))
+                        .on_hover_text(tl!("Load JOSM and Editor Layer Index. Recheck after seven days."))
+                        .clicked()
+                    {
+                        self.picker.request = Some(false);
+                    }
+                    if ui.button(tl!("Refresh")).on_hover_text(tl!("Check both catalogues for updates now.")).clicked() {
+                        self.picker.request = Some(true);
+                    }
+                    load = ui.button(tl!("Local GeoJSON…")).clicked();
                 });
-                if let Some(p) = center {
-                    add = self.picker.show(ui, (p.x, p.y));
+            });
+            if let Some(p) = center {
+                add = self.picker.show(ui, (p.x, p.y));
+            }
+            if excluded {
+                ui.label(tl!("Google imagery is disabled for OSM editing."));
+            }
+            if sources.is_empty() {
+                ui.label(tl!("Add a raster or tile layer from Home → Basemap or Add Data."));
+                return;
+            }
+            ui.checkbox(&mut self.hidden, tl!("Hide imagery"));
+            if let Some((_, key, name)) = current(self.selected) {
+                egui::ComboBox::from_id_salt("osm-background").selected_text(name).show_ui(ui, |ui| {
+                    for (_, id, title) in &sources {
+                        ui.selectable_value(&mut self.selected, Some(*id), *title);
+                    }
+                });
+                if let Some((Source::Tile(i), _, _)) = current(self.selected)
+                    && map.tiles[i].anonymous
+                    && map.tiles[i].kind == TileKind::Raster
+                {
+                    self.picker.cache_control(ui, &map.tiles[i].url);
                 }
-                if excluded {
-                    ui.label(tl!("Google imagery is disabled for OSM editing."));
-                }
-                if sources.is_empty() {
-                    ui.label(tl!("Add a raster or tile layer from Home → Basemap or Add Data."));
-                    return;
-                }
-                ui.checkbox(&mut self.hidden, tl!("Hide imagery"));
-                if let Some((_, key, name)) = current(self.selected) {
-                    egui::ComboBox::from_id_salt("osm-background").selected_text(name).show_ui(ui, |ui| {
-                        for (_, id, title) in &sources {
-                            ui.selectable_value(&mut self.selected, Some(*id), *title);
+                let mut opacity = 1. - self.fade;
+                ui.add(egui::Slider::new(&mut opacity, 0.0..=1.0).text(tl!("Opacity")));
+                self.fade = 1. - opacity;
+                ui.add(egui::Slider::new(&mut self.tone[0], -0.5..=0.5).text(tl!("Brightness")));
+                ui.add(egui::Slider::new(&mut self.tone[1], -1.0..=1.0).text(tl!("Contrast")));
+                if map.projection == Projection::WebMercator
+                    && let Some(cell) = area(key)
+                {
+                    let mut delta = self.offsets.get(&cell).copied().unwrap_or_default();
+                    ui.label(tl!("Shift image in metres · local to this area"));
+                    ui.horizontal(|ui| {
+                        ui.label(tl!("East"));
+                        ui.add(egui::DragValue::new(&mut delta[0]).range(-500.0..=500.).speed(0.1));
+                        ui.label(tl!("North"));
+                        ui.add(egui::DragValue::new(&mut delta[1]).range(-500.0..=500.).speed(0.1));
+                        if ui.button(tl!("Reset")).clicked() {
+                            delta = [0.; 2];
                         }
                     });
-                    if let Some((Source::Tile(i), _, _)) = current(self.selected)
-                        && map.tiles[i].anonymous
-                        && map.tiles[i].kind == TileKind::Raster
-                    {
-                        self.picker.cache_control(ui, &map.tiles[i].url);
-                    }
-                    let mut opacity = 1. - self.fade;
-                    ui.add(egui::Slider::new(&mut opacity, 0.0..=1.0).text(tl!("Opacity")));
-                    self.fade = 1. - opacity;
-                    ui.add(egui::Slider::new(&mut self.tone[0], -0.5..=0.5).text(tl!("Brightness")));
-                    ui.add(egui::Slider::new(&mut self.tone[1], -1.0..=1.0).text(tl!("Contrast")));
-                    if map.projection == Projection::WebMercator
-                        && let Some(cell) = area(key)
-                    {
-                        let mut delta = self.offsets.get(&cell).copied().unwrap_or_default();
-                        ui.label(tl!("Shift image in metres · local to this area"));
-                        ui.horizontal(|ui| {
-                            ui.label(tl!("East"));
-                            ui.add(egui::DragValue::new(&mut delta[0]).range(-500.0..=500.).speed(0.1));
-                            ui.label(tl!("North"));
-                            ui.add(egui::DragValue::new(&mut delta[1]).range(-500.0..=500.).speed(0.1));
-                            if ui.button(tl!("Reset")).clicked() {
-                                delta = [0.; 2];
-                            }
-                        });
-                        if delta == [0.; 2] {
-                            self.offsets.remove(&cell);
-                        } else {
-                            self.offsets.insert(cell, delta);
-                        }
+                    if delta == [0.; 2] {
+                        self.offsets.remove(&cell);
                     } else {
-                        ui.label(tl!("Use Web Mercator for image offsets."));
+                        self.offsets.insert(cell, delta);
                     }
+                } else {
+                    ui.label(tl!("Use Web Mercator for image offsets."));
                 }
-            });
+            }
+        });
         if app.osm_editor.job.is_none()
             && let Some(refresh) = self.picker.request.take()
         {
@@ -222,8 +211,19 @@ impl Background {
                 }
                 Err(e) => app.osm_editor.message = e.to_string(),
             }
-            return;
         }
+    }
+
+    pub(super) fn paint(&mut self, app: &mut RustGisApp, ui: &mut egui::Ui, rect: egui::Rect) {
+        self.pending = false;
+        self.picker.preferences();
+        let map = app.session.map();
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0., ui.visuals().extreme_bg_color);
+        let (sources, _) = sources(map);
+        let center = map.to_lonlat(map.camera.center);
+        let area = |id| center.map(|p| (id, (p.x * 10.).floor() as i32, (p.y * 10.).floor() as i32));
+        let current = |id: Option<u64>| sources.iter().find(|(_, key, _)| Some(*key) == id).or_else(|| sources.first()).copied();
         let Some((source, id, name)) = current(self.selected) else { return };
         if self.hidden || map.projection.is_globe() {
             return;

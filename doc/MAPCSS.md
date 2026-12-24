@@ -11,9 +11,36 @@ and keeps the previous style active. **Use default colours** turns off
 the sheet and keeps the draft for editing.
 
 **Save copy…** writes the draft to a new `.mapcss` file. Save it before
-opening another stylesheet, loading the example or closing the working copy.
-The style belongs to the current working copy. It stays out of project files,
+opening another stylesheet, loading an example or quitting RustGIS. Use **Copy** to copy the draft.
+The style and draft persist across working copies in this desktop session. It stays out of project files,
 OSM sessions, exported data and uploads.
+
+## Try it on a bus route
+
+Choose **Public transport example** and **Apply** to try these rules.
+
+```css
+/* Show direct way members of a loaded bus route. */
+relation[type=route][route=bus] > way {
+    color: #00897b;
+    width: 4;
+}
+
+node[highway=bus_stop], node[public_transport=platform] {
+    symbol-shape: square;
+    symbol-size: 12;
+    symbol-fill-color: #fbbf24;
+}
+
+node|z16-[highway=bus_stop][name] {
+    text: name;
+    text-color: #1468c0;
+}
+```
+
+At zoom 16 and above, named bus stops also show their names. Edit a tag
+or undo an edit to see the style update. The [bundled example](../crates/osm-editor/examples/transit.mapcss)
+also distinguishes tram and light rail ways, platform ways and stop positions.
 
 ## Writing rules
 
@@ -40,6 +67,7 @@ sets. Changing a tag, undoing or redoing an edit updates the styling.
 | Selector | Meaning |
 | --- | --- |
 | `*`, `node`, `way` | All drawn objects, nodes or ways |
+| `relation[type=route] > way` | Direct way members of a loaded, visible route relation |
 | `line`, `area` | Non-area ways or closed ways classified as areas by RustGIS, including the `area=yes/no` override |
 | `[key]`, `[!key]` | Present or absent tag |
 | `[key=value]`, `[key!=value]` | Exact match or no matching value, including a missing key |
@@ -59,8 +87,7 @@ names, hex and RGB/HSL functions. Sizes use screen points with optional
 - **Nodes** support `symbol-shape` (circle, square or triangle), `symbol-size`,
   `symbol-fill-color`, `symbol-stroke-color` and `symbol-stroke-width`.
 - **Labels** use `text: name` or `text: tag("name:fr")` to read a tag, plus
-  `text-color` and `font-size`. Way labels use the longest segment with its
-  midpoint on screen. The editor keeps its selection and inspection highlights.
+  `text-color` and `font-size`. Way labels use the longest segment with a visible portion, centred on that portion. The editor keeps its selection and inspection highlights.
 
 ## Limits
 

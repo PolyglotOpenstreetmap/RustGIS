@@ -21,6 +21,10 @@ pub(super) struct DecisionContext {
     /// protected root, whether or not it could list them all ([`open_guard`]).
     #[cfg(not(target_arch = "wasm32"))]
     seen: std::cell::RefCell<Vec<(Vec<std::path::PathBuf>, bool)>>,
+    /// The files Project folder access let through because they stay in this folder
+    /// ([`super::folder::stays_inside`]): their guard keeps them there as they are opened.
+    #[cfg(not(target_arch = "wasm32"))]
+    inside: std::cell::RefCell<Vec<(Vec<std::path::PathBuf>, std::path::PathBuf)>>,
 }
 
 impl DecisionContext {
@@ -29,7 +33,12 @@ impl DecisionContext {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let held = super::protected_files::held_place(_node, &self.protected_roots);
-            let passed = matches!(held, Held::No | Held::Unlisted(_));
+            // A file found with the one the call names (a Shapefile's part, the style beside it)
+            // in a protected root keeps the guard, which refuses it as it is opened. When the
+            // named file is itself in one (or can't be resolved), it decides alone, as when its
+            // parts weren't listed: only the user's approval runs it, with no guard, as before.
+            let passed =
+                matches!(held, Held::No | Held::Unlisted(_) | Held::Protected { with: true, .. } | Held::Unresolved { with: true, .. });
             self.seen.borrow_mut().push((super::protected_files::bound(_node), passed));
             held
         }
@@ -52,7 +61,10 @@ impl DecisionContext {
 /// not a second look, so a file swapped after it is still guarded. A step the user approved while
 /// that was so keeps the guard its review fixed (`approved`, [`Node::guard_opens`]), with the
 /// roots as they are now when they can be listed. `None` when the decision didn't check them, or
-/// found one in a root (which only the user's approval runs) or couldn't resolve one.
+/// found the file the call names in a root (which only the user's approval runs, files found with
+/// it included) or couldn't resolve it. Found only with that file, a file in a root keeps the
+/// guard, so an approved run refuses it as it opens it. Files Project folder access let through
+/// are also kept to its folder ([`rustgis_data::open_guard::Guard::inside`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn open_guard(
     context: &DecisionContext,
@@ -64,9 +76,20 @@ pub(super) fn open_guard(
     let seen = context.seen.borrow();
     let mut looks = seen.iter().filter(|(checked, _)| *checked == files).peekable();
     let passed = looks.peek().is_some() && looks.all(|(_, passed)| *passed);
+    let inside = context
+        .inside
+        .borrow()
+        .iter()
+        .find(|(checked, _)| *checked == files)
+        .map(|(_, folder)| folder.clone())
+        .or_else(|| approved.as_ref().and_then(|guard| guard.inside_folder().map(std::path::Path::to_path_buf)));
     match context.protected_roots.get() {
         Some(Some(roots)) if passed || approved.is_some() => {
-            Some(rustgis_data::open_guard::Guard::new(roots.clone(), &files, way_out(&scope.kind).0))
+            let guard = rustgis_data::open_guard::Guard::new(roots.clone(), &files, way_out(&scope.kind).0);
+            Some(match inside {
+                Some(folder) => guard.inside(folder),
+                None => guard,
+            })
         }
         _ => approved,
     }
@@ -107,6 +130,8 @@ pub(super) enum Why<'n> {
     Connection,
     /// It writes the command log or saved sources, or runs SQL.
     LogOrSql,
+    /// It saves words as the user's own ([`users_word`]).
+    UsersWord,
     /// Its files ([`Held`]).
     Files(Held<'n>),
     /// The caller may not run it at all ([`refusal`]).
@@ -128,7 +153,7 @@ fn verdict<'n>(s: &Session, scope: &Scope, node: &'n Node, context: &DecisionCon
     // An admitted operation still checks live settings and its captured load before any work.
     let v = kind(s, &scope.kind, node, context);
     if v.0 == Decision::Deny {
-        return Err(refusal(s, &scope.kind, node));
+        return Err(rustgis_data::error::ErrorCode::OperationNotPermitted.message(refusal(s, &scope.kind, node)));
     }
     scope.check(node.effects)?;
     node.current()?;
@@ -148,7 +173,10 @@ fn kind<'n>(s: &Session, k: &Kind, node: &'n Node, context: &DecisionContext) ->
                 denied
             }
         }
-        Kind::Assistant(access) => at_level(s, *access, node, context, false),
+        Kind::Assistant(access) => {
+            let level = at_level(s, *access, node, context, false);
+            if users_word(node.id()) { strictest([level, (Ask, Why::UsersWord)].into_iter()) } else { level }
+        }
         Kind::Agent { access: AgentAccess::Level(access), users_project, actor } => {
             if node.effects.contains(History) && !owns_history(s, node, *users_project, actor.as_deref()) {
                 denied
@@ -169,7 +197,7 @@ fn kind<'n>(s: &Session, k: &Kind, node: &'n Node, context: &DecisionContext) ->
                     }
                     (Ask, Why::Level(e))
                 }
-                AgentAccess::CliYes if full_access_asks(node.id()) => (Ask, Why::LogOrSql),
+                AgentAccess::CliYes if full_access_asks(node.id(), !users_project) => (Ask, Why::LogOrSql),
                 AgentAccess::CliYes if e == Files => match context.held(node) {
                     Held::No => runs,
                     held => (Ask, Why::Files(held)),
@@ -200,7 +228,7 @@ fn kind<'n>(s: &Session, k: &Kind, node: &'n Node, context: &DecisionContext) ->
                 Edits => m.has(Permission::Edit),
                 Files => {
                     m.has(Permission::Files)
-                        || (node.id() == "raster.mosaic" && crate::cmd::imagery::mosaic_stays_in_project(s, &node.params))
+                        || s.registry.get(node.id()).and_then(|spec| spec.stays_in_project).is_some_and(|stays| stays(s, &node.params))
                 }
                 Network => m.has(Permission::Network),
                 Plugin => matches!(&node.op, Op::Tool(t) if t.plugin().is_some_and(|p| p.0.manifest.id == m.id)) && m.has(Permission::Edit),
@@ -216,6 +244,8 @@ fn kind<'n>(s: &Session, k: &Kind, node: &'n Node, context: &DecisionContext) ->
                 match k {
                     Kind::Item { .. } => kind(s, k, n, context),
                     Kind::Plugin { within, .. } => item(s, within, n, context),
+                    // Not in the plan the user approved, so no card showed the words it saves.
+                    Kind::Assistant(_) if users_word(n.id()) => (Decision::Ask, Why::UsersWord),
                     _ => (Decision::Allow, Why::Runs),
                 }
             }
@@ -244,10 +274,14 @@ fn at_level<'n>(s: &Session, access: AssistantAccess, node: &'n Node, context: &
     #[cfg(target_arch = "wasm32")]
     let folder: Option<std::path::PathBuf> = None;
     let in_folder = folder.as_deref().is_some_and(|folder| super::folder::stays_inside(s, node, folder));
+    #[cfg(not(target_arch = "wasm32"))]
+    if in_folder && let Some(folder) = &folder {
+        context.inside.borrow_mut().push((super::protected_files::bound(node), folder.clone()));
+    }
     let by_effect = strictest(node.effects.iter().map(|e| match e {
         Edits | History => (Allow, Why::Runs),
         Files if in_folder => (Allow, Why::Runs),
-        Files | Network | Plugin | Automation if full && !full_access_asks(node.id()) => (Allow, Why::Runs),
+        Files | Network | Plugin | Automation if full && !full_access_asks(node.id(), private_project) => (Allow, Why::Runs),
         Files | Network if full => (Ask, Why::LogOrSql),
         Reserved if full && full_access_runs(node.id()) => (Allow, Why::Runs),
         Files | Network => (Remember, Why::Level(e)),
@@ -265,7 +299,7 @@ fn at_level<'n>(s: &Session, access: AssistantAccess, node: &'n Node, context: &
         return by_effect;
     }
     if (full || folder.is_some()) && node.effects.contains(Files) && !node.effects.contains(Unreviewed) {
-        if full_access_asks(node.id()) {
+        if full_access_asks(node.id(), private_project) {
             // Its files are still checked, so a run the user approves keeps the guard on them (#4005).
             context.check_for_guard(node);
             return (Ask, Why::LogOrSql);
@@ -318,8 +352,8 @@ pub(super) fn unasked(s: &Session, scope: &Scope, root: &Node, context: &Decisio
             .or_else(|| (decide(s, scope, n, context).ok() != Some(Decision::Allow)).then_some(n))
     }
     let node = asking(s, scope, root, context).unwrap_or(root);
-    let why = match verdict(s, scope, node, context) {
-        Ok((_, why)) => why,
+    let (decision, why) = match verdict(s, scope, node, context) {
+        Ok(verdict) => verdict,
         Err(refused) => return refused,
     };
     // A save refused as named fails at every level: its reason, not a higher level, is the way out.
@@ -332,7 +366,15 @@ pub(super) fn unasked(s: &Session, scope: &Scope, root: &Node, context: &Decisio
     };
     let way_out = way_out(&scope.kind);
     let line = node.line.map(|line| format!("line {line}: ")).unwrap_or_default();
-    format!("{line}'{}' was not run: {}. This call can't ask for your approval", node.id(), why_text(why, way_out))
+    let refusal = rustgis_data::error::ErrorCode::with_context(&why_text(why, way_out), format!("{line}'{}' was not run", node.id()));
+    let refusal = format!("{refusal}. This call can't ask for your approval");
+    if matches!(decision, Decision::Ask | Decision::Remember)
+        && !matches!(why, Why::Files(Held::Unlisted(crate::cmd::Unlisted::Refused(_))))
+    {
+        rustgis_data::error::ErrorCode::ApprovalRequired.message(refusal)
+    } else {
+        refusal
+    }
 }
 
 /// The way out a refusal names for this caller: what it may do itself, and its Full access. It
@@ -367,10 +409,7 @@ fn why_text(why: Why<'_>, (yourself, full_level): (&str, &str)) -> String {
         Why::LogOrSql => {
             format!("it writes the command log or saved sources, or runs SQL whose files can't be listed before it runs; {yourself}")
         }
-        Why::Files(Held::Unlisted(Unlisted::Style { path, files: Some(_) })) => format!(
-            "a QGIS style (.qml) beside {} would be read too, and the pictures a style names may be anywhere on this computer; add it with \"qgisStyle\": false to leave the style unread",
-            path.display()
-        ),
+        Why::UsersWord => format!("it saves a reason as yours, which only you can give; {yourself}"),
         Why::Files(Held::Unlisted(Unlisted::Replaces(path))) => {
             format!("{} already exists and isn't the open project's file; save to a new file, or {yourself}", path.display())
         }
@@ -379,10 +418,10 @@ fn why_text(why: Why<'_>, (yourself, full_level): (&str, &str)) -> String {
         }
         Why::Files(Held::Unlisted(Unlisted::Refused(refused))) => refused.clone(),
         Why::Files(Held::Unlisted(Unlisted::LargeFolder(dir))) => format!(
-            "{} has too many entries for RustGIS to list a raster's companion files (world file, .aux.xml, .prj) before it runs; move the raster and its companion files to a smaller folder, or {yourself}",
+            "{} has too many entries for RustGIS to list a file's companion files (a raster's world file, .aux.xml and .prj, a Shapefile's .shx, .dbf and .prj) before it runs; move the file and its companion files to a smaller folder, or {yourself}",
             dir.display()
         ),
-        Why::Files(Held::No | Held::Unlisted(Unlisted::Unknown | Unlisted::Style { .. })) => {
+        Why::Files(Held::No | Held::Unlisted(Unlisted::Unknown | Unlisted::UnlistedFolder(_))) => {
             format!("RustGIS can't list every file it would read or write before it runs; {yourself}")
         }
         Why::Files(Held::UnknownRoots) => {
@@ -446,12 +485,25 @@ fn refusal(s: &Session, k: &Kind, n: &Node) -> String {
 }
 
 /// File effects targeting the log or settings, or SQL whose sources cannot be inferred from
-/// a database parameter.
-fn full_access_asks(id: &str) -> bool {
+/// a database parameter. The session script reads the log too, but in an agent's own session (a
+/// standalone server's, `private`) the log holds only the agent's commands: there it is an
+/// ordinary file command.
+fn full_access_asks(id: &str, private: bool) -> bool {
     matches!(
         id,
         "project.log" | "project.exportLog" | "sources.save" | "sources.favourite" | "sources.remove" | "sql.query" | "layer.addSql"
-    )
+    ) || (id == "project.sessionScript" && !private)
+}
+
+/// Project edits that save words as the user's own: the reason features need no attention
+/// (`attention.exclude`, #5245). The assistant asks before each at every access level, with the
+/// words on the card, so a reason it wrote isn't saved as the user's unseen. Taking one back
+/// (`attention.include`) brings the features back to Needs attention and runs as other edits do.
+/// A plugin the assistant runs may not save them: what it asks for isn't known when its run is
+/// approved. Connected agents and MCP clients aren't asked here: their own clients approve each tool call,
+/// with its parameters.
+pub(super) fn users_word(id: &str) -> bool {
+    id == "attention.exclude"
 }
 
 /// The `Reserved` commands the assistant's Full access runs without asking: they work with data,
@@ -501,11 +553,10 @@ mod tests {
     #[test]
     fn decide_refusal_text_names_each_reason() {
         let path = std::path::Path::new("C:/data/dem.tif");
-        let style = Unlisted::Style { path: path.into(), files: Some(vec![path.into()]) };
-        let unlistable_style = Unlisted::Style { path: path.into(), files: None };
         let replaces = Unlisted::Replaces(path.into());
         let unchecked = Unlisted::Unchecked(path.into());
         let large = Unlisted::LargeFolder("C:/data".into());
+        let unreadable = Unlisted::UnlistedFolder("C:/data".into());
         let refused = Unlisted::Refused("this project hasn't been saved yet; use Save As (project.saveAs with a path)".into());
         let way_out = ("run it yourself", "Full access");
         let cases: Vec<(Why<'_>, &str)> = vec![
@@ -520,12 +571,11 @@ mod tests {
             (Why::Connection, "saved connections, sign-ins or keys"),
             (Why::LogOrSql, "the command log or saved sources, or runs SQL"),
             (Why::Files(Held::Unlisted(&Unlisted::Unknown)), "can't list every file it would read or write"),
-            (Why::Files(Held::Unlisted(&style)), "add it with \"qgisStyle\": false"),
-            (Why::Files(Held::Unlisted(&unlistable_style)), "can't list every file it would read or write"),
             (Why::Files(Held::Unlisted(&replaces)), "dem.tif already exists and isn't the open project's file"),
             (Why::Files(Held::Unlisted(&unchecked)), "couldn't check C:/data/dem.tif against the open project's file"),
             (Why::Files(Held::Unlisted(&refused)), "this project hasn't been saved yet; use Save As (project.saveAs with a path)"),
-            (Why::Files(Held::Unlisted(&large)), "C:/data has too many entries for RustGIS to list a raster's companion files"),
+            (Why::Files(Held::Unlisted(&unreadable)), "can't list every file it would read or write"),
+            (Why::Files(Held::Unlisted(&large)), "C:/data has too many entries for RustGIS to list a file's companion files"),
             (Why::Files(Held::UnknownRoots), "couldn't list its own settings and plugin folders"),
             (Why::Files(Held::Protected { path, with: false }), "C:/data/dem.tif is in, or links into, RustGIS's own settings"),
             (Why::Files(Held::Protected { path, with: true }), "a file it reads or writes with C:/data/dem.tif is in, or links into"),
@@ -536,7 +586,6 @@ mod tests {
             "asks you first",
             "reserved to you",
             "already exists",
-            "qgisStyle",
             "is in, or links into",
             "couldn't resolve",
             "can't list every file",
@@ -572,5 +621,66 @@ mod tests {
         let guard = open_guard(&context, &scope, &node, None).expect("the decision let the file through");
         let error = rustgis_data::open_guard::with_guard(Some(guard), || rustgis_data::provenance::read(&swap.file)).unwrap_err();
         assert!(error.to_string().contains(&swap.refusal(YOURSELF)), "{error}");
+    }
+
+    /// A GeoTIFF Project folder access let through keeps its files to the folder: a sidecar made
+    /// after the decision as a link out of it is refused as it is opened, while the GeoTIFF
+    /// itself is read. Full access's guard doesn't keep files to a folder.
+    #[cfg(unix)]
+    #[test]
+    fn decide_project_folder_guard_keeps_files_to_the_folder() {
+        use crate::tests::open_guard::{YOURSELF, assistant};
+        if crate::tests::isolate_process_test("policy::decide::tests::decide_project_folder_guard_keeps_files_to_the_folder") {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("rustgis-decide-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (folder, outside) = (root.join("maps"), root.join("outside"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        rustgis_plugins::store::set_dir(Some(root.join("plugins")));
+        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../map/testdata/qgis/generated/data");
+        let dem = folder.join("dem.tif");
+        std::fs::copy(data.join("dem.tif"), &dem).unwrap();
+        std::fs::write(outside.join("notes.xml"), "<PAMDataset/>").unwrap();
+        let mut s = Session::new(crate::Project::default());
+        s.grant_assistant_folder(crate::policy::GrantedFolder::new(&folder).unwrap());
+        let add = crate::policy::Call::command("layer.addData", serde_json::json!({"path": dem, "qgisStyle": false}));
+        let aux = folder.join("dem.tif.aux.xml");
+        for (level, kept) in [(AssistantAccess::ProjectFolder, true), (AssistantAccess::Full, false)] {
+            let scope = assistant(level);
+            let node = s.call_node(&scope, &add).unwrap();
+            let context = DecisionContext::default();
+            assert!(decide(&s, &scope, &node, &context) == Ok(Decision::Allow), "{level:?}");
+            std::os::unix::fs::symlink(outside.join("notes.xml"), &aux).unwrap();
+            let guard = open_guard(&context, &scope, &node, None).expect("the decision let the file through");
+            rustgis_data::open_guard::with_guard(Some(guard), || {
+                assert!(rustgis_data::provenance::read(&dem).is_ok(), "{level:?}");
+                let read = rustgis_data::provenance::read(&aux);
+                if kept {
+                    let error = read.unwrap_err().to_string();
+                    assert_eq!(error, rustgis_data::open_guard::outside(&aux, YOURSELF));
+                } else {
+                    assert!(read.is_ok(), "{level:?}");
+                }
+            });
+            std::fs::remove_file(&aux).unwrap();
+        }
+        // Rebuilding an approved guard whose context recorded no `inside` keeps the folder rule.
+        let scope = assistant(AssistantAccess::ProjectFolder);
+        let node = s.call_node(&scope, &add).unwrap();
+        let first = DecisionContext::default();
+        assert!(decide(&s, &scope, &node, &first) == Ok(Decision::Allow));
+        let approved = open_guard(&first, &scope, &node, None).expect("project folder guard");
+        let fresh = DecisionContext::default();
+        fresh.check_for_guard(&node);
+        let rebuilt = open_guard(&fresh, &scope, &node, Some(approved)).expect("rebuilt guard");
+        std::os::unix::fs::symlink(outside.join("notes.xml"), &aux).unwrap();
+        rustgis_data::open_guard::with_guard(Some(rebuilt), || {
+            let error = rustgis_data::provenance::read(&aux).unwrap_err().to_string();
+            assert_eq!(error, rustgis_data::open_guard::outside(&aux, YOURSELF));
+        });
+        std::fs::remove_file(&aux).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

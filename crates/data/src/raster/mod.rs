@@ -6,12 +6,14 @@
 //! larger than [`max_samples`]; cloud-optimised GeoTIFFs fall back to their largest overview that
 //! fits.
 
+pub mod aig;
 pub mod ascii;
 pub mod cog;
 pub mod cogwrite;
 pub mod crs;
 pub mod crs_search;
 mod decoded;
+mod deflate;
 pub mod dted;
 #[cfg(not(target_arch = "wasm32"))]
 mod file_revision;
@@ -29,6 +31,8 @@ mod image_grid;
 mod lerc;
 mod lzw;
 mod mask;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod mosaic;
 pub mod pam;
 #[cfg(feature = "pdf")]
 pub mod pdf;
@@ -43,6 +47,7 @@ use std::path::Path;
 
 pub use cogwrite::{ExportOptions, ExportSummary, PixelType};
 pub use crs::{Crs, Transformer};
+use image::metadata::Orientation;
 pub use image_grid::ImageGrid;
 pub use reproject::Reprojection;
 use rustgis_geom::{Coord, Extent};
@@ -185,6 +190,21 @@ pub fn is_elevation_name(name: &str) -> bool {
 pub fn is_raster_name(name: &str) -> bool {
     let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     READ_EXTENSIONS.contains(&ext.as_str()) || ext == "pdf"
+}
+
+/// Raster file types read through GDAL on the desktop. Kept target-independent so both desktop
+/// and browser builds recognize these extensions (for example, refusing GrADS `"ctl"` on `.nc`
+/// or `.hdf` files). (Not `.vrt`, which can point GDAL at any file on the machine, nor `.xyz`,
+/// more often a point cloud than a grid.)
+pub const GDAL_RASTER_EXTENSIONS: &[&str] = &[
+    "jp2", "j2k", "img", "dem", "nc", "nc4", "hdf", "hdf5", "h5", "he5", "bil", "bsq", "bip", "envi", "grd", "rst", "sdat", "kea", "ers",
+    "ntf", "nitf", "ecw", "sid", "gsb", "bt", "rsw",
+];
+
+/// Whether a file name is a raster read through GDAL ([`GDAL_RASTER_EXTENSIONS`]).
+pub fn is_gdal_raster_name(name: &str) -> bool {
+    let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    GDAL_RASTER_EXTENSIONS.contains(&ext.as_str())
 }
 
 /// Why GeoPackage raster tables aren't read in the browser build.
@@ -569,11 +589,13 @@ struct Tally {
 /// million.
 const PARALLEL_VALUES: usize = 1 << 20;
 
-/// Whether `x` is a whole number: `x.fract() == 0.0`, without the call to the C library
-/// that `fract` makes where the processor has no instruction for it (x86-64's baseline). From 2⁵²
-/// up every `f64` is whole.
-fn is_whole(x: f64) -> bool {
-    x.is_finite() && (x.abs() >= 4_503_599_627_370_496.0 || x == x as i64 as f64)
+/// Whether `x` is a whole number an `i64` holds, as a band's distinct values are kept: `x.fract()
+/// == 0.0`, without the call to the C library that `fract` makes where the processor has no
+/// instruction for it (x86-64's baseline). From 2⁵² up every `f64` is whole; past `i64`'s range
+/// (a GrADS `UNDEF` of −1e30 kept as a value) one is taken as not, as a fraction is, so it never
+/// turns into another number as a class.
+pub fn is_whole(x: f64) -> bool {
+    (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&x) && (x.abs() >= 4_503_599_627_370_496.0 || x == x as i64 as f64)
 }
 
 /// `x.round()` for `x` from 0 to 2⁵², halves away from zero, without the call to the C library
@@ -1124,6 +1146,9 @@ pub struct Raster {
     /// Whether the pixels come from a reduced-resolution overview: the size, in the file's pixels,
     /// of what was read (the file's, or a part's, [`read_path_part`]).
     pub overview: Option<(u32, u32)>,
+    /// A JPEG scan's display transform. Even an unturned JPEG can retain
+    /// a sampling step after its pixels are embedded as a GeoTIFF.
+    scan_orientation: Option<Orientation>,
     /// With `overview`, whether the pixels are every `step`-th of the file's, from its top-left
     /// corner (a picture too large to read whole): each then spans exactly `step` of its pixels,
     /// where an overview's span its size over the file's. 1 otherwise.
@@ -1182,6 +1207,9 @@ pub struct Raster {
     /// By band, the scale and offset the file gives it ([`Raster::apply_pam`]) and where from,
     /// not yet applied: [`Raster::to_physical`] applies them. Empty when none is given.
     scales: Vec<Option<(pam::Scaling, String)>>,
+    /// Whether [`grads::keep_undef`] took this grid's no-data value away to keep cells equal to
+    /// `UNDEF` as values: what a reload or relink checks to keep or drop the layer's choice.
+    pub(crate) undef_kept: bool,
     /// The notices [`Raster::apply_pam`] left in `lost` that they aren't applied, which
     /// [`Raster::to_physical`] takes back.
     unscaled_said: Vec<String>,
@@ -1376,6 +1404,7 @@ impl Raster {
             #[cfg(not(target_arch = "wasm32"))]
             source_pam: None,
             overview: None,
+            scan_orientation: None,
             step: 1,
             posts: false,
             georeferenced: true,
@@ -1390,6 +1419,7 @@ impl Raster {
             in_physical_units: false,
             applied_scales: Vec::new(),
             scales: Vec::new(),
+            undef_kept: false,
             unscaled_said: Vec::new(),
             transformer,
             extent: Extent::EMPTY,
@@ -1593,6 +1623,26 @@ impl Raster {
         &self.scales
     }
 
+    /// What [`Raster::to_physical`] would apply now, by band, without applying it: none for a
+    /// band it would leave as stored.
+    pub fn applicable_scales(&self) -> Vec<Option<pam::Scaling>> {
+        let palette = matches!(self.color, ColorHint::Palette(_));
+        let alpha = self.color.alpha(self.bands.len()).is_some();
+        let taken = |band: &Band, s: &pam::Scaling| unscaled_because(palette, !band.classes.is_empty(), alpha, s).is_none();
+        self.bands.iter().zip(&self.scales).map(|(band, given)| given.as_ref().map(|(s, _)| *s).filter(|s| taken(band, s))).collect()
+    }
+
+    /// Whether [`Raster::to_physical`] would change a value: some band has a pending scale that is not left as
+    /// stored (a colour table, named classes, an alpha band or a scale that can't be applied).
+    pub fn has_applicable_scale(&self) -> bool {
+        let palette = matches!(self.color, ColorHint::Palette(_));
+        let alpha = self.color.alpha(self.bands.len()).is_some();
+        self.scales.iter().enumerate().any(|(i, given)| {
+            let classes = self.bands.get(i).is_some_and(|b| !b.classes.is_empty());
+            given.as_ref().is_some_and(|(scaling, _)| unscaled_because(palette, classes, alpha, scaling).is_none())
+        })
+    }
+
     /// Applies the scales and offsets [`Raster::apply_pam`] found, in place: each valid value `v`
     /// of such a band becomes `v × scale + offset`, so the values are in the units the file says
     /// they mean, and the raster is `Float32`. No-data is compared before scaling, as GDAL defines
@@ -1711,6 +1761,16 @@ impl Raster {
         }
     }
 
+    /// The same coordinate requirement with a readable coded diagnostic for command callers.
+    pub fn require_coordinates_coded(&self) -> std::result::Result<(), String> {
+        self.require_coordinates().map_err(|detail| {
+            crate::error::ErrorCode::MissingGeoreferencing.message(format!(
+                "The raster '{}' has no map location. Georeference it before using it in this operation.\n\n{detail}",
+                self.name
+            ))
+        })
+    }
+
     /// This raster as a scan: its pixels with no coordinates, as `"as": "scan"` opens a picture.
     pub fn into_scan(mut self) -> Result<Raster> {
         if self.georeferenced {
@@ -1729,6 +1789,181 @@ impl Raster {
             }
         }
         Ok(self)
+    }
+
+    /// The size of the whole file in its own pixels: what an `overview` read stands for (or the pixels held), with the
+    /// sides swapped for a scan turned by its EXIF orientation, which is drawn the other way round.
+    pub fn file_size(&self) -> (u32, u32) {
+        let (w, h) = self.overview.unwrap_or((self.width, self.height));
+        oriented_size(self.scan_orientation.unwrap_or(Orientation::NoTransforms), w, h)
+    }
+
+    /// Maps control points in file order to the samples held in display order.
+    pub fn file_grid(&self) -> SampleGrid {
+        SampleGrid { width: self.width, height: self.height, orientation: self.scan_orientation.unwrap_or(Orientation::NoTransforms) }
+    }
+
+    /// The same grid as drawn, for operations on its map coordinates.
+    pub fn display_grid(&self) -> SampleGrid {
+        SampleGrid { orientation: Orientation::NoTransforms, ..self.file_grid() }
+    }
+
+    /// A click on the displayed image in the original file's pixel coordinates.
+    /// The upper-left corner is (0, 0) and pixel centres are at half integers.
+    pub fn file_position(&self, col: f64, row: f64) -> (f64, f64) {
+        // Sampling precedes the turn. Undo it on the same grid, including the
+        // last partial cell, before scaling back to the file as the fit does.
+        let (x, y) = to_stored(self.file_grid().orientation, f64::from(self.width), f64::from(self.height), col, row);
+        let (sx, sy) = self.file_pixels();
+        let (ox, oy) = self.file_origin();
+        (x * sx + ox, y * sy + oy)
+    }
+
+    /// The displayed column and row of a point given in the original file's pixels: the way back of
+    /// [`Raster::file_position`], for drawing a control point on the image.
+    pub fn display_position(&self, file_col: f64, file_row: f64) -> (f64, f64) {
+        let (sx, sy) = self.file_pixels();
+        let (ox, oy) = self.file_origin();
+        let (x, y) = ((file_col - ox) / sx, (file_row - oy) / sy);
+        from_stored(self.file_grid().orientation, f64::from(self.width), f64::from(self.height), x, y)
+    }
+
+    /// Whether this scan's box is for the EXIF-oriented pixels (#5100).
+    pub fn scan_exif(&self) -> bool {
+        self.file_grid().orientation != Orientation::NoTransforms
+    }
+
+    /// The original file grid for a turned, mirrored or reduced JPEG.
+    pub fn scan_mapping(&self) -> Option<ScanExif> {
+        let orientation = self.scan_orientation?;
+        let reduction = self.overview.map(|(w, h)| (w, h, self.step));
+        (orientation != Orientation::NoTransforms || reduction.is_some())
+            .then_some(ScanExif { orientation: orientation.to_exif(), reduction })
+    }
+
+    /// The embedded GeoTIFF already holds the displayed pixels. Only their
+    /// correspondence to control points in the JPEG needs restoring.
+    pub fn with_scan_mapping(mut self, mapping: ScanExif) -> Result<Raster> {
+        self.scan_orientation =
+            Some(Orientation::from_exif(mapping.orientation).ok_or_else(|| DataError::Format("invalid saved JPEG orientation".into()))?);
+        if let Some((w, h, step)) = mapping.reduction {
+            let size = self.overview.unwrap_or((self.width, self.height));
+            if step == 0 || (w.div_ceil(step), h.div_ceil(step)) != size {
+                return Err(DataError::Format("the saved scan size does not match the embedded raster".into()));
+            }
+            self.step = self.step.checked_mul(step).ok_or_else(|| DataError::Format("invalid saved scan step".into()))?;
+            self.overview = Some((w, h));
+        }
+        Ok(self)
+    }
+
+    /// Reopen in the pixel order the saved box was chosen for. Even the aspect ratio
+    /// of a scan cannot tell us about a mirror or a half turn.
+    pub fn into_saved_scan(self, bbox: [f64; 4], exif: Option<ScanExif>) -> Result<Raster> {
+        let mut scan = self.into_scan()?;
+        if let Some(saved) = exif {
+            // A linked JPEG can change its tag without changing dimensions.
+            // Its step, unlike its orientation, follows the current memory budget.
+            if scan.scan_orientation.map(|o| o.to_exif()) != Some(saved.orientation) {
+                return Err(DataError::Format(
+                    "the JPEG orientation changed since placement: restore the original file or add it again".into(),
+                ));
+            }
+        } else {
+            scan.restore_stored_pixels()?;
+        }
+        scan.place(bbox)?;
+        Ok(scan)
+    }
+
+    /// A north-up world file and an older scan placement both address the stored pixels.
+    /// Follow each permutation cycle once in all bands together, using one bit per pixel
+    /// in place of a second raster. A cancelled placement returns the original scan.
+    fn restore_stored_pixels(&mut self) -> Result<()> {
+        if !self.scan_exif() {
+            return Ok(());
+        }
+        let (w, h) = (self.width as usize, self.height as usize);
+        let len = w.checked_mul(h).ok_or_else(|| no_memory(w, h))?;
+        if self.bands.iter().any(|b| b.data.len() != len) {
+            return Err(DataError::Format("the scan's bands don't match its size".into()));
+        }
+        let orientation = self.file_grid().orientation;
+        let (sw, sh) = oriented_size(orientation, self.width, self.height);
+        // Each index in the cycle maps to a pixel of the same checked grid, so
+        // both its bit and its sample are in bounds even for rectangular turns.
+        crate::progress::check()?;
+        let mut seen = filled(len.div_ceil(8), 1, 0u8)?;
+        let next = |i: usize| {
+            let (x, y) = to_stored(orientation, w - 1, h - 1, i % w, i / w);
+            y * sw as usize + x
+        };
+        let outside = || DataError::Format("the scan's orientation maps a pixel outside the image".into());
+        // Visit each pixel once on the way out and, if cancelled, once on the way back.
+        let mut mark = |i: usize, visited: bool| -> Result<bool> {
+            let byte = seen.get_mut(i / 8).ok_or_else(outside)?;
+            let mask = 1 << (i % 8);
+            if (*byte & mask != 0) == visited {
+                return Ok(false);
+            }
+            *byte ^= mask;
+            Ok(true)
+        };
+        let mut swap = |a, b| -> Result<()> {
+            if a >= len || b >= len {
+                return Err(outside());
+            }
+            for band in &mut self.bands {
+                band.data.swap(a, b);
+            }
+            Ok(())
+        };
+        // A rectangular turn can have a single very long cycle. Check both
+        // inside a cycle and across already visited positions.
+        const BATCH: usize = 8192;
+        // The enclosing read owns the progress count. Only check for cancellation here.
+        let mut pending = 0;
+        let mut started = 0;
+        let moved = (|| {
+            for start in 0..len {
+                if start != 0 && start % BATCH == 0 {
+                    crate::progress::check()?;
+                }
+                started = start + 1;
+                let mut i = start;
+                while mark(i, true)? {
+                    i = next(i);
+                    if i != start {
+                        swap(start, i)?;
+                    }
+                    pending += 1;
+                    if pending == BATCH {
+                        crate::progress::check()?;
+                        pending = 0;
+                    }
+                }
+            }
+            crate::progress::check()
+        })();
+        if let Err(e) = moved {
+            // Each visited position sent its sample to next(i). Pull it back
+            // along the same edges, including a partially completed cycle.
+            for start in 0..started {
+                let mut i = start;
+                while mark(i, false)? {
+                    let dest = next(i);
+                    if dest != start {
+                        swap(i, dest)?;
+                    }
+                    i = dest;
+                }
+            }
+            return Err(e);
+        }
+        (self.width, self.height) = (sw, sh);
+        self.overview = self.overview.map(|(w, h)| oriented_size(orientation, w, h));
+        self.scan_orientation = Some(Orientation::NoTransforms);
+        Ok(())
     }
 
     /// Stretches a scan over a longitude/latitude box (west, south, east, north), as the
@@ -1789,6 +2024,25 @@ impl Raster {
         r
     }
 
+    /// This raster, made of the same pixels as `from` on another grid, as the file's pixels see them:
+    /// read at the same step, of the same file, so a pixel of either is the same place in the file.
+    /// `from` must have this raster's width and height: nothing checks it, and the file grid would
+    /// describe pixels these don't match.
+    pub fn with_file_grid_of(mut self, from: &Raster) -> Raster {
+        (self.step, self.overview, self.posts) = (from.step, from.overview, from.posts);
+        self.scan_orientation = from.scan_orientation;
+        self
+    }
+
+    /// As [`Self::with_file_grid_of`] when copied in file order for a north-up fit.
+    pub fn with_stored_grid_of(mut self, from: &Raster) -> Raster {
+        self.step = from.step;
+        self.posts = from.posts;
+        self.overview = from.overview.map(|(w, h)| oriented_size(from.file_grid().orientation, w, h));
+        self.scan_orientation = from.scan_orientation.map(|_| Orientation::NoTransforms);
+        self
+    }
+
     /// For other crates' tests: this raster as if read at every `step`-th pixel of a file of
     /// `full` pixels, as the readers mark one read within the memory budget.
     #[doc(hidden)]
@@ -1819,11 +2073,17 @@ impl Raster {
             return Err((Box::new(self), "only a raster with no coordinates can be placed".into()));
         }
         let (sx, sy) = self.file_pixels();
-        let (affine, transformer) = match world_placement(wf, crs, self.width, self.height, (sx, sy)) {
+        // The world file always refers to the original grid, even when applied
+        // separately to a JPEG already opened as a scan.
+        let (w, h) = self.file_grid().size();
+        let (affine, transformer) = match world_placement(wf, crs, w, h, (sx, sy)) {
             Ok(placed) => placed,
             Err(why) => return Err((Box::new(self), why)),
         };
         let mut r = if wf.is_north_up() {
+            if let Err(e) = self.restore_stored_pixels() {
+                return Err((Box::new(self), e.to_string()));
+            }
             self.transform = GeoTransform { origin_x: affine[0], origin_y: affine[3], pixel_width: affine[1], pixel_height: affine[5] };
             self.crs = crs;
             self.transformer = transformer;
@@ -1832,7 +2092,7 @@ impl Raster {
         } else {
             // The bands are only read, so a picture that can't be turned comes back as it was.
             let data: Vec<&[f32]> = self.bands.iter().map(|b| b.data.as_slice()).collect();
-            let (data, ow, oh, t) = match north_up(&data, self.width, self.height, affine, max) {
+            let (data, ow, oh, t) = match north_up_from(&data, self.file_grid(), affine, max) {
                 Ok(turned) => turned,
                 Err(e) => return Err((Box::new(self), e.to_string())),
             };
@@ -1852,7 +2112,10 @@ impl Raster {
             // cell of its pixels' area, as `north_up` sizes a grid).
             let [_, xc, xr, _, yc, yr] = wf.affine();
             let file_cell = (xc * yr - xr * yc).abs().sqrt();
-            r.overview = self.overview.map(|(fw, fh)| turned_size([xc, xr, yc, yr], fw, fh));
+            r.overview = self.overview.map(|(fw, fh)| {
+                let (fw, fh) = oriented_size(self.file_grid().orientation, fw, fh);
+                turned_size([xc, xr, yc, yr], fw, fh)
+            });
             // Each turned cell is exactly `step` of the file's pixels across, unless the turned
             // grid had to be made coarser to fit; then the sizes' ratio is the scale.
             let exact = (r.transform.pixel_width.abs() / (f64::from(self.step) * file_cell) - 1.0).abs() < 1e-9;
@@ -1867,6 +2130,8 @@ impl Raster {
             r
         };
         r.georeferenced = true;
+        // Placement after decoding has the same notice policy as opening with the sidecar.
+        r.lost.retain(|n| n.loss != Some(crate::loss::LossCode::DroppedPhotoPosition));
         Ok(r)
     }
 
@@ -1939,6 +2204,12 @@ impl Raster {
         self.pixel_at_world(self.transformer.from_lonlat(lonlat)?)
     }
 
+    /// The fractional column and row under a longitude/latitude point, on or off the raster.
+    pub fn pixel_position(&self, lonlat: Coord) -> Option<(f64, f64)> {
+        let (col, row) = self.transform.to_pixel(self.transformer.from_lonlat(lonlat)?);
+        Some((self.wrap_col(col), row))
+    }
+
     /// The pixel under a place in the raster's own system.
     pub fn pixel_at_world(&self, w: Coord) -> Option<(i64, i64)> {
         let (c, r) = self.transform.to_pixel(w);
@@ -1959,6 +2230,56 @@ impl Raster {
         if wrapped < w { wrapped } else { c }
     }
 
+    /// The columns a whole turn of 360° spans, on a grid whose system puts a longitude past 180° a
+    /// turn away from the same place's within -180..180°: a geographic one, and Web Mercator.
+    /// `None` for any other, whose projection gives one place for both.
+    pub fn turn_cols(&self) -> Option<f64> {
+        let turn = match self.crs {
+            Crs::WebMercator => std::f64::consts::TAU * rustgis_geom::MERCATOR_R,
+            _ if self.transformer.is_geographic() => 360.0,
+            _ => return None,
+        };
+        Some(turn / self.transform.pixel_width.abs())
+    }
+
+    /// Whether the last column repeats the first, the same ground a whole turn round: a world grid
+    /// in degrees or in Web Mercator whose cells are centred on -180° and on 180° (edge centres one
+    /// turn apart within coordinate-rounding tolerance, matching [`Raster::edge_cols`]). Counted in
+    /// the file's columns, not those of an overview of it.
+    pub fn repeats_column(&self) -> bool {
+        let file_w = f64::from(self.overview.map_or(self.width, |o| o.0));
+        if file_w < 2.0 {
+            return false;
+        }
+        let sx = self.file_pixels().0;
+        self.turn_cols().is_some_and(|turn| {
+            let file_turn = turn * sx;
+            let tol = (file_turn * 1e-9).min(0.01);
+            ((file_w - file_turn) - 1.0).abs() <= tol
+        })
+    }
+
+    /// The other of the two columns that hold the same ground ([`Raster::repeats_column`]), for
+    /// `col` one of them. `None` on an overview, whose edge columns hold other ground too.
+    pub fn repeated_col(&self, col: i64) -> Option<i64> {
+        let last = i64::from(self.width) - 1;
+        let other = match col {
+            0 => last,
+            c if c == last => 0,
+            _ => return None,
+        };
+        (self.overview.is_none() && self.repeats_column()).then_some(other)
+    }
+
+    /// How far past the grid's west or east edge, in columns, a point is still taken as on it, a
+    /// rounding away: in a system in degrees or metres about 4 cm at the equator, and in any no more
+    /// than a hundredth of a column. A world grid's edges are often given to the centimetre
+    /// (20037508.34 m, 3 mm short of 180° in Web Mercator).
+    pub fn edge_cols(&self) -> f64 {
+        let round = if self.transformer.is_geographic() { 360.0 } else { std::f64::consts::TAU * rustgis_geom::MERCATOR_R };
+        (round * 1e-9 / self.transform.pixel_width.abs()).min(0.01)
+    }
+
     /// The width in columns of a geographic grid spanning exactly one turn of 360°, whose columns
     /// go round (its last is next to its first); `None` for any other grid. Its span is compared,
     /// rather than truncating `360 / pixel_width`: a regional grid can end partway through that
@@ -1971,28 +2292,56 @@ impl Raster {
     /// The value of `band` at a longitude/latitude point, read bilinearly between the four cell
     /// centres around it, in the raster's own system: the nearest cell's where one of the four is
     /// no-data or off the grid, and `None` where that one is too. A grid stored from 0 to 360° is
-    /// read at a western longitude in its columns past 180° ([`Raster::wrap_col`]); a geographic
-    /// grid spanning exactly one turn is read across its seam, between its last column and its
-    /// first, as the map draws it. The elevation profiles read this (`profile.*`, and a layout's
-    /// profiles beside a map frame, #2863).
+    /// read at a western longitude in its columns past 180° ([`Raster::wrap_col`]), and a Web
+    /// Mercator one at a longitude a turn round where it has that place and not the one given
+    /// (#4593); a geographic grid spanning exactly one turn is read across its seam, between its
+    /// last column and its first, as the map draws it. A point on the grid's west or east edge
+    /// ([`Raster::edge_cols`]), as 180° is on a world grid, is on it. On a grid whose last column
+    /// repeats its first ([`Raster::repeats_column`]), a cell of one of them with no data takes the
+    /// other's value (#4853). The elevation profiles read this (`profile.*`, and a layout's profiles
+    /// beside a map frame, #2863).
     pub fn bilinear(&self, band: usize, lonlat: Coord) -> Option<f64> {
         let w = self.transformer.from_lonlat(lonlat)?;
         let (x, y) = self.transform.to_pixel(w);
-        let (x, y) = (self.wrap_col(x) - 0.5, y - 0.5);
-        let (c0, r0) = (x.floor() as i64, y.floor() as i64);
-        let (fx, fy) = (x - c0 as f64, y - r0 as f64);
-        // One turn wide: its columns go round.
-        let turn = self.full_turn_width();
-        let v = |c: i64, r: i64| {
-            let c = turn.map_or(c, |w| if c < 0 || c >= w { c.rem_euclid(w) } else { c });
-            self.value(band, c, r).map(f64::from)
+        // Off the grid, the same place whole turns round, where the grid has it. One on its west or
+        // east edge, or a rounding past it, is on it. (Not so its top and bottom: Web Mercator puts
+        // every place past 85.05° on those of a world grid.)
+        let edge = self.edge_cols();
+        let on_grid = |x: &f64| (-edge..=f64::from(self.width) + edge).contains(x);
+        let turned = |turn: f64| [x.rem_euclid(turn), x.rem_euclid(turn) - turn].into_iter().find(on_grid);
+        // One turn wide: its columns go round, so its two edges are one place.
+        let full = self.full_turn_width();
+        let x = match full {
+            Some(w) => x.rem_euclid(w as f64),
+            None if on_grid(&x) => x,
+            None => self.turn_cols().and_then(turned).unwrap_or(x),
         };
-        match (v(c0, r0), v(c0 + 1, r0), v(c0, r0 + 1), v(c0 + 1, r0 + 1)) {
-            (Some(a), Some(b), Some(c), Some(d)) => {
-                Some(a * (1.0 - fx) * (1.0 - fy) + b * fx * (1.0 - fy) + c * (1.0 - fx) * fy + d * fx * fy)
+        let read = |x: f64| {
+            // The nearest column, read where the four cells don't all have a value: the edge's is
+            // the one inside it.
+            let near = (x - 0.5).round() as i64;
+            let near = if full.is_none() && on_grid(&x) { near.clamp(0, (i64::from(self.width) - 1).max(0)) } else { near };
+            let (x, y) = (x - 0.5, y - 0.5);
+            let (c0, r0) = (x.floor() as i64, y.floor() as i64);
+            let (fx, fy) = (x - c0 as f64, y - r0 as f64);
+            let v = |c: i64, r: i64| {
+                let c = full.map_or(c, |w| if c < 0 || c >= w { c.rem_euclid(w) } else { c });
+                let value = self.value(band, c, r);
+                value.or_else(|| self.value(band, self.repeated_col(c)?, r)).map(f64::from)
+            };
+            match (v(c0, r0), v(c0 + 1, r0), v(c0, r0 + 1), v(c0 + 1, r0 + 1)) {
+                (Some(a), Some(b), Some(c), Some(d)) => {
+                    Some(a * (1.0 - fx) * (1.0 - fy) + b * fx * (1.0 - fy) + c * (1.0 - fx) * fy + d * fx * fy)
+                }
+                _ => v(near, y.round() as i64),
             }
-            _ => v(x.round() as i64, y.round() as i64),
-        }
+        };
+        // An overview of a grid that repeats a column has both in cells wider than they are: no data
+        // in one, and the same place is read a turn round, where the overview has it.
+        read(x).or_else(|| {
+            let turn = self.turn_cols().filter(|_| self.overview.is_some() && self.repeats_column())?;
+            [x - turn, x + turn].into_iter().find(on_grid).and_then(read)
+        })
     }
 
     /// Cell size in the raster's units (x, y).
@@ -2027,6 +2376,34 @@ impl Raster {
             (x, y)
         }
     }
+
+    /// Whether the raster's native first axis is north/south (for example `+axis=neu`), so
+    /// latitude varies across columns rather than rows.
+    pub fn mercator_north_first(&self) -> bool {
+        self.transformer.axis_directions()[0].1 != 0.0
+    }
+
+    /// Ground cell size `(dx, dy)` at `row`'s centre for a Mercator raster: the stored cell size
+    /// multiplied by [`Crs::mercator_ground_scale`] at that row's centre latitude. `None` for any
+    /// non-Mercator coordinate system or a row whose latitude cannot be found.
+    pub fn mercator_row_cell_size(&self, row: usize) -> Option<(f64, f64)> {
+        let (x, y) = self.cell_size();
+        let at = self.transform.to_world(f64::from(self.width) * 0.5, row as f64 + 0.5);
+        let lat = self.transformer.to_lonlat_unnoted(at)?.y;
+        let scale = self.crs.mercator_ground_scale(lat)?;
+        Some((x * scale, y * scale))
+    }
+
+    /// Ground cell size `(dx, dy)` at `col`'s centre for a north-first Mercator raster (such as
+    /// `+axis=neu`), where latitude varies across columns. `None` for any non-Mercator coordinate
+    /// system or a column whose latitude cannot be found.
+    pub fn mercator_col_cell_size(&self, col: usize) -> Option<(f64, f64)> {
+        let (x, y) = self.cell_size();
+        let at = self.transform.to_world(col as f64 + 0.5, f64::from(self.height) * 0.5);
+        let lat = self.transformer.to_lonlat_unnoted(at)?.y;
+        let scale = self.crs.mercator_ground_scale(lat)?;
+        Some((x * scale, y * scale))
+    }
 }
 
 /// Reads a raster file by path: a picture with a world file beside it placed by it (#2075).
@@ -2059,6 +2436,20 @@ pub fn read_tiff_with_sidecar(file_name: &str, bytes: &[u8], pam: Option<&pam::P
 
 /// [`read_path`], applying a picture's world file when `world` is true.
 fn read_path_placing(path: &Path, world: bool, crs: Option<&str>) -> Result<Raster> {
+    read_path_placing_in(path, world, crs, true)
+}
+
+/// [`read_path_placing`], with or without the Arc/Info grid route (`grids`): a caller that can't check a grid's files
+/// before they are opened asks for none, so a folder is then what it was before that route, whatever it holds.
+fn read_path_placing_in(path: &Path, world: bool, crs: Option<&str>, grids: bool) -> Result<Raster> {
+    // An Arc/Info binary grid: its folder, or its `hdr.adf` (#4633). Before any reader chosen by a name's
+    // suffix: a folder called `rain.json`, `x.gpkg` or `elevation.parquet` is still a folder holding a grid.
+    #[cfg(not(target_arch = "wasm32"))]
+    if grids && let Some(read) = aig::read_path(path) {
+        return read;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = grids;
     // A GeoPackage: its first raster table, as `read_path_with` reads one by name.
     if is_gpkg_name(&path.to_string_lossy()) {
         #[cfg(not(target_arch = "wasm32"))]
@@ -2166,7 +2557,7 @@ fn read_path_placing(path: &Path, world: bool, crs: Option<&str>) -> Result<Rast
             // Converted once to a GeoTIFF in the cache; the layer still names this file.
             return read_converted(path, &gdal::convert(path, None, None)?);
         }
-        other => return Err(DataError::Unsupported(format!(".{other}"))),
+        other => return Err(DataError::NoReader(format!(".{other}"))),
     };
     // `apply_pam` takes the no-data of the bands the raster has, which the decoder may not have
     // left out of the rounded count: it left out the sidecar's no-data for all bands. When the two
@@ -2381,50 +2772,74 @@ pub fn read_path_part(path: &Path, part: Part, max: usize, same_as: Option<&Rast
 /// and says so when the world file places it differently. A world file the run's guard refuses,
 /// or a `.prj` it refuses that placing the picture consults, is the error instead: the read
 /// stops, saying why ([`crate::open_guard::check`]).
-pub fn apply_world_file(path: &Path, mut r: Raster) -> Result<Raster> {
+pub fn apply_world_file(path: &Path, r: Raster) -> Result<Raster> {
     let Some((found, read)) = world::beside(path) else { return Ok(r) };
+    // One the run's guard refuses stops the read, saying why (#4005).
+    if read.is_err() {
+        crate::open_guard::check(&found)?;
+    }
     let name = found.file_name().map_or_else(|| found.display().to_string(), |n| n.to_string_lossy().into_owned());
+    place_by_world_file(&name, read, r, || sidecar_crs(path), "put a .prj next to it", crate::loss::LossCode::DroppedPlacement)
+}
+
+/// `r` with the world file `name`, read as `read`, applied as [`apply_world_file`] applies one:
+/// in the coordinate system `crs` gives (the `.prj` beside it, and what it notes), or not, saying
+/// why with `loss`; `put_prj` says where a `.prj` goes when there is none. A `.prj` the run's
+/// guard refuses is the error.
+pub(crate) fn place_by_world_file(
+    name: &str,
+    read: std::result::Result<world::WorldFile, String>,
+    mut r: Raster,
+    crs: impl FnOnce() -> Result<(Option<Crs>, Vec<crate::loss::Note>)>,
+    put_prj: &str,
+    loss: crate::loss::LossCode,
+) -> Result<Raster> {
     let unplaced = "it opens without coordinates";
     let wf = match read {
         Ok(wf) => wf,
         Err(e) => {
-            // One the run's guard refuses stops the read, saying why (#4005).
-            crate::open_guard::check(&found)?;
             let then = if r.georeferenced { "the GeoTIFF's own coordinates are used" } else { unplaced };
-            r.lost.push(format!("the world file {name} can't be read ({e}): {then}"));
+            r.lost.push(crate::loss::Note::loss(loss, format!("the world file {name} can't be read ({e}): {then}")));
             return Ok(r);
         }
     };
     if r.georeferenced {
         if !world_file_agrees(&r, &wf) {
-            r.lost.push(format!("the world file {name} places it differently from the GeoTIFF's own tags, which are used"));
+            r.lost.push(crate::loss::Note::loss(
+                loss,
+                format!("the world file {name} places it differently from the GeoTIFF's own tags, which are used"),
+            ));
         }
         return Ok(r);
     }
-    let (crs, note) = match sidecar_crs(path) {
+    let (crs, note) = match crs() {
         Ok(found) => found,
         // A `.prj` the run's guard refuses stops the read too.
         Err(DataError::Io(e)) if crate::open_guard::refusal(&e) => return Err(DataError::Io(e)),
         Err(e) => {
-            r.lost.push(format!("the world file {name} isn't used ({e}): {unplaced}"));
+            r.lost.push(crate::loss::Note::loss(loss, format!("the world file {name} isn't used ({e}): {unplaced}")));
             return Ok(r);
         }
     };
     let Some(crs) = crs else {
-        let why = note.map_or_else(String::new, |n| format!(" (the .prj file: {})", n.as_str()));
-        r.lost.push(format!(
-            "the world file {name} places it, but no .prj beside it says the coordinate system{why}: {unplaced}; put a .prj next to it and add it again"
+        let why = note.first().map_or_else(String::new, |n| format!(" (the .prj file: {})", n.as_str()));
+        r.lost.push(crate::loss::Note::loss(
+            loss,
+            format!(
+                "the world file {name} places it, but no .prj beside it says the coordinate system{why}: {unplaced}; {put_prj} and add it again"
+            ),
         ));
         return Ok(r);
     };
     match r.placed_by_world_file(&wf, crs) {
         Ok(mut r) => {
-            r.lost.extend(note.map(|n| n.prefixed("the .prj file")));
+            r.lost.extend(note.into_iter().map(|n| n.prefixed("the .prj file")));
             Ok(r)
         }
         Err((r, why)) => {
+            crate::progress::check()?;
             let mut r = *r;
-            r.lost.push(format!("the world file {name} isn't used ({why}): {unplaced}"));
+            r.lost.push(crate::loss::Note::loss(loss, format!("the world file {name} isn't used ({why}): {unplaced}")));
             Ok(r)
         }
     }
@@ -2453,10 +2868,35 @@ pub fn read_path_with(path: &Path, subdataset: Option<&str>, crs: Option<&str>) 
     read_path_with_placing(path, subdataset, crs, true)
 }
 
+/// [`read_path`] for a caller that can't check an Arc/Info grid's files before they are opened (Mosaic Rasters): the
+/// grid route is not taken, in this very dispatch, so a folder is "not a regular file" whatever it holds or gains meanwhile.
+pub fn read_file_path(path: &Path) -> Result<Raster> {
+    read_path_placing_in(path, true, None, false)
+}
+
+/// [`read_path_with`] without the Arc/Info grid route, as [`read_file_path`] (a STAC mosaic's list).
+pub fn read_file_path_with(path: &Path, subdataset: Option<&str>, crs: Option<&str>) -> Result<Raster> {
+    read_path_with_placing_in(path, subdataset, crs, true, false)
+}
+
 /// [`read_path_with`], placing a picture by its world file, and a PDF page by its own coordinates,
 /// when `world` (a scan's reads pass `false`): a Zarr store's variable, a PDF's page or a GDAL
 /// file's subdataset by `subdataset`, else the file as [`read_path_placing`] reads it.
 fn read_path_with_placing(path: &Path, subdataset: Option<&str>, crs: Option<&str>, world: bool) -> Result<Raster> {
+    read_path_with_placing_in(path, subdataset, crs, world, true)
+}
+
+/// [`read_path_with_placing`], with or without the Arc/Info grid route (`grids`, see [`read_path_placing_in`]).
+fn read_path_with_placing_in(path: &Path, subdataset: Option<&str>, crs: Option<&str>, world: bool, grids: bool) -> Result<Raster> {
+    // An Arc/Info binary grid's folder or `hdr.adf` is read as one before any name's suffix sends it to another reader
+    // (#4633); the layer and coordinate system given are said to be ignored.
+    #[cfg(not(target_arch = "wasm32"))]
+    if grids && aig::is_grid_path(&path.to_string_lossy()) {
+        let ignored = elevation_ignores_path(&path.to_string_lossy(), subdataset, crs);
+        let mut r = read_path_placing_in(path, world, crs, grids)?;
+        r.lost.extend(ignored);
+        return Ok(r);
+    }
     // A GeoPackage raster table (tiles or 2D gridded coverage), reopened by its table name.
     // A coordinate system given is said to be ignored: the GeoPackage gives the table's.
     if is_gpkg_name(&path.to_string_lossy()) {
@@ -2470,6 +2910,14 @@ fn read_path_with_placing(path: &Path, subdataset: Option<&str>, crs: Option<&st
         }
         #[cfg(target_arch = "wasm32")]
         return Err(DataError::Unsupported(GPKG_RASTER_DESKTOP_ONLY.into()));
+    }
+    // A STAC ItemCollection of GeoTIFF tiles on this computer, read as one raster (#4543): the
+    // asset taken from each item is the layer's `subdataset`.
+    if is_mosaic_list(path) {
+        #[cfg(not(target_arch = "wasm32"))]
+        return mosaic::read(path, subdataset.map(str::trim).filter(|s| !s.is_empty()));
+        #[cfg(target_arch = "wasm32")]
+        return Err(DataError::Unsupported(MOSAIC_DESKTOP_ONLY.into()));
     }
     // A Zarr store's variable and slice (`t2m[time=3]`).
     #[cfg(not(target_arch = "wasm32"))]
@@ -2500,8 +2948,8 @@ fn read_path_with_placing(path: &Path, subdataset: Option<&str>, crs: Option<&st
     if (subdataset.is_some() || crs.is_some()) && gdal::is_gdal_raster_name(&path.to_string_lossy()) {
         return read_converted(path, &gdal::convert(path, subdataset, crs)?);
     }
-    let ignored = elevation_ignores(&path.to_string_lossy(), subdataset, crs);
-    let mut r = read_path_placing(path, world, crs)?;
+    let ignored = elevation_ignores_path(&path.to_string_lossy(), subdataset, crs);
+    let mut r = read_path_placing_in(path, world, crs, grids)?;
     r.lost.extend(ignored);
     Ok(r)
 }
@@ -2518,23 +2966,42 @@ fn unused_gps(exif: &[u8]) -> Option<crate::loss::Note> {
     ))
 }
 
+/// What a picture read without coordinates says of a GPS position it holds but that can't be read.
+fn unreadable_gps() -> crate::loss::Note {
+    crate::loss::Note::loss(
+        crate::loss::LossCode::DroppedPhotoPosition,
+        "its GPS position, if it has one, could not be read, so it wasn't used to place it: a picture read without coordinates takes none from its EXIF"
+            .to_string(),
+    )
+}
+
+/// Whether `path` names a raster mosaic list (`.json` or `.geojson`). The raster reader reads only
+/// paths it is told are rasters (`stac.addMosaic`, or a layer saved from it), so an ordinary JSON or
+/// GeoJSON file added as data stays a vector and cannot otherwise become a raster layer's path. A
+/// folder of such a name (a Zarr store) is not a list.
+pub fn is_mosaic_list(path: &Path) -> bool {
+    let name = path.to_string_lossy().to_ascii_lowercase();
+    (name.ends_with(".json") || name.ends_with(".geojson")) && !path.is_dir()
+}
+
+/// Why a raster mosaic cannot be passed to a tool by its layer's source path.
+pub const MOSAIC_TOOL_INPUT_REFUSAL: &str = "a raster mosaic's path is its tile list, not a raster file: join its downloaded tile GeoTIFFs with Analyze › Workflows › Mosaic Rasters (raster.mosaic), or run the tool on one tile; Export Raster writes the held overview when the layer is one";
+
+#[cfg(target_arch = "wasm32")]
+const MOSAIC_DESKTOP_ONLY: &str = "a raster mosaic names tile files on this computer, which the web app can't read: use the desktop app";
+
 /// What reading an SRTM tile or DTED file (`name`) with a subdataset (`"layer"`) or a coordinate
 /// system (`"crs"`) says: they hold one band and give their own coordinates, so neither applies,
 /// and the file is read without them. A command may give them, and so may a project saved when
 /// these files went through GDAL. `None` for other files, or when neither is given.
 ///
 /// A GrADS descriptor says the same of them: its first variable is read, as WGS 84.
+/// Name-only (never inspects the local filesystem, so uploads and byte imports stay independent of
+/// folders in the working directory); local path readers use [`elevation_ignores_path`].
 pub fn elevation_ignores(name: &str, subdataset: Option<&str>, crs: Option<&str>) -> Option<String> {
     let given = |v: Option<&str>| v.is_some_and(|v| !v.trim().is_empty());
     if grads::is_descriptor_name(name) {
-        const FIRST: &str = "a GrADS descriptor is read at its first variable, level and time";
-        const PLACE: &str = "a GrADS grid is read as WGS 84 longitude/latitude";
-        return match (given(subdataset), given(crs)) {
-            (true, true) => Some(format!("the \"layer\" and \"crs\" given are ignored: {FIRST}, and {PLACE}")),
-            (true, false) => Some(format!("the \"layer\" given is ignored: {FIRST}")),
-            (false, true) => Some(format!("the \"crs\" given is ignored: {PLACE}")),
-            (false, false) => None,
-        };
+        return grads_ignores(subdataset, crs);
     }
     if !is_elevation_name(name) {
         return None;
@@ -2548,6 +3015,37 @@ pub fn elevation_ignores(name: &str, subdataset: Option<&str>, crs: Option<&str>
         (false, true) => format!("the \"crs\" given is ignored: SRTM and DTED files {PLACE}"),
         (false, false) => return None,
     })
+}
+
+/// What a GrADS grid's read says of a `"layer"` (`subdataset`) or `"crs"` given, which it ignores:
+/// a `.ctl` (by [`elevation_ignores`]) or a data file read with a descriptor given as text alike.
+pub fn grads_ignores(subdataset: Option<&str>, crs: Option<&str>) -> Option<String> {
+    let given = |v: Option<&str>| v.is_some_and(|v| !v.trim().is_empty());
+    const FIRST: &str = "a GrADS descriptor is read at its first variable, level and time";
+    const PLACE: &str = "a GrADS grid is read as WGS 84 longitude/latitude";
+    match (given(subdataset), given(crs)) {
+        (true, true) => Some(format!("the \"layer\" and \"crs\" given are ignored: {FIRST}, and {PLACE}")),
+        (true, false) => Some(format!("the \"layer\" given is ignored: {FIRST}")),
+        (false, true) => Some(format!("the \"crs\" given is ignored: {PLACE}")),
+        (false, false) => None,
+    }
+}
+
+/// [`elevation_ignores`] for a file or folder on this computer (`path`): an Arc/Info grid folder
+/// (whose name may end in a descriptor's or elevation file's suffix) is checked first.
+pub fn elevation_ignores_path(path: &str, subdataset: Option<&str>, crs: Option<&str>) -> Option<String> {
+    let given = |v: Option<&str>| v.is_some_and(|v| !v.trim().is_empty());
+    if (given(subdataset) || given(crs)) && aig::is_grid_path(path) {
+        const GRID: &str =
+            "an Arc/Info grid holds one band, and its coordinates are read as WGS 84 longitude/latitude (its prj.adf isn't read yet)";
+        return match (given(subdataset), given(crs)) {
+            (true, true) => Some(format!("the \"layer\" and \"crs\" given are ignored: {GRID}")),
+            (true, false) => Some(format!("the \"layer\" given is ignored: {GRID}")),
+            (false, true) => Some(format!("the \"crs\" given is ignored: {GRID}")),
+            (false, false) => None,
+        };
+    }
+    elevation_ignores(path, subdataset, crs)
 }
 
 /// Reads the GeoTIFF GDAL converted `path` to, named and sourced as `path` (and its subdataset).
@@ -2605,14 +3103,96 @@ pub(crate) fn unreferenced(w: u32, h: u32) -> GeoTransform {
     }
 }
 
-/// Every `k`-th pixel of interleaved `ch`-sample pixels, one vector per band.
-fn deinterleave<T: Copy + Into<f32>>(raw: &[T], w: u32, h: u32, ch: usize, k: u32) -> Result<Vec<Vec<f32>>> {
-    let step = k.max(1) as usize;
-    let (ow, oh) = ((w as usize).div_ceil(step), (h as usize).div_ceil(step));
+/// Applying or undoing a quarter turn swaps the two axes.
+fn oriented_size(orientation: Orientation, w: u32, h: u32) -> (u32, u32) {
+    match orientation {
+        Orientation::Rotate90 | Orientation::Rotate270 | Orientation::Rotate90FlipH | Orientation::Rotate270FlipH => (h, w),
+        _ => (w, h),
+    }
+}
+
+/// Coordinates on the stored grid. For integer sample indices the last position
+/// is size - 1. Control points count from a corner, so the far edge is size.
+fn to_stored<T: Copy + std::ops::Sub<Output = T>>(orientation: Orientation, right: T, bottom: T, x: T, y: T) -> (T, T) {
+    match orientation {
+        Orientation::NoTransforms => (x, y),
+        Orientation::FlipHorizontal => (right - x, y),
+        Orientation::Rotate180 => (right - x, bottom - y),
+        Orientation::FlipVertical => (x, bottom - y),
+        Orientation::Rotate90FlipH => (y, x),
+        Orientation::Rotate90 => (y, right - x),
+        Orientation::Rotate270FlipH => (bottom - y, right - x),
+        Orientation::Rotate270 => (bottom - y, x),
+    }
+}
+
+/// The displayed coordinates of a point on the stored grid: [`to_stored`] undone.
+fn from_stored(orientation: Orientation, right: f64, bottom: f64, x: f64, y: f64) -> (f64, f64) {
+    match orientation {
+        Orientation::NoTransforms => (x, y),
+        Orientation::FlipHorizontal => (right - x, y),
+        Orientation::Rotate180 => (right - x, bottom - y),
+        Orientation::FlipVertical => (x, bottom - y),
+        Orientation::Rotate90FlipH => (y, x),
+        Orientation::Rotate90 => (right - y, x),
+        Orientation::Rotate270FlipH => (right - y, bottom - x),
+        Orientation::Rotate270 => (y, bottom - x),
+    }
+}
+
+/// The mapping back to a scan's file pixels when an extent placement embeds
+/// a GeoTIFF of the displayed pixels. The TIFF itself has no JPEG orientation.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct ScanExif {
+    orientation: u8,
+    /// Full display width, height and sampling step of a reduced scan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reduction: Option<(u32, u32, u32)>,
+}
+
+/// A grid of samples seen in file order (control points), or in display order
+/// (ordinary reprojection). The bands themselves always stay in display order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SampleGrid {
+    width: u32,
+    height: u32,
+    orientation: Orientation,
+}
+
+impl SampleGrid {
+    /// The number of columns and rows, possibly reduced from the original file.
+    pub fn size(self) -> (u32, u32) {
+        oriented_size(self.orientation, self.width, self.height)
+    }
+
+    /// The band index of a sample within this grid. Filter neighbours in file
+    /// order as well, including the choice of a pixel exactly on a boundary.
+    pub fn index(self, col: usize, row: usize) -> Option<usize> {
+        let inverse = match self.orientation {
+            Orientation::Rotate90 => Orientation::Rotate270,
+            Orientation::Rotate270 => Orientation::Rotate90,
+            other => other,
+        };
+        let (w, h) = self.size();
+        if col >= w as usize || row >= h as usize {
+            return None;
+        }
+        let (x, y) = to_stored(inverse, w as usize - 1, h as usize - 1, col, row);
+        y.checked_mul(self.width as usize)?.checked_add(x)
+    }
+}
+
+/// Sample every `k`-th stored pixel from the file's top left (the world file's
+/// origin), building the bands in display order without a second picture.
+fn deinterleave<T: Copy + Into<f32>>(raw: &[T], w: u32, h: u32, ch: usize, k: u32, orientation: Orientation) -> Result<Vec<Vec<f32>>> {
+    let (ow, oh) = oriented_size(orientation, w.div_ceil(k), h.div_ceil(k));
+    let (ow, oh) = (ow as usize, oh as usize);
     let mut bands: Vec<Vec<f32>> = (0..ch).map(|_| grid(ow, oh)).collect::<Result<_>>()?;
-    for row in (0..h as usize).step_by(step) {
-        for col in (0..w as usize).step_by(step) {
-            let at = (row * w as usize + col) * ch;
+    for row in 0..oh {
+        crate::progress::check()?;
+        for col in 0..ow {
+            let (x, y) = to_stored(orientation, ow - 1, oh - 1, col, row);
+            let at = (y * w as usize + x) * k as usize * ch;
             for (c, band) in bands.iter_mut().enumerate() {
                 band.push(raw.get(at + c).map_or(f32::NAN, |v| (*v).into()));
             }
@@ -2621,18 +3201,42 @@ fn deinterleave<T: Copy + Into<f32>>(raw: &[T], w: u32, h: u32, ch: usize, k: u3
     Ok(bands)
 }
 
+struct Picture<D> {
+    decoder: D,
+    jpeg_orientation: Option<Orientation>,
+    exif: Option<Vec<u8>>,
+}
+
+/// Scans and ground overlays both orient a JPEG before placing it in a box.
+/// Read the headers from the bounded decoder, regardless of the file name.
+fn picture_decoder<'a, R: std::io::BufRead + std::io::Seek + 'a>(
+    mut reader: image::ImageReader<R>,
+    mut limits: image::Limits,
+) -> image::ImageResult<Picture<impl image::ImageDecoder + 'a>> {
+    use image::ImageDecoder as _;
+    let jpeg = reader.format() == Some(image::ImageFormat::Jpeg);
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder()?;
+    // Charge the picture's own buffer as ImageReader::decode does.
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
+    let exif = if jpeg { decoder.exif_metadata()? } else { None };
+    let jpeg_orientation = if jpeg { Some(decoder.orientation()?) } else { None };
+    Ok(Picture { decoder, jpeg_orientation, exif })
+}
+
 /// Reads a PNG or JPEG as a raster with no coordinates (`georeferenced` is false): its bands as
 /// they are (grey, grey and alpha, RGB, RGBA; 8 or 16 bits). A picture is decoded whole, so one
 /// whose decoded size passes four times [`max_samples`] bytes is refused (save it as a TIFF); one
 /// with more than [`max_samples`] samples is read at every second pixel, with its `overview` set.
-/// A JPEG whose EXIF holds a GPS position says that it wasn't used (`DroppedPhotoPosition`).
+/// A JPEG follows its EXIF orientation and says when its GPS position wasn't used (`DroppedPhotoPosition`).
 pub fn read_scan<R: std::io::BufRead + std::io::Seek>(name: &str, source: R) -> Result<Raster> {
     read_scan_limited(name, source, max_samples())
 }
 
 /// [`read_scan`], holding at most `max` samples (the tests' small limit exercises the reduction).
 fn read_scan_limited<R: std::io::BufRead + std::io::Seek>(name: &str, mut source: R, max: usize) -> Result<Raster> {
-    use image::{DynamicImage as D, ImageDecoder as _};
+    use image::DynamicImage as D;
     use std::io::SeekFrom;
     let fail = |e: &dyn std::fmt::Display| DataError::Format(format!("{name}: {e}"));
     let too_large = || fail(&"the picture is too large to open: save it as a TIFF, which is read at a reduced size");
@@ -2646,23 +3250,19 @@ fn read_scan_limited<R: std::io::BufRead + std::io::Seek>(name: &str, mut source
     if len > allowance {
         return Err(too_large());
     }
-    let mut reader = image::ImageReader::new(source).with_guessed_format().map_err(|e| fail(&e))?;
+    // A JPEG's GPS position that can't be read is said, as one that wasn't used is: walked on its own, which stops at the EXIF.
+    let unreadable = crate::photo::position_unreadable(&mut source);
+    source.seek(SeekFrom::Start(0)).map_err(|e| fail(&e))?;
+    let reader = image::ImageReader::new(source).with_guessed_format().map_err(|e| fail(&e))?;
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(allowance);
-    reader.limits(limits.clone());
     let refused = |e: image::ImageError| match e {
         image::ImageError::Limits(_) => too_large(),
         e => fail(&e),
     };
-    let jpeg = reader.format() == Some(image::ImageFormat::Jpeg);
-    let mut decoder = reader.into_decoder().map_err(refused)?;
-    // The picture's own buffer is charged to the allowance, as `ImageReader::decode` does.
-    limits.reserve(decoder.total_bytes()).map_err(refused)?;
-    decoder.set_limits(limits).map_err(refused)?;
-    // The EXIF a JPEG's headers hold, whatever its name says. This parses again the headers that
-    // building the decoder accepted, with the same options, so it refuses no picture of its own.
-    let exif = if jpeg { decoder.exif_metadata().map_err(refused)? } else { None };
+    let Picture { decoder, jpeg_orientation, exif } = picture_decoder(reader, limits).map_err(refused)?;
     let img = D::from_decoder(decoder).map_err(refused)?;
+    let orientation = jpeg_orientation.unwrap_or(Orientation::NoTransforms);
     let img = if matches!(
         img,
         D::ImageLuma8(_)
@@ -2684,59 +3284,83 @@ fn read_scan_limited<R: std::io::BufRead + std::io::Seek>(name: &str, mut source
     // exactly when a > ⌊max / ch⌋.
     let k = step_within(w as usize, h as usize, max / ch.max(1)).and_then(|k| u32::try_from(k).ok()).ok_or_else(too_large)?;
     let (bands, color, data_type) = match &img {
-        D::ImageLuma8(i) => (deinterleave(i.as_raw(), w, h, ch, k)?, ColorHint::Gray, "UInt8"),
-        D::ImageLumaA8(i) => (deinterleave(i.as_raw(), w, h, ch, k)?, ColorHint::GrayAlpha, "UInt8"),
-        D::ImageRgb8(i) => (deinterleave(i.as_raw(), w, h, ch, k)?, ColorHint::Rgb { alpha: false }, "UInt8"),
-        D::ImageRgba8(i) => (deinterleave(i.as_raw(), w, h, ch, k)?, ColorHint::Rgb { alpha: true }, "UInt8"),
-        D::ImageLuma16(i) => (deinterleave(i.as_raw(), w, h, ch, k)?, ColorHint::Gray, "UInt16"),
-        D::ImageLumaA16(i) => (deinterleave(i.as_raw(), w, h, ch, k)?, ColorHint::GrayAlpha, "UInt16"),
-        D::ImageRgb16(i) => (deinterleave(i.as_raw(), w, h, ch, k)?, ColorHint::Rgb { alpha: false }, "UInt16"),
-        D::ImageRgba16(i) => (deinterleave(i.as_raw(), w, h, ch, k)?, ColorHint::Rgb { alpha: true }, "UInt16"),
+        D::ImageLuma8(i) => (deinterleave(i.as_raw(), w, h, ch, k, orientation)?, ColorHint::Gray, "UInt8"),
+        D::ImageLumaA8(i) => (deinterleave(i.as_raw(), w, h, ch, k, orientation)?, ColorHint::GrayAlpha, "UInt8"),
+        D::ImageRgb8(i) => (deinterleave(i.as_raw(), w, h, ch, k, orientation)?, ColorHint::Rgb { alpha: false }, "UInt8"),
+        D::ImageRgba8(i) => (deinterleave(i.as_raw(), w, h, ch, k, orientation)?, ColorHint::Rgb { alpha: true }, "UInt8"),
+        D::ImageLuma16(i) => (deinterleave(i.as_raw(), w, h, ch, k, orientation)?, ColorHint::Gray, "UInt16"),
+        D::ImageLumaA16(i) => (deinterleave(i.as_raw(), w, h, ch, k, orientation)?, ColorHint::GrayAlpha, "UInt16"),
+        D::ImageRgb16(i) => (deinterleave(i.as_raw(), w, h, ch, k, orientation)?, ColorHint::Rgb { alpha: false }, "UInt16"),
+        D::ImageRgba16(i) => (deinterleave(i.as_raw(), w, h, ch, k, orientation)?, ColorHint::Rgb { alpha: true }, "UInt16"),
         _ => return Err(fail(&"this pixel format isn't supported")),
     };
     drop(img);
+    let (w, h) = oriented_size(orientation, w, h);
     let (ow, oh) = (w.div_ceil(k), h.div_ceil(k));
     let mut r = Raster::new(name, ow, oh, bands, unreferenced(ow, oh), Crs::LonLat, None, color, data_type)?;
     r.georeferenced = false;
     r.overview = (k > 1).then_some((w, h));
     r.step = k;
-    r.lost.extend(exif.as_deref().and_then(unused_gps));
+    r.lost.extend(exif.as_deref().and_then(unused_gps).or_else(|| unreadable.then(unreadable_gps)));
+    r.scan_orientation = jpeg_orientation;
     Ok(r)
 }
 
-/// A picture (PNG or JPEG) laid over a longitude/latitude box (west, south, east, north) and
+/// A picture (PNG or JPEG) oriented by JPEG EXIF, laid over a longitude/latitude box (west, south, east, north) and
 /// turned `rotation` degrees counter-clockwise about its centre: an RGBA raster, as a KML ground
-/// overlay is. Pictures are at most 4096 pixels a side, turned ones at most 32 million pixels.
+/// overlay is. Pictures are at most 4096 pixels a side. After rotation the limits
+/// are 16,384 pixels a side and 32 million pixels in all.
 pub fn from_image(name: &str, bytes: &[u8], bbox: [f64; 4], rotation: f64) -> Result<Raster> {
-    let r = from_image_unrotated(name, bytes, bbox)?;
-    if !rotation.is_finite() || rotation.abs() < 1e-9 {
-        return Ok(r);
+    use image::ImageDecoder as _;
+    let [w, s, e, n] = bbox;
+    if !(w < e && s < n) {
+        return Err(DataError::Format(format!("{name}: an empty box")));
     }
-    rotate(&r, rotation)
-}
-
-/// A raster turned about its centre (in its own coordinates): the turned rectangle's bounding box,
-/// at the same pixel size, its corners transparent (nearest pixel).
-fn rotate(r: &Raster, degrees: f64) -> Result<Raster> {
-    let (w, h) = (f64::from(r.width), f64::from(r.height));
-    let (sin, cos) = degrees.to_radians().sin_cos();
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| DataError::Format(format!("{name}: {e}")))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(128 << 20);
+    let fail = |e: image::ImageError| DataError::Format(format!("{name}: {e}"));
+    let Picture { decoder, jpeg_orientation, .. } = picture_decoder(reader, limits).map_err(fail)?;
+    let orientation = jpeg_orientation.unwrap_or(Orientation::NoTransforms);
+    let (w0, h0) = decoder.dimensions();
+    let (width, height) = oriented_size(orientation, w0, h0);
+    let transform =
+        GeoTransform { origin_x: w, origin_y: n, pixel_width: (e - w) / f64::from(width), pixel_height: -(n - s) / f64::from(height) };
+    let decode = || image::DynamicImage::from_decoder(decoder).map(|img| img.into_rgba8()).map_err(fail);
+    let color = ColorHint::Rgb { alpha: true };
+    if !rotation.is_finite() || rotation.abs() < 1e-9 {
+        let img = decode()?;
+        let bands = deinterleave(img.as_raw(), w0, h0, 4, 1, orientation)?;
+        drop(img);
+        return Raster::new(name, width, height, bands, transform, Crs::LonLat, None, color, "UInt8");
+    }
+    // Check the turned box before decoding. Sample the original RGBA pixels
+    // directly so a rotated overlay never holds two sets of float bands.
+    let (w, h) = (f64::from(width), f64::from(height));
+    let (sin, cos) = rotation.to_radians().sin_cos();
     // The pixel grid is square in the picture; a turn in coordinates is a turn of the pixels
     // scaled by the cell's aspect.
-    let (px, py) = (r.transform.pixel_width, -r.transform.pixel_height);
-    let (cx, cy) = (r.transform.origin_x + w * px / 2.0, r.transform.origin_y - h * py / 2.0);
+    let (px, py) = (transform.pixel_width, -transform.pixel_height);
+    let (cx, cy) = (transform.origin_x + w * px / 2.0, transform.origin_y - h * py / 2.0);
     let corners =
         [(-w / 2.0 * px, -h / 2.0 * py), (w / 2.0 * px, -h / 2.0 * py), (w / 2.0 * px, h / 2.0 * py), (-w / 2.0 * px, h / 2.0 * py)];
     let turned: Vec<(f64, f64)> = corners.iter().map(|(x, y)| (x * cos - y * sin, x * sin + y * cos)).collect();
     let (min_x, max_x) = turned.iter().fold((f64::MAX, f64::MIN), |(a, b), (x, _)| (a.min(*x), b.max(*x)));
     let (min_y, max_y) = turned.iter().fold((f64::MAX, f64::MIN), |(a, b), (_, y)| (a.min(*y), b.max(*y)));
-    let ow = ((max_x - min_x) / px).ceil().clamp(1.0, 16384.0) as u32;
-    let oh = ((max_y - min_y) / py).ceil().clamp(1.0, 16384.0) as u32;
-    let n = ow as usize * oh as usize;
-    if n > 32 << 20 {
-        return Err(DataError::Format(format!("{}: the turned picture is too large ({ow} × {oh} pixels)", r.name)));
+    let ow = ((max_x - min_x) / px).ceil().max(1.0) as u32;
+    let oh = ((max_y - min_y) / py).ceil().max(1.0) as u32;
+    // Capping a side at the original pixel size would cut off the rest of the overlay.
+    if ow > 16384 || oh > 16384 || u64::from(ow) * u64::from(oh) > 32 << 20 {
+        return Err(DataError::Format(format!("{name}: the turned picture is too large ({ow} × {oh} pixels)")));
     }
-    let mut bands = (0..r.bands.len()).map(|_| filled(ow as usize, oh as usize, 0.0f32)).collect::<Result<Vec<_>>>()?;
+    let img = decode()?;
+    let mut bands = (0..4).map(|_| filled(ow as usize, oh as usize, 0.0f32)).collect::<Result<Vec<_>>>()?;
     for row in 0..oh {
+        crate::progress::check()?;
         for col in 0..ow {
             // The output pixel's centre, turned back into the picture.
             let x = min_x + (f64::from(col) + 0.5) * px;
@@ -2746,17 +3370,19 @@ fn rotate(r: &Raster, degrees: f64) -> Result<Raster> {
             if c < 0.0 || rr < 0.0 || c >= w || rr >= h {
                 continue;
             }
-            let src = rr as usize * r.width as usize + c as usize;
+            let (x, y) = to_stored(orientation, width - 1, height - 1, c as u32, rr as u32);
+            let pixel = img.get_pixel_checked(x, y).ok_or_else(|| DataError::Format(format!("{name}: pixel outside the picture")))?;
             let dst = row as usize * ow as usize + col as usize;
-            for (out, b) in bands.iter_mut().zip(&r.bands) {
-                if let (Some(o), Some(v)) = (out.get_mut(dst), b.data.get(src)) {
-                    *o = *v;
+            for (out, v) in bands.iter_mut().zip(pixel.0) {
+                if let Some(o) = out.get_mut(dst) {
+                    *o = f32::from(v);
                 }
             }
         }
     }
+    drop(img);
     let transform = GeoTransform { origin_x: cx + min_x, origin_y: cy + max_y, pixel_width: px, pixel_height: -py };
-    Raster::new(r.name.clone(), ow, oh, bands, transform, r.crs, None, r.color.clone(), r.data_type.clone())
+    Raster::new(name, ow, oh, bands, transform, Crs::LonLat, None, color, "UInt8")
 }
 
 /// The size, in cells of a pixel's area, of the north-up box around `w`×`h` pixels placed by
@@ -2778,6 +3404,12 @@ fn turned_size([xc, xr, yc, yr]: [f64; 4], w: u32, h: u32) -> (u32, u32) {
 /// pixels over its bounding box: pixels of the same area, coarser if that would hold more than
 /// `max` samples. Outside the image is NaN (transparent). Returns the bands, their size and grid.
 fn north_up<B: AsRef<[f32]>>(bands: &[B], w: u32, h: u32, affine: [f64; 6], max: usize) -> Result<(Vec<Vec<f32>>, u32, u32, GeoTransform)> {
+    north_up_from(bands, SampleGrid { width: w, height: h, orientation: Orientation::NoTransforms }, affine, max)
+}
+
+/// Dimensions and grid origin for resampling a `w × h` raster with `nbands` bands and an affine
+/// transform into a north-up grid within `max` samples: returns `(ow, oh, cell, min_x, max_y)`.
+pub(crate) fn north_up_size(w: u32, h: u32, nbands: usize, affine: [f64; 6], max: usize) -> Result<(u32, u32, f64, f64, f64)> {
     let [x0, xc, xr, y0, yc, yr] = affine;
     let det = xc * yr - xr * yc;
     if !affine.iter().all(|v| v.is_finite()) || !det.is_normal() {
@@ -2787,7 +3419,7 @@ fn north_up<B: AsRef<[f32]>>(bands: &[B], w: u32, h: u32, affine: [f64; 6], max:
     let corners = [(0.0, 0.0), (fw, 0.0), (0.0, fh), (fw, fh)].map(|(c, r)| (x0 + c * xc + r * xr, y0 + c * yc + r * yr));
     let (min_x, max_x) = corners.iter().fold((f64::MAX, f64::MIN), |(a, b), (x, _)| (a.min(*x), b.max(*x)));
     let (min_y, max_y) = corners.iter().fold((f64::MAX, f64::MIN), |(a, b), (_, y)| (a.min(*y), b.max(*y)));
-    let nbands = bands.len().max(1);
+    let nbands = nbands.max(1);
     let mut cell = det.abs().sqrt();
     let size = |cell: f64| (((max_x - min_x) / cell).ceil().max(1.0), ((max_y - min_y) / cell).ceil().max(1.0));
     let (mut ow, mut oh) = size(cell);
@@ -2804,7 +3436,22 @@ fn north_up<B: AsRef<[f32]>>(bands: &[B], w: u32, h: u32, affine: [f64; 6], max:
     if ow * oh * nbands as f64 > max as f64 {
         return Err(DataError::Format(format!("{w} × {h} pixels turned is too large to open")));
     }
-    let (ow, oh) = (ow as u32, oh as u32);
+    Ok((ow as u32, oh as u32, cell, min_x, max_y))
+}
+
+/// A rotated world file already resamples its input. Look up each stored pixel
+/// in the oriented bands so failure still hands back the original scan.
+fn north_up_from<B: AsRef<[f32]>>(
+    bands: &[B],
+    grid: SampleGrid,
+    affine: [f64; 6],
+    max: usize,
+) -> Result<(Vec<Vec<f32>>, u32, u32, GeoTransform)> {
+    let (w, h) = grid.size();
+    let [x0, xc, xr, y0, yc, yr] = affine;
+    let det = xc * yr - xr * yc;
+    let (fw, fh) = (f64::from(w), f64::from(h));
+    let (ow, oh, cell, min_x, max_y) = north_up_size(w, h, bands.len(), affine, max)?;
     let mut out = (0..bands.len()).map(|_| filled(ow as usize, oh as usize, f32::NAN)).collect::<Result<Vec<_>>>()?;
     for row in 0..oh {
         let y = max_y - (f64::from(row) + 0.5) * cell - y0;
@@ -2815,7 +3462,7 @@ fn north_up<B: AsRef<[f32]>>(bands: &[B], w: u32, h: u32, affine: [f64; 6], max:
             if !(0.0..fw).contains(&c) || !(0.0..fh).contains(&r) {
                 continue;
             }
-            let src = r as usize * w as usize + c as usize;
+            let Some(src) = grid.index(c as usize, r as usize) else { continue };
             let dst = row as usize * ow as usize + col as usize;
             for (o, b) in out.iter_mut().zip(bands) {
                 if let (Some(o), Some(v)) = (o.get_mut(dst), b.as_ref().get(src)) {
@@ -2825,33 +3472,6 @@ fn north_up<B: AsRef<[f32]>>(bands: &[B], w: u32, h: u32, affine: [f64; 6], max:
         }
     }
     Ok((out, ow, oh, GeoTransform { origin_x: min_x, origin_y: max_y, pixel_width: cell, pixel_height: -cell }))
-}
-
-/// Decodes a bounded image and reserves each output band fallibly before converting its pixels.
-fn from_image_unrotated(name: &str, bytes: &[u8], bbox: [f64; 4]) -> Result<Raster> {
-    let [w, s, e, n] = bbox;
-    if !(w < e && s < n) {
-        return Err(DataError::Format(format!("{name}: an empty box")));
-    }
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|e| DataError::Format(format!("{name}: {e}")))?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(4096);
-    limits.max_image_height = Some(4096);
-    limits.max_alloc = Some(128 << 20);
-    reader.limits(limits);
-    let img = reader.decode().map_err(|e| DataError::Format(format!("{name}: {e}")))?.into_rgba8();
-    let (width, height) = img.dimensions();
-    let mut bands = (0..4).map(|_| grid::<f32>(width as usize, height as usize)).collect::<Result<Vec<_>>>()?;
-    for px in img.pixels() {
-        for (b, v) in bands.iter_mut().zip(px.0) {
-            b.push(f32::from(v));
-        }
-    }
-    let transform =
-        GeoTransform { origin_x: w, origin_y: n, pixel_width: (e - w) / f64::from(width), pixel_height: -(n - s) / f64::from(height) };
-    Raster::new(name, width, height, bands, transform, Crs::LonLat, None, ColorHint::Rgb { alpha: true }, "UInt8")
 }
 
 /// [`read_bytes`], and for a PDF its page `page` (its number; the first when `None`), placed by
@@ -2922,17 +3542,29 @@ pub fn given_crs_set_aside(text: &str, own: Crs) -> Result<Option<String>> {
 /// What a `.prj` beside a file placed by the `"crs"` given (`given`) says, as for an ASCII grid
 /// ([`read_ascii`]): one naming another system is set aside, one that can't be read (or names a
 /// system RustGIS doesn't know) isn't read, and one naming the same, or none there, says nothing.
-/// A refusal of the run's guard stops the read.
-fn prj_set_aside(path: &Path, given: Crs) -> Result<Option<crate::loss::Note>> {
+/// One that is read also says the vertical system it gives after its own, which the system given
+/// doesn't keep either. A refusal of the run's guard stops the read.
+fn prj_set_aside(path: &Path, given: Crs) -> Result<Vec<crate::loss::Note>> {
+    let unread =
+        || vec![crate::loss::Note::plain(format!("the .prj file isn't read: the coordinate system given ({}) is used", given.label()))];
     Ok(match sidecar_crs(path) {
         Err(DataError::Io(e)) if crate::open_guard::refusal(&e) => return Err(DataError::Io(e)),
-        Ok((Some(prj), _)) if prj != given => {
-            Some(format!("the .prj file's coordinate system ({}) is set aside for the one given ({})", prj.label(), given.label()))
+        Ok((Some(prj), notes)) => {
+            let other = (prj != given).then(|| {
+                crate::loss::Note::plain(format!(
+                    "the .prj file's coordinate system ({}) is set aside for the one given ({})",
+                    prj.label(),
+                    given.label()
+                ))
+            });
+            let vertical = notes.into_iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedVerticalCrs));
+            other.into_iter().chain(vertical.map(|n| n.prefixed("the .prj file"))).collect()
         }
-        Ok((None, Some(_))) | Err(_) => Some(format!("the .prj file isn't read: the coordinate system given ({}) is used", given.label())),
-        _ => None,
-    }
-    .map(crate::loss::Note::plain))
+        // A `.prj` there that can't be read, or names a system RustGIS doesn't know.
+        Ok((None, notes)) if !notes.is_empty() => unread(),
+        Err(_) => unread(),
+        Ok((None, _)) => Vec::new(),
+    })
 }
 
 /// What a TIFF with no GeoTIFF tags (read without coordinates) says of a `"crs"` given: there is
@@ -3030,20 +3662,23 @@ pub fn read_ascii_bytes(file_name: &str, bytes: &[u8], crs: Option<&str>) -> Res
 
 /// An ASCII grid's or GeoTIFF's explicit coordinate system (EPSG code, PROJ text or WKT) and what
 /// reading it approximated, said as the `crs` parameter's.
-fn ascii_crs(text: &str) -> Result<(Crs, Option<crate::loss::Note>)> {
+fn ascii_crs(text: &str) -> Result<(Crs, Vec<crate::loss::Note>)> {
     let (crs, note) = if text.contains('[') {
-        let (crs, note) = wkt::read_wkt(text).map_err(DataError::Format)?;
-        let note = if crs.is_planetary() { wkt::file_crs_note(text, crs) } else { note };
-        (crs, note)
+        let (crs, notes) = wkt::read_wkt_noted(text).map_err(DataError::Format)?;
+        // On another body the body's own notice says the system once; its heights' vertical system,
+        // which isn't kept, is still said (#4859).
+        let notes =
+            if crs.is_planetary() { wkt::file_crs_note(text, crs).into_iter().chain(wkt::vertical_note(text)).collect() } else { notes };
+        (crs, notes)
     } else {
         let crs = Crs::parse(text).map_err(DataError::Format)?;
         // A PROJ definition naming an ellipsoid and no shift to WGS 84 is said, as a WKT's datum is.
         let note = wkt::typed_crs_note(text, crs).or_else(|| {
             crs.lacks_datum_shift().then(|| crate::loss::Note::loss(crate::loss::LossCode::ApproximatedDatum, zarr::NO_DATUM_SHIFT))
         });
-        (crs, note)
+        (crs, note.into_iter().collect())
     };
-    Ok((crs, note.map(|n| n.prefixed("crs"))))
+    Ok((crs, note.into_iter().map(|n| n.prefixed("crs")).collect()))
 }
 
 /// Reads a raster from a file's name and bytes (a browser upload); a PDF's first page.
@@ -3072,40 +3707,28 @@ pub fn read_bytes(file_name: &str, bytes: &[u8]) -> Result<Raster> {
         "hgt" => hgt::read(file_name, bytes),
         e if ELEVATION_EXTENSIONS.contains(&e) => dted::read(file_name, bytes),
         "ctl" => Err(DataError::Format(grads::NEEDS_ITS_DATA.into())),
-        other => Err(DataError::Unsupported(format!(".{other}"))),
+        other => Err(DataError::NoReader(format!(".{other}"))),
     }
 }
 
 /// An ASCII grid at `path`, with an explicit CRS in preference to the `.prj` next to it.
 pub(crate) fn read_ascii(path: &Path, text: &str, name: &str, nodata: Option<f64>, given: Option<&str>) -> Result<Raster> {
-    let mut set_aside = None;
+    let mut set_aside = Vec::new();
     let (crs, note) = match given.map(str::trim).filter(|c| !c.is_empty()) {
         Some(system) => {
             let (crs, note) = ascii_crs(system)?;
-            // A readable `.prj` naming another system is set aside for the one given: said.
-            set_aside = match sidecar_crs(path) {
-                // One the run's guard refuses stops the read, a system given or not (#4005).
-                Err(DataError::Io(e)) if crate::open_guard::refusal(&e) => return Err(DataError::Io(e)),
-                Ok((Some(prj), _)) if prj != crs => {
-                    Some(format!("the .prj file's coordinate system ({}) is set aside for the one given ({})", prj.label(), crs.label()))
-                }
-                // A `.prj` there that can't be read, or names a system RustGIS doesn't know.
-                Ok((None, Some(_))) | Err(_) => {
-                    Some(format!("the .prj file isn't read: the coordinate system given ({}) is used", crs.label()))
-                }
-                _ => None,
-            }
-            .map(crate::loss::Note::plain);
+            // One the run's guard refuses stops the read, a system given or not (#4005).
+            set_aside = prj_set_aside(path, crs)?;
             (Some(crs), note)
         }
         None => {
             let (crs, note) = sidecar_crs(path)?;
-            (crs, note.map(|n| n.prefixed("the .prj file")))
+            (crs, note.into_iter().map(|n| n.prefixed("the .prj file")).collect())
         }
     };
     // An unreadable definition explains the assumption itself; a missing definition says it is
     // missing. A readable system keeps its other notes, without repeating the planetary body.
-    let mut r = ascii::read_with_nodata(text, name, crs, nodata, note.as_ref().map(crate::loss::Note::as_str).filter(|_| crs.is_none()))?;
+    let mut r = ascii::read_with_nodata(text, name, crs, nodata, note.first().map(crate::loss::Note::as_str).filter(|_| crs.is_none()))?;
     if crs.is_some() {
         r.lost.extend(note);
     }
@@ -3117,23 +3740,32 @@ pub(crate) fn read_ascii(path: &Path, text: &str, name: &str, nodata: Option<f64
 /// definition returns no system and explains why, so the grid says it assumes longitude/latitude. Another body's system RustGIS
 /// doesn't understand is an error instead, because the grid would land in the wrong place as
 /// longitude/latitude.
-fn sidecar_crs(path: &Path) -> Result<(Option<Crs>, Option<crate::loss::Note>)> {
+fn sidecar_crs(path: &Path) -> Result<(Option<Crs>, Vec<crate::loss::Note>)> {
     let found = prj_path(path);
-    let Some(prj) = found.as_deref().map(read_prj_file).transpose()?.flatten() else {
+    let prj = found.as_deref().map(read_prj_file).transpose()?.flatten();
+    prj_crs(prj.as_deref(), found.is_some())
+}
+
+/// The coordinate system a `.prj`'s text `prj` gives, with what it notes, as [`sidecar_crs`] reads
+/// one; `there`: a `.prj` is there, whose text is `None` when it can't be read as text.
+pub(crate) fn prj_crs(prj: Option<&str>, there: bool) -> Result<(Option<Crs>, Vec<crate::loss::Note>)> {
+    let Some(prj) = prj else {
         // One that is there but can't be read as text (not UTF-8, too large to be one) is said too.
-        return Ok((None, found.is_some().then(|| crate::loss::Note::plain("it can't be read as text"))));
+        return Ok((None, there.then(|| crate::loss::Note::plain("it can't be read as text")).into_iter().collect()));
     };
-    match wkt::read_wkt(&prj) {
-        Ok((crs, note)) => {
+    match wkt::read_wkt_noted(prj) {
+        Ok((crs, notes)) => {
             // The raster's body channel reports planetary interpretation once; datum and
             // projection notices from this sidecar must otherwise be preserved, and so must a
-            // shift the file gives that isn't applied.
-            let note = if crs.is_planetary() { wkt::file_crs_note(&prj, crs) } else { note };
-            Ok((Some(crs), note))
+            // shift the file gives that isn't applied, and a vertical system for heights that isn't kept
+            // (#4859).
+            let notes =
+                if crs.is_planetary() { wkt::file_crs_note(prj, crs).into_iter().chain(wkt::vertical_note(prj)).collect() } else { notes };
+            Ok((Some(crs), notes))
         }
-        Err(e) => match planetary::refused_wkt(&prj, &e) {
+        Err(e) => match planetary::refused_wkt(prj, &e) {
             Some(refused) => Err(DataError::Format(format!("the .prj file: {refused}"))),
-            None => Ok((None, Some(crate::loss::Note::plain(e)))),
+            None => Ok((None, vec![crate::loss::Note::plain(e)])),
         },
     }
 }
@@ -3184,6 +3816,11 @@ fn world_placement(
 /// for file systems that tell them apart.
 fn prj_path(path: &Path) -> Option<std::path::PathBuf> {
     crate::sidecar::find_one(path, "prj")
+}
+
+/// Whether a `.prj` sidecar file exists next to `path` (case-insensitively on the extension).
+pub fn has_prj(path: &Path) -> bool {
+    prj_path(path).is_some()
 }
 
 /// The text of the `.prj` next to a file (`None` when there's none, or it's too large to be one).
@@ -3252,8 +3889,10 @@ fn extent_of(transform: &GeoTransform, transformer: &Transformer, width: u32, he
     // it (its corners are off the outline): whatever of them is in the grid is in its extent
     // (#1701).
     if let Some(centre) = transformer.world_central_meridian().filter(|_| !e.is_empty()) {
+        // Probes that measure, not noted as conversions (#4565): `from_lonlat` takes its result back.
+        let probe = transformer.clone().unnoted();
         let inside = |lon: f64, lat: f64| {
-            transformer.from_lonlat(Coord::new(lon, lat)).is_some_and(|m| {
+            probe.from_lonlat(Coord::new(lon, lat)).is_some_and(|m| {
                 let (col, row) = transform.to_pixel(m);
                 (-1e-6..=w + 1e-6).contains(&col) && (-1e-6..=h + 1e-6).contains(&row)
             })
@@ -3284,6 +3923,20 @@ fn extent_of(transform: &GeoTransform, transformer: &Transformer, width: u32, he
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A scan names its file's own size: the overview's for a reduced read, with the sides swapped when the file is
+    /// stored turned (what is drawn is the other way round), the pixels held otherwise.
+    #[test]
+    fn a_scans_file_size_is_in_the_files_own_pixels() {
+        let mut r = Raster::new("s", 5, 3, vec![vec![0.0; 15]], unreferenced(5, 3), Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        assert_eq!(r.file_size(), (5, 3));
+        r.overview = Some((10, 6));
+        assert_eq!(r.file_size(), (10, 6));
+        r.scan_orientation = Some(Orientation::Rotate90);
+        assert_eq!(r.file_size(), (6, 10));
+        r.scan_orientation = Some(Orientation::Rotate180);
+        assert_eq!(r.file_size(), (10, 6));
+    }
 
     /// A part given in whole pixels of the full image is those pixels at the full size, whatever
     /// its fractions round to: blocks of a file next to each other share no pixel (#2865). A part
@@ -3444,6 +4097,17 @@ pub(crate) mod tests {
         let got = BandStats::of_band(&data, valid, Some(&alpha), 255.0, None);
         assert_eq!((got.count, got.no_value), (120_000, 120_000));
         assert_eq!(BandStats::of_band(&data, valid, None, 255.0, None).no_value, 120_000);
+    }
+
+    /// A value past `i64`'s range (a GrADS `UNDEF` of −1e30 kept as a value, #3888) isn't a class:
+    /// the band isn't one of classes, as one with a fraction isn't, rather than one whose −1e30 is
+    /// taken for −2⁶³. Whole values `i64` holds, 2⁶² among them, stay classes.
+    #[test]
+    fn a_value_past_i64_is_not_taken_for_a_class() {
+        assert_eq!(BandStats::from_values(&[-1e30, 1.0, 2.0]).categories, None);
+        assert_eq!(BandStats::from_values(&[1.5, 1.0, 2.0]).categories, None);
+        let big = 4_611_686_018_427_387_904.0f32;
+        assert_eq!(BandStats::from_values(&[big, 1.0, 2.0]).categories, Some(vec![1.0, 2.0, f64::from(big)]));
     }
 
     /// A band of whole numbers to 255 has the same statistics, to the bit, from how many cells
@@ -3992,6 +4656,185 @@ pub(crate) mod tests {
         assert_eq!(short.bilinear(0, Coord::new(5.0, 0.0)), Some(10.0));
     }
 
+    /// A world grid whose last column repeats its first (cells centred on -180° and on 180°) with
+    /// no data down one of the two, as `gdalwarp` can leave it, is read as the grid with both, on
+    /// the cells' centres and between them, in degrees and in Web Mercator (#4853). A cell with no
+    /// data anywhere else stays without any, as does the column where neither has any.
+    #[test]
+    fn a_repeated_column_with_no_data_is_read_in_the_other() {
+        // 37 columns of 10° centred on -180° to 180°, each with its number for a height, the last
+        // with the first's.
+        let grid = |crs: Crs, empty: &[u32]| {
+            let cell = if crs == Crs::LonLat { 10.0 } else { std::f64::consts::PI * rustgis_geom::MERCATOR_R / 18.0 };
+            let gt = GeoTransform { origin_x: -18.5 * cell, origin_y: cell, pixel_width: cell, pixel_height: -cell };
+            let data = (0..74).map(|i| if empty.contains(&(i % 37)) { -9999.0 } else { (i % 37 % 36) as f32 + 100.0 }).collect();
+            Raster::new("node", 37, 2, vec![data], gt, crs, Some(-9999.0), ColorHint::Gray, "Float32").unwrap()
+        };
+        let at = |r: &Raster, lon: f64| r.bilinear(0, Coord::new(lon, 0.0)).map(|v| (v * 1e6).round() / 1e6);
+        for crs in [Crs::LonLat, Crs::WebMercator] {
+            for empty in [0, 36] {
+                let r = grid(crs, &[empty]);
+                assert_eq!((at(&r, 180.0), at(&r, -180.0)), (Some(100.0), Some(100.0)), "{crs:?}, column {empty} empty");
+                let both = grid(crs, &[]);
+                for lon in [-185.0, -184.0, -182.0, -178.0, -176.0, -175.0, -172.0, 172.0, 175.0, 176.0, 178.0, 182.0, 184.0, 185.0] {
+                    assert!(at(&r, lon).is_some(), "{crs:?}, column {empty} empty: {lon}°");
+                    assert_eq!(at(&r, lon), at(&both, lon), "{crs:?}, column {empty} empty: {lon}°");
+                }
+                assert_eq!(at(&r, 175.0), Some(117.5), "between column 35, at 135, and the one at 180°, at 100");
+            }
+            // No data in both: none at 180°. None in a column away from the edge, or beside it: none there.
+            let r = grid(crs, &[0, 36]);
+            assert_eq!((at(&r, 180.0), at(&r, -180.0), at(&r, -170.0)), (None, None, Some(101.0)), "{crs:?}");
+            let r = grid(crs, &[1, 18, 35]);
+            for lon in [0.0, -170.0, 190.0, 170.0, -175.0] {
+                assert_eq!(at(&r, lon), None, "{crs:?}: {lon}°");
+            }
+        }
+        // One column short of it, the last is not the first's ground.
+        let r = grid(Crs::LonLat, &[35]);
+        let short = Raster::new(
+            "short",
+            36,
+            1,
+            vec![r.bands[0].data[..36].to_vec()],
+            GeoTransform { origin_y: 5.0, ..r.transform },
+            Crs::LonLat,
+            Some(-9999.0),
+            ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        assert_eq!((at(&short, 170.0), at(&short, -180.0)), (None, Some(100.0)));
+        // Edge centres not one turn apart (36.4 columns per turn on a 37-column grid): last column
+        // is different ground (~176°), so no-data there does not read the first column.
+        let cell = 360.0 / 36.4;
+        let mut skew_data: Vec<f32> = (0..37).map(|i| i as f32 + 100.0).collect();
+        skew_data[36] = -9999.0;
+        let skew = Raster::new(
+            "skew",
+            37,
+            1,
+            vec![skew_data],
+            GeoTransform { origin_x: -180.0 - 0.5 * cell, origin_y: 5.0, pixel_width: cell, pixel_height: -10.0 },
+            Crs::LonLat,
+            Some(-9999.0),
+            ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        assert!(!skew.repeats_column());
+        let last_lon = -180.0 + 36.0 * cell;
+        assert_eq!((at(&skew, last_lon), at(&skew, -180.0)), (None, Some(100.0)));
+        // Web Mercator edges rounded to the centimetre (20037508.34 m) still repeat their edge column.
+        let cm_cell = (2.0 * 20_037_508.34) / 36.0;
+        let cm = Raster::new(
+            "cm",
+            37,
+            1,
+            vec![vec![10.0; 37]],
+            GeoTransform { origin_x: -20_037_508.34 - 0.5 * cm_cell, origin_y: cm_cell, pixel_width: cm_cell, pixel_height: -cm_cell },
+            Crs::WebMercator,
+            None,
+            ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        assert!(cm.repeats_column());
+    }
+
+    /// A world Web Mercator grid is read at a longitude past 180° as at the same place within
+    /// -180..180° (#4593), and 180° itself at its edge; a grid that goes on past the world's edge is
+    /// read there at the longitude given, and at the same place's other one, but only where it has
+    /// that place. A system that gives one place for both longitudes needs no turn.
+    #[test]
+    fn a_web_mercator_grid_is_read_past_180() {
+        let half = std::f64::consts::PI * rustgis_geom::MERCATOR_R;
+        // 36 columns of 10°, each with its own number for a height, the first at `west`.
+        let grid = |west: f64, columns: u32| {
+            let cell = half / 18.0;
+            let gt = GeoTransform { origin_x: half * west / 180.0, origin_y: cell, pixel_width: cell, pixel_height: -cell };
+            let data = (0..columns * 2).map(|i| (i % columns) as f32).collect();
+            Raster::new("m", columns, 2, vec![data], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap()
+        };
+        let at = |r: &Raster, lon: f64| r.bilinear(0, Coord::new(lon, 0.0)).map(|v| (v * 1e6).round() / 1e6);
+        let world = grid(-180.0, 36);
+        // -165° is the centre of column 1, -170° the edge of columns 0 and 1.
+        for (lon, value) in [(-165.0, 1.0), (195.0, 1.0), (-525.0, 1.0), (-170.0, 0.5), (190.0, 0.5), (165.0, 34.0), (-195.0, 34.0)] {
+            assert_eq!(at(&world, lon), Some(value), "{lon}");
+        }
+        // On the grid's two edges, its cell there, and half a cell either side of them too.
+        for (lon, value) in [(180.0, 35.0), (-180.0, 0.0), (179.99, 35.0), (180.01, 0.0), (-179.99, 0.0), (-180.01, 35.0)] {
+            assert_eq!(at(&world, lon), Some(value), "{lon}");
+        }
+        assert_eq!(at(&world, f64::NAN), None);
+        // Not so its top edge, where Web Mercator puts every place past 85.05° N: 89° N is off it.
+        let top = rustgis_geom::lonlat_to_merc(Coord::new(0.0, 89.0)).y;
+        let north = Raster { transform: GeoTransform { origin_y: top, ..world.transform }, ..world.clone() };
+        assert_eq!((north.bilinear(0, Coord::new(5.0, 84.0)), north.bilinear(0, Coord::new(5.0, 89.0))), (Some(18.0), None));
+        // From 150° to 210°: 195° at its own column, as before, and -165° at the same one.
+        let pacific = grid(150.0, 6);
+        for (lon, value) in [(155.0, Some(0.0)), (195.0, Some(4.0)), (-165.0, Some(4.0)), (145.0, None), (-145.0, None), (0.0, None)] {
+            assert_eq!(at(&pacific, lon), value, "{lon}");
+        }
+        // From -180° to 220°, with no data at 190° to 200°: the cell at 195° is there and has none, so
+        // the one at -165° isn't read for it.
+        let mut wide = grid(-180.0, 40);
+        wide.nodata = Some(37.0);
+        assert_eq!((at(&wide, 195.0), at(&wide, -165.0), at(&wide, 205.0), at(&wide, 225.0)), (None, Some(1.0), Some(38.0), Some(4.0)));
+        // A grid that ends at 180° has -180° on its edge too, and the ground past it is still off it;
+        // so on one that starts at -180°, and on either in longitude/latitude.
+        let lonlat = |west: f64| {
+            let gt = GeoTransform { origin_x: west, origin_y: 10.0, pixel_width: 10.0, pixel_height: -10.0 };
+            let data = [0.0, 1.0, 2.0].repeat(2);
+            Raster::new("g", 3, 2, vec![data], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap()
+        };
+        for r in [grid(150.0, 3), lonlat(150.0)] {
+            let read = [180.0, -180.0, -540.0, 180.2, -179.8, -170.0].map(|lon| at(&r, lon));
+            assert_eq!(read, [Some(2.0), Some(2.0), Some(2.0), None, None, None], "{:?}", r.crs);
+        }
+        for r in [grid(-180.0, 3), lonlat(-180.0)] {
+            let read = [180.0, -180.0, 180.0 - 1e-12, 179.8, -180.2, 170.0].map(|lon| at(&r, lon));
+            assert_eq!(read, [Some(0.0), Some(0.0), Some(0.0), None, None, None], "{:?}", r.crs);
+        }
+        // On one going all the way round in longitude/latitude, 180° and -180° read one cell where
+        // the four round them don't all have a value.
+        let gt = GeoTransform { origin_x: -180.0, origin_y: 10.0, pixel_width: 10.0, pixel_height: -10.0 };
+        let mut data: Vec<f32> = (0..72).map(|i| (i % 36) as f32).collect();
+        (data[0], data[36]) = (-9.0, -9.0);
+        let round = Raster::new("w", 36, 2, vec![data], gt, Crs::LonLat, Some(-9.0), ColorHint::Gray, "Float32").unwrap();
+        assert_eq!([180.0, -180.0, 540.0, -179.0].map(|lon| at(&round, lon)), [Some(35.0), Some(35.0), Some(35.0), None]);
+        // A world grid of 1 km cells whose edges are given to the centimetre, 3 mm short of 180°.
+        let cell = 2.0 * 20_037_508.34 / 40_000.0;
+        let gt = GeoTransform { origin_x: -20_037_508.34, origin_y: cell, pixel_width: cell, pixel_height: -cell };
+        let data = (0..80_000).map(|i| (i % 40_000) as f32).collect();
+        let rounded = Raster::new("r", 40_000, 2, vec![data], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
+        assert_eq!([180.0, -180.0, 540.0].map(|lon| at(&rounded, lon)), [Some(39_999.0), Some(0.0), Some(39_999.0)]);
+        for epsg in [3395, 3832, 4087, 32601] {
+            let crs = Crs::from_epsg(epsg).unwrap();
+            let t = crs.transformer().unwrap();
+            let (past, within) = (t.from_lonlat(Coord::new(183.0, 10.0)).unwrap(), t.from_lonlat(Coord::new(-177.0, 10.0)).unwrap());
+            assert!((past.x - within.x).abs() < 1e-3 && (past.y - within.y).abs() < 1e-3, "EPSG:{epsg}: {past:?} {within:?}");
+        }
+    }
+
+    /// A geographic grid takes a place a turn away onto itself; a projected one gives the column
+    /// as it falls, off the grid too.
+    #[test]
+    fn pixel_position_wraps_only_a_geographic_grid() {
+        let grid = |x0: f64, width: f64, crs: Crs| {
+            let gt = GeoTransform { origin_x: x0, origin_y: 1.0, pixel_width: width, pixel_height: -1.0 };
+            Raster::new("g", 4, 2, vec![vec![1.0; 8]], gt, crs, None, ColorHint::Gray, "Float32").unwrap()
+        };
+        let world = grid(0.0, 90.0, Crs::LonLat);
+        let col = |r: &Raster, lon: f64| r.pixel_position(Coord::new(lon, 0.0)).map(|p| p.0);
+        assert_eq!(col(&world, -22.5), Some(3.75));
+        assert_eq!(col(&world, 382.5), Some(0.25));
+        let utm = Crs::parse("EPSG:32618").unwrap();
+        let here = utm.transformer().unwrap().from_lonlat(Coord::new(-75.0, 0.0)).unwrap();
+        let projected = grid(here.x + 22.5, 90.0, utm);
+        assert!(col(&projected, -75.0).is_some_and(|c| (c + 0.25).abs() < 1e-6));
+    }
+
     #[test]
     fn geographic_extent_uses_greenwich_not_the_native_prime_meridian() {
         let crs = Crs::parse("+proj=longlat +datum=WGS84 +pm=paris +no_defs").unwrap();
@@ -4105,6 +4948,72 @@ pub(crate) mod tests {
             assert!(off < 0.01, "{what}: {off} m off");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `"crs"` given in place of a `.prj` with a vertical system after its own still says the
+    /// vertical system isn't kept, whether the two name one system or not (#4785).
+    #[test]
+    fn a_crs_given_beside_a_prj_with_heights_says_they_are_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("g.asc");
+        std::fs::write(&path, "ncols 2\nnrows 2\nxllcorner 500000\nyllcorner 3900000\ncellsize 10\n1 2\n3 4\n").unwrap();
+        let wkt = wkt::to_wkt(Crs::Epsg(32615)).unwrap();
+        let heights = r#",VERTCS["NAVD_1988",VDATUM["North_American_Vertical_Datum_1988"],UNIT["Meter",1.0]]"#;
+        for (given, aside) in [("EPSG:32615", 0), ("EPSG:32616", 1)] {
+            for (prj, vertical) in [(wkt.clone(), 0), (format!("{wkt}{heights}"), 1)] {
+                std::fs::write(path.with_extension("prj"), prj).unwrap();
+                let r = read_path_with(&path, None, Some(given)).unwrap();
+                let said = |code| r.lost.iter().filter(|n| n.loss == Some(code)).count();
+                assert_eq!(said(crate::loss::LossCode::DroppedVerticalCrs), vertical, "{given}: {:?}", r.lost);
+                assert_eq!(r.lost.iter().filter(|n| n.contains("is set aside for the one given")).count(), aside, "{given}: {:?}", r.lost);
+                assert_eq!(r.lost.len(), vertical + aside, "{given}: {:?}", r.lost);
+            }
+        }
+    }
+
+    /// A `.prj` with a compound system (horizontal and heights) says its heights aren't kept, once
+    /// (#4859); the same system without heights says nothing.
+    #[test]
+    fn a_prj_with_a_compound_system_says_its_heights_are_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("g.asc");
+        std::fs::write(&path, "ncols 2\nnrows 2\nxllcorner 500000\nyllcorner 3900000\ncellsize 10\n1 2\n3 4\n").unwrap();
+        let wkt = wkt::to_wkt(Crs::Epsg(32615)).unwrap();
+        let heights = r#"VERT_CS["NAVD88 height",VERT_DATUM["North American Vertical Datum 1988",2005],UNIT["metre",1],AXIS["Up",UP]]"#;
+        for (prj, vertical) in [(wkt.clone(), 0), (format!(r#"COMPD_CS["UTM 15N + NAVD88 height",{wkt},{heights}]"#), 1)] {
+            std::fs::write(path.with_extension("prj"), prj).unwrap();
+            let r = read_path(&path).unwrap();
+            assert_eq!(r.crs, Crs::Epsg(32615));
+            let dropped: Vec<_> = r.lost.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedVerticalCrs)).collect();
+            assert_eq!(dropped.len(), vertical, "{:?}", r.lost);
+            assert!(dropped.iter().all(|n| n.contains("'NAVD88 height'")), "{dropped:?}");
+            assert_eq!(r.lost.len(), vertical, "{:?}", r.lost);
+        }
+    }
+
+    /// On another body, a raster's `.prj` and a WKT given as its system say their heights aren't kept
+    /// too (#4859), beside the body's own notice; the same system without heights says nothing.
+    #[test]
+    fn a_compound_system_on_another_body_says_its_heights_are_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mars.asc");
+        std::fs::write(&path, "ncols 2\nnrows 2\nxllcorner 10\nyllcorner 10\ncellsize 1\n1 2\n3 4\n").unwrap();
+        let mars = r#"GEOGCS["Mars_2015_Ocentric",DATUM["D_Mars_2015",SPHEROID["Mars_2015",3396190.0,0]],PRIMEM["Reference_Meridian",0.0],UNIT["Degree",0.0174532925199433]]"#;
+        let heights = r#"VERT_CS["Mars areoid height",VERT_DATUM["Mars areoid",2005],UNIT["metre",1],AXIS["Up",UP]]"#;
+        let compound = format!(r#"COMPD_CS["Mars + areoid height",{mars},{heights}]"#);
+        for (system, vertical) in [(mars.to_string(), 0), (compound, 1)] {
+            let count = |r: &Raster| r.lost.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedVerticalCrs)).count();
+            // Beside the grid, as its `.prj`.
+            std::fs::write(path.with_extension("prj"), &system).unwrap();
+            let r = read_path(&path).unwrap();
+            assert!(r.crs.is_planetary(), "{:?}", r.crs);
+            assert_eq!(count(&r), vertical, "{system}: {:?}", r.lost);
+            // Given as its system, with no `.prj`.
+            std::fs::remove_file(path.with_extension("prj")).unwrap();
+            let r = read_path_with(&path, None, Some(&system)).unwrap();
+            assert!(r.crs.is_planetary(), "{:?}", r.crs);
+            assert_eq!(count(&r), vertical, "{system}: {:?}", r.lost);
+        }
     }
 
     /// An ASCII grid on disk says it is read as WGS 84 when no `.prj` gives its system, and says
@@ -4310,6 +5219,252 @@ mod scan_tests {
         assert_eq!((grey.data_type.as_str(), grey.bands[0].data.first().copied()), ("UInt16", Some(40_000.0)));
     }
 
+    fn oriented_jpeg(tag: u8) -> Vec<u8> {
+        use image::ImageEncoder as _;
+        let mut bytes = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 95);
+        // Little-endian TIFF with one SHORT entry, Orientation (0x0112).
+        let mut exif = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+        exif.extend([tag, 0, 0, 0, 0, 0, 0, 0]);
+        encoder.set_exif_metadata(exif).unwrap();
+        encoder.encode_image(&picture(41, 30, false)).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn jpeg_overlay_follows_exif_before_the_kml_rotation() {
+        let bbox = [10., 0., 12., 1.];
+        for tag in 1..=8 {
+            let bytes = oriented_jpeg(tag);
+            let mut upright = image::load_from_memory(&bytes).unwrap();
+            upright.apply_orientation(Orientation::from_exif(tag).unwrap());
+            let png = encode(upright, image::ImageFormat::Png);
+            for rotation in [0., 30.] {
+                let expected = from_image("upright", &png, bbox, rotation).unwrap();
+                let actual = from_image("overlay", &bytes, bbox, rotation).unwrap();
+                assert_eq!((actual.width, actual.height), (expected.width, expected.height));
+                assert_eq!(actual.transform, expected.transform);
+                assert_eq!(actual.bands.len(), 4);
+                for (a, b) in actual.bands.iter().zip(expected.bands) {
+                    assert!(a.data == b.data, "EXIF {tag}, KML rotation {rotation}");
+                }
+            }
+        }
+        let wide = encode(picture(4097, 1, false), image::ImageFormat::Jpeg);
+        assert!(from_image("wide", &wide, bbox, 0.).is_err());
+    }
+
+    #[test]
+    fn jpeg_overlay_refuses_a_turn_that_would_clip_the_picture() {
+        // EXIF 6 makes this 41 by 30 picture 41 rows high. A quarter turn
+        // needs 20,500 rows at the box's pixel height, past the side limit.
+        let bytes = oriented_jpeg(6);
+        assert!(from_image("overlay", &bytes, [0., 0., 5., 0.01], 90.).is_err());
+    }
+
+    #[test]
+    fn scan_box_uses_the_step_of_the_jpeg_read_on_reopen() {
+        let bytes = oriented_jpeg(1);
+        for (limit, step) in [(1000, 2.), (4000, 1.)] {
+            let scan = read_scan_limited("scan", Cursor::new(&bytes), limit).unwrap();
+            let placed = scan.into_saved_scan([10., 0., 12., 1.], None).unwrap();
+            assert_eq!(placed.file_position(8. / step, 6. / step), (8., 6.));
+        }
+    }
+
+    #[test]
+    fn scan_file_order_preserves_outer_read_progress() {
+        use crate::progress::{self, tests::Counted};
+        use std::sync::{Arc, atomic::Ordering};
+        let original = read_bytes("portrait.jpg", &oriented_jpeg(6)).unwrap();
+        let probe = Arc::new(Counted::default());
+        let _guard = progress::install(Some(probe.clone()));
+        progress::begin(4);
+        progress::step(1).unwrap();
+        original.into_saved_scan([10., 0., 12., 1.], None).unwrap();
+        assert_eq!(probe.total.load(Ordering::Relaxed), 4);
+        assert_eq!(probe.done.load(Ordering::Relaxed), 1);
+    }
+
+    /// #5100: compare every band with the decoded JPEG turned after taking the
+    /// same samples as the file grid, including its partial last row or column.
+    #[test]
+    fn jpeg_scans_follow_exif_orientation() {
+        let dir = Gone(std::env::temp_dir().join(format!("rustgis-5100-{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        for tag in 1..=8 {
+            let bytes = oriented_jpeg(tag);
+            let path = dir.0.join(format!("scan-{tag}.jpg"));
+            std::fs::write(&path, &bytes).unwrap();
+            let stored = image::load_from_memory(&bytes).unwrap().into_rgb8();
+            let orientation = Orientation::from_exif(tag).unwrap();
+            let mut full = image::DynamicImage::ImageRgb8(stored.clone());
+            full.apply_orientation(orientation);
+            let (w, h) = (full.width(), full.height());
+            for (scan, step) in [
+                (read_bytes("scan.jpg", &bytes).unwrap(), 1u32),
+                (read_path(&path).unwrap(), 1),
+                (read_scan_limited("scan", Cursor::new(&bytes), 1000).unwrap(), 2),
+            ] {
+                let sampled = image::RgbImage::from_fn(stored.width().div_ceil(step), stored.height().div_ceil(step), |x, y| {
+                    *stored.get_pixel(x * step, y * step)
+                });
+                let mut expected = image::DynamicImage::ImageRgb8(sampled);
+                expected.apply_orientation(orientation);
+                let rgb = expected.into_rgb8();
+                let size = rgb.dimensions();
+                assert_scan(&scan, size, 3, ColorHint::Rgb { alpha: false });
+                assert_eq!(scan.overview, (step > 1).then_some((w, h)));
+                for (c, band) in scan.bands.iter().enumerate() {
+                    for (i, &sample) in band.data.iter().enumerate() {
+                        let (x, y) = (i as u32 % size.0, i as u32 / size.0);
+                        assert_eq!(sample, f32::from(rgb.get_pixel(x, y)[c]), "EXIF {tag}, step {step}, ({x}, {y}), band {c}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_world_file_places_the_stored_pixels_but_an_explicit_scan_follows_exif() {
+        let dir = Gone(std::env::temp_dir().join(format!("rustgis-5100-world-{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("map.jpg");
+        std::fs::write(&path, oriented_jpeg(6)).unwrap();
+        std::fs::write(path.with_extension("jgw"), "0.001\n0\n0\n-0.001\n11.8\n43.5\n").unwrap();
+        // Without a CRS it stays a scan, in the same orientation as on reopening.
+        let unplaced = read_path(&path).unwrap();
+        assert!(unplaced.lost.iter().any(|note| note.text.contains("no .prj")));
+        assert_scan(&unplaced, (30, 41), 3, ColorHint::Rgb { alpha: false });
+        std::fs::write(path.with_extension("prj"), wkt::to_wkt(Crs::LonLat).unwrap()).unwrap();
+        let placed = read_path(&path).unwrap();
+        assert!(placed.georeferenced);
+        assert_eq!((placed.width, placed.height), (41, 30));
+        let scan = read_path_unplaced(&path, None, None).unwrap();
+        assert_scan(&scan, (30, 41), 3, ColorHint::Rgb { alpha: false });
+    }
+
+    #[test]
+    fn jpeg_placement_in_two_steps_matches_opening_with_a_world_file() {
+        let dir = Gone(std::env::temp_dir().join(format!("rustgis-5100-steps-{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("map.jpg");
+        std::fs::write(path.with_extension("prj"), wkt::to_wkt(Crs::LonLat).unwrap()).unwrap();
+        for tag in [6, 2, 3, 4, 5, 7, 8, 1] {
+            let bytes = oriented_jpeg(tag);
+            std::fs::write(&path, &bytes).unwrap();
+            for world in ["0.001\n0\n0\n-0.002\n11.8\n43.5\n", "0\n0.001\n0.001\n0\n11.8\n43.5\n"] {
+                std::fs::write(path.with_extension("jgw"), world).unwrap();
+                // Orientation 1 has exactly the same stored pixels and no display transform.
+                let original = oriented_jpeg(1);
+                let direct = read_path(&path).unwrap();
+                let unplaced = read_path_unplaced(&path, None, None).unwrap();
+                let reduced = read_scan_limited("map", Cursor::new(&bytes), 1000).unwrap();
+                for (placed, limit) in [
+                    (direct, max_samples()),
+                    (apply_world_file(&path, unplaced).unwrap(), max_samples()),
+                    (apply_world_file(&path, read_bytes("map.jpg", &bytes).unwrap()).unwrap(), max_samples()),
+                    (apply_world_file(&path, reduced).unwrap(), 1000),
+                ] {
+                    let reference = apply_world_file(&path, read_scan_limited("map", Cursor::new(&original), limit).unwrap()).unwrap();
+                    assert!(placed.georeferenced);
+                    assert_eq!((placed.width, placed.height), (reference.width, reference.height), "EXIF {tag}");
+                    assert_eq!(placed.overview, reference.overview);
+                    assert_eq!(placed.transform, reference.transform);
+                    assert_eq!(placed.extent(), reference.extent());
+                    for (a, b) in placed.bands.iter().zip(&reference.bands) {
+                        assert!(a.data.iter().zip(&b.data).all(|(a, b)| a.to_bits() == b.to_bits()), "EXIF {tag}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Clicks are continuous corner coordinates, so a mirror uses width - x,
+    /// even when that pixel is in a reduced grid.
+    #[test]
+    fn scan_file_positions_follow_turns_mirrors_and_reduction() {
+        for (tag, pos) in [
+            (1, (1.25, 2.5)),
+            (2, (39.75, 2.5)),
+            (3, (39.75, 27.5)),
+            (4, (1.25, 27.5)),
+            (5, (2.5, 1.25)),
+            (6, (2.5, 28.75)),
+            (7, (38.5, 28.75)),
+            (8, (38.5, 1.25)),
+        ] {
+            let scan = read_bytes("portrait.jpg", &oriented_jpeg(tag)).unwrap();
+            assert_eq!(scan.file_position(1.25, 2.5), pos, "EXIF {tag}");
+        }
+        let scan = read_scan_limited("portrait", Cursor::new(oriented_jpeg(6)), 1000).unwrap();
+        assert_eq!(scan.file_position(1.25, 2.5), (5., 27.5));
+
+        // At step 2 the 41st column occupies the last of 21 cells. Its centre
+        // must give the same control point with or without a mirror or turn.
+        // Reflecting about the full width would put it on a cell boundary.
+        for (tag, col, row) in [(1, 20, 2), (2, 0, 2), (8, 2, 0)] {
+            let r = read_scan_limited("scan", Cursor::new(oriented_jpeg(tag)), 1000).unwrap();
+            assert_eq!(r.file_grid().index(20, 2), Some(row * r.width as usize + col));
+            assert_eq!(r.file_position(col as f64 + 0.5, row as f64 + 0.5), (41., 5.), "EXIF {tag}");
+        }
+    }
+
+    /// The way back from a control point's file pixels to the displayed image, for drawing it (#5324).
+    #[test]
+    fn scan_display_positions_undo_file_positions() {
+        let sizes = [None, Some(1000)];
+        for limit in sizes {
+            for tag in 1..=8 {
+                let scan = match limit {
+                    None => read_bytes("portrait.jpg", &oriented_jpeg(tag)).unwrap(),
+                    Some(l) => read_scan_limited("scan", Cursor::new(oriented_jpeg(tag)), l).unwrap(),
+                };
+                for (col, row) in [(1.25, 2.5), (0.5, 0.5), (3.0, 7.75)] {
+                    let (fc, fr) = scan.file_position(col, row);
+                    let (c, r) = scan.display_position(fc, fr);
+                    assert!((c - col).abs() < 1e-9 && (r - row).abs() < 1e-9, "EXIF {tag} limit {limit:?}: ({col}, {row}) -> ({c}, {r})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scan_file_order_can_be_cancelled_without_returning_a_partial_permutation() {
+        use crate::progress::{self, tests::Counted};
+        // Allow the initial check, then stop at the first batch of 8192 pixels.
+        let stop = || std::sync::Arc::new(Counted { after_checks: Some(1), ..Default::default() });
+        let wf = world::WorldFile::parse("0.001\n0\n0\n-0.001\n11.8\n43.5\n").unwrap();
+        let mut original = read_bytes("portrait.jpg", &oriented_jpeg(6)).unwrap();
+        // Long rectangular cycles and many short ones must both observe cancellation.
+        original.width = 421;
+        original.height = 257;
+        for band in &mut original.bands {
+            band.data = (0..original.width * original.height).map(|x| x as f32).collect();
+        }
+        for orientation in [Orientation::Rotate90, Orientation::FlipHorizontal] {
+            original.scan_orientation = Some(orientation);
+            let probe = stop();
+            let guard = progress::install(Some(probe.clone()));
+            let (returned, _) = original.clone().placed_by_world_file(&wf, Crs::LonLat).unwrap_err();
+            assert_eq!((returned.width, returned.height), (original.width, original.height));
+            for (a, b) in returned.bands.iter().zip(&original.bands) {
+                assert!(a.data == b.data);
+            }
+            assert_eq!(probe.checks.load(std::sync::atomic::Ordering::Relaxed), 2);
+            drop(guard);
+            let count = std::sync::Arc::new(Counted::default());
+            let guard = progress::install(Some(count.clone()));
+            assert!(returned.placed_by_world_file(&wf, Crs::LonLat).is_ok());
+            // Check each batch both within cycles and while scanning visited positions.
+            let batches = u64::from(original.width * original.height) / 8192;
+            assert!(count.checks.load(std::sync::atomic::Ordering::Relaxed) >= 2 * batches);
+            drop(guard);
+            let _guard = progress::install(Some(stop()));
+            assert!(matches!(original.clone().into_saved_scan([10., 0., 12., 1.], None), Err(DataError::Cancelled)));
+        }
+    }
+
     /// What `r` says of a GPS position it didn't use.
     fn gps_notes(r: &Raster) -> Vec<String> {
         r.lost.iter().filter(|n| n.loss.is_some_and(|l| l.spec().id == "dropped.photo-position")).map(|n| n.text.clone()).collect()
@@ -4356,6 +5511,9 @@ mod scan_tests {
         assert!(placed.georeferenced);
         assert_eq!(gps_notes(&placed), Vec::<String>::new());
         assert_eq!(gps_notes(&scan).len(), 1);
+        let later = apply_world_file(&path, scan).unwrap();
+        assert!(later.georeferenced);
+        assert_eq!(gps_notes(&later), gps_notes(&placed));
     }
 
     /// A JPEG's GPS notice comes from the EXIF its decoder found, however far into the headers it
@@ -4385,21 +5543,63 @@ mod scan_tests {
         assert_eq!(said, [("fill.jpg", 1, 1), ("segments.jpg", 1, 1), ("named.png", 1, 1)]);
     }
 
-    /// A JPEG whose EXIF block is damaged still opens, with no GPS notice: the decoder hands the
-    /// block over unread.
+    /// #4857: a JPEG read without coordinates says when its GPS position can't be read (out of range), from a path or
+    /// from bytes, and says nothing of one with no GPS, a no-fix 0, 0, or no EXIF.
+    #[test]
+    fn a_jpeg_whose_gps_position_cannot_be_read_says_so() {
+        let gone = Gone(std::env::temp_dir().join(format!("rustgis-unreadable-gps-{}", std::process::id())));
+        std::fs::create_dir_all(&gone.0).unwrap();
+        let tagged = crate::photo::example(true, (43.467_157, "N"), (11.885_126, "E"));
+        let notes = |name: &str, bytes: &[u8]| {
+            let path = gone.0.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let (a, b) = (gps_notes(&read_bytes(name, bytes).unwrap()), gps_notes(&read_path(&path).unwrap()));
+            assert_eq!(a, b, "{name}");
+            a
+        };
+        for (name, bytes) in [
+            ("latitude.jpg", crate::photo::example(true, (95.0, "N"), (11.885_126, "E"))),
+            ("longitude.jpg", crate::photo::example(false, (43.467_157, "N"), (200.0, "W"))),
+        ] {
+            let said = notes(name, &bytes);
+            assert_eq!(said.len(), 1, "{name}: {said:?}");
+            assert!(said[0].contains("could not be read"), "{name}: {said:?}");
+        }
+        for (name, bytes) in [
+            ("nofix.jpg", crate::photo::example(true, (0.0, "N"), (0.0, "E"))),
+            ("none.jpg", encode(picture(16, 9, false), image::ImageFormat::Jpeg)),
+        ] {
+            assert_eq!(notes(name, &bytes), Vec::<String>::new(), "{name}");
+        }
+        // A readable one is said as before, not as unreadable.
+        let said = notes("tagged.jpg", &tagged);
+        assert!(
+            said.len() == 1 && said[0].contains("wasn't used to place it: a picture") && !said[0].contains("could not be read"),
+            "{said:?}"
+        );
+    }
+
+    /// A JPEG whose EXIF block is damaged still opens: the decoder hands the block over unread. One that
+    /// isn't a TIFF at all, or points at a GPS block it can't follow, says its position could not be
+    /// read (#4857); one whose directories lie past the block says it too.
     #[test]
     fn a_jpeg_with_a_damaged_exif_still_opens() {
         let clean = encode(picture(16, 9, false), image::ImageFormat::Jpeg);
         let tagged = crate::photo::example(true, (43.467_157, "N"), (11.885_126, "E"));
         let at = tagged.windows(6).position(|w| w == b"Exif\0\0").unwrap() + 6;
-        for (name, block) in
-            [("junk", &b"not a TIFF at all"[..]), ("far-directory", &b"II*\0\xFF\xFF\xFF\x7F"[..]), ("cut", &tagged[at..at + 12])]
-        {
+        // A GPS pointer (tag 0x8825) of a type that isn't an offset.
+        let bad_pointer = b"II*\0\x08\0\0\0\x01\0\x25\x88\x03\0\x01\0\0\0\0\0\0\0";
+        for (name, block, said) in [
+            ("junk", &b"not a TIFF at all"[..], 1),
+            ("far-directory", &b"II*\0\xFF\xFF\xFF\x7F"[..], 1),
+            ("cut", &tagged[at..at + 12], 1),
+            ("pointer", &bad_pointer[..], 1),
+        ] {
             let len = u16::try_from(block.len() + 8).unwrap().to_be_bytes();
             let jpeg = [&clean[..2], &[0xFF, 0xE1], &len, b"Exif\0\0", block, &clean[2..]].concat();
             let r = read_bytes("d.jpg", &jpeg).unwrap();
             assert_eq!((r.width, r.height), (16, 9), "{name}");
-            assert_eq!(gps_notes(&r), Vec::<String>::new(), "{name}");
+            assert_eq!(gps_notes(&r).len(), said, "{name}");
         }
     }
 

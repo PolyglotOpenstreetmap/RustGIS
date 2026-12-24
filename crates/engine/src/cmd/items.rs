@@ -125,6 +125,12 @@ pub fn commands() -> Vec<C> {
         C::new("style.add", "Add Style", "Style › Styles", |s, p| {
             let text = read_text(p)?;
             let items = crate::project::style_file_items(&text)?;
+            // What the label settings of the styles added lose as they are read, as a project's
+            // styles say (#4706); not of those left out or replaced.
+            let added = added_file_styles(&items);
+            for notice in crate::project::label_losses::style_file_notices(&text, &items, &added, "Add Style") {
+                s.say_read(notice);
+            }
             for notice in crate::project::picture_notices([], items.iter().map(|i| (i.name.as_str(), &i.renderer))) {
                 s.notify_text(notice, false);
             }
@@ -133,13 +139,23 @@ pub fn commands() -> Vec<C> {
         .params(r#"{"path"?: "*.rgisstyle", "text"?: style file JSON, "data"?: base64 file}"#),
         C::new("style.import", "Import Styles", "Style › Styles", import_styles).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(r#"{"path"?: "*.rgislyr|*.rgismap|*.rgis", "text"?: JSON, "data"?: base64 file}"#),
         C::new("style.apply", "Apply Style", "Style › Styles", |s, p| {
+            let measured = super::design::install_measured_areas(s)?;
             let name = ps(p, "name").ok_or("name is required")?;
             let st = s.project.styles.iter().find(|t| t.name.eq_ignore_ascii_case(name)).cloned().ok_or_else(|| format!("no style '{name}'"))?;
             let id = s.layer_id(p)?;
-            let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
-            if st.geometry != l.geometry_type() {
-                return Err(format!("{name} is a {} style; {} is a {} layer", st.geometry.label(), l.name, l.geometry_type().label()));
+            {
+                let l = s.map().layer(id).ok_or("no such layer")?;
+                if st.geometry != l.geometry_type() {
+                    return Err(format!("{name} is a {} style; {} is a {} layer", st.geometry.label(), l.name, l.geometry_type().label()));
+                }
+                if measured.is_some()
+                    && super::design::has_area_display_with(l, &st.renderer, &st.labels, &l.symbol_by)
+                    && l.ambiguous_areas_measure().is_some()
+                {
+                    return Err(format!("{} changed while checking polygon areas; retry", l.name));
+                }
             }
+            let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
             l.renderer = st.renderer;
             // The style's fills are drawn, as with a new symbology (#1301).
             let no_fill_dropped = super::layer::end_no_fill_for_new_renderer(l);
@@ -154,6 +170,7 @@ pub fn commands() -> Vec<C> {
             Ok(Value::Null)
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .when(need_feature_layer)
+        .read_ahead("Apply Style", true, |s, p, _| Ok(super::design::areas_ahead(s, "style.apply", p).into()))
         .params(r#"{"layer"?, "name": style}"#),
         C::new("style.remove", "Delete Style", "Browser", |s, p| {
             let name = ps(p, "name").ok_or("name is required")?;
@@ -281,7 +298,12 @@ pub fn commands() -> Vec<C> {
             };
             for st in &steps {
                 if s.registry.get(&st.command).is_none() {
-                    return Err(ErrorCode::UnknownCommand.message(format!("step '{}' runs an unknown command '{}'", st.title, crate::project_log::log_identifier(&st.command))));
+                    return Err(ErrorCode::UnknownCommand.message(format!(
+                        "step '{}' runs an unknown command '{}'{}",
+                        st.title,
+                        crate::project_log::log_identifier(&st.command),
+                        s.command_suggestions(&st.command)
+                    )));
                 }
             }
             // A task from the history leaves out the runs it can't replay, and keeps its first
@@ -387,7 +409,11 @@ pub fn commands() -> Vec<C> {
             Ok(json!({"steps": t.steps.len()}))
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .params(r#"{"task"?: name, "step": number (from 0)}"#),
-        C::new("task.run", "Run Task", "Tasks", run_task).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Automation)).params(r#"{"task"?: name, "step"?: number (one step; all when omitted)}"#),
+        C::new("task.run", "Run Task", "Tasks", run_task)
+            .roles(&[])
+            .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Automation))
+            .read_ahead("Run Task", false, prepare_task)
+            .params(r#"{"task"?: name, "step"?: number (one step; all when omitted)}"#),
         C::new("task.remove", "Delete Task", "Tasks", |s, p| {
             let name = ps(p, "task").ok_or("task is required")?;
             let before = s.project.tasks.len();
@@ -409,7 +435,7 @@ pub fn commands() -> Vec<C> {
             let t: Task = serde_json::from_str(&text).map_err(|e| format!("not a RustGIS task: {e}"))?;
             // A task from a file is someone else's: it may not read or write files, or run scripts.
             if let Some((i, st)) = t.steps.iter().enumerate().find(|(_, st)| touches_files(s, &st.command, &st.params)) {
-                return Err(format!("step {} ({}) reads or writes files, uses the network or runs other software or reserved actions, which imported tasks can't do", i + 1, st.command));
+                return Err(ErrorCode::OperationNotPermitted.message(format!("step {} ({}) reads or writes files, uses the network or runs other software or reserved actions, which imported tasks can't do", i + 1, st.command)));
             }
             let steps = serde_json::to_value(&t.steps).map_err(|e| e.to_string())?;
             s.run("task.new", &json!({"name": t.name, "description": t.description, "steps": steps, "imported": true}))
@@ -472,13 +498,43 @@ pub fn package_text(bytes: &[u8]) -> Result<String, String> {
 
 /// [`package_text`] inflating at most `budget` bytes (and never more than [`rustgis_data::zip::MAX_TOTAL`]).
 pub fn package_text_within(bytes: &[u8], budget: usize) -> Result<String, String> {
-    let entries =
-        rustgis_data::zip::read_matching_within(bytes, |n| crate::project::is_project_file(n) || n.ends_with(".rgismap"), budget)?;
+    package_text_within_counted(bytes, budget).map(|(text, _)| text).map_err(InlineTextError::into_message)
+}
+
+/// Failure kind for [`inline_text_within_counted`], distinguishing malformed payloads from
+/// walk-budget cutoffs without matching on error text.
+pub(crate) enum InlineTextError {
+    Invalid(String),
+    Budget(String),
+}
+
+impl InlineTextError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Invalid(msg) | Self::Budget(msg) => msg,
+        }
+    }
+}
+
+/// [`package_text_within`] returning both the first matching member's text and the total bytes
+/// inflated across all matching members in the package.
+pub(crate) fn package_text_within_counted(bytes: &[u8], budget: usize) -> Result<(String, u64), InlineTextError> {
+    let entries = rustgis_data::zip::read_matching_within_kind(
+        bytes,
+        |n| crate::project::is_project_file(n) || n.ends_with(".rgismap"),
+        budget.min(rustgis_data::zip::MAX_TOTAL),
+    )
+    .map_err(|e| match e {
+        rustgis_data::zip::ReadWithinError::Budget(m) => InlineTextError::Budget(m),
+        rustgis_data::zip::ReadWithinError::Other(m) => InlineTextError::Invalid(m),
+    })?;
+    let total_inflated = entries.iter().map(|(_, d)| d.len() as u64).fold(0u64, u64::saturating_add);
     let (_, data) = entries
         .into_iter()
         .find(|(n, _)| crate::project::is_project_file(n) || n.ends_with(".rgismap"))
-        .ok_or("the package holds no project or map")?;
-    String::from_utf8(data).map_err(|_| "the package's project is damaged".to_string())
+        .ok_or_else(|| InlineTextError::Invalid("the package holds no project or map".into()))?;
+    let text = String::from_utf8(data).map_err(|_| InlineTextError::Invalid("the package's project is damaged".into()))?;
+    Ok((text, total_inflated))
 }
 
 /// Most raster bytes embedded in one map, layer or package file, all rasters together. They're
@@ -578,7 +634,8 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
     // In a window, their saved database layers open off the frame once they are in, as a
     // project's do (`connections::resolve_project`).
     let defer_databases = super::project::defer_point_clouds(s);
-    let (maps, named): (Vec<Map>, _) = match serde_json::from_str::<Map>(&text) {
+    let map = crate::project::parsed::<Map>(&text, "map file").inspect_err(|_| super::connections::restore_active(s))?;
+    let (maps, named): (Vec<Map>, _) = match map {
         Ok(mut m) => {
             if crate::project::ensure_map_imports_complete(&m).is_err() {
                 super::connections::restore_active(s);
@@ -589,7 +646,7 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
             }
             // An older map file's plain COG tile layers open as raster layers read in place, as a
             // project's do (a project imported had them opened as it was read).
-            super::tiles::cog_tiles_to_rasters(&mut m);
+            super::tiles::cog_tiles_to_rasters(&mut m, |text| s.notify(text, false));
             for notice in crate::project::label_losses::map_notices(&text, &m, true, false) {
                 s.say_read(notice);
             }
@@ -603,6 +660,12 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
                 s.notify_text(notice, false);
             }
             for (code, text) in crate::style_read_notices(&m.layers, []) {
+                s.notify_loss(code, text);
+            }
+            if let Some((code, text)) = crate::vertical_unread_notice(m.layers.iter().map(|l| (l.name.as_str(), &l.dataset))) {
+                s.notify_loss(code, text);
+            }
+            if let Some((code, text)) = crate::attention::exclusions::read_notices(m.layers.iter()) {
                 s.notify_loss(code, text);
             }
             m.layers.iter_mut().for_each(rustgis_map::Layer::clear_read_counts);
@@ -684,6 +747,11 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
     for notice in s.project.normalize_after(when, defer_databases) {
         s.say_read(notice);
     }
+    // Both a single map file and a project's maps pass here. Leave the maps already open alone.
+    let added = s.project.maps.iter().skip(first_map).flat_map(|m| &m.tiles);
+    for notice in added.filter_map(super::tiles::ignored_tms).collect::<Vec<_>>() {
+        s.notify(notice, false);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if defer_databases && s.project.maps.iter().flat_map(|m| &m.layers).any(super::project::database_needs_open) {
         // The command's own authority: nothing is replaced. With none, a still that never
@@ -694,10 +762,11 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
     super::connections::resolve_project(s);
     crate::s3_connections::resolve_project_s3(s);
     s.wait_in_place_reads()?;
-    super::project::say_conversion_fallbacks(s);
+    super::project::settle_saved_conversions(s);
     // What the imported maps' block diagrams can't draw their walls, top band or water bed
     // from, as when a project opens.
     super::project::say_block_layers(s, first_map..s.project.maps.len());
+    super::project::clamp_opened_terrain_exaggeration(s, first_map..s.project.maps.len());
     super::raster::say_relief_out_of_range(s, first_map..s.project.maps.len(), |_| true);
     super::connections::note_waiting(s);
     if let Some(n) = names.last()
@@ -724,14 +793,33 @@ const MAX_STYLE_NAME: usize = 200;
 /// The most styles one file adds.
 const MAX_FILE_STYLES: usize = 1000;
 
+/// A style's name as it is kept, and whether it was cut to fit.
+fn kept_style_name(name: &str) -> (String, bool) {
+    let name = name.trim();
+    let cut = name.chars().nth(MAX_STYLE_NAME).is_some();
+    let kept: String = name.chars().take(MAX_STYLE_NAME).collect();
+    if kept.is_empty() { ("Style".into(), cut) } else { (kept, cut) }
+}
+
+/// Which of a file's styles [`add_file_styles`] adds: the first [`MAX_FILE_STYLES`], less those a
+/// later one of the same name replaces.
+fn added_file_styles(items: &[StyleItem]) -> Vec<bool> {
+    let mut seen = std::collections::HashSet::new();
+    let mut added = vec![false; items.len()];
+    for (i, item) in items.iter().enumerate().take(MAX_FILE_STYLES).rev() {
+        if seen.insert(kept_style_name(&item.name).0.to_ascii_lowercase())
+            && let Some(a) = added.get_mut(i)
+        {
+            *a = true;
+        }
+    }
+    added
+}
+
 /// Keeps a style, in place of any of its name: its name as kept, and whether it was cut to fit.
 fn add_style(s: &mut Session, mut item: StyleItem) -> (String, bool) {
-    let name = item.name.trim();
-    let cut = name.chars().nth(MAX_STYLE_NAME).is_some();
-    item.name = name.chars().take(MAX_STYLE_NAME).collect();
-    if item.name.is_empty() {
-        item.name = "Style".into();
-    }
+    let (name, cut) = kept_style_name(&item.name);
+    item.name = name;
     let kept = item.name.clone();
     s.project.styles.retain(|t| !t.name.eq_ignore_ascii_case(&item.name));
     s.project.styles.push(item);
@@ -775,7 +863,7 @@ fn import_styles(s: &mut Session, p: &Value) -> CmdResult {
     crate::project::check_format(&text, "layer file, map file or project")?;
     let layers: Vec<Layer> = if super::group_file::holds_group(&text) {
         super::group_file::layers_for_styles(s, &text)?
-    } else if let Ok(l) = serde_json::from_str::<Layer>(&text) {
+    } else if let Ok(l) = crate::project::parsed::<Layer>(&text, "layer file")? {
         for notice in crate::project::label_losses::layer_notices(&text, &l, false, true) {
             s.say_read(notice);
         }
@@ -783,7 +871,7 @@ fn import_styles(s: &mut Session, p: &Value) -> CmdResult {
             s.notify_text(notice, false);
         }
         vec![l]
-    } else if let Ok(m) = serde_json::from_str::<Map>(&text) {
+    } else if let Ok(m) = crate::project::parsed::<Map>(&text, "map file")? {
         for notice in crate::project::label_losses::map_notices(&text, &m, false, true) {
             s.say_read(notice);
         }
@@ -840,6 +928,8 @@ pub(super) struct LabelsPut {
     /// Classes whose callout lines started at fields the layer doesn't have: the setting is
     /// dropped (#4558).
     callout_lines: usize,
+    /// Classes whose priority the layer can't rank by: dropped too (#4826).
+    priorities: usize,
 }
 
 /// Gives `l` the labels `labels` (a style's, or a copied layer's), keeping its own saved moves, which name
@@ -853,7 +943,7 @@ pub(super) fn put_labels(l: &mut Layer, mut labels: rustgis_map::symbology::Labe
     // Compared with the layer as it stands, its moves still in it.
     let relock = !super::labels::lock_holds(l, &labels);
     l.labels = labels;
-    let mut put = LabelsPut { foreign, lost, relock, repointed: Vec::new(), callout_lines: 0 };
+    let mut put = LabelsPut { foreign, lost, relock, repointed: Vec::new(), callout_lines: 0, priorities: 0 };
     // Callout lines from fields the layer can't give come from another layer, so they can't come
     // back: the setting goes whatever state the layer's labels are in (kept, it would name fields
     // that aren't there), and is said, as saved data (#4558). Pasted symbology is
@@ -861,6 +951,17 @@ pub(super) fn put_labels(l: &mut Layer, mut labels: rustgis_map::symbology::Labe
     // (A layer whose fields come later, from its source, as when opening: nothing is dropped.)
     if !l.fields_come_later() {
         put.callout_lines = l.labels.drop_callout_lines(|f| !rustgis_map::symbology::callout_fields_read(&l.dataset, f)).len();
+        // So does a priority that doesn't read here, or gives no number, as when one is set.
+        for c in std::iter::once(&mut l.labels.default).chain(&mut l.labels.classes) {
+            let ranks = |by: &str| {
+                rustgis_data::query::parse_fields(by, &l.dataset)
+                    .is_ok_and(|e| !matches!(super::effects::weighs_nothing(by, &e, &l.dataset), super::effects::Weighing::Nothing(_)))
+            };
+            if c.priority.as_deref().is_some_and(|by| !ranks(by)) {
+                (c.priority, c.priority_reversed) = (None, false);
+                put.priorities += 1;
+            }
+        }
     }
     if as_given {
         return put;
@@ -952,6 +1053,7 @@ impl LabelsPut {
         self.relock |= other.relock;
         self.repointed.extend(other.repointed);
         self.callout_lines = self.callout_lines.saturating_add(other.callout_lines);
+        self.priorities = self.priorities.saturating_add(other.priorities);
     }
 
     /// Says what couldn't be carried over, and frees the label lock if the moves no longer hold
@@ -979,6 +1081,13 @@ impl LabelsPut {
                 [("n", self.callout_lines.to_string().into()), ("what", turned_brackets(&crate::clip(what, 100)).into())],
             );
             s.notify_loss(rustgis_data::loss::LossCode::DroppedCalloutLine, text);
+        }
+        if self.priorities > 0 {
+            let text = crate::notice_text::NoticeText::format(
+                "{n} label class(es) in {what} had a priority field the layer doesn't have or that gives no number in it, so it is dropped",
+                [("n", self.priorities.to_string().into()), ("what", turned_brackets(&crate::clip(what, 100)).into())],
+            );
+            s.notify_loss(rustgis_data::loss::LossCode::DroppedLabelPriority, text);
         }
     }
 }
@@ -1100,7 +1209,9 @@ fn package_project(s: &mut Session, notes: &mut rustgis_data::loss::Notes, out: 
     let package_too_large = || format!("the project is too large to package (maximum {} MiB)", limit >> 20);
     let most = usize::try_from(room).unwrap_or(usize::MAX);
     let (text, report) = crate::durable::output_owned(p, |p| {
-        out.file_up_to(most, package_too_large, |w| serde_json::to_writer(w, p).map_err(|e| e.to_string()))
+        crate::project::within_geometry_limit_to("package", || {
+            out.file_up_to(most, package_too_large, |w| serde_json::to_writer(w, p).map_err(|e| e.to_string()))
+        })?
     })?;
     crate::durable::notify(s, &report);
     notes.extend(linked);
@@ -1145,8 +1256,9 @@ fn package_map(
         m = mobile_map(m);
     }
     // What Simplify left alone or changed beyond simplifying (a latitude past a pole taken as the
-    // pole, a one-vertex line part left out, a feature left as it was or too intricate), over all
-    // the layers: said once the package is made, one notice per kind (#1811).
+    // pole, a one-vertex line part left out, a feature left as it was or too intricate, a valid
+    // polygon made invalid, #4520), over all the layers: said once the package is made, one notice
+    // per kind (#1811).
     let mut notes = rustgis_analysis::SimplifyNotes::default();
     // Features with a place that can't be given in longitude/latitude, packaged without their
     // geometry: one notice for all the layers.
@@ -1192,8 +1304,8 @@ fn package_map(
     parts.push(format!("{}.rgismap", safe(&name)), bytes)?;
     parts.push("README.txt".into(), readme.into_bytes())?;
     let archive = parts.zip()?;
-    for said in notes.without_polar().messages("Mobile map package, simplifying") {
-        s.notify(said, false);
+    for said in notes.without_polar().notes("Mobile map package, simplifying") {
+        s.say(said);
     }
     if let Some(said) = rustgis_data::unplaced_note("Mobile map package", &unplaced.1.join(", "), unplaced.0) {
         s.say(said);
@@ -1328,6 +1440,100 @@ fn task_mut<'a>(s: &'a mut Session, p: &Value) -> Result<&'a mut Task, String> {
     }
 }
 
+/// Key for `task.run`'s prepared SQL step results (#4846).
+#[cfg(not(target_arch = "wasm32"))]
+const TASK_AHEAD: &str = "task.run";
+
+/// Prepared `layer.addSql` step results carried from `prepare_task` to `run_task_steps`,
+/// bound to the task name and selected step definitions, ordered by task step index (#4846).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct PreparedTaskSql {
+    pub(crate) task_name: String,
+    pub(crate) selected_steps: Vec<(usize, TaskStep)>,
+    pub(crate) steps: std::collections::VecDeque<(usize, super::layer::PreparedSql)>,
+}
+
+/// Resolves the task and selected steps (either one `"step"` or all steps) for `task.run` (#4846).
+fn selected_task_steps(s: &Session, p: &Value) -> Result<(Task, Vec<(usize, TaskStep)>), String> {
+    let t = task_ref(s, p)?.clone();
+    // `"step": null` runs them all, as no step does.
+    let steps: Vec<(usize, TaskStep)> = match p.get("step").filter(|v| !v.is_null()) {
+        Some(_) => {
+            let i = step_index(p)?;
+            vec![(i, t.steps.get(i).cloned().ok_or_else(|| format!("{} has {} steps", t.name, t.steps.len()))?)]
+        }
+        None => t.steps.iter().cloned().enumerate().collect(),
+    };
+    Ok((t, steps))
+}
+
+/// Collects the task name, selected steps snapshot, and preparable `layer.addSql` steps for a
+/// trusted native `task.run`, stopping before any non-`layer.addSql` step that reaches outside
+/// the project (e.g. writing a file a later query might read), or an invalid/nested task step (#4846).
+#[cfg(not(target_arch = "wasm32"))]
+fn preparable_task_sql(s: &Session, p: &Value) -> Option<(String, Vec<(usize, TaskStep)>, Vec<(usize, super::layer::SqlSpec)>)> {
+    let (t, steps) = selected_task_steps(s, p).ok()?;
+    if !s.item_trusted("task", &t.name) {
+        return None;
+    }
+    let mut specs = Vec::new();
+    for &(i, ref st) in &steps {
+        if st.command.starts_with("task.") || s.registry.get(&st.command).is_none() {
+            break;
+        }
+        if st.command == "layer.addSql" {
+            if let Some(spec) = super::layer::sql_spec_from_params(&st.params) {
+                specs.push((i, spec));
+            } else if st.params.get("ran").is_none_or(Value::is_null) {
+                break;
+            }
+        } else if touches_files(s, &st.command, &st.params) {
+            break;
+        }
+    }
+    (!specs.is_empty()).then_some((t.name, steps, specs))
+}
+
+/// Whether `task.run` with `p` prepares background `layer.addSql` work on the desktop (#4846).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn task_reads_ahead(s: &Session, p: &Value) -> bool {
+    preparable_task_sql(s, p).is_some()
+}
+
+/// Prepares `layer.addSql` steps of a native trusted task on a worker thread so DuckDB queries
+/// run off the window with progress and Cancel, then land in step order inside the task's
+/// transaction (#4846).
+///
+/// Steps that must stay inline (and why, per AGENTS.md "Never hold the window"):
+/// 1. Any `layer.addSql` step at or after a file-writing step (`touches_files`) cannot run before
+///    the earlier step creates or updates its output file; when all SQL steps sit after such a
+///    barrier, `task_reads_ahead` returns `false` and the task runs inline.
+/// 2. When a task mixes SQL steps before and after a file-writing barrier, only the pre-barrier
+///    SQL steps prepare ahead; post-barrier SQL steps run inline inside [`run_task_steps`].
+/// 3. An untrusted task (`!s.item_trusted`) skips preparation because [`run_task_steps`] refuses
+///    every `layer.addSql` step (`touches_files` is true) with `OperationNotPermitted` before
+///    DuckDB ever runs.
+#[cfg(not(target_arch = "wasm32"))]
+fn prepare_task(s: &mut Session, p: &Value, ctx: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
+    if !ctx.native {
+        return Ok(super::reads::Preparation::default());
+    }
+    let Some((task_name, selected_steps, specs)) = preparable_task_sql(s, p) else {
+        return Ok(super::reads::Preparation::default());
+    };
+    let work = super::reads::ahead("Run Task", TASK_AHEAD.into(), move || PreparedTaskSql {
+        task_name,
+        selected_steps,
+        steps: super::workflows::prepare_sql_steps(specs),
+    });
+    Ok(Some(work).into())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn prepare_task(s: &mut Session, p: &Value, c: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
+    super::reads::no_read(s, p, c)
+}
+
 /// Runs a task without allowing its steps to re-enter tasks indirectly through scripts or
 /// notebooks. Clear the session marker on errors and caught panics as well as success.
 fn run_task(s: &mut Session, p: &Value) -> CmdResult {
@@ -1349,17 +1555,25 @@ fn run_task(s: &mut Session, p: &Value) -> CmdResult {
 }
 
 /// Executes the selected task steps inside the caller's transaction and re-entry guard,
-/// retaining the existing direct task ban and imported-task restrictions.
+/// retaining the existing direct task ban and imported-task restrictions. Any `layer.addSql`
+/// step before a file-writing barrier in a native trusted task is prepared off the window thread
+/// by [`prepare_task`] and lands in step order when the task and query are unchanged; SQL steps
+/// after a file-writing barrier run inline because they depend on the written file, and untrusted
+/// tasks refuse `layer.addSql` with `OperationNotPermitted` before running DuckDB (#4846).
 fn run_task_steps(s: &mut Session, p: &Value) -> CmdResult {
-    let t = task_ref(s, p)?.clone();
-    // `"step": null` runs them all, as no step does.
-    let steps: Vec<(usize, TaskStep)> = match p.get("step").filter(|v| !v.is_null()) {
-        Some(_) => {
-            let i = step_index(p)?;
-            vec![(i, t.steps.get(i).cloned().ok_or_else(|| format!("{} has {} steps", t.name, t.steps.len()))?)]
+    let (t, steps) = selected_task_steps(s, p)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let (had_prepared, mut prepared_sql) = match super::reads::take::<PreparedTaskSql>(s, TASK_AHEAD) {
+        Some(ready) => {
+            if !ready.task_name.eq_ignore_ascii_case(&t.name) || ready.selected_steps != steps {
+                return Err("the task changed since it was prepared: run it again".into());
+            }
+            (true, ready.steps)
         }
-        None => t.steps.iter().cloned().enumerate().collect(),
+        None => (false, std::collections::VecDeque::new()),
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut past_barrier = false;
     let mut done = Vec::new();
     for (i, st) in steps {
         if st.command.starts_with("task.") {
@@ -1367,34 +1581,54 @@ fn run_task_steps(s: &mut Session, p: &Value) -> CmdResult {
         }
         // Tasks that came in a file (imported, or inside an opened project) can't reach outside the project.
         if !s.item_trusted("task", &t.name) && touches_files(s, &st.command, &st.params) {
-            return Err(format!(
+            return Err(ErrorCode::OperationNotPermitted.message(format!(
                 "step {} ({}) reads or writes files, uses the network or runs other software or reserved actions, which a task from a file can't do; make a new task with that step to run it",
                 i + 1,
                 st.command
-            ));
+            )));
         }
         let spec = *s.registry.get(&st.command).ok_or_else(|| {
             ErrorCode::UnknownCommand.message(format!(
-                "step {} runs an unknown command '{}'",
+                "step {} runs an unknown command '{}'{}",
                 i + 1,
-                crate::project_log::log_identifier(&st.command)
+                crate::project_log::log_identifier(&st.command),
+                s.command_suggestions(&st.command)
             ))
         })?;
-        // As when run directly, a step naming a layer is checked against that layer.
-        if st.params.get("layer").is_some()
-            && let Ok(id) = s.layer_id(&st.params)
-        {
-            s.active_layer = Some(id);
-        }
-        // And a step naming a standalone table, against that table.
-        let blocked = s.check_conditions(&spec, &st.params).0.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        if let Some(why) = blocked {
-            return Err(ErrorCode::with_context(&s.condition_error(&spec, &st.params, why), format!("step {} ({})", i + 1, st.title)));
-        }
+        s.composite_conditions(&spec, &st.params)
+            .map_err(|error| ErrorCode::with_context(&error, format!("step {} ({})", i + 1, st.title)))?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let step_sql = {
+            if st.command != "layer.addSql" && touches_files(s, &st.command, &st.params) {
+                past_barrier = true;
+            }
+            let taken = prepared_sql.front().is_some_and(|(idx, _)| *idx == i).then(|| prepared_sql.pop_front()).flatten();
+            if had_prepared
+                && !past_barrier
+                && st.command == "layer.addSql"
+                && super::layer::sql_spec_from_params(&st.params).is_some()
+                && taken.is_none()
+            {
+                return Err(ErrorCode::with_context(
+                    "the task changed since it was prepared: run it again",
+                    format!("step {} ({})", i + 1, st.title),
+                ));
+            }
+            taken
+        };
         // A step that panics fails the task instead of the app (the whole task is one undo step).
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let op = s.authorize(&st.command, &st.params)?;
-            s.invoke(op, crate::policy::Txn::Shared)
+            let invoke = |s: &mut Session| {
+                let op = s.authorize(&st.command, &st.params)?;
+                s.invoke(op, crate::policy::Txn::Shared)
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            if st.command == "layer.addSql"
+                && let Some((_, prepared)) = step_sql
+            {
+                return super::reads::taking(s, super::layer::ADD_SQL_AHEAD, prepared, invoke);
+            }
+            invoke(s)
         }))
         .unwrap_or_else(|payload| Err(crate::bug(&st.command, payload.as_ref())))
         .map_err(|e| ErrorCode::with_context(&e, format!("step {} ({})", i + 1, st.title)))?;
@@ -1651,7 +1885,9 @@ fn layer_mesh(s: &Session, p: &Value, keep_lines: bool, out: Output<'_>) -> Resu
     let hf = ps(p, "heightField").map(|n| l.dataset.field_index(n).ok_or_else(|| format!("no field '{n}'"))).transpose()?;
     let base_h = f(p, "height").unwrap_or(1000.0).clamp(0.0, 1e7);
     let zs = f(p, "zScale").unwrap_or(1.0).clamp(0.0, 1e6);
-    let to = l.dataset.lonlat_conversion().map_err(|e| format!("{}: {e}", l.name))?;
+    // A local engineering drawing as its map draws it, its metres on Web Mercator's plane (#1971).
+    let engineering = l.dataset.coord_crs() == rustgis_data::raster::Crs::Engineering;
+    let to = l.dataset.drawn_conversion().map_err(|e| format!("{}: {e}", l.name))?;
     // Placed by the features it holds: a feature left out below (a place that can't be given in
     // longitude/latitude) doesn't move the origin or the scale, through a place of it that can.
     let e = match placed_extent(&l.dataset, &to)? {
@@ -1664,11 +1900,13 @@ fn layer_mesh(s: &Session, p: &Value, keep_lines: bool, out: Output<'_>) -> Resu
     if e.is_empty() {
         return Err("the layer has no geometry".into());
     }
-    let origin = rustgis_geom::lonlat_to_merc(rustgis_geom::Coord::new(e.min_x, e.min_y));
-    // Web Mercator stretches distances by 1/cos(latitude); shrink back at the layer's centre.
-    let k = e.center().y.to_radians().cos().abs().max(0.01);
+    let to_plane = if engineering { rustgis_geom::lonlat_to_merc_unclamped } else { rustgis_geom::lonlat_to_merc };
+    let origin = to_plane(rustgis_geom::Coord::new(e.min_x, e.min_y));
+    // Web Mercator stretches distances by 1/cos(latitude); shrink back at the layer's centre. A
+    // drawing's plane is its own metres.
+    let k = if engineering { 1.0 } else { e.center().y.to_radians().cos().abs().max(0.01) };
     let xy = |c: rustgis_geom::Coord| {
-        let m = rustgis_geom::lonlat_to_merc(c);
+        let m = to_plane(c);
         ((m.x - origin.x) * k, (m.y - origin.y) * k)
     };
     // A download's mesh is held to the most it can be estimated at when its file fits the room,
@@ -2136,6 +2374,7 @@ pub const ITEMS: &[(&str, &str, &str)] = &[
     ("webScene", "gltf", "Web scene"),
     ("linkChart", "html", "Web link chart"),
     ("toneCurve", "acv", "Photoshop curves"),
+    ("qgisStyle", "qml", "QGIS layer style"),
 ];
 
 /// An item as file bytes, with a suggested file name.
@@ -2206,6 +2445,11 @@ fn item_output_within(
             (name, durable_bytes_with(s, layer, |layer| crate::project::layer_file_within(layer, out))?)
         }
         "toneCurve" => super::raster::curve_file(s, p)?,
+        "qgisStyle" => {
+            let (name, bytes, notes) = super::qgis::style_file(s, p, out)?;
+            construction_notes.extend(notes);
+            (name, bytes)
+        }
         "styles" => {
             if s.project.styles.is_empty() {
                 return Err("the project has no styles; make one with New Style".into());
@@ -2345,20 +2589,35 @@ pub(crate) fn inline_text(p: &Value) -> Result<Option<Cow<'_, str>>, String> {
 /// [`inline_text`] passes this computer's file limit and the zip limit; the project walk passes its
 /// own budget for both.
 pub(crate) fn inline_text_within(p: &Value, limit: u64, inflated: usize) -> Result<Option<Cow<'_, str>>, String> {
+    inline_text_within_counted(p, limit, inflated).map(|opt| opt.map(|(text, _)| text)).map_err(InlineTextError::into_message)
+}
+
+/// [`inline_text_within`] returning both the decoded text and the total bytes inflated across all
+/// matching package members (or the decoded text length for plain base64/text payloads).
+pub(crate) fn inline_text_within_counted(p: &Value, limit: u64, inflated: usize) -> Result<Option<(Cow<'_, str>, u64)>, InlineTextError> {
     if let Some(d) = ps(p, "data") {
         use base64::Engine;
-        if d.len() as u64 > (limit / 3).saturating_mul(4) {
-            return Err(too_large());
+        let trimmed = d.trim();
+        if trimmed.len() as u64 > limit.div_ceil(3).saturating_mul(4) {
+            return Err(InlineTextError::Budget(too_large()));
         }
-        let bytes = base64::engine::general_purpose::STANDARD.decode(d.trim()).map_err(|_| "data must be base64".to_string())?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(trimmed)
+            .map_err(|_| InlineTextError::Invalid("data must be base64".into()))?;
         if bytes.starts_with(b"PK") {
-            return package_text_within(&bytes, inflated.min(rustgis_data::zip::MAX_TOTAL)).map(|t| Some(t.into()));
+            return package_text_within_counted(&bytes, inflated.min(rustgis_data::zip::MAX_TOTAL))
+                .map(|(t, total)| Some((t.into(), total)));
         }
-        return String::from_utf8(bytes).map(|t| Some(t.into())).map_err(|_| "not a RustGIS file".to_string());
+        if bytes.len() as u64 > limit {
+            return Err(InlineTextError::Budget(too_large()));
+        }
+        let text = String::from_utf8(bytes).map_err(|_| InlineTextError::Invalid("not a RustGIS file".into()))?;
+        let len = text.len() as u64;
+        return Ok(Some((text.into(), len)));
     }
     match ps(p, "text") {
-        Some(t) if t.len() as u64 <= limit => Ok(Some(t.into())),
-        Some(_) => Err(too_large()),
+        Some(t) if t.len() as u64 <= limit => Ok(Some((t.into(), t.len() as u64))),
+        Some(_) => Err(InlineTextError::Budget(too_large())),
         None => Ok(None),
     }
 }

@@ -53,7 +53,7 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
 pub(super) fn run_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolResult, String> {
     let name = s(p, "input");
     let r = inp.raster(name).ok_or("choose an elevation raster")?.raster;
-    r.require_coordinates()?;
+    r.require_coordinates_coded()?;
     let bands = zonal_bands(p.get("band").unwrap_or(&Json::Null), r.band_count())?;
     let [band] = bands.as_slice() else { return Err("choose one band of elevations".into()) };
     let alpha = number(p, "alpha", 0.5)?;
@@ -105,6 +105,7 @@ pub(super) fn run_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Resu
     }
     let name = out.name.clone();
     Ok(ToolResult {
+        findings: None,
         losses: Vec::new(),
         output: Output::Layers(vec![OutputLayer::Raster { file_name: format!("{name}.tif"), name, bytes }]),
         messages,

@@ -5,7 +5,7 @@ use super::*;
 use rustgis_engine::{
     Project,
     cmd::reads,
-    render::rustgis_tiles::{mvt, pmtiles},
+    render::rustgis_tiles::{cache, mvt, pmtiles},
 };
 use serde_json::json;
 use std::sync::mpsc::Receiver;
@@ -30,6 +30,22 @@ fn fixture() -> (tempfile::TempDir, Session, PathBuf, PathBuf) {
     let mut session = Session::new(Project::default());
     session.run("map.addTiles", &json!({"url":original,"name":"Linked","overlay":true})).unwrap();
     (root, session, original, replacement)
+}
+
+/// Whether the archive was neither invalidated nor read again before the command landed.
+/// Checking `archive_revision` catches premature `cache::reload_archive` even if another test in
+/// the process cleared the cache (a login's change, #5222), while `peek_info` inspects the cache
+/// without starting a read and rejects any `Loading`, `Failed`, or replaced `Ready` entry.
+fn no_new_reading(retained: &Arc<pmtiles::Info>, path: &std::path::Path, revision: u64) -> bool {
+    let url = path.to_str().unwrap();
+    if cache::archive_revision([url]) != revision {
+        return false;
+    }
+    match pmtiles::peek_info(url) {
+        pmtiles::CachedInfo::Ready(info) => Arc::ptr_eq(retained, &info),
+        pmtiles::CachedInfo::Absent => true,
+        pmtiles::CachedInfo::Loading | pmtiles::CachedInfo::Failed(_) => false,
+    }
 }
 
 fn command(id: u64, name: &str, params: Value) -> Value {
@@ -121,6 +137,86 @@ fn a_layer_chart_pauses_for_the_read_worker() {
     drop(grant);
 }
 
+/// `labels.report` asked over the MCP relay pauses for the desktop read worker and delivers the
+/// full JSON report payload when it lands (#4950).
+#[test]
+fn labels_report_pauses_for_the_read_worker_and_returns_report() {
+    use rustgis_engine::data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Cell};
+    use rustgis_engine::geom::Coord;
+    let mut s = Session::new(Project::default());
+    let mut ds = Dataset::new("Cities", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+    ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![Cell::Text("Ouro".into())]);
+    s.map_mut().add_dataset(ds);
+    s.run("labels.field", &json!({"layer": "Cities", "field": "name"})).unwrap();
+    let relay = Relay::start(0).unwrap();
+    let grant = relay.grant(true).unwrap();
+    let (_, rx) = queue(&relay, &grant, command(1, "labels.report", json!({"layer": "Cities"})));
+    assert_eq!(relay.poll(&mut s), 0, "must not place labels inline");
+    assert!(rx.try_recv().is_err(), "no reply before the worker completes");
+    let done = worker(relay.take_archive_read().unwrap());
+    finish(&relay, &mut s, done);
+    let answer = reply(&rx);
+    assert_eq!(answer["result"]["isError"], false, "{answer}");
+    let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("\"layers\"") && text.contains("\"unplaced\""), "{text}");
+    relay.stop();
+    drop(grant);
+}
+
+/// `labels.convert` asked over the MCP relay pauses for the desktop read worker rather than placing
+/// labels inline on the UI thread (#4956).
+#[test]
+fn labels_convert_pauses_for_the_read_worker() {
+    use rustgis_engine::data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Cell};
+    use rustgis_engine::geom::Coord;
+    let mut s = Session::new(Project::default());
+    let mut ds = Dataset::new("Cities", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+    ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![Cell::Text("Ouro".into())]);
+    s.map_mut().add_dataset(ds);
+    s.run("labels.field", &json!({"layer": "Cities", "field": "name"})).unwrap();
+    let relay = Relay::start(0).unwrap();
+    let grant = relay.grant(true).unwrap();
+    let (_, rx) = queue(&relay, &grant, command(1, "labels.convert", json!({"layer": "Cities"})));
+    assert_eq!(relay.poll(&mut s), 0, "must not place labels inline");
+    assert!(rx.try_recv().is_err(), "no reply before the worker completes");
+    let done = worker(relay.take_archive_read().unwrap());
+    finish(&relay, &mut s, done);
+    let answer = reply(&rx);
+    assert_eq!(answer["result"]["isError"], false, "{answer}");
+    let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("\"annotations\""), "{text}");
+    assert!(s.map().layer_by_name("Cities Annotation").is_some());
+    relay.stop();
+    drop(grant);
+}
+
+/// `style.apply` reading `$area` on an uncached pole-reaching layer asked over the MCP relay pauses
+/// for the desktop read worker rather than scanning inline on the UI thread (#4381).
+#[test]
+fn polar_style_apply_pauses_for_the_read_worker() {
+    use rustgis_engine::data::{Dataset, Geometry, GeometryType};
+    use rustgis_engine::geom::Coord;
+    let mut s = Session::new(Project::default());
+    let ring = [(-180.0, 90.0), (180.0, 90.0), (-90.0, -90.0), (90.0, -80.0), (-180.0, 90.0)];
+    let mut ds = Dataset::new("Polar", GeometryType::Polygon, vec![]);
+    ds.push(Some(Geometry::Polygon(vec![vec![ring.iter().map(|&(x, y)| Coord::new(x, y)).collect()]])), vec![]);
+    let id = s.map_mut().add_dataset(ds);
+    s.run("style.new", &json!({"layer": id, "name": "by area"})).unwrap();
+    s.project.styles[0].labels.default.by.text = Some("$area".into());
+    let relay = Relay::start(0).unwrap();
+    let grant = relay.grant(true).unwrap();
+    let (_, rx) = queue(&relay, &grant, command(1, "style.apply", json!({"layer": id, "name": "by area"})));
+    assert_eq!(relay.poll(&mut s), 0, "must not scan polygon areas inline");
+    assert!(rx.try_recv().is_err(), "no reply before the worker completes");
+    let done = worker(relay.take_archive_read().unwrap());
+    finish(&relay, &mut s, done);
+    let answer = reply(&rx);
+    assert_eq!(answer["result"]["isError"], false, "{answer}");
+    assert_eq!(s.map().layer(id).unwrap().labels.default.by.text.as_deref(), Some("$area"));
+    relay.stop();
+    drop(grant);
+}
+
 fn finish(relay: &Relay, session: &mut Session, done: Result<reads::Read, String>) {
     relay.begin_archive_landing(session);
     let result = done.and_then(|read| reads::read_land(session, read));
@@ -170,13 +266,14 @@ fn direct_allowed_archive_reload_keeps_its_scoped_owner_without_a_permit() {
     let relay = Relay::start(0).unwrap();
     let grant = relay.grant(true).unwrap();
     let retained = pmtiles::info_blocking(original.to_str().unwrap(), Duration::from_secs(10)).unwrap();
+    let revision = cache::archive_revision([original.to_str().unwrap()]);
     archive(&original, "Allowed scoped reload");
     let (_, rx) = queue(&relay, &grant, command(1, "map.reloadTiles", json!({"index":0})));
     assert_eq!(relay.poll(&mut s), 0);
     assert!(grant.pending().is_empty());
     let done = worker(relay.take_archive_read().unwrap());
     assert!(rx.try_recv().is_err());
-    assert!(Arc::ptr_eq(&retained, &pmtiles::info_blocking(original.to_str().unwrap(), Duration::from_secs(10)).unwrap()));
+    assert!(no_new_reading(&retained, &original, revision));
     finish(&relay, &mut s, done);
     let answer = reply(&rx);
     assert_eq!(answer["result"]["isError"], false, "{answer}");
@@ -285,13 +382,14 @@ fn batch_reload_holds_observer_and_later_requests_until_real_landing() {
     let grant = relay.grant(true).unwrap();
     // A real retained metadata object distinguishes validation from installation.
     let retained = pmtiles::info_blocking(original.to_str().unwrap(), Duration::from_secs(10)).unwrap();
+    let revision = cache::archive_revision([original.to_str().unwrap()]);
     archive(&original, "Fresh metadata after manual reload");
     s.map_mut().tiles[0].error = Some("Observer must not see the retained error".into());
     let (_, rx) = queue(&relay, &grant, json!([command(7, "map.reloadTiles", json!({"index":0})), command(7, "map.tiles", json!({}))]));
     assert_eq!(relay.poll(&mut s), 0);
     let done = worker(relay.take_archive_read().unwrap());
     assert_eq!(s.map().tiles[0].error.as_deref(), Some("Observer must not see the retained error"));
-    assert!(Arc::ptr_eq(&retained, &pmtiles::info_blocking(original.to_str().unwrap(), Duration::from_secs(10)).unwrap()));
+    assert!(no_new_reading(&retained, &original, revision));
     let (_, later) = queue(&relay, &grant, json!({"jsonrpc":"2.0","id":9,"method":"ping"}));
     assert_eq!(relay.poll(&mut s), 0);
     assert!(later.try_recv().is_err());
@@ -339,6 +437,7 @@ fn padded_archive_commands_use_the_worker_and_keep_admission_and_landing_boundar
         for repair in [false, true] {
             let (_root, mut s, original, replacement) = fixture();
             let retained = pmtiles::info_blocking(original.to_str().unwrap(), Duration::from_secs(10)).unwrap();
+            let revision = cache::archive_revision([original.to_str().unwrap()]);
             archive(&original, "Reloaded");
             let relay = Relay::start(0).unwrap();
             let grant = if reviewed { relay.grant_reviewed(false).unwrap() } else { relay.grant(true).unwrap() };
@@ -359,7 +458,7 @@ fn padded_archive_commands_use_the_worker_and_keep_admission_and_landing_boundar
             assert!(rx.try_recv().is_err());
             assert_eq!(s.undo_depth(), depth);
             assert_eq!(s.map().tiles[0].url, original.to_str().unwrap());
-            assert!(Arc::ptr_eq(&retained, &pmtiles::info_blocking(original.to_str().unwrap(), Duration::from_secs(10)).unwrap()));
+            assert!(no_new_reading(&retained, &original, revision));
             finish(&relay, &mut s, done);
             let answer = reply(&rx);
             assert_eq!(answer["result"]["isError"], false, "{answer}");
@@ -704,4 +803,42 @@ fn shape_conversion_preview_uses_the_worker_without_implicitly_applying() {
     assert_eq!(s.undo_depth(), depth);
     assert!(s.circle_spec(id, 0).is_none());
     relay.stop();
+}
+
+/// An attached agent's listing of an ArcGIS package, once approved, waits for its read: nothing is
+/// unpacked as the relay polls, and the reply carries the package's layer (#4650). A file that
+/// isn't a package is answered as the relay polls, as before.
+#[test]
+fn an_approved_package_listing_pauses_for_the_read_worker() {
+    use crate::tests::package_listing::{package, plain_file, towns_folder, unpacked};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, path) = package(dir.path());
+    let mark = s.notice_mark();
+    let relay = Relay::start(0).unwrap();
+    let grant = relay.grant_reviewed(false).unwrap();
+    let (id, rx) = queue(&relay, &grant, command(1, "info.fileLayers", json!({"path": path})));
+    assert_eq!(relay.poll(&mut s), 0);
+    assert_eq!(grant.pending().len(), 1);
+    grant.decide(id, true);
+    relay.poll(&mut s);
+    let ahead = relay.take_archive_read().expect("the package must be listed on a read thread");
+    assert!(!unpacked(dir.path()), "unpacked as the relay polled");
+    finish(&relay, &mut s, worker(ahead));
+    let answer = reply(&rx);
+    assert_eq!(answer["result"]["isError"], false, "{answer}");
+    let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+    let listed: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(listed, json!({"count": 1, "folder": towns_folder(dir.path()), "layers": ["p30/towns.geojson"]}));
+
+    let (id, rx) = queue(&relay, &grant, command(2, "info.fileLayers", json!({"path": plain_file(dir.path())})));
+    relay.poll(&mut s);
+    assert_eq!(grant.pending().len(), 1);
+    grant.decide(id, true);
+    relay.poll(&mut s);
+    assert!(relay.take_archive_read().is_none(), "a plain file is listed as the relay polls");
+    let answer = reply(&rx);
+    assert_eq!(answer["result"]["isError"], false, "{answer}");
+    assert_eq!(answer["result"]["content"][0]["text"], r#"{"count":1,"layers":["plain"]}"#, "{answer}");
+    // Clean files: no warning, no loss, nothing said.
+    assert!(s.notices_since(mark).is_empty(), "{:?}", s.notices_since(mark));
 }

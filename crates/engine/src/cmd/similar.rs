@@ -92,15 +92,23 @@ impl Input {
     /// copying or visiting features on the window thread. Only replay-created output layers
     /// may bridge worker/live instance ids; all captured rows and metadata still have to match.
     fn same(&self, now: &Self, s: &Session) -> bool {
-        let instance = self.instance == now.instance;
+        let layer_identity = self.target.id == now.target.id && self.instance == now.instance;
         #[cfg(not(target_arch = "wasm32"))]
-        let instance = instance || super::gp::replay_created_layer(s, self.map, self.target.id, self.instance);
+        let layer_identity =
+            layer_identity || super::gp::replayed_layer_matches(s, self.map, self.target.id, self.instance, now.target.id, now.instance);
+        #[cfg(not(target_arch = "wasm32"))]
+        let map_identity = super::gp::replayed_map_matches(s, self.map, now.map);
+        #[cfg(target_arch = "wasm32")]
+        let map_identity = self.map == now.map;
         #[cfg(target_arch = "wasm32")]
         let _ = s;
-        self.target == now.target
+        self.target.row == now.target.row
+            && self.target.fields == now.target.fields
+            && self.target.count == now.target.count
+            && self.target.select == now.target.select
             && self.opened == now.opened
-            && self.map == now.map
-            && instance
+            && map_identity
+            && layer_identity
             && self.name == now.name
             && self.data.features.shares(&now.data.features)
             && self.data.fields == now.data.fields
@@ -269,5 +277,7 @@ pub(super) fn run(s: &mut Session, p: &Value) -> CmdResult {
     for notice in done.notices {
         s.notify_text(notice, false);
     }
+    // The features ranked are the part of a layer read in place that was read for the view.
+    super::select::say_streamed_checked(s, input.target.id, super::select::Checked::Analysis);
     Ok(done.answer)
 }

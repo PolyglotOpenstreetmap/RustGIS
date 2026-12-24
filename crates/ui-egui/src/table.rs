@@ -11,7 +11,7 @@ use std::sync::Weak;
 use egui::{Sense, Stroke, Ui, vec2};
 use egui_extras::{Column, TableBuilder};
 use rustgis_engine::data::value::cmp_values;
-use rustgis_engine::data::{Dataset, Field, Value as V};
+use rustgis_engine::data::{Dataset, Field, ValueRef};
 use serde_json::{Value, json};
 
 use crate::theme::{Tokens, semibold};
@@ -46,6 +46,9 @@ pub struct TableState {
     menu: Option<rowmenu::Opened>,
     /// The cell the arrow keys move and Enter edits.
     current: Option<cursor::Current>,
+    /// Where a Shift-click range starts: the feature a plain or Ctrl/Cmd click last landed on,
+    /// bound to its view and standalone table instance.
+    anchor: Option<Anchor>,
     /// The frame's cell keys, taken as it began ([`take_keys`]) for [`show`] to act on.
     keys: Vec<egui::Key>,
     /// Whether the next frame scrolls the current cell into view.
@@ -77,6 +80,44 @@ impl TableSelection {
     /// Whether these rows are still `table`'s, unchanged.
     fn fits(&self, table: &rustgis_engine::project::Table) -> bool {
         self.instance == table.instance_id() && self.source.ptr_eq(&table.dataset.features.allocation_key())
+    }
+}
+
+/// Where a Shift-click range starts: the row a plain or Ctrl/Cmd click last landed on, bound to
+/// its view, standalone table instance, and row allocation (`source`). Any change to the rows
+/// (delete, add, edit, or table replacement) clears the anchor, as [`TableSelection`] does, while
+/// sorts and filters keep it following the row on screen.
+struct Anchor {
+    view: ViewKey,
+    /// Which standalone table it is of: another can take its id.
+    table_instance: Option<u64>,
+    /// The row's index in the dataset.
+    row: usize,
+    /// The rows it was picked in: a weak key that stops matching after any change to them without
+    /// keeping the old rows alive.
+    source: Weak<rustgis_engine::data::Table>,
+}
+
+impl Anchor {
+    fn new(view: ViewKey, table_instance: Option<u64>, ds: &Dataset, row: usize) -> Option<Self> {
+        (row < ds.features.len()).then(|| Self { view, table_instance, row, source: ds.features.allocation_key() })
+    }
+
+    /// Whether the anchor still belongs to `view`, `table_instance`, and the exact rows of `ds`.
+    fn fits(&self, view: ViewKey, table_instance: Option<u64>, ds: &Dataset) -> bool {
+        self.view == view
+            && self.table_instance == table_instance
+            && self.source.ptr_eq(&ds.features.allocation_key())
+            && self.row < ds.features.len()
+    }
+
+    /// The anchored row's place among the rows currently shown, or None when hidden by a filter
+    /// or Selected only.
+    fn place(&self, rows: Option<&[usize]>, row_count: usize) -> Option<usize> {
+        match rows {
+            None => (self.row < row_count).then_some(self.row),
+            Some(rows) => rows.iter().position(|&r| r == self.row),
+        }
     }
 }
 
@@ -260,6 +301,57 @@ impl RowOrder {
     }
 }
 
+/// The rows behind the table on screen, and those selected in it.
+fn source<'a>(
+    session: &'a rustgis_engine::Session,
+    selections: &'a HashMap<u32, TableSelection>,
+    layer_id: Option<u32>,
+    key: ViewKey,
+) -> Option<(&'a Dataset, &'a [usize])> {
+    match key {
+        ViewKey::Layer(_) => layer_id.and_then(|id| session.map().layer(id)).map(|l| (&l.dataset, l.selection.as_slice())),
+        ViewKey::Table(id) => session.project.table(id).map(|tb| (&tb.dataset, table_rows(selections, tb))),
+    }
+}
+
+/// Says after the Filter rows box how many rows it and Selected only leave (#5414), and with
+/// `reveal` scrolls a narrow toolbar to the count. The rows are the ones `RowOrder` keeps for the
+/// grid, so they aren't filtered twice.
+fn shown_count(
+    app: &mut RustGisApp,
+    ui: &mut Ui,
+    t: &Tokens,
+    layer_id: Option<u32>,
+    key: ViewKey,
+    filter_box: &egui::Response,
+    reveal: bool,
+) {
+    let state = &mut app.table;
+    if !state.selected_only && state.filter.trim().is_empty() {
+        return;
+    }
+    let Some((ds, selection)) = source(&app.session, &state.table_selection, layer_id, key) else { return };
+    // Read after the toolbar's buttons, which may have deleted rows this frame.
+    let total = ds.features.len();
+    if total == 0 {
+        return;
+    }
+    let shown = RowOrder::displayed(&mut state.row_order, ds, state.sort, &state.filter, state.selected_only.then_some(selection))
+        .map_or(total, <[usize]>::len);
+    let (n, all) = (shown.to_string(), total.to_string());
+    let args = [("n", n.as_str()), ("total", all.as_str())];
+    let note = match total {
+        1 => crate::i18n::fmt("{n} of 1 row shown", &args),
+        _ => crate::i18n::fmt("{n} of {total} rows shown", &args),
+    };
+    let count = ui.label(egui::RichText::new(note).size(11.5).color(t.text_dim));
+    if reveal {
+        // Both where they fit; the box alone where they don't.
+        let both = filter_box.rect.union(count.rect);
+        ui.scroll_to_rect(if both.width() <= ui.clip_rect().width() { both } else { filter_box.rect }, None);
+    }
+}
+
 /// What `table.statistics` answered for a column of a layer, kept to show.
 struct ColumnStats {
     /// The layer it was run on, by its id and by its instance (a layer that takes a removed one's
@@ -364,6 +456,7 @@ pub(crate) fn prune_views(app: &mut RustGisApp) {
         app.table.renaming = None;
         app.table.sort = None;
         app.table.sort_schema = None;
+        app.table.anchor = None;
         app.table.row_order = None;
         app.table.menu = None;
         app.table.current = None;
@@ -401,6 +494,18 @@ pub(crate) fn prune_views(app: &mut RustGisApp) {
     }) {
         app.table.renaming = None;
     }
+    // The anchored rows changed, or their layer or standalone table was replaced.
+    if app.table.anchor.as_ref().is_some_and(|a| match a.view {
+        ViewKey::Layer(instance) => project
+            .maps
+            .iter()
+            .flat_map(|m| &m.layers)
+            .find(|l| l.instance_id() == instance)
+            .is_none_or(|l| !a.fits(a.view, None, &l.dataset)),
+        ViewKey::Table(id) => project.table(id).is_none_or(|t| !a.fits(a.view, Some(t.instance_id()), &t.dataset)),
+    }) {
+        app.table.anchor = None;
+    }
 }
 
 /// Whether two schemas have the same columns: the same fields, of the same types, in the same
@@ -415,6 +520,11 @@ impl TableState {
     pub(crate) fn seed_view_for_tests(&mut self, opened: u64, layer_instance: u64) {
         self.opened = opened;
         self.views.insert(ViewKey::Layer(layer_instance), ColumnView::default());
+    }
+
+    /// Fills the Filter rows box, for a test outside the table's module.
+    pub(crate) fn seed_filter_for_tests(&mut self, text: &str) {
+        self.filter = text.into();
     }
 
     pub(crate) fn has_views_for_tests(&self) -> bool {
@@ -597,7 +707,14 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
         .default_size(250.0)
         .size_range(120.0..=600.0)
         .frame(egui::Frame::NONE.fill(t.pane))
-        .show(ui, |ui| contents(app, ui, keys, layer_id, &t, pass, false));
+        .show(ui, |ui| {
+            // The pane is as tall as the user made it. egui would keep the panel's edge where the
+            // content ends, so a table of few rows would shrink it, and it would stay small (#5408).
+            let rect = ui.available_rect_before_wrap();
+            let mut body = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(*ui.layout()));
+            contents(app, &mut body, keys, layer_id, &t, pass, false);
+            ui.advance_cursor_after_rect(rect);
+        });
     app.ui.in_use.drawn(crate::inuse::Pane::Table, layer, panel.response.rect);
     statistics_window(app, ui.ctx());
 }
@@ -814,6 +931,7 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
                         show_all = true;
                     }
                     ui.add_space(10.0);
+                    let was_selected_only = app.table.selected_only;
                     if is_layer {
                         small(
                             ui,
@@ -879,7 +997,25 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
                         ui.checkbox(&mut app.table.selected_only, egui::RichText::new(tl!("Selected only")).size(11.5));
                         ui.add_space(6.0);
                     }
-                    ui.add(egui::TextEdit::singleline(&mut app.table.filter).hint_text(tl!("Filter rows…")).desired_width(160.0));
+                    // The Layers pane's filter box, in an outline of its own among the buttons:
+                    // Escape clears it and keeps the cursor, an empty box lets the cursor go,
+                    // and the ✕ clears it.
+                    let filter_box = egui::Frame::NONE
+                        .fill(t.input)
+                        .stroke(Stroke::new(1.0, t.input_border))
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .inner_margin(egui::Margin::symmetric(6, 0))
+                        .show(ui, |ui| {
+                            ui.allocate_ui(vec2(160.0, 22.0), |ui| {
+                                crate::widgets::search_field(ui, &mut app.table.filter, tl!("Filter rows…"))
+                            })
+                            .inner
+                        })
+                        .inner;
+                    // Only what the user did to the filter scrolls the toolbar, not a count
+                    // changed by a row clicked or the map moved.
+                    let reveal = filter_box.changed() || (app.table.selected_only && !was_selected_only);
+                    shown_count(app, ui, t, layer_id, key, &filter_box, reveal);
                 });
             });
         });
@@ -887,11 +1023,7 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
     // The grid borrows the data source (the toolbar's commands may have changed it) until
     // the frame's commands are resolved to what they need, below.
     let streamed = is_layer && layer_id.and_then(|id| app.session.map().layer(id)).is_some_and(|l| l.is_streamed());
-    let source = match key {
-        ViewKey::Layer(_) => layer_id.and_then(|id| app.session.map().layer(id)).map(|l| (&l.dataset, l.selection.as_slice())),
-        ViewKey::Table(id) => app.session.project.table(id).map(|tb| (&tb.dataset, table_rows(&app.table.table_selection, tb))),
-    };
-    let Some((ds, selection)) = source else { return };
+    let Some((ds, selection)) = source(&app.session, &app.table.table_selection, layer_id, key) else { return };
     let rows =
         RowOrder::displayed(&mut app.table.row_order, ds, app.table.sort, &app.table.filter, app.table.selected_only.then_some(selection));
     let row_count = rows.map_or(ds.features.len(), <[usize]>::len);
@@ -911,9 +1043,36 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
             ui.scroll_to_rect_animation(ui.max_rect(), None, egui::style::ScrollAnimation::none());
         }
     };
+    // The range's start, as this frame began: a click this frame moves it for the next one.
+    if app.table.anchor.as_ref().is_some_and(|a| !a.fits(key, table_instance, ds)) {
+        app.table.anchor = None;
+    }
+    let anchor = app.table.anchor.as_ref();
+    // A row is in the selection: a layer's isn't kept sorted, a standalone table's is.
+    let is_selected = |row: &usize| if is_layer { selection.contains(row) } else { selection.binary_search(row).is_ok() };
+    // What a click on the row shown at `shown` (`row` in the data) asks of the selection:
+    // the rows to select, how, and the row it leaves as the range's anchor. Shift takes the
+    // anchor and every row shown between it and the click (a range over the rows on screen,
+    // so a sort or a filter keeps to what is seen), and it adds to what is selected (Shift
+    // never takes a row out; Ctrl and Cmd toggle one).
+    let clicked_rows = |mods: egui::Modifiers, shown: usize, row: usize| -> (Vec<usize>, &'static str, Option<Anchor>) {
+        if mods.shift
+            && let Some(from) = anchor.and_then(|a| a.place(rows, row_count))
+        {
+            let (lo, hi) = if from <= shown { (from, shown) } else { (shown, from) };
+            let hi = hi.min(row_count.saturating_sub(1));
+            let picked: Vec<usize> = (lo..=hi).filter_map(|p| rows.map_or(Some(p), |rows| rows.get(p).copied())).collect();
+            return (picked, "add", None);
+        }
+        // Shift without a shown anchor acts as a plain click, even when Ctrl/Cmd is also held.
+        let mode = if !mods.shift && mods.command { if is_selected(&row) { "remove" } else { "add" } } else { "new" };
+        // This row becomes the anchor: Ctrl or Cmd too, so a Shift range that follows starts
+        // from the row last clicked rather than from an older one.
+        (vec![row], mode, Anchor::new(key, table_instance, ds, row))
+    };
     // The place and field of the cell clicked.
     let mut pressed: Option<(usize, Option<usize>)> = None;
-    let mut clicked: Option<(usize, bool)> = None;
+    let mut clicked: Option<(Vec<usize>, &'static str, Option<Anchor>)> = None;
     let mut commits: Vec<(u64, usize, String, String)> = Vec::new();
     // Whether the cell being typed in was laid out (its row scrolled into view).
     let mut drawn = false;
@@ -1070,18 +1229,19 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
                                     ui.close();
                                 }
                             }
-                            // A layer's fields are deleted from Data › Data Design; a
-                            // table has no other place to delete them.
-                            if !is_layer {
-                                ui.separator();
-                                if ui
-                                    .add_enabled(named, egui::Button::new(tl!("Delete Field")))
-                                    .on_disabled_hover_text(shadowed())
-                                    .clicked()
-                                {
-                                    delete_field = Some(i);
-                                    ui.close();
-                                }
+                            ui.separator();
+                            // A layer read in place refuses the edit, as it does Rename Column.
+                            if ui
+                                .add_enabled(!streamed && named, egui::Button::new(tl!("Delete Field")))
+                                .on_disabled_hover_text(if streamed {
+                                    tl!("Load All Features before deleting a field.")
+                                } else {
+                                    shadowed()
+                                })
+                                .clicked()
+                            {
+                                delete_field = Some(i);
+                                ui.close();
                             }
                         });
                     });
@@ -1160,15 +1320,15 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
                             } else {
                                 let v = ds.value(r, c);
                                 // A picture (a photo's thumbnail) is named, not spelled out.
-                                let picture = matches!(v, V::Text(s) if crate::mapview::is_picture(s));
+                                let picture = matches!(v, ValueRef::Text(s) if crate::mapview::is_picture(s));
                                 let shown = if picture { tl!("picture").to_string() } else { v.to_string() };
                                 let txt = egui::RichText::new(shown).size(11.5);
-                                let txt = if matches!(v, V::Null) || picture { txt.color(t.text_disabled).italics() } else { txt };
+                                let txt = if matches!(v, ValueRef::Null) || picture { txt.color(t.text_disabled).italics() } else { txt };
                                 let resp = ui.add(egui::Label::new(txt).sense(Sense::click()).truncate());
                                 if resp.double_clicked() {
                                     by_other_name |= !table.open_editor((r, oid, c), &mut app.table.editing, &mut commits, cancel);
                                 } else if resp.clicked() {
-                                    clicked = Some((r, ui.input(|i| i.modifiers.command || i.modifiers.shift)));
+                                    clicked = Some(clicked_rows(ui.input(|i| i.modifiers), at, r));
                                 }
                                 text = Some(resp);
                                 if mark == Some((r, Some(c))) {
@@ -1179,7 +1339,7 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
                         take(cell, text, Some(c));
                     }
                     if row.response().clicked() {
-                        clicked = Some((r, row.response().ctx.input(|i| i.modifiers.command || i.modifiers.shift)));
+                        clicked = Some(clicked_rows(row.response().ctx.input(|i| i.modifiers), at, r));
                     }
                     // A right-click wins over another row's menu, still open this frame.
                     if let Some(resp) = over
@@ -1190,6 +1350,16 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
                 });
             });
     });
+    // Outside the sideways scroll, so it stays in sight under a wide table's column names.
+    if row_count == 0 && !ds.features.is_empty() {
+        ui.add_space(12.0);
+        ui.vertical_centered(|ui| ui.label(egui::RichText::new(tl!("No rows to show")).color(t.text_dim)));
+    }
+    // The panel under the map takes the height of what it holds: kept while rows are left out,
+    // so the toolbar doesn't drop away from under the typing.
+    if app.table.selected_only || !app.table.filter.trim().is_empty() {
+        ui.expand_to_include_y(ui.max_rect().bottom());
+    }
     // The frame's click, then its keys: a cell clicked and a key pressed in one frame act
     // in that order. What they change shows on the next frame.
     if let Some((at, field)) = pressed {
@@ -1265,10 +1435,6 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
             ds.fields.iter().find(|f| f.name == *name).is_some_and(|f| f.display() != wanted)
         })
     });
-    let clicked = clicked.map(|(r, add)| {
-        let mode = if add { if selection.contains(&r) { "remove" } else { "add" } } else { "new" };
-        (r, mode)
-    });
     let commits: Vec<_> = commits.into_iter().map(|(fid, c, text, was)| (fid, c, text, was, ds.fields.get(c).cloned())).collect();
     if let Some((i, name)) = statistics
         && let Some(layer) = layer_id
@@ -1323,15 +1489,20 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
             app.session.notify(e, true);
         }
     }
-    if let Some((r, mode)) = clicked {
+    if let Some((rows, mode, anchor)) = clicked {
+        // A plain or a Ctrl/Cmd click moves the range's anchor; Shift keeps it, so a second
+        // Shift-click extends from where the range started rather than from its far end.
+        if let Some(a) = anchor {
+            app.table.anchor = Some(a);
+        }
         match key {
             ViewKey::Layer(_) => {
-                let _ = app.run("select.rows", json!({"layer": layer_id, "rows": [r], "mode": mode}));
+                let _ = app.run("select.rows", json!({"layer": layer_id, "rows": rows, "mode": mode}));
             }
             // A standalone table's selection is the view's own: no command, no Undo step.
             ViewKey::Table(id) => {
                 if let Some(tb) = app.session.project.table(id) {
-                    app.table.select_table_rows(tb, &[r], mode);
+                    app.table.select_table_rows(tb, &rows, mode);
                 }
             }
         }
@@ -1584,6 +1755,9 @@ fn fits(text: &str, ty: rustgis_engine::data::FieldType) -> bool {
         }
 }
 
+#[cfg(test)]
+mod count_tests;
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod window_tests;
 
@@ -1591,6 +1765,7 @@ mod window_tests;
 mod tests {
     use super::*;
     use egui_kittest::kittest::Queryable;
+    use rustgis_engine::data::Value as V;
 
     /// The docked table keeps its row order across frames, then refreshes when a view option
     /// changes or an edit reaches the dataset through the session.
@@ -1726,8 +1901,8 @@ mod tests {
         app.session.table_layer = Some(id);
         app.run("tool.set", json!({"tool": "select"})).unwrap();
         let ds = &app.session.map().layer(id).unwrap().dataset;
-        let col = (0..ds.fields.len()).find(|&c| matches!(ds.value(0, c), V::Text(_))).expect("a text field");
-        let num = (0..ds.fields.len()).find(|&c| matches!(ds.value(0, c), V::Int(_) | V::Float(_))).expect("a number field");
+        let col = (0..ds.fields.len()).find(|&c| matches!(ds.value(0, c), ValueRef::Text(_))).expect("a text field");
+        let num = (0..ds.fields.len()).find(|&c| matches!(ds.value(0, c), ValueRef::Int(_) | ValueRef::Float(_))).expect("a number field");
         let fid: Vec<u64> = ds.features.iter().map(|f| f.id).collect();
         let key = ViewKey::Layer(app.session.map().layer(id).unwrap().instance_id());
         let value = |app: &RustGisApp, row: usize| app.session.map().layer(id).unwrap().dataset.value(row, col).to_string();
@@ -1811,6 +1986,220 @@ mod tests {
         assert!(h.state().table.editing.is_none(), "the editor closed");
     }
 
+    /// A click selects one row and anchors the range there. A Shift-click adds every row shown
+    /// from the anchor to the click and leaves the anchor where it was, so the next Shift-click
+    /// starts from the same row; the range is over the rows on screen, so after a sort it is the
+    /// rows seen in between, not the rows stored in between. Ctrl (⌘) toggles one row and moves
+    /// the anchor. A Shift-click with no anchor yet is a plain click.
+    #[test]
+    fn shift_click_selects_the_rows_shown_between_it_and_the_anchor() {
+        use rustgis_engine::data::{Geometry, GeometryType};
+        use rustgis_engine::geom::Coord;
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        // Stored in no order, so a sort by name shows the rows in another order than they are kept.
+        let names = ["Mango", "Apple", "Pear", "Banana", "Cherry", "Fig"];
+        let mut ds = Dataset::new("Places", GeometryType::Point, fields(&["Name"]));
+        for (i, name) in names.iter().enumerate() {
+            ds.push(Some(Geometry::Point(Coord::new(i as f64, 0.0))), vec![V::Text((*name).into())]);
+        }
+        let id = app.session.map_mut().add_dataset(ds);
+        app.session.table_layer = Some(id);
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 1000.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(&ui.ctx().clone());
+                show(app, ui);
+            },
+            app,
+        );
+        h.run_steps(2);
+        let view = ViewKey::Layer(h.state().session.map().layer(id).unwrap().instance_id());
+        let selected = |app: &RustGisApp| app.session.map().layer(id).unwrap().selection.clone();
+        let anchor_row = |app: &RustGisApp| app.table.anchor.as_ref().map(|a| (a.view, a.row));
+
+        // No anchor yet: a Shift-click is a plain click.
+        h.get_by_label("Pear").click_modifiers(egui::Modifiers::SHIFT);
+        h.run_steps(3);
+        assert_eq!(selected(h.state()), [2], "with no anchor, a Shift-click picks its one row");
+
+        // A plain click selects its row alone, and anchors the range there (Banana is row 3).
+        h.get_by_label("Banana").click();
+        h.run_steps(3);
+        assert_eq!(selected(h.state()), [3]);
+        assert_eq!(anchor_row(h.state()), Some((view, 3)));
+
+        // Shift-click Fig (row 5): the rows between are Cherry (4) and Fig.
+        h.get_by_label("Fig").click_modifiers(egui::Modifiers::SHIFT);
+        h.run_steps(3);
+        assert_eq!(selected(h.state()), [3, 4, 5], "the anchor, the row clicked and the rows between");
+        assert_eq!(anchor_row(h.state()), Some((view, 3)), "the anchor stays where the range started");
+
+        // Shift-click Apple (row 1), the other way: the range runs from Banana again.
+        h.get_by_label("Apple").click_modifiers(egui::Modifiers::SHIFT);
+        h.run_steps(3);
+        assert_eq!(selected(h.state()), [1, 2, 3, 4, 5]);
+        assert_eq!(anchor_row(h.state()), Some((view, 3)), "not from Fig, where the last Shift-click was");
+
+        // Ctrl-click takes a row out, and moves the anchor to it (Pear, row 2).
+        h.get_by_label("Pear").click_modifiers(egui::Modifiers::COMMAND);
+        h.run_steps(3);
+        assert_eq!(selected(h.state()), [1, 3, 4, 5], "Ctrl-click removes its row");
+        assert_eq!(anchor_row(h.state()), Some((view, 2)));
+
+        // Shift-click Mango (row 0): the range starts at Pear (2), where the Ctrl-click was, so Pear
+        // is back in; started at Apple (1), it would stay out.
+        h.get_by_label("Mango").click_modifiers(egui::Modifiers::SHIFT);
+        h.run_steps(3);
+        assert_eq!(selected(h.state()), [0, 1, 2, 3, 4, 5], "the next range starts where the Ctrl-click was");
+
+        // A plain click starts over. Sorted by name, the rows show as Apple, Banana, Cherry, Fig,
+        // Mango, Pear (rows 1, 3, 4, 5, 0, 2): the rows between Cherry and Mango are Cherry, Fig and
+        // Mango (4, 5, 0), not the rows stored between them (0 to 4). Even without re-clicking
+        // Cherry after sorting, the anchor follows Cherry to its displayed position.
+        h.get_by_label("Cherry").click();
+        h.run_steps(3);
+        assert_eq!(selected(h.state()), [4]);
+        h.state_mut().table.sort = Some((0, true));
+        h.run_steps(3);
+        assert_eq!(anchor_row(h.state()), Some((view, 4)), "the anchor stays on Cherry across the sort");
+        h.get_by_label("Mango").click_modifiers(egui::Modifiers::SHIFT);
+        h.run_steps(3);
+        assert_eq!(selected(h.state()), [0, 4, 5], "after a sort, the range is the rows shown between the two clicks");
+
+        // When a filter hides the anchored row, Shift-click falls back to a plain click.
+        h.state_mut().table.filter = "a".into();
+        h.run_steps(3);
+        h.get_by_label("Pear").click_modifiers(egui::Modifiers::SHIFT);
+        h.run_steps(3);
+        assert_eq!(selected(h.state()), [2], "a Shift-click with a hidden anchor acts as a plain click");
+        assert_eq!(anchor_row(h.state()), Some((view, 2)));
+    }
+
+    /// Deleting the anchored row clears the Shift-click anchor, and Ctrl/Cmd+Shift-clicking an
+    /// already-selected row with no anchor acts as a plain click rather than toggling it off.
+    #[test]
+    fn shift_click_anchor_clears_on_delete_and_cmd_shift_fallback() {
+        use egui::Modifiers;
+        let (mut app, id) = places();
+        app.session.table_layer = Some(id);
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 1000.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(&ui.ctx().clone());
+                show(app, ui);
+            },
+            app,
+        );
+        h.run_steps(2);
+        let selected = |app: &RustGisApp| app.session.map().layer(id).unwrap().selection.clone();
+
+        // Pre-select row 0 without setting an anchor, then Ctrl/Cmd+Shift-click it:
+        // Shift without an anchor must act as a plain click ("new"), not toggle it off.
+        h.state_mut().run("select.rows", json!({"layer": id, "rows": [0], "mode": "new"})).unwrap();
+        h.run_steps(2);
+        assert!(h.state().table.anchor.is_none());
+        let first_name = h.state().session.map().layer(id).unwrap().dataset.value(0, 0).to_string();
+        h.get_by_label(&first_name).click_modifiers(Modifiers::SHIFT | Modifiers::COMMAND);
+        h.run_steps(3);
+        assert_eq!(selected(h.state()), [0], "Ctrl/Cmd+Shift with no anchor selects the clicked row");
+
+        // Deleting the anchored row invalidates the anchor so the next Shift-click picks only
+        // the clicked row.
+        let last_row = h.state().session.map().layer(id).unwrap().dataset.features.len() - 1;
+        let last_name = h.state().session.map().layer(id).unwrap().dataset.value(last_row, 0).to_string();
+        h.get_by_label(&last_name).click();
+        h.run_steps(3);
+        assert!(h.state().table.anchor.is_some());
+        h.state_mut().run("edit.enable", json!({"on": true})).unwrap();
+        h.state_mut().run("edit.delete", serde_json::Value::Null).unwrap();
+        h.run_steps(3);
+        assert!(h.state().table.anchor.is_none(), "deleting the anchored row clears the anchor");
+        h.get_by_label(&first_name).click_modifiers(Modifiers::SHIFT);
+        h.run_steps(3);
+        assert_eq!(selected(h.state()), [0], "Shift-click after deleting anchor acts as a plain click");
+
+        // Deleting the anchored last row and adding a new row before the next UI frame reuses the
+        // deleted feature's id, yet the row allocation changes so the anchor must still clear.
+        let last_row = h.state().session.map().layer(id).unwrap().dataset.features.len() - 1;
+        let last_fid = h.state().session.map().layer(id).unwrap().dataset.features.row(last_row).unwrap().id();
+        let last_name = h.state().session.map().layer(id).unwrap().dataset.value(last_row, 0).to_string();
+        h.get_by_label(&last_name).click();
+        h.run_steps(3);
+        assert!(h.state().table.anchor.is_some());
+        h.state_mut().session.run("edit.delete", &serde_json::Value::Null).unwrap();
+        h.state_mut()
+            .session
+            .run(
+                "edit.addFeature",
+                &json!({
+                    "layer": id,
+                    "geometry": {"type": "Point", "coordinates": [99.0, 0.0]},
+                    "attributes": {"Name": "Replacement"},
+                }),
+            )
+            .unwrap();
+        let reused_fid = h.state().session.map().layer(id).unwrap().dataset.features.row(last_row).unwrap().id();
+        assert_eq!(reused_fid, last_fid, "the replacement feature reused the deleted row's id");
+        h.run_steps(3);
+        assert!(h.state().table.anchor.is_none(), "delete + add reusing the same fid clears the anchor");
+        h.get_by_label(&first_name).click_modifiers(Modifiers::SHIFT);
+        h.run_steps(3);
+        assert_eq!(selected(h.state()), [0], "Shift-click after delete + add acts as a plain click");
+    }
+
+    /// Replacing an open standalone table under the same id clears the Shift-click anchor so
+    /// the next Shift-click selects only the clicked row instead of a stale range.
+    #[test]
+    fn replacing_a_standalone_table_clears_its_shift_click_anchor() {
+        use egui::Modifiers;
+        let (mut app, _id) = places();
+        let added = app.run("layer.addDataText", json!({"fileName": "sites.csv", "text": "Name\nEcho\nFoxtrot\nGolf\nHotel\n"})).unwrap();
+        let table = added["id"].as_u64().and_then(|t| u32::try_from(t).ok()).unwrap();
+        app.session.table_layer = None;
+        app.session.table_standalone = Some(table);
+        let mut h = window(app);
+
+        h.get_by_label("Echo").click();
+        h.run_steps(3);
+        assert!(h.state().table.anchor.is_some());
+        let data = h.state().session.project.table(table).unwrap().dataset.clone();
+        assert_eq!(h.state_mut().session.project.put_table(data), table);
+        h.run_steps(3);
+        assert!(h.state().table.anchor.is_none(), "replacing a standalone table clears its anchor");
+        h.get_by_label("Hotel").click_modifiers(Modifiers::SHIFT);
+        h.run_steps(3);
+        let tb_selected = crate::table::shown_table_selection(h.state()).map(|(_, rows)| rows.to_vec()).unwrap_or_default();
+        assert_eq!(tb_selected, [3], "Shift-click in a replaced table selects only the clicked row");
+    }
+
+    /// A Shift-click ranges over the rows shown in a standalone table too, from the row last
+    /// clicked: the selection is the table view's own, as a plain click's is.
+    #[test]
+    fn a_shift_click_ranges_over_a_standalone_tables_rows() {
+        use egui::Modifiers;
+        let (mut app, _id) = places();
+        let added = app.run("layer.addDataText", json!({"fileName": "sites.csv", "text": "Name\nEcho\nFoxtrot\nGolf\nHotel\n"})).unwrap();
+        let table = added["id"].as_u64().and_then(|t| u32::try_from(t).ok()).unwrap();
+        app.session.table_layer = None;
+        app.session.table_standalone = Some(table);
+        let mut h = window(app);
+        let selected = |h: &Window| crate::table::shown_table_selection(h.state()).map(|(_, rows)| rows.to_vec()).unwrap_or_default();
+
+        h.get_by_label("Foxtrot").click();
+        h.run_steps(3);
+        h.get_by_label("Hotel").click_modifiers(Modifiers::SHIFT);
+        h.run_steps(3);
+        assert_eq!(selected(&h), [1, 2, 3], "the rows shown from Foxtrot to Hotel");
+        assert_eq!(
+            h.state().table.anchor.as_ref().map(|a| (a.view, a.row)),
+            Some((ViewKey::Table(table), 1)),
+            "the anchor stays where the range started"
+        );
+        let depth = h.state().session.undo_depth();
+        h.get_by_label("Echo").click_modifiers(Modifiers::SHIFT);
+        h.run_steps(3);
+        assert_eq!(selected(&h), [0, 1, 2, 3], "the range runs from Foxtrot, where it started");
+        assert_eq!(h.state().session.undo_depth(), depth, "selecting a table's rows is no Undo step");
+    }
+
     /// A right-click on a row selects it, or keeps a selection it is in, and opens its menu, whose
     /// rows act on those features of this layer alone: Zoom To; Copy; Delete, in one step to undo
     /// and greyed while editing is off; and Copy Value for the cell clicked, the only row a
@@ -1842,7 +2231,7 @@ mod tests {
         );
         h.run_steps(2);
         let names = |app: &RustGisApp, layer: u32| -> Vec<String> {
-            app.session.map().layer(layer).unwrap().dataset.features.column(0).map(ToString::to_string).collect()
+            app.session.map().layer(layer).unwrap().dataset.features.column(0).map(|v| v.to_string()).collect()
         };
         let selected = |app: &RustGisApp, layer: u32| app.session.map().layer(layer).unwrap().selection.clone();
 
@@ -2220,6 +2609,101 @@ mod tests {
         (app, id)
     }
 
+    /// The docked table's top edge: where the view above it ends.
+    fn table_top(h: &Window) -> f32 {
+        h.state().ui.in_use.view().expect("the view was drawn").bottom()
+    }
+
+    /// Adds a layer of 40 rows, more than the docked table has room for, and shows its table.
+    fn show_many(app: &mut RustGisApp) -> u32 {
+        let mut ds = Dataset::new("Many", rustgis_engine::data::GeometryType::Point, fields(&["Name"]));
+        for i in 0..40 {
+            ds.push(None, vec![V::Text(format!("row {i}"))]);
+        }
+        let id = app.session.map_mut().add_dataset(ds);
+        app.session.table_layer = Some(id);
+        id
+    }
+
+    /// Drags the docked table's top edge to `to`, grabbed just inside the pane, as the map's own
+    /// drag sense is on top at the boundary.
+    fn drag_table_edge(h: &mut Window, to: f32) {
+        let view = h.state().ui.in_use.view().expect("the view was drawn");
+        let from = egui::pos2(view.center().x, view.bottom() + 2.0);
+        h.hover_at(from);
+        h.step();
+        h.drag_at(from);
+        h.step();
+        for part in [0.3, 0.6, 1.0] {
+            h.hover_at(egui::pos2(from.x, from.y + (to - from.y) * part));
+            h.step();
+        }
+        h.event(egui::Event::PointerButton {
+            pos: egui::pos2(from.x, to),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run_steps(4);
+    }
+
+    /// #5408: egui keeps a panel's edge where its content ends, so a table of few rows shrank its
+    /// pane, and it stayed small once the rows were back.
+    #[test]
+    fn the_docked_table_keeps_its_height_however_few_rows_it_shows() {
+        let (mut app, few) = places();
+        let many = show_many(&mut app);
+        let mut h = window(app);
+        let top = table_top(&h);
+        let same = |h: &Window, when: &str| {
+            let now = table_top(h);
+            assert!((now - top).abs() <= 1.0, "{when}: the table's top edge went from {top} to {now}");
+        };
+
+        h.state_mut().table.filter = "zzz".into();
+        h.run_steps(4);
+        same(&h, "no rows");
+        h.state_mut().table.filter.clear();
+        h.run_steps(4);
+        same(&h, "the filter cleared");
+
+        h.state_mut().session.run("select.rows", &json!({"layer": many, "rows": [0], "mode": "new"})).unwrap();
+        h.state_mut().table.selected_only = true;
+        h.run_steps(4);
+        same(&h, "one selected row");
+        h.state_mut().table.selected_only = false;
+        h.run_steps(4);
+        same(&h, "every row again");
+
+        h.state_mut().session.table_layer = Some(few);
+        h.run_steps(4);
+        same(&h, "a layer of four rows");
+    }
+
+    /// #5408: a layer of few rows opens at the pane's default height, not at its rows'.
+    #[test]
+    fn a_table_of_few_rows_opens_as_tall_as_one_of_many() {
+        let (app, _) = places();
+        let few = table_top(&window(app));
+        let (mut app, _) = places();
+        show_many(&mut app);
+        let many = table_top(&window(app));
+        assert!((few - many).abs() <= 1.0, "the table's top edge is at {few} with four rows, {many} with 40");
+    }
+
+    /// #5408: with no rows, the pane sprang back when its edge was let go.
+    #[test]
+    fn a_table_with_no_rows_keeps_the_height_it_is_dragged_to() {
+        let (app, _) = places();
+        let mut h = window(app);
+        h.state_mut().table.filter = "zzz".into();
+        h.run_steps(4);
+        let to = table_top(&h) + 2.0 - 150.0;
+        drag_table_edge(&mut h, to);
+        let top = table_top(&h);
+        assert!((top - to).abs() < 3.0, "let go at {to}, the table's top edge is at {top}");
+    }
+
     /// An arrow held in a table that closes acts no more, in it or in the next table shown, until
     /// it is let go.
     #[test]
@@ -2556,6 +3040,88 @@ mod tests {
         key(&mut h, ArrowDown);
         assert_ne!(place(&h), before, "the layout is in use");
         assert_eq!(current(&h), at("Bravo", "Name"));
+    }
+
+    /// The Filter rows box is the Layers pane's filter box (#5411): Escape clears the text and
+    /// keeps the cursor, an empty box lets the cursor go, neither moves the map's tool, and the ✕
+    /// clears the text too.
+    #[test]
+    fn escape_in_the_filter_rows_box_clears_it_without_changing_the_tool() {
+        use egui::Key::Escape;
+        use rustgis_engine::Tool;
+        let (mut app, _) = places();
+        app.session.tool = Tool::Select;
+        let mut h = window(app);
+        h.set_size(vec2(1400.0, 900.0));
+        h.run_steps(2);
+        h.get_by_label("Alpha").click();
+        h.run_steps(3);
+        let row = h.get_by_label("Selected only").rect().center().y;
+        let inputs = h.query_all_by_role(egui::accesskit::Role::TextInput);
+        let filter: Vec<_> = inputs.filter(|n| (n.rect().center().y - row).abs() < 12.0).collect();
+        assert_eq!(filter.len(), 1, "the filter box is the text box in the toolbar");
+        filter[0].click();
+        h.run_steps(2);
+        h.query_all_by_role(egui::accesskit::Role::TextInput).find(|n| n.is_focused()).unwrap().type_text("alp");
+        h.run_steps(2);
+        assert_eq!(h.state().table.filter, "alp");
+        key(&mut h, Escape);
+        h.run_steps(2);
+        assert_eq!(h.state().table.filter, "", "Escape cleared the text");
+        assert_eq!(h.state().session.tool, Tool::Select, "and left the map's tool alone");
+        assert!(h.ctx.egui_wants_keyboard_input(), "the cursor stays in the box");
+        key(&mut h, Escape);
+        h.run_steps(2);
+        assert_eq!(h.state().table.filter, "");
+        assert_eq!(h.state().session.tool, Tool::Select, "the empty box lets the cursor go without moving the tool");
+        assert!(!h.ctx.egui_wants_keyboard_input(), "the cursor left the box");
+        key(&mut h, Escape);
+        h.run_steps(2);
+        assert_eq!(h.state().session.tool, Tool::Explore, "out of the box, Escape is the map's again");
+        h.state_mut().session.tool = Tool::Select;
+
+        // The ✕ clears it while there is text.
+        let inputs = h.query_all_by_role(egui::accesskit::Role::TextInput);
+        let filter: Vec<_> = inputs.filter(|n| (n.rect().center().y - row).abs() < 12.0).collect();
+        filter[0].click();
+        h.run_steps(2);
+        h.query_all_by_role(egui::accesskit::Role::TextInput).find(|n| n.is_focused()).unwrap().type_text("bravo");
+        h.run_steps(2);
+        assert_eq!(h.state().table.filter, "bravo");
+        let clear: Vec<_> = h.query_all_by_label("Clear").filter(|n| (n.rect().center().y - row).abs() < 12.0).collect();
+        assert_eq!(clear.len(), 1, "the box has its own ✕");
+        clear[0].click();
+        h.run_steps(2);
+        assert_eq!(h.state().table.filter, "", "the ✕ cleared the text");
+        assert_eq!(h.state().session.tool, Tool::Select);
+    }
+
+    /// A standalone table gets the same Filter rows box as a layer's table.
+    #[test]
+    fn escape_in_a_standalone_tables_filter_rows_box_clears_it() {
+        use egui::Key::Escape;
+        use rustgis_engine::Tool;
+        let (mut app, _) = places();
+        let table = app.run("layer.addDataText", json!({"fileName": "sites.csv", "text": "Name\nAlpha\nBravo\n"})).unwrap();
+        app.session.table_layer = None;
+        app.session.table_standalone = table["id"].as_u64().and_then(|id| u32::try_from(id).ok());
+        app.session.tool = Tool::Select;
+        let mut h = window(app);
+        h.run_steps(2);
+        let row = h.get_by_label("Selected only").rect().center().y;
+        let inputs = h.query_all_by_role(egui::accesskit::Role::TextInput);
+        let filter: Vec<_> = inputs.filter(|n| (n.rect().center().y - row).abs() < 12.0).collect();
+        assert_eq!(filter.len(), 1, "the standalone table has the filter box");
+        filter[0].click();
+        h.run_steps(2);
+        h.query_all_by_role(egui::accesskit::Role::TextInput).find(|n| n.is_focused()).unwrap().type_text("alp");
+        h.run_steps(2);
+        assert_eq!(h.state().table.filter, "alp");
+        key(&mut h, Escape);
+        h.run_steps(2);
+        assert_eq!(h.state().table.filter, "", "Escape cleared the standalone table's filter");
+        assert_eq!(h.state().session.tool, Tool::Select);
+        assert!(h.ctx.egui_wants_keyboard_input(), "and kept the cursor in the box");
     }
 
     /// Enter edits the current cell as a double-click does: the value typed is kept, Escape leaves
@@ -2955,6 +3521,117 @@ mod tests {
         }
     }
 
+    /// Delete Field in a layer's column menu deletes from the layer whose table is open, not the
+    /// one selected in Layers, with editing off, in one step to undo.
+    #[test]
+    fn deleting_a_field_from_a_layers_column_menu() {
+        use rustgis_engine::data::{Geometry, GeometryType};
+        use rustgis_engine::geom::Coord;
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let points = |name: &str| {
+            let mut ds = Dataset::new(name, GeometryType::Point, fields(&["alpha", "beta"]));
+            ds.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![V::Text("a".into()), V::Text("b".into())]);
+            ds
+        };
+        let id = app.session.map_mut().add_dataset(points("Places"));
+        let other = app.session.map_mut().add_dataset(points("Other"));
+        app.session.table_layer = Some(id);
+        app.session.active_layer = Some(other);
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 1000.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(&ui.ctx().clone());
+                show(app, ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        let names = |app: &RustGisApp, layer: u32| -> Vec<String> {
+            app.session.map().layer(layer).unwrap().dataset.fields.iter().map(|f| f.name.clone()).collect()
+        };
+        let before = h.state().session.undo_depth();
+        let mark = h.state().session.notice_mark();
+        h.get_by_label("alpha").click_secondary();
+        h.run_steps(2);
+        h.get_by_label("Delete Field").click();
+        h.run_steps(4);
+        assert_eq!(names(h.state(), id), ["beta"]);
+        assert_eq!(names(h.state(), other), ["alpha", "beta"]);
+        assert!(h.state().session.notices_since(mark).is_empty(), "nothing used the field, so nothing is said");
+        assert_eq!(h.state().session.undo_depth(), before + 1);
+        assert_eq!(h.state().session.registry.get("edit.deleteField").map(|c| c.location), Some("Attribute Table"));
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        assert_eq!(names(h.state(), id), ["alpha", "beta"]);
+
+        // A definition query that reads the field: it stays, and the refusal is said.
+        h.state_mut().session.map_mut().layer_mut(id).unwrap().definition_query = Some("alpha = 'a'".into());
+        h.run_steps(2);
+        let before = h.state().session.undo_depth();
+        let mark = h.state().session.notice_mark();
+        h.get_by_label("alpha").click_secondary();
+        h.run_steps(2);
+        h.get_by_label("Delete Field").click();
+        h.run_steps(4);
+        assert_eq!(names(h.state(), id), ["alpha", "beta"]);
+        assert_eq!(h.state().session.undo_depth(), before);
+        let said = h.state().session.notices_since(mark);
+        assert!(
+            said.iter().any(|n| n.error && n.text.contains("the definition query (alpha = 'a') uses 'alpha': change or clear it first")),
+            "{:?}",
+            said.iter().map(|n| &n.text).collect::<Vec<_>>()
+        );
+    }
+
+    /// A layer's Delete Field is greyed, saying why, on a column an earlier one shadows but for
+    /// case and on a layer read in place from its file.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_layers_delete_field_is_greyed_where_it_cant_delete() {
+        use egui_kittest::kittest::NodeT;
+        use rustgis_engine::data::{Geometry, GeometryType, raster::Crs, source::gpkg};
+        use rustgis_engine::geom::Coord;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("places.gpkg");
+        let points = |names: &[&str]| {
+            let mut ds = Dataset::new("places", GeometryType::Point, fields(names));
+            ds.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), names.iter().map(|_| V::Text("a".into())).collect());
+            ds
+        };
+        gpkg::write_in(&points(&["kind"]), &path, Crs::LonLat).unwrap();
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let twins = app.session.map_mut().add_dataset(points(&["Name", "name"]));
+        let added = app.run("layer.addData", json!({"path": path, "stream": true})).unwrap();
+        let streamed = added["layer"].as_u64().unwrap() as u32;
+        assert!(app.session.map().layer(streamed).unwrap().is_streamed());
+        app.session.table_layer = Some(twins);
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 1000.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(&ui.ctx().clone());
+                show(app, ui);
+            },
+            app,
+        );
+        for (layer, column, why) in [
+            (twins, "Name", None),
+            (twins, "name", Some(shadowed())),
+            (streamed, "kind", Some("Load All Features before deleting a field.")),
+        ] {
+            h.state_mut().session.table_layer = Some(layer);
+            h.run_steps(4);
+            h.get_by_label(column).click_secondary();
+            h.run_steps(2);
+            let button = h.get_by_label("Delete Field");
+            assert_eq!(button.accesskit_node().is_disabled(), why.is_some(), "{column}");
+            if let Some(why) = why {
+                button.hover();
+                h.run_steps(4);
+                assert!(h.query_by_label(why).is_some(), "{column}: {why}");
+            }
+            h.key_press(egui::Key::Escape);
+            h.run_steps(2);
+            assert!(h.query_by_label("Delete Field").is_none(), "the menu closed");
+        }
+    }
+
     /// Rename Column… in a header's menu opens its name for typing: Enter shows the column by the
     /// new name, the field and the sort by it kept; Undo shows the field's name again; Escape and
     /// a rename left as it was change nothing and leave no Undo step.
@@ -3168,7 +3845,7 @@ mod tests {
         let id = app.session.map().layers.first().map(|l| l.id).unwrap();
         app.session.table_layer = Some(id);
         let ds = &app.session.map().layer(id).unwrap().dataset;
-        let text = |c: usize| (0..ds.features.len()).all(|r| matches!(ds.value(r, c), V::Text(_)));
+        let text = |c: usize| (0..ds.features.len()).all(|r| matches!(ds.value(r, c), ValueRef::Text(_)));
         let col = (1..ds.fields.len()).find(|&c| text(c)).expect("a text field");
         let value = |app: &RustGisApp, c: usize| app.session.map().layer(id).unwrap().dataset.value(0, c).to_string();
         let before: Vec<String> = (0..ds.fields.len()).map(|c| value(&app, c)).collect();

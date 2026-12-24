@@ -168,14 +168,43 @@ feature the reader does not know, or blocks compressed with LZMA, LZ4 or Zstanda
 and uncompressed blocks are read. A PBF file is not opened whole: **Open OSM file…** takes
 OSM XML only.
 
-The interaction style is at the far right of the status bar. The **OSM** ribbon tab holds the
-sources, the tools, undo and redo, the saves and the
-entry to the changeset form. The **OSM working copy** view tab, beside the map
-tabs, shows the canvas. The **OSM object** panel over the canvas holds the
-forms of the selected object: tags, position, way geometry, relation members,
-references, server updates and the changeset. A control that cannot run now
-is disabled and its tooltip says why. Using one brings the working copy into
-view.
+### UI-1 and UI-2. Desktop editing workspace
+
+Open a working copy to replace the GIS panes with the OSM tools. Use the
+back arrow at the bottom of the tool column or choose a map tab to return
+to GIS. Choose **OSM working copy** to resume with the same selection and
+undo history. **Close Copy** ends the editing session.
+
+- The upper left buttons select the editing tool and switch snapping on or
+  off. Choose **JOSM** or **iD** at the bottom right. JOSM offers Select
+  and Draw. iD offers Select, Point, Line and Area.
+- The lower buttons toggle **OSM object**, **Working copy changes**,
+  **OSM imagery**, **Street imagery** and **MapCSS styles**. Hover over
+  an icon for its name. Drag the dock edge to change its width. Open
+  several panels together or close all of them for a wider map.
+- Select an object to inspect its tags, geometry, relation members and
+  references. For a route relation choose **Inspect stops**. The inspector
+  stays available while a pending edit or review needs a decision.
+- The **OSM** ribbon retains undo, redo, imagery, save, export and
+  changeset controls. The status bar shows the selection count.
+
+### UI-3. Shared commands and menus — in progress
+
+With Select active, select a node or way and open **Geometry** or **Shape**
+in the OSM ribbon. Both menus show shortcuts for the current interaction
+profile. For example, **Reverse** uses R in JOSM and V in iD. Switching
+profiles updates the shortcuts. An action opens the object inspector if
+it needs to show a preview or explain a selection problem.
+
+The **Workspace** group offers **Tools** and **Panels** menus with the same
+choices as the left rail. Drawing tools share their shortcuts with the
+keyboard handler. The **Edit** menus, object inspector and context menu
+share geometry commands. File and history buttons also use shared command
+definitions in preparation for the configurable toolbar.
+
+Later phases cover a configurable toolbar (UI-4), saved layouts and undocking (UI-5), tag
+presets (UI-6), relation editing (UI-7), PT panels (UI-8) and contextual
+iD operations (UI-9).
 
 Two more routes open a file. On the Project start screen choose
 **Open OSM file for editing…**. Or right-click a layer that Add Data read from
@@ -195,7 +224,7 @@ exclude this working copy. Reopen the exported file to refresh the GIS layers.
 ### 6a. MapCSS styling
 
 Choose **OSM Editor → Style → MapCSS…** to edit the appearance of the working copy.
-The [MapCSS guide](MapCSS.md) covers the supported rules, example and limits.
+The [MapCSS guide](MAPCSS.md) covers the supported rules, example and limits.
 
 ### 6b. Live geometry
 
@@ -311,8 +340,8 @@ JOSM WMS entries advertising Web Mercator with supported placeholders.
 For other sources use **Imagery → Custom XYZ / TMS…** or **WMS / WMTS
 service…**. Use **Add Data** for a georeferenced raster.
 
-Open **Imagery → Background and offsets** or expand **OSM imagery**
-in the upper right to choose a visible project raster or compatible tile
+Open **Imagery → Background and offsets** or use the background button
+in the left column to choose a visible project raster or compatible tile
 layer. Project vector layers stay hidden while tracing. Use the flat map.
 **Hide imagery**, opacity, brightness and contrast affect only the working
 canvas. On Web Mercator maps the east and north controls shift the image

@@ -13,6 +13,8 @@ const MAX_TILES: u64 = 512;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const TILE_SIZE: u32 = 256;
 const MAX_LAT: f64 = 85.051_128_779_806_6;
+/// Said of an archive with no tile to hold.
+const NO_VISIBLE_PIXELS: &str = "the raster has no visible pixels in the requested tiles";
 /// Waits in a row that bring nothing new before an export stops waiting for them.
 const IDLE_WAITS: usize = 6;
 
@@ -26,16 +28,17 @@ fn tile_range(start: f64, end: f64, n: u32) -> (u32, u32) {
 
 /// Raster pixels are rendered with the same style and resampling as the map.
 pub fn export(layer: &RasterLayer, min_zoom: u8, max_zoom: u8, opacity: f32) -> Result<Vec<u8>, String> {
-    export_within(layer, layer.anonymous, min_zoom, max_zoom, opacity, &Limit::none())
+    export_within(layer, layer.anonymous, None, min_zoom, max_zoom, opacity, &Limit::none())
 }
 
 /// [`export`] with the archive held to `limit`: no tile is drawn after the one that passes it
 /// ([`Limit::passed`] then says so). `anonymous` also honors the parent
 /// [`rustgis_map::Layer::anonymous`] flag so in-place COG reads match the map render path even
-/// when only the layer flag is set.
+/// when only the layer flag is set, and `tone` is the layer's own ([`rustgis_map::Layer::tone`]).
 pub fn export_within(
     layer: &RasterLayer,
     anonymous: bool,
+    tone: Option<rustgis_map::effects::Tone>,
     min_zoom: u8,
     max_zoom: u8,
     opacity: f32,
@@ -55,7 +58,14 @@ pub fn export_within(
         layer
     };
     let r = layer.data.as_deref().ok_or("the raster's pixels are not loaded")?;
-    r.require_coordinates()?;
+    r.require_coordinates_coded()?;
+    // Web map tiles are places on the globe, where a local engineering drawing has none (#1971).
+    if r.crs == rustgis_data::raster::Crs::Engineering {
+        return Err(
+            "the raster is a local engineering drawing, with no place on the globe for web map tiles; Export Map (share.exportMap) writes what the map shows of it as an image"
+                .into(),
+        );
+    }
     if layer.style.dra || layer.style.rotation.rem_euclid(360.0) != 0.0 {
         return Err("turn off dynamic range adjustment and raster rotation before exporting tiles".into());
     }
@@ -84,6 +94,11 @@ pub fn export_within(
         }
         ranges.push((z, x0, x1, y0, y1));
     }
+    // Wholly transparent, no tile has a pixel to show: none is drawn, nor its light worked out.
+    if opacity <= 0.0 {
+        return Err(NO_VISIBLE_PIXELS.into());
+    }
+    let tone = crate::post::Adjust::of(tone);
     let stats = layer.masked_stats();
     // Its cast shadows, sky and texture, waited for; ones that can't be drawn leave the archive unwritten,
     // as a part drawn from less than it needs does.
@@ -106,6 +121,7 @@ pub fn export_within(
         texture: texture.as_deref().map(Vec::as_slice),
         water: None,
         turns: turns.as_deref().map(Vec::as_slice),
+        z_pixel_m: None,
     };
     // A raster read in place waits for its tiles natively, two minutes at most in all.
     let deadline = web_time::Instant::now() + rustgis_data::raster::IN_PLACE_WAIT;
@@ -176,6 +192,9 @@ pub fn export_within(
             }
             None => raster::draw(&mut image, r, &layer.style, stats, &view, opacity, true, place, light),
         }
+        if let Some(t) = tone {
+            t.pixels(&mut image);
+        }
         if image.data().as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0) {
             continue;
         }
@@ -191,7 +210,7 @@ pub fn export_within(
         return Err(rustgis_data::DataError::Cancelled.to_string());
     }
     if archive.is_empty() {
-        return Err("the raster has no visible pixels in the requested tiles".into());
+        return Err(NO_VISIBLE_PIXELS.into());
     }
     archive.finish(&NewArchive {
         tile_type: TileType::Png,
@@ -311,6 +330,8 @@ mod tests {
             sun_color: None,
             shadow_color: None,
             adapt: 0.0,
+            z_adjust: None,
+            tones: None,
         };
         let e = export(&layer, 2, 2, 1.0).err().unwrap_or_else(|| panic!("an archive without its shadows"));
         assert!(e.contains("cast shadows") && e.contains("read in place"), "{e}");
@@ -354,6 +375,8 @@ mod tests {
             sun_color: None,
             shadow_color: None,
             adapt: 0.0,
+            z_adjust: None,
+            tones: None,
         };
         let _cancelled = rustgis_data::progress::install(Some(std::sync::Arc::new(Cancelled)));
         let e = export(&layer, 0, 0, 1.0).err().unwrap_or_else(|| panic!("an archive without its shadows"));

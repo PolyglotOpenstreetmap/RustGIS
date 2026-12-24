@@ -295,7 +295,9 @@ class Layer:
             type: ``"single"`` (one symbol), ``"unique"`` (a colour per value), ``"graduated"``
                 (colours by class) or ``"proportional"`` (symbol sizes by value).
             field: The field the colours or sizes come from (not for ``"single"``).
-            **params: More ``layer.symbology`` parameters: ``classes`` (1 to 12), ``method``
+            **params: More ``layer.symbology`` parameters: ``classes`` (a whole number from 1 to
+                12 for automatic graduated methods, or manual with no bounds to keep; values
+                outside that range are refused), ``method``
                 (``"naturalBreaks"``, ``"equalInterval"``, ``"quantile"``,
                 ``"geometricInterval"``, ``"standardDeviation"``, ``"arithmeticProgression"``,
                 ``"headTailBreaks"``, ``"manual"``),
@@ -436,6 +438,9 @@ class Layer:
         *,
         mode: Optional[str] = None,
         table_name: Optional[str] = None,
+        geoparquet: Optional[str] = None,
+        covering: Optional[bool] = None,
+        spatial_order: Optional[bool] = None,
     ) -> Any:
         """Writes the layer's features to a file (``share.exportLayer``).
 
@@ -452,6 +457,15 @@ class Layer:
                 there is none) or ``"replaceTable"`` (replacing its table of that name, which
                 must be there).
             table_name: The GeoPackage table (the layer's name when left out).
+            geoparquet: For a GeoParquet: ``"1.1"`` (the default, read by more programs) or
+                ``"2.0"`` (Parquet's own geometry type, whose row-group statistics let readers
+                skip the parts of the file outside an area).
+            covering: For a GeoParquet: whether to keep the ``bbox`` column with each row's
+                box (kept in 1.1 and left out in 2.0 when left out).
+            spatial_order: For a GeoParquet: whether to write the rows reordered by location, so
+                reads of an area skip more of the file (reordered in 2.0 and kept in 1.1 when
+                left out; kept, with a notice, for a layer written from its source a chunk at a
+                time or a definition query that reads @row_number).
         """
         params: Dict[str, Any] = {"layer": self.id, "path": os.fspath(path)}
         if crs is not None:
@@ -460,6 +474,12 @@ class Layer:
             params["mode"] = mode
         if table_name is not None:
             params["tableName"] = table_name
+        if geoparquet is not None:
+            params["geoparquet"] = geoparquet
+        if covering is not None:
+            params["covering"] = covering
+        if spatial_order is not None:
+            params["spatialOrder"] = spatial_order
         return self.session.run("share.exportLayer", params)
 
     def __eq__(self, other: object) -> bool:
@@ -683,7 +703,9 @@ class _Api:
             found = found or [entry for entry in layers if str(entry.get("id")) == layer.strip()]
         if not found:
             what = f"with id {layer}" if isinstance(layer, int) else f"named '{layer}'"
-            raise RustGISError(f"[error.layer-not-found] no layer {what}")
+            error = RustGISError(f"[error.layer-not-found] no layer {what}")
+            error.code = "error.layer-not-found"
+            raise error
         return found[0]
 
     def __getitem__(self, name: Union[str, int]) -> Layer:
@@ -724,7 +746,11 @@ class _Api:
         Args:
             path: The file: GeoJSON, CSV, Shapefile (or a zip of them), GeoPackage, GeoParquet,
                 FlatGeobuf, KML/KMZ, GPX, GeoTIFF, ASCII grid, and the formats GDAL or DuckDB
-                read when they are installed.
+                read when they are installed. An ArcGIS package (``.ppkx``, ``.mpkx``,
+                ``.lpkx``, ``.mpk``, ``.lpk``) is unpacked to the packages folder
+                (``RUSTGIS_PACKAGES_DIR``, else ``RustGIS/Packages`` among the documents) and
+                the data in it added; ``layer=`` picks one dataset by its path inside it
+                (``"p30/chile.gdb/roads"``), as ``info.fileLayers`` lists them.
             name: The layer's name (the file's name when left out). Native multi-layer imports
                 apply it only to the first layer. GDAL or DuckDB files split into several layers keep
                 their generated names and report the ignored name in a notice.

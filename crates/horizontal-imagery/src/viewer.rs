@@ -242,15 +242,21 @@ impl Viewer {
         if !self.open {
             return;
         }
-        self.poll(ui.ctx());
-        let center = app.center().filter(|p| p.is_finite());
         let mut open = true;
         egui::Window::new(M::translate("Street imagery"))
             .open(&mut open)
             .default_width(480.)
             .default_pos(rect.left_top() + egui::vec2(12., 16.))
             .vscroll(true)
-            .show(ui.ctx(), |ui| {
+            .show(ui.ctx(), |ui| self.controls(app, ui));
+        self.open = open;
+    }
+
+    /// Draw the same viewer inside a host-provided dock.
+    pub fn controls<M: MapView>(&mut self, app: &mut M, ui: &mut egui::Ui) {
+        self.poll(ui.ctx());
+        let center = app.center().filter(|p| p.is_finite());
+        ui.scope(|ui| {
                 ui.add_enabled_ui(self.job.is_none(), |ui| {
                     ui.horizontal_wrapped(|ui| {
                         for provider in [Provider::Panoramax, Provider::Mapillary] {
@@ -374,8 +380,7 @@ impl Viewer {
                 } else if i != self.index {
                     self.navigate(i);
                 }
-            });
-        self.open = open;
+        });
         // A click can start a worker after this frame's poll.
         if self.open && self.job.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(100));

@@ -1,0 +1,26 @@
+/* Highlight public transport routes and boarding points. */
+relation[type=route][route=bus] > way {
+    color: #00897b;
+    width: 4;
+}
+relation[type=route][route=tram] > way,
+relation[type=route][route=light_rail] > way {
+    color: #9c45ba;
+    width: 4;
+}
+way[public_transport=platform] {
+    color: #d97706;
+    width: 5;
+}
+node[public_transport=stop_position] {
+    symbol-shape: circle;
+    symbol-fill-color: #ef4444;
+    symbol-size: 10;
+}
+node[highway=bus_stop], node[public_transport=platform] {
+    symbol-shape: square;
+    symbol-fill-color: #fbbf24;
+    symbol-size: 12;
+    text: name;
+    text-color: #1468c0;
+}

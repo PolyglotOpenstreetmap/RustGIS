@@ -6,7 +6,7 @@ use rustgis_data::{
     color::Rgba,
     osm::{
         closed_way_is_area,
-        model::{Action, Element, Object},
+        model::{Action, Element, Object, ObjectId, Snapshot},
     },
 };
 
@@ -25,6 +25,7 @@ struct Rule {
 
 #[derive(Debug)]
 struct Selector {
+    parent: Option<Vec<Test>>,
     kind: Kind,
     zoom: std::ops::RangeInclusive<u8>,
     tests: Vec<Test>,
@@ -136,45 +137,49 @@ impl Selector {
             Kind::Line => !f.area && matches!(f.object.element, Element::Way { .. }),
             Kind::Area => f.area,
         };
-        kind && self.tests.iter().all(|test| match test {
-            Test::Closed => f.closed,
-            Test::Selected => f.selected,
-            Test::New => {
-                f.object.metadata.action == Some(Action::Create)
-                    || match &f.object.element {
-                        Element::Node { id, .. } => id.0 < 0,
-                        Element::Way { id, .. } | Element::Relation { id, .. } => *id < 0,
-                    }
-            }
-            Test::Modified => f.object.metadata.action == Some(Action::Modify),
-            Test::Tagged(tagged) => f.object.tags.is_empty() != *tagged,
-            Test::Numeric(key, op, rhs) => f.object.tags.iter().any(|(k, value)| {
-                k == key
-                    && value.trim().parse::<f64>().is_ok_and(|v| {
-                        v.is_finite()
-                            && match op {
-                                Comparison::Lt => v < *rhs,
-                                Comparison::Le => v <= *rhs,
-                                Comparison::Gt => v > *rhs,
-                                Comparison::Ge => v >= *rhs,
-                            }
-                    })
-            }),
-            Test::Tag(key, op, rhs) => {
-                let mut values = f.object.tags.iter().filter(|(k, _)| k == key).map(|(_, v)| v);
-                match op {
-                    Op::Has => values.next().is_some(),
-                    Op::Missing => values.next().is_none(),
-                    Op::Equal => values.any(|v| v == rhs),
-                    Op::Different => !values.any(|v| v == rhs),
-                    Op::Starts => values.any(|v| v.starts_with(rhs)),
-                    Op::Ends => values.any(|v| v.ends_with(rhs)),
-                    Op::Contains => values.any(|v| v.contains(rhs)),
-                    Op::Word => values.any(|v| v.split(';').any(|item| item.trim() == rhs)),
-                }
-            }
-        })
+        kind && matches_tests(&self.tests, f)
     }
+}
+
+fn matches_tests(tests: &[Test], f: &Feature<'_>) -> bool {
+    tests.iter().all(|test| match test {
+        Test::Closed => f.closed,
+        Test::Selected => f.selected,
+        Test::New => {
+            f.object.metadata.action == Some(Action::Create)
+                || match &f.object.element {
+                    Element::Node { id, .. } => id.0 < 0,
+                    Element::Way { id, .. } | Element::Relation { id, .. } => *id < 0,
+                }
+        }
+        Test::Modified => f.object.metadata.action == Some(Action::Modify),
+        Test::Tagged(tagged) => f.object.tags.is_empty() != *tagged,
+        Test::Numeric(key, op, rhs) => f.object.tags.iter().any(|(k, value)| {
+            k == key
+                && value.trim().parse::<f64>().is_ok_and(|v| {
+                    v.is_finite()
+                        && match op {
+                            Comparison::Lt => v < *rhs,
+                            Comparison::Le => v <= *rhs,
+                            Comparison::Gt => v > *rhs,
+                            Comparison::Ge => v >= *rhs,
+                        }
+                })
+        }),
+        Test::Tag(key, op, rhs) => {
+            let mut values = f.object.tags.iter().filter(|(k, _)| k == key).map(|(_, v)| v);
+            match op {
+                Op::Has => values.next().is_some(),
+                Op::Missing => values.next().is_none(),
+                Op::Equal => values.any(|v| v == rhs),
+                Op::Different => !values.any(|v| v == rhs),
+                Op::Starts => values.any(|v| v.starts_with(rhs)),
+                Op::Ends => values.any(|v| v.ends_with(rhs)),
+                Op::Contains => values.any(|v| v.contains(rhs)),
+                Op::Word => values.any(|v| v.split(';').any(|item| item.trim() == rhs)),
+            }
+        }
+    })
 }
 
 impl Sheet {
@@ -185,15 +190,45 @@ impl Sheet {
 
     /// Later matching declarations replace earlier ones for that property only.
     pub fn style<'a>(&self, object: &'a Object, zoom: u8, selected: bool) -> Style<'a> {
+        self.evaluate(None, object, zoom, selected)
+    }
+
+    /// Resolve direct relation membership against the current working copy.
+    pub fn style_in<'a>(&self, data: &Snapshot, object: &'a Object, zoom: u8, selected: bool) -> Style<'a> {
+        self.evaluate(Some(data), object, zoom, selected)
+    }
+
+    fn evaluate<'a>(&self, data: Option<&Snapshot>, object: &'a Object, zoom: u8, selected: bool) -> Style<'a> {
         let mut style = Style::default();
         if self.0.is_empty() || matches!(object.element, Element::Relation { .. }) {
             return style;
         }
         let closed = matches!(&object.element, Element::Way {nodes, ..} if nodes.len() >= 4 && nodes.first() == nodes.last());
         let feature = Feature { object, zoom, selected, closed, area: closed && closed_way_is_area(&object.tags) };
+        // Avoid traversing the parent index for sheets without matching membership rules.
+        let parents = std::cell::LazyCell::new(|| {
+            let Some(data) = data else { return Vec::new() };
+            data.parents(object.id())
+                .filter_map(|edge| {
+                    if !matches!(edge.parent, ObjectId::Relation(_)) {
+                        return None;
+                    }
+                    let parent = data.get(edge.parent)?;
+                    (parent.metadata.visible != Some(false) && parent.metadata.action != Some(Action::Delete)).then_some(Feature {
+                        object: parent,
+                        zoom,
+                        selected: false,
+                        closed: false,
+                        area: false,
+                    })
+                })
+                .collect::<Vec<_>>()
+        });
         let mut text = None;
         for rule in &self.0 {
-            if !rule.selectors.iter().any(|s| s.matches(&feature)) {
+            if !rule.selectors.iter().any(|s| {
+                s.matches(&feature) && s.parent.as_ref().is_none_or(|tests| parents.iter().any(|parent| matches_tests(tests, parent)))
+            }) {
                 continue;
             }
             for property in &rule.properties {
@@ -225,3 +260,6 @@ impl Sheet {
 
 /// Editable starting point for the desktop style window.
 pub const EXAMPLE: &str = include_str!("../examples/streets.mapcss");
+
+/// Example for direct route members and boarding points.
+pub const TRANSIT: &str = include_str!("../examples/transit.mapcss");

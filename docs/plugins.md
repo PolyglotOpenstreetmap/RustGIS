@@ -225,7 +225,7 @@ cargo build --release --target wasm32-unknown-unknown
   `host.features` reads layers only. RustGIS versions before `table` refuse a plugin with one, so
   set `minRustgisVersion` to the first version with it. A `field` or `numericField` lists the
   fields of the nearest layer or table field above it, which must be a `vectorLayer`,
-  `polygonLayer`, `pointLayer` or `table`, and required when the field is. A required layer
+  `polygonLayer`, `pointLayer`, `lineLayer` or `table`, and required when the field is. A required layer
   starts at the active layer when it is of the kind, an optional one offers `—` to
   leave it out (a `choice` with a `default` counts as required and offers no `—`), and **Run**
   waits until the required fields are filled in. An optional number left empty, or an optional
@@ -251,8 +251,10 @@ cargo build --release --target wasm32-unknown-unknown
   in, and a tab clicked while a run is going runs once that run has answered. On opening, a
   dialog with tabs runs once when its required fields have values (a dialog without tabs runs
   only from **Run**), so give tabs only to a command that shows something, not one that changes
-  the project or writes files. A form has at most one field with tabs, and only a `choice` may
-  have them; tool parameters can't, or the plugin is refused.
+  the project or writes files. Set `"runOnOpen": false` on the command to wait for a tab click
+  instead (older RustGIS versions ignore `runOnOpen` and still run on opening). A form has at most
+  one field with tabs, and only a `choice` may have them; tool parameters can't, or the plugin is
+  refused.
   RustGIS versions before tabs ignore the key and show the drop-down and **Run**.
 
   ```json
@@ -277,16 +279,18 @@ cargo build --release --target wasm32-unknown-unknown
   struck through while it is missing; the tooltip says which sign-in and where to give it. The
   command still runs either way, so it should still say what's missing. Any other value refuses
   the plugin; RustGIS versions before it ignore the field.
-- Tool parameter `kind`s: `layer`, `vectorLayer`, `polygonLayer`, `pointLayer`, `field`,
+- Tool parameter `kind`s: `layer`, `vectorLayer`, `polygonLayer`, `pointLayer`, `lineLayer`, `field`,
   `numericField`, `number`, `text`, `choice` (with 1 to 64 `choices`), `bool`, `file` and, for
   a process plugin, `folder` (see [File parameters](#file-parameters)). Each has `name`, `label`,
   optional `help`, `required` (default `false`) and an optional JSON `default`. Parameter names
   start with a lower-case letter and may also contain upper-case letters and underscores after it.
   In the tool's form, a required layer parameter starts at the active layer, or, when that isn't of
-  the kind it takes (a `vectorLayer`, `polygonLayer` or `pointLayer`), at the first layer that is
+  the kind it takes (a `vectorLayer`, `polygonLayer`, `pointLayer` or `lineLayer`), at the first layer that is
   (empty when none is); an optional one stays empty until it's picked (its picker offers `—` to
   leave it out again), or shows the layer its `default` names, which a run without one uses; its
   picker then offers no `—`, which would leave the parameter out and run with that layer too.
+- A tool's layer parameter can take a `crs`: the coordinate system the tool is given its features
+  in, read as `host.features` reads its `crs` (see [Tool inputs in a coordinate system](#tool-inputs-in-a-coordinate-system)).
 - `panel` (optional) gives the plugin a pane of its own, with widgets bound to its commands. See
   [A panel](#a-panel).
 - `i18n` translates the plugin's own text into the interface language, by language code (`de`,
@@ -596,6 +600,17 @@ Any command can answer the panel's new state, beside the rest of its answer:
   `nodes` outside a tree, `options` outside a dropdown or a tab row, and `fields` outside a form. Unknown item
   ids and field names are also ignored and reported. Unknown panel-answer keys are reported too;
   echoed `changed` request metadata is accepted.
+- `"open": true` asks for the panel to be shown, as its ribbon button shows it, when the user ran
+  the command from the ribbon, the menu bar, a shortcut, Command Search, a dialog's Run or a panel
+  button, it succeeded, and it answered at once. The rest of the answer is taken first; then the
+  panel's state command, if it declares one, runs as on opening, and what it answers for the same
+  widgets wins. A panel already in view stays as it is, and `"open": false` closes nothing. Runs by
+  scripts, the Assistant, MCP, tasks and the command line that answer at once don't open it. A
+  command that waited for the web before answering opens nothing, whoever ran it, and a notice
+  says so unless the panel is in view: a `host.fetch` whose answer isn't kept yet (in the browser;
+  on the desktop, one asking for more than 2 MiB with `maxBytes`), a download it left to the app, a
+  service or cube read. A value other than `true`, `false` or `null` is reported. `open` is new
+  after RustGIS 0.11.0, which reports it as an unknown panel-answer key.
 - A tree's `nodes` are `[{"id": "env", "label": "Environment", "count": 67, "children": [...]}]`:
   `id` is the value the node gives when chosen, unique in the tree; `label` defaults to the id;
   `count` (a whole number) shows at the right of the row. The nodes come before the values in an
@@ -685,7 +700,9 @@ site to report on, an area to download.
   sides, and `extent` is the box around both, as wide as the map. A plugin that needs boxes inside
   the world splits `bbox` at the antimeridian. A place on another body's map, or one the projection
   can't show, has only its degrees, and on Web Mercator and the globe one past ±85.05° of latitude
-  has its map coordinates at that edge, each with a warning. A place keeps the map coordinates of
+  has its map coordinates at that edge, each with a warning. On a local engineering drawing's map,
+  which has no place on the globe, a pick has only `x` and `y` (or `extent`) in the drawing's
+  metres, with `crs` `ENGINEERING`, and no degrees. A place keeps the map coordinates of
   the map it was picked on, which its `crs` names, until it is picked again.
 - The pane shows the place picked last under the pick, and the map marks it (a box's outline)
   while the panel is open.
@@ -713,20 +730,20 @@ Inside a request, `host::call(op, params)` sends one of these to RustGIS:
 | Request | Answer |
 |---|---|
 | `host.info` | `{rustgis, abi, plugin, permissions}`: version, ABI, plugin id and permissions |
-| `host.layers` | `[{id, name, raster, visible, geometry, features, loaded, streamed, selected, active, extent, transparency, group, crs, fields: [{name, type}]}]`, top first: `features` is the layer's size (for a layer read in place, `streamed: true`, its source's total, or `null` when the source can't say, whatever a definition query keeps; an estimate for a large PostGIS table, the planner's row count, and `null` for a FlatGeobuf whose header says 0), `loaded` the features held in memory now (a layer read in place holds only its last view); `crs` is the layer's own coordinate system, `"EPSG:32637"` (its WKT when it has no EPSG code, else its PROJ definition; `null` only for a raster not yet read), the one `share.exportLayer` keeps. A vector layer that carries no coordinate system is reported as `"EPSG:4326"`: RustGIS assumes WGS 84 for it, as it does everywhere, so that is a fallback, not a system the file declared; `extent` is `[west, south, east, north]` in longitude/latitude, rounded outwards to six decimals so it still holds every coordinate (`null` when empty or a raster not yet read), `transparency` the layer's own, 0 (opaque) to 100 (its groups' transparency applies on top), `group` the name of the group it is in or `null`. The web tile layers, groups, tables and layouts (with their page size) are in `info.project` |
-| `host.features` `{layer, selected?, limit?, crs?}` | the layer's features as GeoJSON; each feature has its `row`. With `crs` omitted, null or empty, coordinates retain the default longitude/latitude response without a `crs` member: WGS 84 for Earth layers, but the source body’s degrees for planetary layers. An explicit `"EPSG:4326"` (or `"4326"`), or `"layer"` resolving to WGS 84, also uses that response without a `crs` member. This preserves the existing numeric coordinates for planetary layers; it does not convert them to Earth’s WGS 84. Other `crs` values ask for: `"layer"` (the layer's own, as `host.layers` gives it: metres for a UTM layer), `"map"` (the map's projection; Web Mercator on the globe) or an EPSG code (`"EPSG:32637"`, or `"32637"`; WKT and PROJ text are refused, so a plugin can't add coordinate systems to the session). A non-default answer then has a GeoJSON `crs` member (`{"type": "name", "properties": {"name": "EPSG:32637"}}`), which `host.addLayer` reads back. A `crs` that is unknown, not text (except null), an unsupported form, has no EPSG code (a layer or map in a custom system), is geocentric, belongs to another body than the layer, or can't hold a feature (outside its area, or beyond Web Mercator's latitude of 85.05°) is an error starting with `crs:` (naming the feature count where it applies); nothing is dropped silently or moved. The request runs on the calling thread (the window's, in the app) like every host request |
-| `host.view` | `{center: [lon, lat], scale, projection, bearing, pitch}` (bearing and pitch in degrees, 0 for a flat north-up map) |
+| `host.layers` | `[{id, name, raster, visible, geometry, features, loaded, streamed, selected, active, extent, transparency, group, crs, fields: [{name, type}]}]`, top first: `features` is the layer's size (for a layer read in place, `streamed: true`, its source's total, or `null` when the source can't say, whatever a definition query keeps; an estimate for a large PostGIS table, the planner's row count, and `null` for a FlatGeobuf whose header says 0), `loaded` the features held in memory now (a layer read in place holds only its last view); `crs` is the layer's own coordinate system, `"EPSG:32637"` (its WKT when it has no EPSG code, else its PROJ definition; `null` only for a raster not yet read), the one `share.exportLayer` keeps. A vector layer that carries no coordinate system is reported as `"EPSG:4326"`: RustGIS assumes WGS 84 for it, as it does everywhere, so that is a fallback, not a system the file declared; `extent` is `[west, south, east, north]` in longitude/latitude, rounded outwards to six decimals so it still holds every coordinate (`null` when empty, a raster not yet read, or a local engineering drawing, whose `crs` is `"ENGINEERING"`: it has no place on the globe), `transparency` the layer's own, 0 (opaque) to 100 (its groups' transparency applies on top), `group` the name of the group it is in or `null`. The web tile layers, groups, tables and layouts (with their page size) are in `info.project` |
+| `host.features` `{layer, selected?, limit?, crs?}` | the layer's features as GeoJSON; each feature has its `row`. With `crs` omitted, null or empty, coordinates retain the default longitude/latitude response without a `crs` member: WGS 84 for Earth layers, but the source body’s degrees for planetary layers. An explicit `"EPSG:4326"` (or `"4326"`), or `"layer"` resolving to WGS 84, also uses that response without a `crs` member. This preserves the existing numeric coordinates for planetary layers; it does not convert them to Earth’s WGS 84. Other `crs` values ask for: `"layer"` (the layer's own, as `host.layers` gives it: metres for a UTM layer), `"map"` (the map's projection; Web Mercator on the globe, ENGINEERING on a local engineering drawing's map) or an EPSG code (`"EPSG:32637"`, or `"32637"`; WKT and PROJ text are refused, so a plugin can't add coordinate systems to the session). A non-default answer then has a GeoJSON `crs` member (`{"type": "name", "properties": {"name": "EPSG:32637"}}`), which `host.addLayer` reads back. A layer in a local engineering system (a drawing in local metres, with no place on the globe) always answers in its own coordinates, with the member `{"type": "name", "properties": {"name": "ENGINEERING"}}` (`"crs": "engineering"` asks for it), and any other `crs` is refused for it; `host.addLayer` reads that member as a local engineering drawing, which goes in a map of its own, and a plugin tool is given such a layer the same way; a tool's result in such a run that names no system is read in the drawing's metres, which is said (`assumed.engineering-crs`), and one naming a georeferenced system is refused. A `crs` that is unknown, not text (except null), an unsupported form, has no EPSG code (a layer or map in a custom system), is geocentric, belongs to another body than the layer, or can't hold a feature (outside its area, or beyond Web Mercator's latitude of 85.05°) is an error starting with `crs:` (naming the feature count where it applies); nothing is dropped silently or moved. The request runs on the calling thread (the window's, in the app) like every host request |
+| `host.view` | `{center: [lon, lat], scale, projection, bearing, pitch}` (bearing and pitch in degrees, 0 for a flat north-up map; `center` is `null` on a local engineering drawing's map, `projection` `"engineering"`) |
 | `host.notify` `{text, error?}` | shows a message in the status bar |
 | `host.addLayer` `{name, geojson}` | adds a layer (`edit`) |
-| `host.fetch` `{url, json?, maxBytes?, range?, tail?, encoding?, method?, body?, contentType?}` | `{url, text, json?}`, or `{url, bytes}` with `encoding: "base64"`: the document at a web address, a byte range of it, or the answer to a POST; `json: false` leaves out `json` (`network`; see [Fetching a document](#fetching-a-document)) |
+| `host.fetch` `{url, json?, maxBytes?, range?, tail?, encoding?, method?, body?, contentType?, wait?}` | `{url, text, json?}`, or `{url, bytes}` with `encoding: "base64"`: the document at a web address, a byte range of it, or the answer to a POST; `json: false` leaves out `json` (`network`; see [Fetching a document](#fetching-a-document)) |
 | `host.settings` | the plugin's saved settings as an object, `{}` when it has none (commands only, no permission; see [Remembering settings](#remembering-settings)) |
 | `host.setSettings` `{values}` | merges `values` into the saved settings and answers the whole object; a `null` value removes its key (commands only, no permission; see [Remembering settings](#remembering-settings)) |
 | `map.addTiles` `{url, kind?, name?, attribution?, maxZoom?, overlay?, replace?, blend?, …}` | adds a tile layer (`edit` and `network`); accepts the built-in command's parameters |
 | any command id (`layer.zoomTo`, `select.byAttributes`, `layer.symbology`…) | what the command returns, within the plugin's permissions |
 
 In the apps a plugin's command (from the ribbon, command search or a panel's widget; not its
-panel's state command) doesn't wait for a download, so where `layer.addUrl` has to
-download a file whole it answers `{"pending": true, "url": …}`: RustGIS downloads the data off the
+panel's state command) doesn't wait for a download, so where `layer.addUrl` has to download a file
+whole it answers `{"pending": true, "url": …}`: RustGIS downloads the data off the
 frame, saying so in the status bar, and adds the layer when it lands (its own undo step), as
 **Home › Add › Add Data › From URL** does. On the desktop that goes for reading a GeoTIFF's,
 FlatGeobuf's or GeoParquet's header too; in the web app a PMTiles archive, a cloud-optimised
@@ -808,6 +825,30 @@ Search, a script, the assistant) answers `{"pending": true, "summary": n}` inste
 are added once read ([In the web app](user-guide/analysis.md#trend-analysis)); those reads take
 their turns with the plugins' and count toward the same limits of 4 and 512 MB.
 
+`gp.run` of a GeoLibre tool is left to the app the same way in the web app, including its phone
+layout, where the tools run in the page and answer on a later turn (#3890). The call checks the
+tool's parameters and stages its inputs as the Tools pane does, then answers `{"pending": true}`
+(and the command's answer names the tool in `"running"`). Once the call is kept the tool runs, the
+status bar naming it and the command, with a Cancel, and its result is added when it ends, with its
+own undo step and history entry, as a Tools pane run's is. The command then runs again, and the
+same call, with the same parameters, answers what that run answered (`{"layers"}`), or its error.
+A cancelled run is that call's error; a run the page has already started still finishes, its
+result isn't added, and the next run starts after it. Several in one call run one after another:
+the first is started, and a later one answers `{"pending": true}` and starts when the command runs
+again. Until the user has loaded the GeoLibre tools in the Tools pane (the web app loads them again
+on later visits once they have), no GeoLibre tool is listed and a call naming one by its `geolibre:`
+id fails at once, saying to load them first (display names can only be resolved once the tool list
+is loaded): the call never loads the tool list itself. Once the list is loaded, the runner's
+code is fetched on the first run, which may be the plugin's. Inputs created earlier in the same
+plugin command are refused before staging because suspending the command rolls them back; add
+them in a separate command first. Up to 8 GeoLibre runs wait at a time, the Tools pane's included:
+past that a plugin's call fails, while a Tools pane run drops the oldest waiting run, whose command
+then fails saying so. A run whose copied inputs would go past 512 MB together with the copied inputs
+that count toward the limit is refused. A replaced queued run's copied inputs do not count, and when
+no other run's copied inputs count, the new run starts at any size: a smaller input may fit, and when
+counted inputs already hold 512 MB or more only their end helps. On the desktop the call runs the tool
+while it waits, as before.
+
 While a command waits the window answers, so the user can work and the project can change. The
 status bar says the command is running, and asking for it again with the same parameters does
 nothing. A run again sees the view the command first ran with, and the window's size then, unless
@@ -818,8 +859,8 @@ runs again, a command replacing a layer removes the old one after the call: remo
 run again finds its new layer gone, and says so. With the old name still in use the new layer came
 in as `Name (2)`, so rename it once the old one is gone.
 
-Other commands that wait for a server (`service.layers`, `host.fetch`, say) still wait with the
-window held. A command the user starts from the ribbon, command search or a panel first shows
+Other commands that wait for a server (`service.layers`, say) still wait with the window held;
+a plugin's `host.fetch` in a command the desktop app runs doesn't when it asks not to (below). A command the user starts from the ribbon, command search or a panel first shows
 "Running …" in the status bar with a busy cursor, and clicks made during a long run are dropped,
 so they don't run it again.
 
@@ -870,8 +911,13 @@ that needs it left out.
   error is kept longer, for its own command: see below).
 - On the desktop and the command line the request waits for the answer: at most 20 seconds for
   one, and 60 seconds for all the fetches of one plugin call. A call makes at most 64 fetches. In
-  a command the desktop app runs (from its button, panel or menu), one that asks for more than
-  2 MiB (`maxBytes`, below) answers as in the web app, next, instead (still within 20 seconds).
+  a command the desktop app runs (from its button or menu), one that asks for more than 2 MiB
+  (`maxBytes`, below) answers as in the web app, next, instead (still within 20 seconds). So does
+  a smaller one given `"wait": false`, while what the call leaves pending fits what is kept for
+  its next run (8 fetches, and about 4 at the default 2 MiB limit); past that it waits, as
+  without it. A plugin that handles `pending` (as it must for the web app) can pass it so its
+  fetches don't hold the window. `wait` changes nothing in the web app, where nothing waits, nor
+  on the command line. A panel's state command still waits.
 - In the web app nothing may wait. A fetch that isn't kept yet answers
   `{"pending": true, "url"}` and starts in the background. The command should then return
   straight away, before doing anything outside the project (writing a file): RustGIS undoes
@@ -962,8 +1008,9 @@ RustGIS 0.11.0, as the keys above: earlier versions ignore them and send a GET.
   body never reaches another address. In the web app the server must allow the request from web pages (CORS): the browser
   asks it first for the types other than a form's.
 - A new command run's POST is never answered from what was kept, nor is its error: each one is sent, two alike in
-  one call too, since it may change something on the server. In the web app (and for one over
-  2 MiB in a command the desktop app runs) it answers `{"pending": true, "url"}` as a GET does,
+  one call too, since it may change something on the server. In the web app (and in a command
+  the desktop app runs, when it is left off the frame as a GET would be: over 2 MiB, or given
+  `"wait": false`) it answers `{"pending": true, "url"}` as a GET does,
   and the command's next runs get its answer without sending it again; the same command run again
   afresh sends it again. A command the desktop app runs, whose next runs wait for what it left to
   the app (`layer.addUrl`, say), reads its POSTs' answers the same way. The next runs must send the same
@@ -1034,6 +1081,50 @@ selected features when a layer has a selection), and its `file` parameters' file
 new layers and standalone tables, or a selection, plus messages for the Geoprocessing history.
 RustGIS adds the results as it does for built-in tools, with undo; returning these results
 does not require `edit`. Tools can log, but they make no host requests.
+
+### Tool inputs in a coordinate system
+
+A tool's layer parameter gives its features in longitude/latitude unless its `crs` asks for
+another system. Each layer parameter takes its own:
+
+```json
+{"name": "wells", "label": "Wells", "kind": "pointLayer", "required": true, "crs": "layer"}
+```
+
+- `"layer"`: the layer's own system, as `host.layers` names it (metres for a UTM layer), given
+  as the layer holds them, with no conversion there and back.
+- `"map"`: the map's system (Web Mercator for the globe and Web Mercator; the projection's EPSG
+  system for a chosen one).
+- An EPSG code: `"EPSG:32637"` or `"32637"`.
+
+These are the same rules as `host.features`: WKT and PROJ text are refused, and so is an unknown
+code, a `crs` on a parameter that isn't a tool's layer parameter (a command's dialog field
+included) or one that isn't text, when the plugin is read. No `crs`, an empty one or WGS 84
+(`"EPSG:4326"`) gives the tool exactly what it was given before, with no `crs` member. Any other
+gives each FeatureCollection a GeoJSON `crs` member naming it
+(`{"type": "name", "properties": {"name": "EPSG:32637"}}`), which a tool can hand back in its
+result so RustGIS reads it in that system. Two cases follow from that: a `crs` that resolves to
+WGS 84 (`"map"` on a map in WGS 84, `"layer"` for a layer in longitude/latitude) gives the default
+answer, with no member; and a local engineering drawing given with no `crs` or with WGS 84 comes in
+its own metres with the member `{"type": "name", "properties": {"name": "ENGINEERING"}}`, as it
+always has. A run that can't give the features as asked is refused,
+with an error that names the parameter and starts with `crs:` after it (`wells: crs: ...`): a map
+of another body or in a system with no EPSG code for `"map"`, a geocentric system, features that
+can't be placed in it (outside its area, or beyond Web Mercator's latitude of 85.05°), or a local
+engineering drawing asked for in a georeferenced system. Nothing is dropped or moved silently.
+
+`layers` holds a collection for each name the parameters give, spelt as given: two parameters
+given the same layer in different systems would need two collections for it, so such a run is
+refused with an error naming both parameters, whatever case each spells the name in. Given in the
+same system (`"layer"` and its own EPSG code, say) under the same name, it is sent once; under names
+that differ only in case (`"Wells"` and `"wells"`), it is sent under each, so a tool that goes
+through every entry of `layers` sees its features twice.
+
+The system is part of the tool's schema: the parameter's help, as the Tools pane, the Assistant
+and MCP show it, starts with it (`The tool is given its features in EPSG:32637.`), and a plugin
+whose `crs` changes is a new schema, so a run approved for the old one is refused. RustGIS
+versions before `crs` ignore it and give longitude/latitude, so set `minRustgisVersion` to the
+first version with it.
 
 In the desktop app a plugin tool runs in the background, so the map and the rest of the window
 stay usable: the Tools pane shows the line the tool last logged, or a process plugin's last

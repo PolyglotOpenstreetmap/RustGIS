@@ -14,6 +14,23 @@ const LINES: usize = 80_000;
 /// The side, in screen points, of a block of the overview.
 const BLOCK: f32 = 12.;
 
+// Clip the segment parametrically before choosing the label anchor.
+fn visible_midpoint(rect: egui::Rect, a: Pos2, b: Pos2) -> Option<Pos2> {
+    let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+    for (start, delta, min, max) in [(a.x, b.x - a.x, rect.left(), rect.right()), (a.y, b.y - a.y, rect.top(), rect.bottom())] {
+        if delta == 0. {
+            if !(min..=max).contains(&start) {
+                return None;
+            }
+            continue;
+        }
+        let (u, v) = ((min - start) / delta, (max - start) / delta);
+        lo = lo.max(u.min(v));
+        hi = hi.min(u.max(v));
+    }
+    (lo <= hi).then(|| a.lerp(b, (lo + hi) * 0.5))
+}
+
 fn distance(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     let v = b - a;
     let t = ((p - a).dot(v) / v.length_sq().max(f32::EPSILON)).clamp(0., 1.);
@@ -254,7 +271,7 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
         }
         let target = (drawing && !(matches!(panel.tool, Tool::Extend(_)) && panel.id == Some(o.id())))
             || (connecting && !dragged.is_some_and(|n| nodes.contains(&n)));
-        let style = sheet.style(o, zoom, selected);
+        let style = sheet.style_in(data, o, zoom, selected);
         let mut anchor = None;
         let mut length = 0.;
         let stroke = style_paint::stroke(&style, ink);
@@ -288,12 +305,13 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
                 }
                 stroke
             };
-            if style.text.is_some() && legs.is_none() && a.distance_sq(b) > length {
-                let mid = a.lerp(b, 0.5);
-                if rect.contains(mid) {
-                    anchor = Some(mid);
-                    length = a.distance_sq(b);
-                }
+            if style.text.is_some()
+                && legs.is_none()
+                && a.distance_sq(b) > length
+                && let Some(mid) = visible_midpoint(rect, a, b)
+            {
+                anchor = Some(mid);
+                length = a.distance_sq(b);
             }
             painter.line_segment([a, b], stroke);
             if selected
@@ -344,6 +362,19 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
     } else {
         Box::new(data.nodes_in(view).filter(move |n| Some(*n) != moving).chain(moving))
     };
+    let draw_title = |id: NodeId, p: Pos2, o: &rustgis_engine::data::osm::model::Object| {
+        let title = o.tags.iter().find(|(k, _)| k == "name").map(|(_, v)| v.chars().take(50).collect::<String>()).unwrap_or_default();
+        painter.text(
+            p + egui::vec2(10., -10.),
+            egui::Align2::LEFT_BOTTOM,
+            format!("{} {title}", id.0),
+            egui::FontId::proportional(13.),
+            ui.visuals().text_color(),
+        );
+    };
+    // Keep one spare because the final hover target gets its own title.
+    let mut labels = Vec::new();
+    let mut hovered = None;
     for id in dots {
         let Some(o) = data.get(ObjectId::Node(id)) else { continue };
         let Some(p) = locate(id).filter(|p| rect.contains(*p)) else { continue };
@@ -364,7 +395,7 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
         if legs.is_some() && !selected {
             continue;
         }
-        let style = sheet.style(o, zoom, selected);
+        let style = sheet.style_in(data, o, zoom, selected);
         let custom =
             style.symbol_shape.is_some() || style.symbol_size.is_some() || style.color.is_some() || style.symbol_fill_color.is_some();
         let radius = style.symbol_size.unwrap_or(8.) * 0.5;
@@ -375,8 +406,8 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
                 painter.circle_filled(p, radius * 1.5 + 2., accent);
             }
             style_paint::symbol(&painter, p, &style, ink);
-            if !selected && node != Some(id) {
-                decorations.label(&painter, p - egui::vec2(0., radius + 2.), &style);
+            if !selected && style.text.is_some() && decorations.reserve_label(labels.len()) {
+                labels.push((id, p - egui::vec2(0., radius + 2.), style));
             }
         }
         if selected
@@ -389,15 +420,20 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
             painter.circle_stroke(p, radius + 4., Stroke::new(3., ink));
         }
         if selected || node == Some(id) {
-            let title = o.tags.iter().find(|(k, _)| k == "name").map(|(_, v)| v.chars().take(50).collect::<String>()).unwrap_or_default();
-            painter.text(
-                p + egui::vec2(10., -10.),
-                egui::Align2::LEFT_BOTTOM,
-                format!("{} {title}", id.0),
-                egui::FontId::proportional(13.),
-                ui.visuals().text_color(),
-            );
+            if selected {
+                draw_title(id, p, o);
+            } else {
+                hovered = Some((id, p, o));
+            }
         }
+    }
+    for (id, pos, style) in labels {
+        if Some(id) != node {
+            decorations.label(&painter, pos, &style);
+        }
+    }
+    if let Some((id, p, o)) = hovered.filter(|(id, ..)| Some(*id) == node) {
+        draw_title(id, p, o);
     }
     decorations.notice(&painter);
     // With the dots left out, Snap still finds the nodes near the pointer: asked of the index
@@ -680,7 +716,7 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
             }
             resp.context_menu(|ui| {
                 ui.set_max_width(230.);
-                basic::menu(ui, &mut panel.basic);
+                basic::menu(ui, &mut panel.basic, panel.profile);
                 if panel.basic.request == Some("Move") {
                     panel.basic.anchor = panel.basic.context.take();
                 }
@@ -891,5 +927,20 @@ mod tests {
         let panel = &h.state().osm_editor;
         assert!(!panel.basic.pending() && panel.basic.moves.is_empty() && panel.proposed.is_none());
         assert!(panel.message.contains("Nothing was changed"), "{}", panel.message);
+    }
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::*;
+    #[test]
+    fn label_uses_visible_portion() {
+        let a = egui::pos2(0., 5.);
+        let b = egui::pos2(1000., 5.);
+        let rect = egui::Rect::from_min_max(Pos2::ZERO, egui::pos2(100., 10.));
+        for (start, end) in [(a, b), (b, a)] {
+            assert!(visible_midpoint(rect, start, end).is_some_and(|p| p.distance(egui::pos2(50., 5.)) < 0.001));
+        }
+        assert!(visible_midpoint(rect, egui::pos2(0., 20.), egui::pos2(100., 20.)).is_none());
     }
 }

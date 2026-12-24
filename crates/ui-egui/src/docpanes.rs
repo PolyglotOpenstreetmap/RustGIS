@@ -72,7 +72,11 @@ fn run(app: &mut RustGisApp, id: &str, p: Value) -> Option<Value> {
 fn message(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
     if let Some((m, err)) = &app.docs.message {
         let c = if *err { Color32::from_rgb(0xC0, 0x30, 0x30) } else { t.text_dim };
-        ui.label(egui::RichText::new(m.as_str()).small().color(c));
+        if *err {
+            crate::diagnosticlog::error_line(ui, m, |text| text.small().color(c));
+        } else {
+            ui.label(egui::RichText::new(m.as_str()).small().color(c));
+        }
     }
 }
 
@@ -198,7 +202,7 @@ pub fn presentation(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         if let Some(fresh) = field(app, resp, "notes", v, &page.notes) {
             app.docs.notes = fresh;
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let input_label = ui.label(tl!("Seconds"));
             let resp = ui
                 .add(egui::DragValue::new(&mut app.docs.seconds).update_while_editing(false).range(0.5..=3600.0).speed(0.5))
@@ -242,10 +246,13 @@ pub fn presentation(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         }
     });
     ui.horizontal(|ui| {
+        // The field leaves the button its width, whatever the language.
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let button = crate::widgets::text_w(ui, tl!("Video"), font) + 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x;
         ui.add(
             egui::TextEdit::singleline(&mut app.docs.video_source)
                 .hint_text(tl!("Video file or URL"))
-                .desired_width(ui.available_width() - 60.0),
+                .desired_width((ui.available_width() - button).max(0.0)),
         );
         if ui.button(tl!("Video")).clicked() {
             let source = app.docs.video_source.trim().to_string();
@@ -302,7 +309,9 @@ fn preview(app: &mut RustGisApp, ui: &mut Ui, i: usize, t: &Tokens) {
     let tex = match &app.docs.preview {
         Some((_, Ok(tex))) => tex,
         Some((_, Err(e))) => {
-            ui.label(egui::RichText::new(e.as_str()).small().color(Color32::from_rgb(0xC0, 0x30, 0x30)));
+            ui.push_id("preview_error", |ui| {
+                crate::diagnosticlog::error_line(ui, e, |text| text.small().color(Color32::from_rgb(0xC0, 0x30, 0x30)))
+            });
             return;
         }
         None => return,
@@ -604,16 +613,37 @@ pub fn shares(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     }
     #[cfg(not(target_arch = "wasm32"))]
     ui.horizontal(|ui| {
-        if ui.button(tl!("Add Data Store…")).clicked()
-            && let Some(dir) = crate::filedialog::FileDialog::new().pick_folder()
-        {
-            run(app, "share.dataStore", json!({"path": dir.display().to_string()}));
+        if ui.button(tl!("Add Data Store…")).clicked() {
+            let opened = app.session.opened;
+            let _ = app.ask_folder(None, move |app, picked| {
+                let Some(dir) = picked else { return Ok(Value::Null) };
+                if app.session.opened != opened {
+                    crate::stale_pick(app, crate::tl!("the project"));
+                    return Ok(Value::Null);
+                }
+                let _ = run(app, "share.dataStore", json!({"path": dir}));
+                Ok(Value::Null)
+            });
         }
-        if !stores.is_empty()
-            && ui.button(tl!("Upload File…")).clicked()
-            && let Some(f) = crate::filedialog::FileDialog::new().pick_file()
-        {
-            run(app, "share.upload", json!({"path": f.display().to_string()}));
+        if !stores.is_empty() && ui.button(tl!("Upload File…")).clicked() {
+            let opened = app.session.opened;
+            let store = app.session.project.data_stores.first().map(|d| (d.name.clone(), d.path.clone()));
+            let _ = app.ask_open_file(None, &[], None, move |app, picked| {
+                let Some(f) = picked else { return Ok(Value::Null) };
+                if app.session.opened != opened {
+                    crate::stale_pick(app, crate::tl!("the project"));
+                    return Ok(Value::Null);
+                }
+                let Some((name, path)) = store else { return Ok(Value::Null) };
+                let same =
+                    app.session.project.data_stores.iter().find(|d| d.name.eq_ignore_ascii_case(&name)).is_some_and(|d| d.path == path);
+                if !same {
+                    crate::stale_pick(app, crate::tl!("the data store"));
+                    return Ok(Value::Null);
+                }
+                let _ = run(app, "share.upload", json!({"path": f, "store": name}));
+                Ok(Value::Null)
+            });
         }
     });
 }
@@ -633,6 +663,34 @@ mod tests {
             .fold(!0u32, |c, &b| (0..8).fold(c ^ u32::from(b), |c, _| (c >> 1) ^ (0xEDB8_8320 & 0u32.wrapping_sub(c & 1))));
         bytes[29..33].copy_from_slice(&crc.to_be_bytes());
         bytes
+    }
+
+    /// The buttons of a page's rows end where its text fields do at the width the pane opens at:
+    /// Delete was cut off there (#5310).
+    #[test]
+    fn a_pages_buttons_fit_the_presentation_pane() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::with_sample();
+        app.run("presentation.new", Value::Null).unwrap();
+        app.run("ui.pane.presentation", Value::Null).unwrap();
+        // The page's text field has no name for screen readers yet, which the check would fail.
+        let builder = egui_kittest::Harness::builder().with_accessibility_check(false);
+        let mut h = builder.with_size(vec2(1440.0, 900.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        let right = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Title").rect().right();
+        // The first Delete is the presentation's own.
+        for label in ["Delete", "Video"] {
+            for button in h.get_all_by_role_and_label(egui::accesskit::Role::Button, label) {
+                let end = button.rect().right();
+                assert!(end <= right + 0.5, "{label} ends at {end}, past the fields' {right}");
+            }
+        }
     }
 
     #[test]
