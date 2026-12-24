@@ -121,7 +121,7 @@ This is a subset. Relation rendering, automatic fixes, regexes,
 classes, subparts, imports, icons and expression evaluation are unsupported.
 The parser rejects unsupported rules. It never fetches external resources.
 
-Sheets accept up to 64 KiB, 256 selectors, eight tests per selector and
+Sheets accept up to 64 KiB, 256 selectors, twelve tests per selector and
 32 declarations per rule. The canvas limits labels to 80 characters and
 250 per frame. It skips fills on incomplete rings, failed triangulations,
 rings over 1,024 vertices and rings beyond the frame's triangulation budget.

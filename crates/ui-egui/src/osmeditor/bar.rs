@@ -155,7 +155,10 @@ impl Bar {
 
     fn reset(&mut self) {
         self.items = standard();
-        self.foreign = false;
+        // A preference this version couldn't read may match these once read, and is still replaced.
+        if std::mem::take(&mut self.foreign) {
+            self.kept.clear();
+        }
     }
 
     /// Puts the button at `from` before the one now at `to`.
@@ -366,6 +369,12 @@ mod tests {
         }
         read.reset();
         assert!(read.changed().is_some());
+
+        // Its buttons are the standard ones: replaced all the same, once.
+        read.load(&json!({"version": 9, "shown": true, "buttons": standard()}).to_string());
+        assert!(read.changed().is_none());
+        read.reset();
+        assert!(read.changed().is_some() && read.changed().is_none());
         Ok(())
     }
 }

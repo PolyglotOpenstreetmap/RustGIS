@@ -266,7 +266,10 @@ impl Layout {
     pub fn reset(&mut self) {
         self.items = standard();
         // Asked for by the mapper, so a preference this version couldn't read may go.
-        self.foreign = false;
+        // A preference this version couldn't read may match these once read, and is still replaced.
+        if std::mem::take(&mut self.foreign) {
+            self.kept.clear();
+        }
         self.applied = false;
     }
 }
@@ -401,8 +404,7 @@ mod tests {
             assert!(l.foreign && l.changed().is_none(), "{text}");
             assert_eq!(l.items.len(), Which::ALL.len(), "every panel once: {text}");
             l.reset();
-            l.reorder(Which::Styles, 0);
-            assert!(l.changed().is_some(), "resetting takes the preference over");
+            assert!(l.changed().is_some() && l.changed().is_none(), "resetting takes the preference over, once: {text}");
         }
     }
 
