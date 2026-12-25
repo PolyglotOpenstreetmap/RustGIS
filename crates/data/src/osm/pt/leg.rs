@@ -25,6 +25,9 @@ pub struct Legs {
     pub edges: Vec<Edge>,
     /// Entry i describes the path from visit i to i+1, indexing edges.
     pub paths: Vec<Result<Range<usize>, Unresolved>>,
+    /// Way members that can't be read or don't join the way before them, with why. Also those
+    /// outside every leg, which no path tells of.
+    pub breaks: Vec<(Occurrence, Break)>,
 }
 
 /// The edges traced whatever memory is left: about 60 MB of them.
@@ -65,13 +68,13 @@ fn legs_within(data: &Snapshot, route: i64, limit: usize) -> Result<Legs, RouteE
             steps.insert(slot.position, (*slot, step));
         }
     }
-    let mut breaks = network.breaks.iter().map(|(slot, _)| slot.position).collect::<Vec<_>>();
-    breaks.sort_unstable();
-    let mut result = Legs { edges: Vec::with_capacity(total), paths: vec![] };
+    let mut runs = network.breaks.iter().map(|(slot, _)| slot.position).collect::<Vec<_>>();
+    runs.sort_unstable();
+    let mut result = Legs { edges: Vec::with_capacity(total), paths: vec![], breaks: network.breaks };
     let mut positions = BTreeMap::new();
     let mut previous = None;
     for (slot, (occurrence, step)) in steps {
-        let run = breaks.partition_point(|p| *p <= slot);
+        let run = runs.partition_point(|p| *p <= slot);
         let last = step.nodes.len() - 1;
         for offset in 0..=last {
             let at = if step.direction == Direction::Forward { offset } else { last - offset };

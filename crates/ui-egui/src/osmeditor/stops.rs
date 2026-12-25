@@ -244,8 +244,9 @@ impl Panel {
         }
         if close {
             self.stops = None;
+            self.set_open(layout::Which::Relation, true);
         }
-        if (open || slot_chosen.is_some()) && self.id != Some(ObjectId::Relation(route)) {
+        if (open || close || slot_chosen.is_some()) && self.id != Some(ObjectId::Relation(route)) {
             self.focus(ObjectId::Relation(route));
         }
         if let Some(slot) = slot_chosen {

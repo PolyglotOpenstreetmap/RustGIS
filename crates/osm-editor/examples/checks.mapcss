@@ -24,7 +24,7 @@ way[highway=road] {
 node[highway=bus_stop][!name] {
   throwOther: "Bus stop without a name";
 }
-node[public_transport=stop_position][!bus][!trolleybus][!tram][!train][!subway][!light_rail] {
+node[public_transport=stop_position][!bus][!trolleybus][!tram][!train][!subway][!light_rail][!monorail][!ferry][!aerialway] {
   throwOther: "Stop position without a kind of vehicle";
 }
 *[fixme] {

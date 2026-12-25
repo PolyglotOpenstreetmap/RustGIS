@@ -94,9 +94,6 @@ impl Panel {
         self.stop_visits(ui);
         ui.separator();
         self.lines(ui, ctx, id);
-        if !self.message.is_empty() && self.inspector_hidden {
-            ui.label(&self.message);
-        }
     }
 
     fn lines(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, id: Option<ObjectId>) {

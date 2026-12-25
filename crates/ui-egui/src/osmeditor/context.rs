@@ -20,10 +20,9 @@ fn offered(data: &Snapshot, id: ObjectId) -> Vec<&'static str> {
             {
                 let end = nodes.first() == Some(node) || nodes.last() == Some(node);
                 let closed = nodes.first() == nodes.last();
+                // Where ways share the node, the menus ask which of them is meant.
                 if !more {
                     names.push(if end && !closed { "Continue" } else { "Split" });
-                } else {
-                    names.push("Disconnect");
                 }
             }
             names.push("Delete");
@@ -161,27 +160,30 @@ pub(super) fn show(app: &mut RustGisApp, ui: &egui::Ui, rect: Rect) {
 mod tests {
     use super::*;
 
+    const TEXT: &str = r#"<osm version="0.6"><node id="1" lat="0" lon="0"/><node id="2" lat="0" lon="0.001"/><node id="3" lat="0.001" lon="0.001"/>
+            <node id="4" lat="0.001" lon="0"/><node id="9" lat="0.002" lon="0.002"/>
+            <way id="1"><nd ref="1"/><nd ref="2"/><nd ref="3"/></way><way id="2"><nd ref="3"/><nd ref="4"/></way>
+            <node id="5" lat="0" lon="0.003"/><node id="6" lat="0" lon="0.004"/><node id="7" lat="0.001" lon="0.004"/><node id="8" lat="0.0011" lon="0.003"/>
+            <way id="3"><nd ref="5"/><nd ref="6"/><nd ref="7"/><nd ref="8"/><nd ref="5"/></way><relation id="1"/></osm>"#;
+
     #[test]
     fn operations_suit_the_object() -> Result<(), String> {
-        let doc = xml::read(
-            br#"<osm version="0.6"><node id="1" lat="0" lon="0"/><node id="2" lat="0" lon="1"/><node id="3" lat="1" lon="1"/>
-            <node id="4" lat="1" lon="0"/><node id="9" lat="2" lon="2"/>
-            <way id="1"><nd ref="1"/><nd ref="2"/><nd ref="3"/></way><way id="2"><nd ref="3"/><nd ref="4"/></way>
-            <way id="3"><nd ref="1"/><nd ref="2"/><nd ref="3"/><nd ref="1"/></way><relation id="1"/></osm>"#,
-        )
-        .map_err(|e| e.to_string())?;
+        let doc = xml::read(TEXT.as_bytes()).map_err(|e| e.to_string())?;
         let data = &doc.snapshot;
         assert_eq!(offered(data, ObjectId::Node(NodeId(9))), ["Move", "Delete"]);
         assert_eq!(offered(data, ObjectId::Node(NodeId(4))), ["Move", "Continue", "Delete"]);
-        assert_eq!(offered(data, ObjectId::Node(NodeId(3))), ["Move", "Disconnect", "Delete"]);
+        assert_eq!(offered(data, ObjectId::Node(NodeId(3))), ["Move", "Delete"]);
         assert_eq!(offered(data, ObjectId::Way(1)), ["Move", "Reverse", "Straighten", "Reflect", "Delete"]);
         assert_eq!(offered(data, ObjectId::Way(3)), ["Move", "Square", "Circle", "Reflect", "Delete"]);
         assert!(offered(data, ObjectId::Relation(1)).is_empty() && offered(data, ObjectId::Way(77)).is_empty());
-        // Every operation is a command with an icon of its own.
+        // Every operation is a command with an icon of its own, and can be asked for.
         for id in [ObjectId::Way(1), ObjectId::Way(2), ObjectId::Way(3), ObjectId::Node(NodeId(3)), ObjectId::Node(NodeId(4))] {
             for name in offered(data, id) {
                 assert!(commands::commands(interaction::Profile::Id).iter().any(|c| c.name == name), "{name}");
                 assert!(!bar::geometry_icon(name).is_empty());
+                let mut p = Panel::default();
+                p.select(&serde_json::json!({"object": label(id), "text": TEXT})).map_err(|e| e.to_string())?;
+                p.action(id, name).map_err(|e| format!("{name} of {}: {e}", label(id)))?;
             }
         }
         Ok(())

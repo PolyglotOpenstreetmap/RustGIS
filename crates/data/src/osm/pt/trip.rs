@@ -27,9 +27,12 @@ impl Trip<'_> {
         self.legs.paths.iter().filter(|p| p.is_ok()).count()
     }
 
-    /// Every leg is traced and no member needs a look.
+    /// Every leg is traced and no member needs a look, also none outside the legs.
     pub fn complete(&self) -> bool {
-        self.shape != Shape::Empty && self.resolved() == self.legs.paths.len() && self.stops.issues.is_empty()
+        self.shape != Shape::Empty
+            && self.resolved() == self.legs.paths.len()
+            && self.stops.issues.is_empty()
+            && self.legs.breaks.is_empty()
     }
 
     /// Objects visited more than once, each with its visit indices. The closing visit of a loop
@@ -111,6 +114,17 @@ mod tests {
         let t = trip(&doc.snapshot, 9).map_err(|e| format!("{e:?}"))?;
         assert_eq!((t.shape, t.legs.paths.len()), (Shape::Open, 2));
         assert!(!t.complete() && t.resolved() < 2);
+        Ok(())
+    }
+
+    /// The way after the last stop breaks no leg, but the route isn't all there.
+    #[test]
+    fn a_way_missing_outside_the_legs_is_not_complete() -> Result<(), String> {
+        for (last, complete) in [(String::new(), true), (way(99), false)] {
+            let doc = read(&[stop(1), stop(2), way(1), last].concat())?;
+            let t = trip(&doc.snapshot, 9).map_err(|e| format!("{e:?}"))?;
+            assert_eq!((t.resolved(), t.complete()), (1, complete), "{:?}", t.legs.breaks);
+        }
         Ok(())
     }
 

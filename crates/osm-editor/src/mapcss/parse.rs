@@ -1,6 +1,9 @@
 //! Single-pass parser. No imports, nested blocks, evaluation or external resources.
 use super::{Comparison, Keys, Kind, Level, MAX_BYTES, Op, Property, Rule, Selector, Sheet, Symbol, Test};
 
+/// Enough for a rule to name each kind of vehicle.
+const MAX_TESTS: usize = 12;
+
 pub(super) fn sheet(source: &str) -> Result<Sheet, String> {
     if source.len() > MAX_BYTES {
         return Err("MapCSS exceeds 64 KiB".into());
@@ -120,8 +123,8 @@ impl<'a> Parser<'a> {
         if relation {
             self.space()?;
             while self.eat("[") {
-                if tests.len() >= 8 {
-                    return Err("At most eight tests per selector".into());
+                if tests.len() >= MAX_TESTS {
+                    return Err("At most twelve tests per selector".into());
                 }
                 tests.push(self.condition()?);
                 self.space()?;
@@ -174,8 +177,8 @@ impl<'a> Parser<'a> {
             } else {
                 break;
             }
-            if tests.len() > 8 {
-                return Err("At most eight tests per selector".into());
+            if tests.len() > MAX_TESTS {
+                return Err("At most twelve tests per selector".into());
             }
         }
         Ok(Selector { parent, kind, zoom: zoom.unwrap_or(0..=u8::MAX), tests, needs: 0 })

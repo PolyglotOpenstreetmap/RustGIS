@@ -574,13 +574,30 @@ mod tests {
     #[test]
     fn a_message_is_seen_with_the_inspector_closed() {
         let mut h = app("way -2");
+        for folded in [false, true] {
+            h.state_mut().osm_editor.set_open(Which::Object, folded);
+            if let Some(item) = h.state_mut().osm_editor.layout.item(Which::Object) {
+                item.folded = folded;
+            }
+            h.state_mut().osm_editor.message = "Something to read".into();
+            h.run_steps(3);
+            assert!(h.query_by_label("Something to read").is_some(), "folded: {folded}");
+            h.get_by_label("Dismiss").click();
+            h.run_steps(3);
+            assert!(h.query_by_label("Something to read").is_none());
+        }
+        // Still folded, but moved to where its contents show: the message is there, once.
+        for place in [Place::Below, Place::Float] {
+            answer(&mut h.state_mut().osm_editor, Which::Object, Ask::Place(place));
+            h.state_mut().osm_editor.message = "Something to read".into();
+            h.run_steps(3);
+            assert_eq!(h.query_all_by_label("Something to read").count(), 1, "{place:?}");
+        }
+        // The transit panel doesn't repeat what is shown below the map.
         h.state_mut().osm_editor.set_open(Which::Object, false);
-        h.state_mut().osm_editor.message = "Something to read".into();
+        h.state_mut().osm_editor.set_open(Which::Transit, true);
         h.run_steps(3);
-        assert!(h.query_by_label("Something to read").is_some());
-        h.get_by_label("Dismiss").click();
-        h.run_steps(3);
-        assert!(h.query_by_label("Something to read").is_none());
+        assert_eq!(h.query_all_by_label("Something to read").count(), 1);
     }
 
     /// Toolbar buttons run what the menus run, and say why they can't.
