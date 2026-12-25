@@ -97,13 +97,14 @@ impl Panel {
         }
     }
 
-    /// The object inspector holds the question or the progress the mapper has to see.
-    /// Whether the inspector's contents, and with them the message, are drawn.
+    /// Whether the inspector's contents, and with them the message, are drawn. Only the dock folds
+    /// a panel: elsewhere it shows its contents.
     fn inspector_read(&self) -> bool {
-        let folded = self.layout.items.iter().any(|i| i.which == Which::Object && i.folded);
+        let folded = self.layout.items.iter().any(|i| i.which == Which::Object && i.place == Place::Dock && i.folded);
         self.needs_inspector() || !(self.inspector_hidden || folded)
     }
 
+    /// The object inspector holds the question or the progress the mapper has to see.
     pub(super) fn needs_inspector(&self) -> bool {
         self.occupied() || self.basic.request.is_some()
     }
@@ -599,6 +600,18 @@ mod tests {
             h.run_steps(3);
             assert!(h.query_by_label("Something to read").is_none());
         }
+        // Still folded, but moved to where its contents show: the message is there, once.
+        for place in [Place::Below, Place::Float] {
+            answer(&mut h.state_mut().osm_editor, Which::Object, Ask::Place(place));
+            h.state_mut().osm_editor.message = "Something to read".into();
+            h.run_steps(3);
+            assert_eq!(h.query_all_by_label("Something to read").count(), 1, "{place:?}");
+        }
+        // The transit panel doesn't repeat what is shown below the map.
+        h.state_mut().osm_editor.set_open(Which::Object, false);
+        h.state_mut().osm_editor.set_open(Which::Transit, true);
+        h.run_steps(3);
+        assert_eq!(h.query_all_by_label("Something to read").count(), 1);
     }
 
     /// Toolbar buttons run what the menus run, and say why they can't.
