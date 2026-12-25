@@ -24,6 +24,13 @@ pub(super) fn finish(id: Option<ObjectId>, tool: &Tool, profile: Profile, vertic
 }
 
 impl Panel {
+    /// Takes back the sketch's last vertex. The end a way goes on from stays: it isn't the mapper's.
+    fn pop_vertex(&mut self) {
+        if !matches!(self.tool, Tool::Extend(_)) || self.vertices.len() > 1 {
+            self.vertices.pop();
+        }
+    }
+
     /// Undo and Redo are the copy's own while it is in view: passed on, they would change the
     /// project behind it unseen. Undo takes back a pending edit or a vertex of the sketch first.
     fn undo_key(&mut self, ctx: &egui::Context) -> bool {
@@ -37,7 +44,7 @@ impl Panel {
         if !redo && self.question().is_some() {
             self.decline();
         } else if !redo && !self.vertices.is_empty() {
-            self.vertices.pop();
+            self.pop_vertex();
         } else if let Err(why) = self.act(if redo { "redo" } else { "undo" }, [0.; 4]) {
             self.message = crate::i18n::t(&why).to_owned();
         }
@@ -102,9 +109,7 @@ impl Panel {
                 return true;
             }
             if pressed(Key::Backspace) {
-                if !matches!(self.tool, Tool::Extend(_)) || self.vertices.len() > 1 {
-                    self.vertices.pop();
-                }
+                self.pop_vertex();
                 return true;
             }
         }

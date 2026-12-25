@@ -333,10 +333,14 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
                 length = a.distance_sq(b);
             }
             if selected {
-                if a.distance(b) > 64. {
-                    arrows.push((a, b));
-                } else if longest.is_none_or(|(c, d): (Pos2, Pos2)| c.distance(d) < a.distance(b)) {
-                    longest = Some((a, b));
+                // On the part in view: the rest may be far longer.
+                if let Some((lo, hi)) = style_paint::inside(rect, a, b) {
+                    let (a, b) = (a.lerp(b, lo), a.lerp(b, hi));
+                    if a.distance(b) > 64. {
+                        arrows.push((a, b));
+                    } else if longest.is_none_or(|(c, d): (Pos2, Pos2)| c.distance(d) < a.distance(b)) {
+                        longest = Some((a, b));
+                    }
                 }
             }
             if selected
@@ -387,9 +391,7 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
             decorations.label(&painter, point - egui::vec2(0., stroke.width * 0.5 + 2.), &style);
         }
     }
-    if !decorations.fills.is_empty() {
-        painter.set(fills, std::mem::take(&mut decorations.fills));
-    }
+    painter.set(fills, decorations.fills());
     decorations.skipped |= lines.solid;
     painter.set(under, lines.shape());
 
@@ -403,12 +405,14 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
     } else {
         Box::new(data.nodes_in(view).filter(move |n| Some(*n) != moving).chain(moving))
     };
-    let draw_title = |p: Pos2, o: &rustgis_engine::data::osm::model::Object| {
+    // The inspector gives the ID of what is selected; what is only pointed at has it here.
+    let draw_title = |p: Pos2, o: &rustgis_engine::data::osm::model::Object, with_id: bool| {
         let title: String = names::short_of(o).chars().take(50).collect();
+        let id = Some(label(o.id())).filter(|id| with_id && *id != title).unwrap_or_default();
         painter.text(
             p + egui::vec2(10., -10.),
             egui::Align2::LEFT_BOTTOM,
-            names::line(&[&title]),
+            names::line(&[&title, &id]),
             egui::FontId::proportional(13.),
             ui.visuals().text_color(),
         );
@@ -460,7 +464,7 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
         }
         if selected || node == Some(id) {
             if selected {
-                draw_title(p, o);
+                draw_title(p, o, false);
             } else {
                 hovered = Some((id, p, o));
             }
@@ -472,7 +476,7 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
         }
     }
     if let Some((_, p, o)) = hovered.filter(|(id, ..)| Some(*id) == node) {
-        draw_title(p, o);
+        draw_title(p, o, true);
     }
     // Over the names, which would hide them.
     for (a, b) in arrows {
@@ -1091,6 +1095,81 @@ mod tests {
         let middle = screen(&h, 40_005_000, 500_005_000);
         drag(&mut h, middle, egui::vec2(30., 40.));
         check(&mut h, "vertex");
+    }
+
+    /// The end a way goes on from isn't the mapper's to take back, nor is the edit before it then.
+    #[test]
+    fn undo_keeps_the_end_a_way_goes_on_from() {
+        let mut h = harness(WAY);
+        let way = ObjectId::Way(1);
+        assert!(h.state_mut().osm_editor.commit(vec![Edit::Tag(way, "name".into(), Some("Dorp".into()))]));
+        let end = Vertex::Existing(NodeId(2));
+        let p = &mut h.state_mut().osm_editor;
+        p.focus(way);
+        p.tool = Tool::Extend(false);
+        p.vertices = vec![end, Vertex::Existing(NodeId(3))];
+        for _ in 0..2 {
+            key(&mut h, egui::Key::Z, egui::Modifiers::COMMAND);
+            let p = &h.state().osm_editor;
+            assert!(p.vertices == [end] && p.tool == Tool::Extend(false), "{} left", p.vertices.len());
+            assert!(p.dirty(), "the edit before stays");
+        }
+    }
+
+    /// Zoomed in on one end of a way, the arrow is on the part in view.
+    #[test]
+    fn an_arrow_is_on_the_part_of_the_way_in_view() {
+        let mut h = harness(WAY);
+        h.state_mut().osm_editor.focus(ObjectId::Way(1));
+        zoom_to(&mut h, 0.0001);
+        h.run_steps(4);
+        let (rect, _) = h.state().map.view_rect.expect("a view");
+        let at = |lon_e7, lat_e7| project(h.state(), rect, Position { lon_e7, lat_e7 }).expect("on the map");
+        let (a, b) = (at(40_000_000, 500_000_000), at(40_010_000, 500_010_000));
+        assert!(rect.contains(a) && !rect.contains(a.lerp(b, 0.75)));
+        let arrow = |s: &egui::epaint::ClippedShape| {
+            matches!(&s.shape, egui::Shape::Path(p) if p.closed && p.points.len() == 3
+                && p.points.iter().all(|p| rect.contains(*p) && distance(*p, a, b) < 6.))
+        };
+        assert_eq!(h.output().shapes.iter().filter(|s| arrow(s)).count(), 1);
+    }
+
+    /// Two things of one name are told apart without selecting either.
+    #[test]
+    fn hovering_a_named_node_shows_its_id() {
+        let mut h = harness(
+            r#"<osm version="0.6"><node id="1" lat="50" lon="4"/><node id="2" lat="50.001" lon="4.001"><tag k="name" v="Central"/></node></osm>"#,
+        );
+        // Clear of the operations beside the selected node 1.
+        zoom_to(&mut h, 0.002);
+        let (rect, _) = h.state().map.view_rect.expect("a view");
+        let at = project(h.state(), rect, Position { lon_e7: 40_010_000, lat_e7: 500_010_000 }).expect("on the map");
+        step(&mut h, egui::Event::PointerMoved(at));
+        h.run_steps(3);
+        let titled = |s: &egui::epaint::ClippedShape| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("Central") && t.galley.text().contains("node 2"));
+        assert!(h.output().shapes.iter().any(titled));
+    }
+
+    /// A building on its land use, whichever has the smaller ID.
+    #[test]
+    fn fills_lie_in_the_order_of_their_z_index() {
+        for (building, landuse) in [(1, 2), (2, 1)] {
+            let ring = r#"<nd ref="1"/><nd ref="2"/><nd ref="3"/><nd ref="1"/>"#;
+            let mut h = harness(&format!(
+                r#"<osm version="0.6"><node id="1" lat="50" lon="4"/><node id="2" lat="50.001" lon="4.001"/><node id="3" lat="49.999" lon="4.001"/>
+                <way id="{building}">{ring}<tag k="building" v="yes"/></way><way id="{landuse}">{ring}<tag k="landuse" v="grass"/></way></osm>"#
+            ));
+            let rules = "way[building] { fill-color: #ff0000; z-index: 1; } way[landuse] { fill-color: #00ff00; z-index: -1; }";
+            h.state_mut().osm_editor.styles.finish(Ok(Some(rules.into())));
+            h.run_steps(4);
+            let painted = h.output().shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Mesh(m) if m.vertices.iter().any(|v| v.color == Color32::RED) => {
+                    Some(m.indices.iter().map(|i| m.vertices[*i as usize].color).collect::<Vec<_>>())
+                }
+                _ => None,
+            });
+            assert_eq!(painted, Some([[Color32::GREEN; 3], [Color32::RED; 3]].concat()), "building {building}");
+        }
     }
 
     /// Nothing need be selected: a click on empty map or Escape leaves nothing, a command then says

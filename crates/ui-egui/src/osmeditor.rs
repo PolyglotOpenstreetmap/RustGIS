@@ -1068,7 +1068,7 @@ mod tests {
         let id = ObjectId::Node(NodeId(2));
         let mut editor = Editor::new(doc).unwrap();
         editor.apply([Edit::Tag(id, "name".into(), Some("Local edit".into()))]).unwrap();
-        std::fs::write(&path, editor.session_bytes(id).unwrap()).unwrap();
+        std::fs::write(&path, editor.session_bytes(Some(id)).unwrap()).unwrap();
         pick();
         h.get_by_label("Open OSM session…").click();
         settle(&mut h);
