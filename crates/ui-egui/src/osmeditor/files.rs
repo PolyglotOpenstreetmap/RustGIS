@@ -14,8 +14,6 @@ pub(super) fn resume(path: &Path, cancel: &AtomicBool) -> Result<Done, String> {
         return Err("Cancelled".into());
     }
     let (editor, id) = Editor::resume(&bytes)?;
-    // The first object stands for no selection ([`output`]).
-    let id = (first_object(&editor) != Some(id)).then_some(id);
     Ok(opened(editor, id, OpenSource::Session))
 }
 
@@ -157,15 +155,12 @@ fn first_object(editor: &Editor) -> Option<ObjectId> {
     editor.document().snapshot.objects().next().map(|o| o.id())
 }
 
-/// A session names a selected object, which older versions need: with none selected it names the
-/// first object, and [`resume`] reads that as none.
 pub(super) fn output(editor: &Editor, id: Option<ObjectId>, path: &Path, session: bool, cancel: &AtomicBool) -> Result<Done, String> {
     let ext = if session { "rgosm" } else { "osc" };
     if !path.extension().is_some_and(|s| s.eq_ignore_ascii_case(ext)) {
         return Err(format!("Choose a new .{ext} file"));
     }
     let bytes = if session {
-        let id = id.or_else(|| first_object(editor)).ok_or("The working copy holds no objects")?;
         let bytes = editor.session_bytes(id)?;
         let (other, selected) = Editor::resume(&bytes)?;
         if selected != id || other.document() != editor.document() {
@@ -364,6 +359,10 @@ mod tests {
             return Err("Session lost".into());
         };
         assert_eq!(selected, Some(id));
+        // The copy's first object is a selection like another.
+        let first = dir.path().join("first.rgosm");
+        output(&editor, Some(ObjectId::Node(NodeId(1))), &first, true, &cancel)?;
+        assert!(matches!(resume(&first, &cancel)?, Done::Opened(_, Some(ObjectId::Node(NodeId(1))), ..)));
         // Saved with nothing selected, it opens so.
         let none = dir.path().join("none.rgosm");
         output(&editor, None, &none, true, &cancel)?;

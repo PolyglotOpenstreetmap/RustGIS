@@ -19,6 +19,14 @@ struct Row {
     name: String,
     sources: Vec<(usize, String, String)>,
     detail: String,
+    /// The stop area that pairs the two, when the detail gives its name and not its ID.
+    area: Option<ObjectId>,
+}
+
+impl Row {
+    fn hint(&self) -> String {
+        names::line(&[&self.detail, &self.area.map(label).unwrap_or_default()])
+    }
 }
 
 fn leg_color(i: usize) -> Color32 {
@@ -107,9 +115,12 @@ fn inspect(data: &Snapshot, route: i64) -> Result<Report, String> {
                 add(tl!("Platform"), platform);
             }
         }
+        let mut area = None;
         let mut detail = match visit.pairing {
             Some(Pairing::StopArea(id)) => {
-                format!("{} {}", tl!("Stop area"), names::own(data, ObjectId::Relation(id)).unwrap_or_else(|| id.to_string()))
+                let name = names::own(data, ObjectId::Relation(id));
+                area = name.is_some().then_some(ObjectId::Relation(id));
+                format!("{} {}", tl!("Stop area"), name.unwrap_or_else(|| id.to_string()))
             }
             Some(Pairing::Name) => tl!("Same name").to_string(),
             Some(Pairing::Nearby) => tl!("Within 30 m").to_string(),
@@ -128,7 +139,7 @@ fn inspect(data: &Snapshot, route: i64) -> Result<Report, String> {
             }
             detail.push_str(access);
         }
-        rows.push(Row { name: name.unwrap_or("—").to_owned(), sources, detail });
+        rows.push(Row { name: name.unwrap_or("—").to_owned(), sources, detail, area });
     }
     let mut mixes = BTreeMap::<_, Mix>::new();
     let mut departures = Vec::new();
@@ -229,7 +240,7 @@ impl Panel {
                                 slot_chosen = Some(*slot);
                             }
                         }
-                        ui.add(egui::Label::new(egui::RichText::new(&row.detail).weak()).truncate()).on_hover_text(&row.detail);
+                        ui.add(egui::Label::new(egui::RichText::new(&row.detail).weak()).truncate()).on_hover_text(row.hint());
                     });
                 }
             },
@@ -253,5 +264,33 @@ impl Panel {
             self.slot = slot;
             self.relation.reveal = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two stop areas of one name are told apart in the hint.
+    #[test]
+    fn a_named_stop_area_keeps_its_id_in_the_hint() -> Result<(), String> {
+        for (tag, detail, hint) in [
+            (r#"<tag k="name" v="Central"/>"#, "Stop area Central", "Stop area Central · relation 42"),
+            ("", "Stop area 42", "Stop area 42"),
+        ] {
+            let text = format!(
+                r#"<osm version="0.6"><node id="1" lat="50" lon="4"><tag k="public_transport" v="stop_position"/></node>
+                <node id="2" lat="50.0001" lon="4"><tag k="public_transport" v="platform"/></node>
+                <relation id="7"><member type="node" ref="1" role="stop"/><member type="node" ref="2" role="platform"/>
+                <tag k="type" v="route"/><tag k="route" v="bus"/></relation>
+                <relation id="42"><member type="node" ref="1" role="stop"/><member type="node" ref="2" role="platform"/>
+                <tag k="type" v="public_transport"/><tag k="public_transport" v="stop_area"/>{tag}</relation></osm>"#
+            );
+            let doc = xml::read(text.as_bytes()).map_err(|e| e.to_string())?;
+            let report = inspect(&doc.snapshot, 7)?;
+            let rows: Vec<_> = report.rows.iter().map(|r| (r.detail.as_str(), r.hint())).collect();
+            assert_eq!(rows, [(detail, hint.to_owned())]);
+        }
+        Ok(())
     }
 }

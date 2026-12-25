@@ -49,7 +49,7 @@ pub(super) fn inside(rect: Rect, a: Pos2, b: Pos2) -> Option<(f32, f32)> {
     (lo <= hi).then_some((lo, hi))
 }
 
-/// How many dashes a frame draws. Ways after that are drawn solid.
+/// How many dashes a frame draws. The way that would pass it and the ways after are drawn solid.
 const DASHES: usize = 40_000;
 
 /// The ways of a frame, drawn together so that all outlines of one `z-index` lie under all its
@@ -65,29 +65,26 @@ pub(super) struct Lines {
 impl Lines {
     /// One way: `runs` are its parts in view, each with the length of the way before it.
     pub fn way(&mut self, rect: Rect, z: f32, casing: Option<Stroke>, stroke: Stroke, dashes: Option<&[f32]>, runs: Vec<(f32, Vec<Pos2>)>) {
-        let mut pattern = dashes.filter(|d| d.len() >= 2);
-        if pattern.is_some() && self.dashes >= DASHES {
-            self.solid = true;
-            pattern = None;
+        let mut over = Vec::new();
+        let mut dashed = false;
+        if let Some(pattern) = dashes.filter(|d| d.len() >= 2) {
+            dashed = dash_runs(&mut over, DASHES.saturating_sub(self.dashes), rect, &runs, pattern, stroke);
+            if dashed {
+                self.dashes += over.len();
+            } else {
+                // The frame's dashes end here, or each long way after this would be tried in vain.
+                (self.solid, self.dashes) = (true, DASHES);
+                over = Vec::new();
+            }
         }
-        let (mut under, mut over) = (Vec::new(), Vec::new());
-        for (before, run) in runs {
+        let mut under = Vec::new();
+        for (_, run) in runs {
             if let Some(casing) = casing {
                 under.push(Shape::line(run.clone(), casing));
             }
-            match pattern {
-                Some(pattern) => {
-                    let mut along = before;
-                    for pair in run.windows(2) {
-                        dash(&mut over, rect, pair[0], pair[1], along, pattern, stroke);
-                        along += pair[0].distance(pair[1]);
-                    }
-                }
-                None => over.push(Shape::line(run, stroke)),
+            if !dashed {
+                over.push(Shape::line(run, stroke));
             }
-        }
-        if pattern.is_some() {
-            self.dashes += over.len();
         }
         self.ways.push((z, under, over));
     }
@@ -101,6 +98,25 @@ impl Lines {
         }
         Shape::Vec(all)
     }
+}
+
+/// The dashes of a way's parts in view, or `false` once they pass `most`.
+fn dash_runs(out: &mut Vec<Shape>, most: usize, rect: Rect, runs: &[(f32, Vec<Pos2>)], pattern: &[f32], stroke: Stroke) -> bool {
+    if most == 0 {
+        return false;
+    }
+    for (before, run) in runs {
+        let mut along = *before;
+        for pair in run.windows(2) {
+            // One segment is bounded by the view.
+            dash(out, rect, pair[0], pair[1], along, pattern, stroke);
+            if out.len() > most {
+                return false;
+            }
+            along += pair[0].distance(pair[1]);
+        }
+    }
+    true
 }
 
 /// The dashes of one segment that are in view: zoomed in, a segment can be far longer than that.
@@ -172,11 +188,14 @@ fn simple_ring(ring: &[(f64, f64)]) -> bool {
     true
 }
 
-/// Fill the open ring in one mesh behind all way outlines, including concave buildings.
+/// Fill the open ring in one mesh behind all way outlines, including concave buildings. The
+/// areas lie in the order of their `z-index`, as the outlines do.
 /// Incomplete, oversized or non-simple rings keep the outline only.
 #[derive(Default)]
 pub(super) struct Decorations {
-    pub fills: egui::Mesh,
+    fills: egui::Mesh,
+    /// The triangles of each area, with its `z-index`.
+    areas: Vec<(f32, Vec<u32>)>,
     work: usize,
     labels: usize,
     pub skipped: bool,
@@ -208,9 +227,16 @@ impl Decorations {
         for (x, y) in ring {
             self.fills.colored_vertex(egui::pos2(x as f32, y as f32), color);
         }
-        for [a, b, c] in triangles {
-            self.fills.add_triangle(base + a as u32, base + b as u32, base + c as u32);
-        }
+        let corners = triangles.into_iter().flatten().map(|corner| base + corner as u32).collect();
+        self.areas.push((style.z_index.unwrap_or(0.), corners));
+    }
+
+    /// The areas so far as one mesh. They are drawn in the order of its triangles.
+    pub fn fills(&mut self) -> egui::Mesh {
+        self.areas.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut mesh = std::mem::take(&mut self.fills);
+        mesh.indices = self.areas.drain(..).flat_map(|area| area.1).collect();
+        mesh
     }
 
     pub fn reserve_label(&mut self, pending: usize) -> bool {
@@ -277,18 +303,33 @@ mod tests {
         assert!(lines.solid);
     }
 
+    /// One way can cross the view often enough to pass the limit by itself.
+    #[test]
+    fn a_way_past_the_limit_is_solid_and_so_are_the_ways_after_it() {
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::Vec2::splat(1000.));
+        let run = |points: usize| (0., (0..points).map(|i| pos2(if i % 2 == 0 { 0. } else { 1000. }, 5.)).collect::<Vec<_>>());
+        let line = Stroke::new(1., Color32::RED);
+        let mut lines = Lines::default();
+        lines.way(rect, 0., None, line, Some(&[1., 1.]), vec![run(50), run(500)]);
+        assert!(lines.solid);
+        assert_eq!(lines.ways[0].2.len(), 2, "one line for each part, and no dashes");
+        lines.way(rect, 0., None, line, Some(&[4., 4.]), vec![run(2)]);
+        assert_eq!(lines.ways[1].2.len(), 1);
+    }
+
     #[test]
     fn mapcss_concave_fill_and_incomplete_ring() {
         let style = Style { fill_color: Some([255, 0, 0, 255]), fill_opacity: Some(0.5), ..Default::default() };
         let mut d = Decorations::default();
         let ring = [pos2(0., 0.), pos2(8., 0.), pos2(8., 8.), pos2(4., 4.), pos2(0., 8.)];
         d.fill(&style, ring.len(), ring.into_iter().map(Some));
-        assert_eq!(d.fills.indices.len(), 9);
-        assert!(d.fills.is_valid());
-        assert!(d.fills.vertices.iter().all(|v| (127..=128).contains(&v.color.a())));
+        let fills = d.fills();
+        assert_eq!(fills.indices.len(), 9);
+        assert!(fills.is_valid());
+        assert!(fills.vertices.iter().all(|v| (127..=128).contains(&v.color.a())));
         d.fill(&style, 3, [Some(ring[0]), None, Some(ring[2])].into_iter());
         assert!(d.skipped);
-        assert_eq!(d.fills.vertices.len(), 5);
+        assert!(d.fills().is_empty(), "nothing of the incomplete ring");
     }
 
     #[test]
@@ -303,7 +344,8 @@ mod tests {
             let mut d = Decorations::default();
             d.fill(&style, ring.len(), ring.into_iter().map(Some));
             assert!(d.skipped);
-            assert!(d.fills.vertices.is_empty() && d.fills.indices.is_empty());
+            let fills = d.fills();
+            assert!(fills.vertices.is_empty() && fills.indices.is_empty());
         }
     }
 

@@ -30,6 +30,25 @@ fn parse_id(text: &str) -> Result<ObjectId, String> {
     }
 }
 
+/// The selection as the header names it. Older versions need an object there, so with nothing
+/// selected it is the copy's first one, its ID written with a leading zero: they read the same
+/// object, and [`parse_selected`] tells the two apart.
+fn selected_token(selected: Option<ObjectId>, first: ObjectId) -> String {
+    let text = token(selected.unwrap_or(first));
+    if selected.is_some() {
+        return text;
+    }
+    let digits = text.find(|c: char| c.is_ascii_digit()).unwrap_or(text.len());
+    let (kind, id) = text.split_at(digits);
+    format!("{kind}0{id}")
+}
+
+/// The object the header names, and whether it was selected.
+fn parse_selected(text: &str) -> Result<(ObjectId, bool), String> {
+    let id = parse_id(text)?;
+    Ok((id, token(id) == text))
+}
+
 fn encode<'a>(out: &mut Vec<u8>, kind: char, entries: impl Iterator<Item = (ObjectId, Option<&'a super::Object>)>) -> Result<(), String> {
     let mut prefix = String::from(kind);
     let mut objects = String::from("<osm version=\"0.6\">");
@@ -73,17 +92,18 @@ fn decode(line: &str, left: &mut usize) -> Result<Batch, String> {
 impl Editor {
     /// Contains no file paths, imagery credentials or commands. The digest detects
     /// accidental corruption. All records must still pass the ordinary XML reader.
-    pub fn session_bytes(&self, selected: ObjectId) -> Result<Vec<u8>, String> {
-        if self.document.snapshot.get(selected).is_none() {
+    pub fn session_bytes(&self, selected: Option<ObjectId>) -> Result<Vec<u8>, String> {
+        if selected.is_some_and(|id| self.document.snapshot.get(id).is_none()) {
             return Err("Select an existing object first".into());
         }
+        let first = self.document.snapshot.objects().next().ok_or("The working copy holds no objects")?.id();
         if self.undo.len() + self.redo.len() > MAX_STEPS
             || self.undo.iter().chain(&self.redo).map(Vec::len).sum::<usize>() + self.baseline.len() > MAX_ENTRIES
         {
             return Err("Session history too large. Save an OSM copy instead.".into());
         }
         // The snapshot is written straight into the session's bytes: its text is held once.
-        let mut out = format!("{MAGIC} {}\n", token(selected)).into_bytes();
+        let mut out = format!("{MAGIC} {}\n", selected_token(selected, first)).into_bytes();
         xml::write_to(&self.document, &mut out).map_err(|e| e.to_string())?;
         out.push(b'\n');
         encode(&mut out, 'B', self.baseline.iter().map(|(id, o)| (*id, o.as_ref())))?;
@@ -100,7 +120,7 @@ impl Editor {
         Ok(bytes)
     }
 
-    pub fn resume(bytes: &[u8]) -> Result<(Self, ObjectId), String> {
+    pub fn resume(bytes: &[u8]) -> Result<(Self, Option<ObjectId>), String> {
         if !(32..=MAX_SESSION_BYTES).contains(&bytes.len()) {
             return Err("Invalid session length".into());
         }
@@ -114,9 +134,9 @@ impl Editor {
         if format != MAGIC {
             return Err("Unsupported OSM session version".into());
         }
-        let selected = parse_id(id)?;
+        let (named, chosen) = parse_selected(id)?;
         let doc = xml::read(lines.next().ok_or("Missing snapshot")?.as_bytes()).map_err(|e| e.to_string())?;
-        if doc.snapshot.get(selected).is_none() {
+        if doc.snapshot.get(named).is_none() {
             return Err("Session selection is missing".into());
         }
         let mut editor = Editor::new(doc)?;
@@ -140,7 +160,7 @@ impl Editor {
                 _ => return Err("Invalid history record".into()),
             }
         }
-        Ok((editor, selected))
+        Ok((editor, chosen.then_some(named)))
     }
 }
 
@@ -160,9 +180,9 @@ mod tests {
         e.apply([Edit::Tag(id, "note".into(), Some("test &\ncopy".into()))])?;
         e.apply([Edit::Tag(id, "ref".into(), Some("R1".into()))])?;
         assert!(e.undo());
-        let bytes = e.session_bytes(id)?;
+        let bytes = e.session_bytes(Some(id))?;
         let (mut restored, selected) = Editor::resume(&bytes)?;
-        assert_eq!(selected, id);
+        assert_eq!(selected, Some(id));
         assert_eq!(restored.document(), e.document());
         assert_eq!(restored.changes().len(), 1);
         assert!(restored.redo() && e.redo());
@@ -173,6 +193,24 @@ mod tests {
         assert_eq!(xml::write(restored.document()).map_err(|e| e.to_string())?, initial);
         assert!(restored.redo());
         assert_eq!(restored.document().snapshot.parents(id).count(), 2);
+        Ok(())
+    }
+
+    /// Older versions read every header here, and what they wrote keeps its selection.
+    #[test]
+    fn a_first_object_selected_is_not_nothing_selected() -> Result<(), String> {
+        for (id, chosen, none) in [("1", "n1", "n01"), ("-7", "n-7", "n-07"), ("0", "n0", "n00")] {
+            let text = format!(r#"<osm version="0.6"><node id="{id}" lat="50" lon="4"/><node id="9" lat="50" lon="4"/></osm>"#);
+            let e = Editor::new(xml::read(text.as_bytes()).map_err(|e| e.to_string())?)?;
+            let first = parse_id(chosen)?;
+            assert_eq!(e.document().snapshot.objects().next().map(|o| o.id()), Some(first));
+            for (selected, header) in [(Some(first), chosen), (None, none), (Some(ObjectId::Node(NodeId(9))), "n9")] {
+                let bytes = e.session_bytes(selected)?;
+                assert!(bytes.starts_with(format!("{MAGIC} {header}\n").as_bytes()), "{header}");
+                assert_eq!(Editor::resume(&bytes)?.1, selected);
+                assert_eq!(parse_id(header)?, selected.unwrap_or(first), "as older versions read it");
+            }
+        }
         Ok(())
     }
 
@@ -187,7 +225,7 @@ mod tests {
             assert!(Editor::resume(&bytes).is_err());
         }
         let e = Editor::new(xml::read(include_bytes!("../../../data/src/osm/walk.osm")).map_err(|e| e.to_string())?)?;
-        let mut bytes = e.session_bytes(ObjectId::Way(-2))?;
+        let mut bytes = e.session_bytes(Some(ObjectId::Way(-2)))?;
         bytes[20] ^= 1;
         assert!(Editor::resume(&bytes).is_err());
         assert!(Editor::resume(&bytes[..22]).is_err());

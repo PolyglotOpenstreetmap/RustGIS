@@ -97,7 +97,8 @@ names, hex and RGB/HSL functions. Sizes use screen points with optional
 
 - **Ways** support `color`, `width`, `opacity`, `casing-color`, `casing-width`, `dashes` and `z-index`.
   `dashes: 6, 3` draws 6 points and leaves out 3, `dashes: none` is a solid line. Ways with a
-  higher `z-index` (-100 to 100, 0 unless set) lie over the others.
+  higher `z-index` (-100 to 100, 0 unless set) lie over the others. Fills keep the same order
+  among themselves, under all lines.
   Complete closed rings also support `fill-color` and `fill-opacity`.
 - **Nodes** support `symbol-shape` (circle, square or triangle), `symbol-size`,
   `symbol-fill-color`, `symbol-stroke-color` and `symbol-stroke-width`.
@@ -141,5 +142,5 @@ Sheets accept up to 64 KiB, 256 selectors, twelve tests per selector and
 32 declarations per rule. The canvas limits labels to 80 characters and
 250 per frame. It skips fills on incomplete rings, failed triangulations,
 rings over 1,024 vertices and rings beyond the frame's triangulation budget.
-After 40,000 dashes in a frame, the remaining ways are drawn solid.
+A frame draws at most 40,000 dashes. The way that would pass that and the ways after it are drawn solid.
 The existing density overview and route inspection colours take priority.
