@@ -49,6 +49,9 @@ fn drivers(src: &Path) -> Result<&'static [&'static str]> {
         "tab" | "mif" => &["MapInfo File"],
         // A large OpenStreetMap extract is read through GDAL too (`.osm.pbf`).
         "osm" | "pbf" => &["OSM"],
+        // GDAL 3.8 knows a sequence by its second line. The GeoJSON driver reads a file of one, and
+        // no other: it takes the first of several and doesn't say what it left.
+        "geojsonl" | "geojsons" if one_json_document(src) => &["GeoJSONSeq", "GeoJSON"],
         "geojsonl" | "geojsons" => &["GeoJSONSeq"],
         "gmt" => &["OGR_GMT"],
         // Read natively now, but a project saved when GDAL read them converts them again.
@@ -66,6 +69,18 @@ fn drivers(src: &Path) -> Result<&'static [&'static str]> {
         "csv" => &["CSV"],
         _ => return Err(DataError::Unsupported(format!("{}: not a file type read through GDAL", src.display()))),
     })
+}
+
+/// Whether a file is one JSON document and nothing after it. A sequence is told by its second
+/// document, so little of it is read, and a document over 64 MiB isn't looked at whole.
+fn one_json_document(src: &Path) -> bool {
+    use std::io::Read;
+    const MOST: u64 = 64 << 20;
+    if !std::fs::metadata(src).is_ok_and(|m| m.is_file() && m.len() <= MOST) {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(src) else { return false };
+    serde_json::from_reader::<_, serde::de::IgnoredAny>(std::io::BufReader::new(file.take(MOST))).is_ok()
 }
 
 /// A GDAL program that may open its input with `drivers` only.
@@ -824,8 +839,22 @@ fn placement(fgb: &Path) -> Placement {
 fn gdal_warning(line: String, count: u64) -> crate::loss::Note {
     use crate::loss::{Counted, Finder, Note, Tally};
     let text = format!("GDAL: {line} ({count} occurrence(s))");
-    let counted = if line.to_ascii_lowercase().contains("integer overflow") { Counted::IntegerOverflow } else { Counted::Warning(line) };
+    let counted = if is_integer_overflow(&line) { Counted::IntegerOverflow } else { Counted::Warning(line) };
     Note::plain(text).with_tally(Tally::new(Finder::Gdal, counted, Some(count)))
+}
+
+/// Whether a warning is of an integer too large for its field. GDAL 3.8 words it as it does any
+/// text it reads part of: "Value '2147483648' of field a.b parsed incompletely to integer
+/// 2147483647." It is an overflow when the text is a whole number.
+fn is_integer_overflow(line: &str) -> bool {
+    if line.to_ascii_lowercase().contains("integer overflow") {
+        return true;
+    }
+    let value = line.split_once("Value '").and_then(|(_, rest)| rest.split_once("' of field "));
+    value.is_some_and(|(value, rest)| {
+        let digits = value.trim().trim_start_matches(['+', '-']);
+        rest.contains(" parsed incompletely to integer ") && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+    })
 }
 
 /// The notice for a layer converted to longitude/latitude because its system can't be read.
@@ -1198,6 +1227,72 @@ mod tests {
         assert!(convert_one_in(&dir.path().join("cache"), &tab, "private", request).is_err());
     }
 
+    /// The GeoJSON driver would read the first of several documents and leave the rest unsaid.
+    #[test]
+    fn only_a_sequence_of_one_may_be_read_as_geojson() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.geojsonl");
+        let one = r#"{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,2]}}"#;
+        for (text, whole) in [
+            (one.to_owned(), true),
+            (format!("{one}\r\n\n"), true),
+            (format!(r#"{{"type":"FeatureCollection","features":[{one},{one}]}}"#), true),
+            (format!("{one}\n{one}\n"), false),
+            (format!("{one} {one}"), false),
+            (format!("{one}\nnot json\n"), false),
+            (format!("\u{1e}{one}\n"), false),
+            (one[..40].to_owned(), false),
+            (String::new(), false),
+        ] {
+            std::fs::write(&path, &text).unwrap();
+            let expected: &[&str] = if whole { &["GeoJSONSeq", "GeoJSON"] } else { &["GeoJSONSeq"] };
+            assert_eq!(drivers(&path).unwrap(), expected, "{text}");
+        }
+        assert_eq!(drivers(&dir.path().join("absent.geojsons")).unwrap(), ["GeoJSONSeq"]);
+    }
+
+    /// A feature read from a file with a broken line is an error or a notice, never a quiet success.
+    #[test]
+    fn one_feature_is_read_and_a_broken_second_line_is_not_silent_when_gdal_is_installed() {
+        if !test_runs().unwrap() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let one = r#"{"type":"Feature","properties":{"rank":1},"geometry":{"type":"Point","coordinates":[1,2]}}"#;
+        for (name, text, read) in [("one", one.to_owned(), true), ("broken", format!("{one}\nnot json\n"), false)] {
+            let path = dir.path().join(format!("{name}.geojsonl"));
+            std::fs::write(&path, text).unwrap();
+            match convert_one_fresh_in(&dir.path().join("cache"), &path, name, None, None) {
+                Ok(fresh) => {
+                    assert_eq!(fresh.notes.is_empty(), read, "{name}: {:?}", fresh.notes);
+                    let source = crate::source::open_path(&fresh.path, None).unwrap();
+                    let batch = source.read(&crate::source::Request { extent: None, limit: 10, own: None }).unwrap();
+                    assert_eq!(batch.features.len(), 1, "{name}");
+                }
+                Err(e) => assert!(!read, "{name}: {e}"),
+            }
+        }
+    }
+
+    /// Both wordings, and text that isn't a number at all, which is no overflow.
+    #[test]
+    fn integer_overflows_are_counted_as_one_kind_in_either_wording() {
+        use crate::loss::Counted;
+        for (line, overflow) in [
+            ("Warning 1: Integer overflow occurred when trying to set 32bit field.", true),
+            ("Warning 1: Value '2147483648' of field points.rank parsed incompletely to integer 2147483647.", true),
+            ("Warning 1: Value '-99999999999999999999' of field a.b parsed incompletely to integer -2147483648.", true),
+            ("Warning 1: Value '12 rue' of field a.b parsed incompletely to integer 12.", false),
+            ("Warning 1: Value '1.5' of field a.b parsed incompletely to integer 1.", false),
+            ("Warning 1: Value '' of field a.b parsed incompletely to integer 0.", false),
+            ("Warning 1: Value '12' of field a.b parsed incompletely to real 1.", false),
+        ] {
+            let note = gdal_warning(line.into(), 3);
+            assert_eq!(note.tally.unwrap().counted == Counted::IntegerOverflow, overflow, "{line}");
+            assert!(note.text.contains(line), "GDAL's own words stay: {}", note.text);
+        }
+    }
+
     #[test]
     fn layer_types_name_their_family() {
         for (ty, family) in [
@@ -1500,7 +1595,10 @@ mod tests {
             std::fs::write(&path, format!("WKT,rank\n\"POINT(2 48)\",{value}\n\"POINT(3 48)\",{value}\n\"POINT(4 48)\",{value}\n"))
                 .unwrap();
             let fresh = convert_one_fresh_in(&cache, &path, "points", Some(Family::Points), Some("EPSG:4326")).unwrap();
-            let overflow: Vec<_> = fresh.notes.iter().filter(|n| n.text.to_ascii_lowercase().contains("integer overflow")).collect();
+            // By what it is counted as: GDAL's words for it differ between versions.
+            let overflow: Vec<_> = (fresh.notes.iter())
+                .filter(|n| n.tally.as_ref().is_some_and(|t| t.counted == crate::loss::Counted::IntegerOverflow))
+                .collect();
             if lossy {
                 assert_eq!(overflow.len(), 1, "{:?}", fresh.notes);
                 assert!(overflow[0].ends_with("(3 occurrence(s))"), "{overflow:?}");
