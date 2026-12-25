@@ -105,7 +105,7 @@ fn unsupported_or_malformed_sheets_are_rejected_with_locations() {
     }
     assert!(Sheet::parse(&" ".repeat(MAX_BYTES + 1)).is_err());
     assert!(Sheet::parse(&"node {}\n".repeat(257)).is_err());
-    assert!(Sheet::parse(&format!("way{} {{}}", "[a]".repeat(9))).is_err());
+    assert!(Sheet::parse(&format!("way{} {{}}", "[a]".repeat(13))).is_err());
     assert!(Sheet::parse(&format!("way {{ {} }}", "width:1;".repeat(33))).is_err());
 }
 
@@ -136,6 +136,19 @@ fn transit_rules_match_only_loaded_direct_relation_members() -> Result<(), Strin
     let direct = Sheet::parse("relation[type=route] > * {width: 3;}")?;
     assert_eq!(direct.style_in(data, node, 15, false).width, None);
     assert!(Sheet::parse("relation[type=route] {width: 3;}").is_err());
+    Ok(())
+}
+
+#[test]
+fn a_stop_position_names_its_vehicle() -> Result<(), String> {
+    let sheet = Sheet::parse(rustgis_osm_editor::mapcss::CHECKS)?;
+    for (key, found) in [("operator", 1), ("bus", 0), ("ferry", 0), ("monorail", 0), ("aerialway", 0)] {
+        let text = format!(
+            "<osm version='0.6'><node id='1' lat='0' lon='0'><tag k='public_transport' v='stop_position'/><tag k='{key}' v='yes'/></node></osm>"
+        );
+        let data = xml::read(text.as_bytes()).map_err(|e| e.to_string())?.snapshot;
+        assert_eq!(sheet.validate(&data, &|| true).ok_or("cancelled")?.findings.len(), found, "{key}");
+    }
     Ok(())
 }
 

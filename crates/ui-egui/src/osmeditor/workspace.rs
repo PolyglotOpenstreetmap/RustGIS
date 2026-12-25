@@ -97,6 +97,13 @@ impl Panel {
         }
     }
 
+    /// Whether the inspector's contents, and with them the message, are drawn. Only the dock folds
+    /// a panel: elsewhere it shows its contents.
+    fn inspector_read(&self) -> bool {
+        let folded = self.layout.items.iter().any(|i| i.which == Which::Object && i.place == Place::Dock && i.folded);
+        self.needs_inspector() || !(self.inspector_hidden || folded)
+    }
+
     /// The object inspector holds the question or the progress the mapper has to see.
     pub(super) fn needs_inspector(&self) -> bool {
         self.occupied() || self.basic.request.is_some()
@@ -447,8 +454,8 @@ pub(crate) fn show(app: &mut RustGisApp, ui: &mut Ui) {
             egui::ScrollArea::vertical().show(ui, |ui| dock(app, ui, &docked, height));
         });
     }
-    // What an action answered is read in the inspector. With that closed, it still has to be seen.
-    if app.osm_editor.active() && !app.osm_editor.message.is_empty() && app.osm_editor.inspector_hidden {
+    // What an action answered is read in the inspector. With that closed or folded, it still has to be seen.
+    if app.osm_editor.active() && !app.osm_editor.message.is_empty() && !app.osm_editor.inspector_read() {
         egui::Panel::bottom("osm_message").resizable(false).show(ui, |ui| {
             ui.horizontal(|ui| {
                 if flat_icon_button(ui, "close", tl!("Dismiss"), tl!("Dismiss"), true).clicked() {
@@ -581,13 +588,30 @@ mod tests {
     #[test]
     fn a_message_is_seen_with_the_inspector_closed() {
         let mut h = app("way -2");
+        for folded in [false, true] {
+            h.state_mut().osm_editor.set_open(Which::Object, folded);
+            if let Some(item) = h.state_mut().osm_editor.layout.item(Which::Object) {
+                item.folded = folded;
+            }
+            h.state_mut().osm_editor.message = "Something to read".into();
+            h.run_steps(3);
+            assert!(h.query_by_label("Something to read").is_some(), "folded: {folded}");
+            h.get_by_label("Dismiss").click();
+            h.run_steps(3);
+            assert!(h.query_by_label("Something to read").is_none());
+        }
+        // Still folded, but moved to where its contents show: the message is there, once.
+        for place in [Place::Below, Place::Float] {
+            answer(&mut h.state_mut().osm_editor, Which::Object, Ask::Place(place));
+            h.state_mut().osm_editor.message = "Something to read".into();
+            h.run_steps(3);
+            assert_eq!(h.query_all_by_label("Something to read").count(), 1, "{place:?}");
+        }
+        // The transit panel doesn't repeat what is shown below the map.
         h.state_mut().osm_editor.set_open(Which::Object, false);
-        h.state_mut().osm_editor.message = "Something to read".into();
+        h.state_mut().osm_editor.set_open(Which::Transit, true);
         h.run_steps(3);
-        assert!(h.query_by_label("Something to read").is_some());
-        h.get_by_label("Dismiss").click();
-        h.run_steps(3);
-        assert!(h.query_by_label("Something to read").is_none());
+        assert_eq!(h.query_all_by_label("Something to read").count(), 1);
     }
 
     /// Toolbar buttons run what the menus run, and say why they can't.

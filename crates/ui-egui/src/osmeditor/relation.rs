@@ -68,9 +68,10 @@ impl Selection {
         self.joins = None;
     }
 
-    /// Plain clicks choose one row, Ctrl adds or drops one, Shift takes the rows between.
+    /// Plain clicks choose one row, Ctrl adds or drops one, Shift takes the rows between. Shift
+    /// with no row to start from, as after Append, is a plain click.
     fn choose(&mut self, row: usize, slot: &mut usize, modifiers: egui::Modifiers) {
-        if modifiers.shift {
+        if modifiers.shift && !self.rows.is_empty() {
             let from = slot.saturating_sub(1);
             self.rows = (from.min(row)..=from.max(row)).collect();
             return;
@@ -348,6 +349,9 @@ mod tests {
         assert_eq!(s.rows, BTreeSet::from([1]));
         s.follow(6, 5);
         assert!(s.rows.is_empty());
+        slot = 6;
+        s.choose(3, &mut slot, Modifiers::SHIFT);
+        assert_eq!((s.rows.clone(), slot), (BTreeSet::from([3]), 4));
     }
 
     /// The walk visits way -2 twice: only the chosen visit is edited, in one undo step.

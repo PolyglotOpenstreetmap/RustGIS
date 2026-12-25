@@ -97,7 +97,7 @@ enum Done {
     Stops(stops::Report),
     Lines(Vec<transit::Row>),
     /// What a check found, and whether its rules were the mapper's own.
-    Validated(rustgis_osm_editor::mapcss::Report, bool),
+    Validated(rustgis_osm_editor::mapcss::Report, Option<Arc<rustgis_osm_editor::mapcss::Sheet>>),
     Authorized(rustgis_osm_editor::api::Account),
     Uploaded(rustgis_osm_editor::api::Receipt),
     Incoming(xml::Document),
@@ -380,9 +380,9 @@ impl Panel {
                         self.lines_read(rows);
                     }
                 }
-                Ok(Ok(Done::Validated(report, own))) => {
+                Ok(Ok(Done::Validated(report, sheet))) => {
                     if !job.cancel.load(Ordering::Relaxed) {
-                        self.validated(report, own);
+                        self.validated(report, sheet);
                     }
                 }
                 Ok(Ok(Done::Authorized(account))) => {
@@ -925,12 +925,25 @@ mod tests {
         h.run_steps(5);
         h.get_by_label("Stop #2").click();
         settle(&mut h);
+        h.state_mut().osm_editor.set_open(layout::Which::Relation, false);
+        settle(&mut h);
         h.get_by_label("Back to members").click();
         settle(&mut h);
         let panel = &h.state().osm_editor;
         assert_eq!(panel.slot, 2);
         assert_eq!(panel.role, "stop_exit_only");
-        assert!(panel.stops.is_none());
+        assert!(panel.stops.is_none() && panel.is_open(layout::Which::Relation));
+        // Also from another object.
+        h.state_mut().osm_editor.set_open(layout::Which::Relation, false);
+        h.run_steps(5);
+        h.get_by_label("Inspect stops").click();
+        settle(&mut h);
+        assert!(h.state().osm_editor.stops.is_some());
+        h.state_mut().osm_editor.focus(ObjectId::Node(NodeId(1)));
+        settle(&mut h);
+        h.get_by_label("Back to members").click();
+        settle(&mut h);
+        assert_eq!(h.state().osm_editor.id, Some(ObjectId::Relation(42)));
     }
 
     /// A link to an object the copy doesn't hold leaves the selection; a deletion moves it on.
