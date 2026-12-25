@@ -1,21 +1,21 @@
 //! MapCSS paint only. Selection, hit testing and snapping stay in the editor canvas.
-use egui::{Color32, Painter, Pos2, Stroke};
+use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke};
 use rustgis_osm_editor::mapcss::{Style, Symbol};
 
 fn rgba([r, g, b, a]: [u8; 4]) -> Color32 {
     Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 
-pub(super) fn stroke(style: &Style<'_>, ink: Color32) -> Stroke {
+pub(super) fn stroke(style: &Style<'_, '_>, ink: Color32) -> Stroke {
     Stroke::new(style.width.unwrap_or(2.5), style.color.map(rgba).unwrap_or(ink).linear_multiply(style.opacity.unwrap_or(1.)))
 }
 
-pub(super) fn casing(style: &Style<'_>, stroke: Stroke) -> Option<Stroke> {
+pub(super) fn casing(style: &Style<'_, '_>, stroke: Stroke) -> Option<Stroke> {
     let extra = style.casing_width.filter(|w| *w > 0.)?;
     Some(Stroke::new(stroke.width + 2. * extra, style.casing_color.map(rgba).unwrap_or(Color32::BLACK)))
 }
 
-pub(super) fn symbol(painter: &Painter, p: Pos2, style: &Style<'_>, ink: Color32) {
+pub(super) fn symbol(painter: &Painter, p: Pos2, style: &Style<'_, '_>, ink: Color32) {
     let r = style.symbol_size.unwrap_or(8.) * 0.5;
     let fill = style.symbol_fill_color.or(style.color).map(rgba).unwrap_or(ink).linear_multiply(style.opacity.unwrap_or(1.));
     let outline = Stroke::new(style.symbol_stroke_width.unwrap_or(0.), style.symbol_stroke_color.map(rgba).unwrap_or(Color32::BLACK));
@@ -30,6 +30,107 @@ pub(super) fn symbol(painter: &Painter, p: Pos2, style: &Style<'_>, ink: Color32
             outline,
         )),
     };
+}
+
+/// The part of the segment from `a` to `b` inside `rect`, as fractions of it.
+pub(super) fn inside(rect: Rect, a: Pos2, b: Pos2) -> Option<(f32, f32)> {
+    let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+    for (start, delta, min, max) in [(a.x, b.x - a.x, rect.left(), rect.right()), (a.y, b.y - a.y, rect.top(), rect.bottom())] {
+        if delta == 0. {
+            if !(min..=max).contains(&start) {
+                return None;
+            }
+            continue;
+        }
+        let (u, v) = ((min - start) / delta, (max - start) / delta);
+        lo = lo.max(u.min(v));
+        hi = hi.min(u.max(v));
+    }
+    (lo <= hi).then_some((lo, hi))
+}
+
+/// How many dashes a frame draws. Ways after that are drawn solid.
+const DASHES: usize = 40_000;
+
+/// The ways of a frame, drawn together so that all outlines of one `z-index` lie under all its
+/// lines: roads then join at their junctions, whatever order they come in.
+#[derive(Default)]
+pub(super) struct Lines {
+    ways: Vec<(f32, Vec<Shape>, Vec<Shape>)>,
+    dashes: usize,
+    /// Some dashed way was drawn solid.
+    pub solid: bool,
+}
+
+impl Lines {
+    /// One way: `runs` are its parts in view, each with the length of the way before it.
+    pub fn way(&mut self, rect: Rect, z: f32, casing: Option<Stroke>, stroke: Stroke, dashes: Option<&[f32]>, runs: Vec<(f32, Vec<Pos2>)>) {
+        let mut pattern = dashes.filter(|d| d.len() >= 2);
+        if pattern.is_some() && self.dashes >= DASHES {
+            self.solid = true;
+            pattern = None;
+        }
+        let (mut under, mut over) = (Vec::new(), Vec::new());
+        for (before, run) in runs {
+            if let Some(casing) = casing {
+                under.push(Shape::line(run.clone(), casing));
+            }
+            match pattern {
+                Some(pattern) => {
+                    let mut along = before;
+                    for pair in run.windows(2) {
+                        dash(&mut over, rect, pair[0], pair[1], along, pattern, stroke);
+                        along += pair[0].distance(pair[1]);
+                    }
+                }
+                None => over.push(Shape::line(run, stroke)),
+            }
+        }
+        if pattern.is_some() {
+            self.dashes += over.len();
+        }
+        self.ways.push((z, under, over));
+    }
+
+    pub fn shape(mut self) -> Shape {
+        self.ways.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut all = Vec::new();
+        for level in self.ways.chunk_by_mut(|a, b| a.0 == b.0) {
+            level.iter_mut().for_each(|way| all.append(&mut way.1));
+            level.iter_mut().for_each(|way| all.append(&mut way.2));
+        }
+        Shape::Vec(all)
+    }
+}
+
+/// The dashes of one segment that are in view: zoomed in, a segment can be far longer than that.
+/// `along` is the length of the way before it, so the pattern runs on round its bends.
+fn dash(out: &mut Vec<Shape>, rect: Rect, a: Pos2, b: Pos2, along: f32, pattern: &[f32], stroke: Stroke) {
+    let (length, period) = (a.distance(b), pattern.iter().sum::<f32>());
+    let Some((lo, hi)) = inside(rect.expand(stroke.width), a, b) else { return };
+    if !(length > 0. && length.is_finite() && period >= 1.) {
+        return;
+    }
+    let (from, to) = (lo * length, hi * length);
+    // Bounded by what is in view, also where the pattern's start is lost to rounding.
+    let most = ((to - from) / period).ceil() as usize + 2;
+    let mut at = from - (along + from).rem_euclid(period);
+    for _ in 0..most {
+        for pair in pattern.as_chunks::<2>().0 {
+            let (start, end) = (at.max(from), (at + pair[0]).min(to));
+            if start < end {
+                out.push(Shape::line_segment([a.lerp(b, start / length), a.lerp(b, end / length)], stroke));
+            }
+            at += pair[0] + pair[1];
+        }
+    }
+}
+
+/// A small arrowhead on the middle of the segment's second half: which way a way runs.
+pub(super) fn arrow(painter: &Painter, a: Pos2, b: Pos2, color: Color32) {
+    let (tip, along) = (a.lerp(b, 0.75), (b - a).normalized() * 6.);
+    let side = along.rot90() * 0.8;
+    painter.add(Shape::convex_polygon(vec![tip + along, tip - along + side, tip - along - side], color, Stroke::new(1., Color32::WHITE)));
 }
 
 // Ear clipping can finish without a fallback even for a crossing ring. Check the
@@ -78,11 +179,11 @@ pub(super) struct Decorations {
     pub fills: egui::Mesh,
     work: usize,
     labels: usize,
-    skipped: bool,
+    pub skipped: bool,
 }
 
 impl Decorations {
-    pub fn fill(&mut self, style: &Style<'_>, count: usize, points: impl Iterator<Item = Option<Pos2>>) {
+    pub fn fill(&mut self, style: &Style<'_, '_>, count: usize, points: impl Iterator<Item = Option<Pos2>>) {
         let Some(color) = style.fill_color else { return };
         let cost = count.saturating_mul(count);
         if count > 1024 || self.work.saturating_add(cost) > 2_000_000 {
@@ -120,7 +221,7 @@ impl Decorations {
         true
     }
 
-    pub fn label(&mut self, painter: &Painter, p: Pos2, style: &Style<'_>) {
+    pub fn label(&mut self, painter: &Painter, p: Pos2, style: &Style<'_, '_>) {
         let Some(text) = style.text.filter(|v| !v.is_empty()) else { return };
         if self.labels >= 250 {
             self.skipped = true;
@@ -131,13 +232,17 @@ impl Decorations {
         if label.len() < text.len() {
             label.push('…');
         }
-        painter.text(
-            p,
-            egui::Align2::CENTER_BOTTOM,
-            label,
-            egui::FontId::proportional(style.font_size.unwrap_or(12.)),
-            style.text_color.map(rgba).unwrap_or(Color32::BLACK),
-        );
+        let color = style.text_color.map(rgba).unwrap_or(Color32::BLACK);
+        let galley = painter.layout_no_wrap(label, egui::FontId::proportional(style.font_size.unwrap_or(12.)), color);
+        let at = egui::Align2::CENTER_BOTTOM.anchor_size(p, galley.size()).min;
+        if let Some(halo) = style.halo_color.map(rgba)
+            && let Some(r) = style.halo_radius.filter(|r| *r > 0.)
+        {
+            for (x, y) in [(-1., 0.), (1., 0.), (0., -1.), (0., 1.), (-0.7, -0.7), (0.7, -0.7), (-0.7, 0.7), (0.7, 0.7)] {
+                painter.galley_with_override_text_color(at + egui::vec2(x, y) * r, galley.clone(), halo);
+            }
+        }
+        painter.galley(at, galley, color);
     }
 
     pub fn notice(&self, painter: &Painter) {
@@ -145,7 +250,7 @@ impl Decorations {
             painter.text(
                 painter.clip_rect().left_bottom() + egui::vec2(10., -26.),
                 egui::Align2::LEFT_BOTTOM,
-                tl!("MapCSS omitted some fills or labels due to geometry or display limits."),
+                tl!("MapCSS omitted some fills, labels or dashes due to geometry or display limits."),
                 egui::FontId::proportional(12.),
                 Color32::DARK_RED,
             );
@@ -157,6 +262,20 @@ impl Decorations {
 mod tests {
     use super::*;
     use egui::pos2;
+
+    #[test]
+    fn dashes_past_the_limit_are_drawn_solid_and_reported() {
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::Vec2::splat(1000.));
+        let run = || vec![(0., vec![Pos2::new(0., 5.), Pos2::new(1000., 5.)])];
+        let mut lines = Lines::default();
+        lines.way(rect, 0., None, Stroke::new(1., Color32::RED), Some(&[4., 4.]), run());
+        assert!(!lines.solid && lines.dashes > 100);
+        lines.dashes = DASHES;
+        lines.way(rect, 0., None, Stroke::new(1., Color32::RED), None, run());
+        assert!(!lines.solid);
+        lines.way(rect, 0., None, Stroke::new(1., Color32::RED), Some(&[4., 4.]), run());
+        assert!(lines.solid);
+    }
 
     #[test]
     fn mapcss_concave_fill_and_incomplete_ring() {

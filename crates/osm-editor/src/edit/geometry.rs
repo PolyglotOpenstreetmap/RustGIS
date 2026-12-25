@@ -1,4 +1,6 @@
 //! Geometry transactions. Validate the entire plan before exchanging any objects.
+#[path = "direction.rs"]
+mod direction;
 #[path = "route.rs"]
 mod route;
 #[path = "snap.rs"]
@@ -6,6 +8,7 @@ mod snap;
 #[path = "transform.rs"]
 mod transform;
 use super::{Action, Batch, Editor, Element, NodeId, Object, ObjectId, Position};
+pub use direction::{Reversal, TagChange};
 pub use route::Visit;
 use rustgis_data::osm::model::{Metadata, Snapshot};
 pub use snap::EdgeSnap;
@@ -388,16 +391,7 @@ impl Editor {
                 ObjectId::Node(keep)
             }
             Operation::Reverse(way) => {
-                let (mut o, mut nodes) = complete(data, way)?;
-                if o.tags.iter().any(|(k, _)| !matches!(k.as_str(), "name" | "ref" | "surface" | "source" | "note" | "width" | "highway"))
-                    || o.tags.iter().any(|(k, v)| k == "highway" && v.starts_with("motorway"))
-                {
-                    return Err("Review directional or unsupported tags before reversing".into());
-                }
-                route::reverse(data, way, &mut batch)?;
-                nodes.reverse();
-                o.element = Element::Way { id: way, nodes };
-                put(&mut batch, o);
+                direction::stage(data, way, &mut batch)?;
                 ObjectId::Way(way)
             }
             Operation::Split { way, .. } | Operation::RouteSplit { way, .. } | Operation::Cuts { way, .. } => {
@@ -656,7 +650,7 @@ mod tests {
     }
 
     #[test]
-    fn standalone_point_and_directional_guard() -> Result<(), String> {
+    fn standalone_point_and_a_oneway_to_check() -> Result<(), String> {
         let mut e = editor()?;
         let n = e.geometry(Operation::Point(P))?;
         assert_eq!(n, ObjectId::Node(NodeId(-2)));
@@ -665,8 +659,7 @@ mod tests {
         assert_eq!(e.document(), editor()?.document());
         assert!(e.redo());
         e.apply([super::super::Edit::Tag(ObjectId::Way(1), "oneway".into(), Some("yes".into()))])?;
-        assert!(e.geometry(Operation::Reverse(1)).is_err());
-        assert!(e.undo());
+        assert_eq!(e.reverse_preview(1)?.check, [(ObjectId::Way(1), "oneway=yes".to_owned())]);
         e.geometry(Operation::Reverse(1))?;
         roundtrip(&e)
     }

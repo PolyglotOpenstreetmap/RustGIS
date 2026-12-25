@@ -97,13 +97,6 @@ impl Panel {
         }
     }
 
-    /// Whether the inspector's contents, and with them the message, are drawn. Only the dock folds
-    /// a panel: elsewhere it shows its contents.
-    fn inspector_read(&self) -> bool {
-        let folded = self.layout.items.iter().any(|i| i.which == Which::Object && i.place == Place::Dock && i.folded);
-        self.needs_inspector() || !(self.inspector_hidden || folded)
-    }
-
     /// The object inspector holds the question or the progress the mapper has to see.
     pub(super) fn needs_inspector(&self) -> bool {
         self.occupied() || self.basic.request.is_some()
@@ -330,17 +323,21 @@ fn answer(p: &mut Panel, which: Which, ask: Ask) {
 fn content(app: &mut RustGisApp, ui: &mut Ui, which: Which) {
     let ctx = ui.ctx().clone();
     let p = &mut app.osm_editor;
-    let Some(id) = p.id else { return };
     let waits = matches!(which, Which::Tags | Which::Relation | Which::Transit | Which::Validation | Which::Changes);
     if waits && p.occupied() {
         ui.weak(tl!("Finish the current operation first."));
         return;
     }
     match which {
-        Which::Object => p.inspector(ui, &ctx, id),
-        Which::Tags => p.tags_panel(ui, id),
-        Which::Relation => p.relation_panel(ui, id),
-        Which::Transit => p.transit_panel(ui, &ctx, id),
+        Which::Object => p.inspector(ui, &ctx, p.id),
+        Which::Tags | Which::Relation => match p.id {
+            Some(id) if which == Which::Tags => p.tags_panel(ui, id),
+            Some(id) => p.relation_panel(ui, id),
+            None => {
+                ui.weak(tl!("Nothing selected"));
+            }
+        },
+        Which::Transit => p.transit_panel(ui, &ctx, p.id),
         Which::Validation => p.validation_panel(ui, &ctx),
         Which::Changes => p.changes_panel(ui),
         Which::Styles => p.style_controls(&ctx, ui),
@@ -452,17 +449,6 @@ pub(crate) fn show(app: &mut RustGisApp, ui: &mut Ui) {
         egui::Panel::right("osm_dock").default_size(390_f32.min(max)).size_range(260_f32.min(max)..=max).resizable(true).show(ui, |ui| {
             let height = ui.available_height();
             egui::ScrollArea::vertical().show(ui, |ui| dock(app, ui, &docked, height));
-        });
-    }
-    // What an action answered is read in the inspector. With that closed or folded, it still has to be seen.
-    if app.osm_editor.active() && !app.osm_editor.message.is_empty() && !app.osm_editor.inspector_read() {
-        egui::Panel::bottom("osm_message").resizable(false).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if flat_icon_button(ui, "close", tl!("Dismiss"), tl!("Dismiss"), true).clicked() {
-                    app.osm_editor.message.clear();
-                }
-                ui.add(egui::Label::new(&app.osm_editor.message).truncate()).on_hover_text(&app.osm_editor.message);
-            });
         });
     }
     if app.osm_editor.active() && !below.is_empty() {

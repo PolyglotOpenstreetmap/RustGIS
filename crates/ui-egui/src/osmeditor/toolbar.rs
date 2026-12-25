@@ -167,19 +167,17 @@ impl Panel {
         Ok(())
     }
 
-    /// One step back or forward in the copy's history. The selection moves on when the step took
-    /// its object away.
+    /// One step back or forward in the copy's history. Nothing is selected once the step took
+    /// the selected object away.
     pub(super) fn history(&mut self, undo: bool) {
-        let (Some(id), Some(editor)) = (self.id, self.editor.as_mut().and_then(Arc::get_mut)) else { return };
+        let Some(editor) = self.editor.as_mut().and_then(Arc::get_mut) else { return };
         if !(if undo { editor.undo() } else { editor.redo() }) {
+            self.message =
+                if undo { tl!("Nothing to undo in the working copy.") } else { tl!("Nothing to redo in the working copy.") }.into();
             return;
         }
         let data = &editor.document().snapshot;
-        let next = data
-            .get(id)
-            .is_none_or(|o| o.metadata.action == Some(Action::Delete))
-            .then(|| data.objects().find(|o| o.metadata.action != Some(Action::Delete)).map(|o| o.id()))
-            .flatten();
+        let gone = self.id.is_some_and(|id| data.get(id).is_none_or(|o| o.metadata.action == Some(Action::Delete)));
         self.basic = Default::default();
         self.tags = Default::default();
         self.touched();
@@ -189,8 +187,8 @@ impl Panel {
         self.resolve = false;
         self.proposed = None;
         self.message.clear();
-        if let Some(next) = next {
-            self.focus(next);
+        if gone {
+            self.deselect();
         }
     }
 }
@@ -216,6 +214,13 @@ fn buttons(ui: &mut egui::Ui, app: &mut RustGisApp, actions: &[commands::Action]
     }
 }
 
+/// The layer read from an `.osm` file that a working copy is offered of: the selected one first.
+fn map_layer(app: &RustGisApp) -> Option<u32> {
+    let map = app.session.map();
+    let selected = app.session.active_layer.and_then(|id| map.layer(id));
+    selected.into_iter().chain(&map.layers).find(|l| layer_file(l).is_some()).map(|l| l.id)
+}
+
 /// The tab's groups. A control that can't run now is drawn disabled, with the reason in its tooltip.
 pub(crate) fn tab(app: &mut RustGisApp, ui: &mut egui::Ui) {
     use interaction::Profile;
@@ -224,6 +229,21 @@ pub(crate) fn tab(app: &mut RustGisApp, ui: &mut egui::Ui) {
     let why = |app: &RustGisApp, action: &str| app.osm_editor.why_not(action);
     group(ui, "Working Copy", |ui| {
         if !app.osm_editor.active() {
+            // An .osm file opened with Add Data is on the map as layers, which are not edited as OSM.
+            if let Some(layer) = map_layer(app) {
+                let why = why(app, "open");
+                big_for(
+                    ui,
+                    app,
+                    "vertices",
+                    "Edit Map\nLayer",
+                    "Edit the .osm file of the selected layer, or of the first one on the map, as a working copy.",
+                    "ui.osmEdit",
+                    json!({"layer": layer}),
+                    false,
+                    why,
+                );
+            }
             buttons(ui, app, commands::OPEN);
         }
         let why = why(app, "close");

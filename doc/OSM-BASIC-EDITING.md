@@ -48,11 +48,21 @@ order. Escape abandons the sketch. One Undo reverses a finished sketch
 and its insertions together. Use **Join node** for an existing detached
 node when the way should bend to reach the node.
 
+### Names and IDs
+
+Panels, lists and questions name an object by its `name`, else its `ref` or
+address, else its kind, such as *Secondary road* or `highway=motorway_link`.
+An untagged object, or one missing from the copy, shows its ID. The inspector
+shows the ID below the name, and the lists show it on hover. Merging and
+combining show it in the question, because one of the two IDs is retired.
+Fields that ask for an object still take an ID.
+
 ### Connecting an existing node
 
 To move a stop position onto a road, enable **Snap** in Select mode.
-Drag the node onto the road and look for the orange square and way ID.
-Release, check the target in the side panel, then choose **Apply geometry**.
+Drag the node onto the road and look for the orange square and the name of the road.
+Release, check the target in the side panel, then choose **Apply geometry**,
+or press Enter. The same question stands at the top of the map.
 The editor inserts the same node ID into the road. Other ways that share
 the node follow its new position. One Undo restores the position and road.
 An ambiguous edge blocks placement. Zoom in and retry. A way that already
@@ -87,7 +97,14 @@ way, relation and undo entry unchanged. Unloaded references remain unknown.
   a partial traversal, mixed roles or an unsupported role blocks the edit.
 - **Reverse** (JOSM R, iD V) reverses node order and swaps each explicit
   `forward` and `backward` role in place. Absent and empty roles remain
-  distinct. Other roles and potentially directional tags block reversal.
+  distinct. Other roles block reversal, which is said before anything is asked.
+  Tags turn with the way so that they go on saying the same of the ground:
+  `forward` and `backward`, `left` and `right`, the sign of `incline`, `oneway`
+  on one side (`cycleway:left:oneway`), and the direction of signs and signals
+  that are on this way alone. The inspector lists each change. It also lists the
+  tags to check, which keep their value: `oneway` itself, `waterway`, lanes with
+  no direction, a sign shared with another way, and the inner side of
+  `cycleway:right:separation:left`.
 
 Stop and platform memberships, turn restrictions and other non-route
 relations require separate review and block these operations. Closed ways
@@ -166,6 +183,19 @@ complete compatibility with either editor.
 | Round shapes | Align in Circle (O), Create Circle (Shift+O) | Circularize (O) |
 | Transform | Ctrl+Shift-drag rotates, Ctrl+Alt-drag scales | Rotate (R), Reflect, and a shared Scale command |
 | Correct mistakes | Delete, undo, redo, Backspace in a sketch, Escape cancels | Same, with contextual Delete and visible undo/redo |
+
+Undo and redo (Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y) act on the working copy while its
+view is open. Undo first cancels a pending edit or takes back the last point of a sketch.
+
+In JOSM style a drag is applied when it is let go, and one Undo takes it back:
+moving nodes or the selection, turning, scaling, and pulling a new vertex out of
+a way. Merging and connecting nodes still ask, and so does every drag in iD style.
+
+A copy opens with nothing selected. A click on empty map or Escape clears the
+selection. A session saved with nothing selected opens that way too.
+
+With a relation selected, clicking an object outside it selects that object.
+Double-click opens a member. Shift-click offers an object as a new member.
 
 Provide button alternatives for drag modifiers and OS-reserved keys.
 Dispatch only the active profile's shortcuts while the editor owns focus.

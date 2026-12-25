@@ -14,7 +14,7 @@ const LINES: usize = 80_000;
 /// The side, in screen points, of a block of the overview.
 const BLOCK: f32 = 12.;
 
-fn has_custom_symbol(style: &rustgis_osm_editor::mapcss::Style<'_>) -> bool {
+fn has_custom_symbol(style: &rustgis_osm_editor::mapcss::Style<'_, '_>) -> bool {
     style.symbol_shape.is_some()
         || style.symbol_size.is_some()
         || style.color.is_some()
@@ -23,21 +23,9 @@ fn has_custom_symbol(style: &rustgis_osm_editor::mapcss::Style<'_>) -> bool {
         || style.symbol_stroke_width.is_some()
 }
 
-// Clip the segment parametrically before choosing the label anchor.
+// The middle of what is seen of a segment, for its label.
 fn visible_midpoint(rect: egui::Rect, a: Pos2, b: Pos2) -> Option<Pos2> {
-    let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
-    for (start, delta, min, max) in [(a.x, b.x - a.x, rect.left(), rect.right()), (a.y, b.y - a.y, rect.top(), rect.bottom())] {
-        if delta == 0. {
-            if !(min..=max).contains(&start) {
-                return None;
-            }
-            continue;
-        }
-        let (u, v) = ((min - start) / delta, (max - start) / delta);
-        lo = lo.max(u.min(v));
-        hi = hi.min(u.max(v));
-    }
-    (lo <= hi).then(|| a.lerp(b, (lo + hi) * 0.5))
+    style_paint::inside(rect, a, b).map(|(lo, hi)| a.lerp(b, (lo + hi) * 0.5))
 }
 
 fn distance(p: Pos2, a: Pos2, b: Pos2) -> f32 {
@@ -164,6 +152,10 @@ pub(super) fn place(app: &crate::RustGisApp, data: &Snapshot, rect: egui::Rect, 
 
 pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: &egui::Response) {
     draw(app, ui, rect, resp);
+    if std::mem::take(&mut app.osm_editor.basic.dropped) {
+        app.osm_editor.drop_now();
+        ui.ctx().request_repaint();
+    }
     context::show(app, ui, rect);
 }
 
@@ -186,7 +178,8 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
     let painter = ui.painter_at(rect);
 
     let ink = Color32::from_rgb(35, 137, 219);
-    let accent = Color32::from_rgb(231, 126, 29);
+    // The selection's red, as in JOSM: purer than any road's, so it is seen on all of them.
+    let accent = Color32::from_rgb(255, 20, 20);
     let pointer = resp.hover_pos().or_else(|| resp.interact_pointer_pos()).filter(|p| rect.contains(*p));
     let project = |p: Position| project(app, rect, p);
     let inverse = |p: Pos2| inverse(app, rect, p);
@@ -275,9 +268,12 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
     let legs = panel.stops.as_ref().filter(|r| r.show_legs && panel.id == Some(ObjectId::Relation(r.route)));
     let map = app.session.map();
     let zoom = crate::mapmenu::web_zoom(map.ground_res(), map.center_lonlat().y).floor() as u8;
-    let sheet = &panel.styles.sheet;
+    let sheet = panel.styles.drawn();
     let mut decorations = style_paint::Decorations::default();
     let fills = painter.add(egui::Shape::Noop);
+    let under = painter.add(egui::Shape::Noop);
+    let mut lines = style_paint::Lines::default();
+    let mut arrows = Vec::new();
     for id in ways {
         let Some(o) = data.get(ObjectId::Way(id)) else { continue };
         let Element::Way { nodes, .. } = &o.element else { continue };
@@ -299,31 +295,35 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
             let count = nodes.len().saturating_sub(1);
             decorations.fill(&style, count, nodes.iter().take(count).map(|id| locate(*id)));
         }
+        // The parts of the way in view, each with the length of the way before it.
+        let mut runs: Vec<(f32, Vec<Pos2>)> = Vec::new();
+        let (mut along, mut joined) = (0., false);
+        // Which way the selection runs is shown once at least, however short its segments.
+        let (drawn, mut longest) = (arrows.len(), None);
         for (index, pair) in nodes.windows(2).enumerate() {
-            let (Some(a), Some(b)) = (locate(pair[0]), locate(pair[1])) else { continue };
+            let (Some(a), Some(b)) = (locate(pair[0]), locate(pair[1])) else {
+                joined = false;
+                continue;
+            };
+            let before = along;
+            along += a.distance(b);
             if !rect.intersects(egui::Rect::from_two_pos(a, b)) {
+                joined = false;
                 continue;
             }
-            let stroke = if selected {
-                if style.color.is_some() && legs.is_none() {
-                    painter.line_segment([a, b], Stroke::new(stroke.width + 4., accent));
-                    stroke
-                } else {
-                    Stroke::new(stroke.width.max(4.), accent)
-                }
-            } else if let Some(report) = legs {
-                if let Some(color) = report.colors.get(&(id, index)) {
-                    painter.line_segment([a, b], Stroke::new(8., Color32::WHITE));
-                    Stroke::new(5., *color)
-                } else {
-                    Stroke::new(1.5, Color32::from_gray(175))
-                }
+            if let Some(report) = legs.filter(|_| !selected) {
+                let (outer, inner) = match report.colors.get(&(id, index)) {
+                    Some(color) => (Some(Stroke::new(8., Color32::WHITE)), Stroke::new(5., *color)),
+                    None => (None, Stroke::new(1.5, Color32::from_gray(175))),
+                };
+                lines.way(rect, if outer.is_some() { 1. } else { 0. }, outer, inner, None, vec![(before, vec![a, b])]);
             } else {
-                if let Some(outer) = casing {
-                    painter.line_segment([a, b], outer);
+                match runs.last_mut().filter(|_| joined) {
+                    Some((_, run)) => run.push(b),
+                    None => runs.push((before, vec![a, b])),
                 }
-                stroke
-            };
+                joined = true;
+            }
             if style.text.is_some()
                 && legs.is_none()
                 && a.distance_sq(b) > length
@@ -332,7 +332,13 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
                 anchor = Some(mid);
                 length = a.distance_sq(b);
             }
-            painter.line_segment([a, b], stroke);
+            if selected {
+                if a.distance(b) > 64. {
+                    arrows.push((a, b));
+                } else if longest.is_none_or(|(c, d): (Pos2, Pos2)| c.distance(d) < a.distance(b)) {
+                    longest = Some((a, b));
+                }
+            }
             if selected
                 && relation.is_none()
                 && panel.tool == Tool::Select
@@ -363,6 +369,20 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
                 }
             }
         }
+        if arrows.len() == drawn {
+            arrows.extend(longest);
+        }
+        if !runs.is_empty() {
+            // The selection lies over everything else, outlined.
+            let (z, outer, inner) = if !selected {
+                (style.z_index.unwrap_or(0.), casing, stroke)
+            } else if style.color.is_some() && legs.is_none() {
+                (f32::INFINITY, Some(Stroke::new(stroke.width + 6., accent)), stroke)
+            } else {
+                (f32::INFINITY, None, Stroke::new(stroke.width.max(4.), accent))
+            };
+            lines.way(rect, z, outer, inner, style.dashes.filter(|_| legs.is_none()), runs);
+        }
         if let Some(point) = anchor {
             decorations.label(&painter, point - egui::vec2(0., stroke.width * 0.5 + 2.), &style);
         }
@@ -370,6 +390,8 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
     if !decorations.fills.is_empty() {
         painter.set(fills, std::mem::take(&mut decorations.fills));
     }
+    decorations.skipped |= lines.solid;
+    painter.set(under, lines.shape());
 
     // Crowded: only the selected node, which keeps its handle and label.
     let chosen = match selected_id {
@@ -381,12 +403,12 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
     } else {
         Box::new(data.nodes_in(view).filter(move |n| Some(*n) != moving).chain(moving))
     };
-    let draw_title = |id: NodeId, p: Pos2, o: &rustgis_engine::data::osm::model::Object| {
-        let title = o.tags.iter().find(|(k, _)| k == "name").map(|(_, v)| v.chars().take(50).collect::<String>()).unwrap_or_default();
+    let draw_title = |p: Pos2, o: &rustgis_engine::data::osm::model::Object| {
+        let title: String = names::short_of(o).chars().take(50).collect();
         painter.text(
             p + egui::vec2(10., -10.),
             egui::Align2::LEFT_BOTTOM,
-            format!("{} {title}", id.0),
+            names::line(&[&title]),
             egui::FontId::proportional(13.),
             ui.visuals().text_color(),
         );
@@ -438,7 +460,7 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
         }
         if selected || node == Some(id) {
             if selected {
-                draw_title(id, p, o);
+                draw_title(p, o);
             } else {
                 hovered = Some((id, p, o));
             }
@@ -449,8 +471,12 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
             decorations.label(&painter, pos, &style);
         }
     }
-    if let Some((id, p, o)) = hovered.filter(|(id, ..)| Some(*id) == node) {
-        draw_title(id, p, o);
+    if let Some((_, p, o)) = hovered.filter(|(id, ..)| Some(*id) == node) {
+        draw_title(p, o);
+    }
+    // Over the names, which would hide them.
+    for (a, b) in arrows {
+        style_paint::arrow(&painter, a, b, accent);
     }
     decorations.notice(&painter);
     // With the dots left out, Snap still finds the nodes near the pointer: asked of the index
@@ -497,7 +523,8 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
             match EdgeSnap::interpolated(data, *way, *index, *t, |a, b| inverse(project(a)?.lerp(project(b)?, *t as f32))) {
                 Ok(s) => {
                     edge = Some(s);
-                    format!("{} {way} · #{}", tl!("Insert on way"), index + 1)
+                    let way = names::short(data, ObjectId::Way(*way));
+                    crate::i18n::fmt("Insert on {way} · #{n}", &[("way", &way), ("n", &(index + 1).to_string())])
                 }
                 Err(e) => {
                     blocked = true;
@@ -614,8 +641,9 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
                 if let Some(a) = panel.basic.anchor.take() {
                     let (x, y) = basic::offset(a, p);
                     panel.basic.moving = false;
-                    if let Err(e) = panel.plan(rustgis_osm_editor::edit::Transform::Translate(x, y)) {
-                        panel.message = e;
+                    match panel.plan(rustgis_osm_editor::edit::Transform::Translate(x, y)) {
+                        Ok(()) => panel.basic.dropped = josm,
+                        Err(e) => panel.message = e,
                     }
                 } else {
                     panel.basic.anchor = Some(p);
@@ -635,18 +663,23 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
                     if blocked {
                         panel.message = tl!("No move applied. Choose a single valid edge.").into();
                     } else if let Some(keep) = merge_target {
-                        panel.review = Some((Operation::Merge { source: n, keep }, format!("Merge node {} into {}?", n.0, keep.0)));
+                        let [node, into] = [n, keep].map(|n| names::full(data, ObjectId::Node(n)));
+                        let text = crate::i18n::fmt("Merge {node} into {keep}?", &[("node", &node), ("keep", &into)]);
+                        panel.review = Some((Operation::Merge { source: n, keep }, text));
                     } else if let (Some(edge), Some(original)) = (edge, original) {
                         panel.review = Some((
                             Operation::Connect { node: n, original, edge },
-                            format!(
-                                "Move node {} onto way {}? All ways using this node will move with it. Only loaded references are known.",
-                                n.0,
-                                edge.way()
+                            crate::i18n::fmt(
+                                "Move {node} onto {way}? All ways using this node will move with it. Only loaded references are known.",
+                                &[
+                                    ("node", &names::short(data, ObjectId::Node(n))),
+                                    ("way", &names::short(data, ObjectId::Way(edge.way()))),
+                                ],
                             ),
                         ));
                     } else {
                         panel.proposed = Some(p);
+                        panel.basic.dropped = josm;
                     }
                 }
             }
@@ -659,8 +692,12 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
                 if let Some(p) = coord {
                     panel.review = Some((
                         Operation::Insert { way: id, at, point: Vertex::New(p) },
-                        format!("Insert a new vertex in way {id} at position {}?", at + 1),
+                        crate::i18n::fmt(
+                            "Insert a new vertex in {way} at position {at}?",
+                            &[("way", &names::short(data, ObjectId::Way(id))), ("at", &(at + 1).to_string())],
+                        ),
                     ));
+                    panel.basic.dropped = josm;
                 }
             }
             return;
@@ -686,6 +723,7 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
                 if coord.is_none() {
                     panel.basic.cancel();
                 }
+                panel.basic.dropped = josm && !panel.basic.moves.is_empty();
             }
             return;
         }
@@ -695,6 +733,9 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
                 if enclosed.len() > 2000 {
                     panel.message = tl!("Select at most 2000 objects.").into();
                     return;
+                }
+                if enclosed.is_empty() && !modifiers.shift {
+                    panel.deselect();
                 }
                 if !enclosed.is_empty() {
                     let mut add = modifiers.shift;
@@ -731,6 +772,10 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
             if resp.secondary_clicked() {
                 panel.basic.context = coord;
             }
+            // Its commands are for the selection.
+            if panel.id.is_none() {
+                return;
+            }
             resp.context_menu(|ui| {
                 ui.set_max_width(230.);
                 basic::menu(ui, &mut panel.basic, panel.profile);
@@ -760,17 +805,25 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
             };
             if let Some(id) = target {
                 if let Some(members) = relation {
-                    if let Some(slot) = relation::next_slot(members, id, panel.slot) {
+                    // The map stays usable with a relation selected: its members are found in the
+                    // list, anything else is selected, and Shift offers it as a new member.
+                    let slot = relation::next_slot(members, id, panel.slot);
+                    if resp.double_clicked() || (slot.is_none() && !modifiers.shift) {
+                        panel.focus(id);
+                    } else if let Some(slot) = slot {
                         panel.slot = slot;
                         panel.relation.reveal = true;
                         panel.message.clear();
                     } else {
                         panel.target = label(id);
-                        panel.message = format!("{} is not a member. Ready to insert.", panel.target);
+                        panel.message =
+                            crate::i18n::fmt("{object} is not a member. Ready to insert.", &[("object", &names::short(data, id))]);
                     }
                 } else {
                     panel.pick(id, modifiers.shift, if josm { modifiers.command } else { modifiers.shift });
                 }
+            } else if !modifiers.shift && !modifiers.command {
+                panel.deselect();
             }
         }
         Tool::Point => {
@@ -810,10 +863,8 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
                 panel.operation = Some(Operation::Area(panel.vertices.clone()));
                 return;
             }
-            if resp.double_clicked()
-                && let Some(id) = panel.id
-            {
-                panel.operation = interaction::finish(id, &panel.tool, panel.profile, &panel.vertices);
+            if resp.double_clicked() {
+                panel.operation = interaction::finish(panel.id, &panel.tool, panel.profile, &panel.vertices);
                 return;
             }
             if let Some(v) = snap.map(Vertex::Existing).or_else(|| edge.map(Vertex::OnEdge)).or_else(|| coord.map(Vertex::New))
@@ -902,7 +953,7 @@ mod tests {
     }
 
     fn painted_at(h: &Harness<'static, crate::RustGisApp>, p: Pos2) -> bool {
-        h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.radius == 4. && c.center.distance(p) < 0.5))
+        h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.center.distance(p) < 0.5))
     }
 
     /// The frame that pans is painted with the camera it moved to; a drag on a vertex moves that instead.
@@ -933,6 +984,165 @@ mod tests {
         step(&mut h, press(from + egui::vec2(40., 0.), false));
         assert_eq!(h.state().session.map().camera, camera);
         assert!(h.state().osm_editor.proposed.is_some() && !h.state().osm_editor.basic.pending());
+    }
+
+    fn click(h: &mut Harness<'static, crate::RustGisApp>, at: Pos2) {
+        step(h, egui::Event::PointerMoved(at));
+        step(h, press(at, true));
+        step(h, press(at, false));
+        h.run_steps(3);
+    }
+
+    fn key(h: &mut Harness<'static, crate::RustGisApp>, key: egui::Key, modifiers: egui::Modifiers) {
+        h.event_modifiers(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }, modifiers);
+        h.run_steps(4);
+    }
+
+    const TWO: &str = r#"<osm version="0.6"><node id="1" lat="50" lon="4"/><node id="2" lat="50.001" lon="4.001"/>
+        <relation id="7"><member type="node" ref="1" role=""/></relation></osm>"#;
+
+    /// A dragged node waits for an answer, which Enter gives; Undo is then the copy's, not the
+    /// project's behind it.
+    #[test]
+    fn enter_applies_a_move_and_undo_stays_in_the_copy() {
+        let mut h = harness(TWO);
+        let place = |h: &Harness<'static, crate::RustGisApp>| {
+            h.state().osm_editor.editor.as_ref().and_then(|e| node_position(&e.document().snapshot, NodeId(1)))
+        };
+        h.state_mut().run("layer.rename", serde_json::json!({"layer": "Rivers", "name": "Own rivers"})).unwrap();
+        h.run_steps(2);
+        let (was, depth) = (place(&h), h.state().session.undo_depth());
+        assert!(depth > 0, "the project has a change of its own to lose");
+        let from = node(&h);
+        step(&mut h, egui::Event::PointerMoved(from));
+        step(&mut h, press(from, true));
+        step(&mut h, egui::Event::PointerMoved(from + egui::vec2(40., 0.)));
+        step(&mut h, press(from + egui::vec2(40., 0.), false));
+        h.run_steps(3);
+        assert!(h.state().osm_editor.question().is_some());
+        assert_eq!(place(&h), was, "nothing moves unasked");
+        key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+        assert!(h.state().osm_editor.question().is_none());
+        assert_ne!(place(&h), was);
+        key(&mut h, egui::Key::Z, egui::Modifiers::COMMAND);
+        assert_eq!(place(&h), was);
+        key(&mut h, egui::Key::Z, egui::Modifiers::COMMAND);
+        assert!(h.state().osm_editor.message.contains("Nothing to undo"), "{}", h.state().osm_editor.message);
+        assert_eq!(h.state().session.undo_depth(), depth);
+    }
+
+    /// With a relation selected the map still selects: only a member stays a row of its list.
+    #[test]
+    fn a_click_leaves_a_selected_relation() {
+        let mut h = harness(TWO);
+        let relation = ObjectId::Relation(7);
+        h.state_mut().osm_editor.focus(relation);
+        h.run_steps(3);
+        let member = node(&h);
+        click(&mut h, member);
+        assert_eq!(h.state().osm_editor.id, Some(relation));
+        let app = h.state();
+        let (rect, _) = app.map.view_rect.expect("a view");
+        let other = project(app, rect, Position { lon_e7: 40_010_000, lat_e7: 500_010_000 }).expect("on the map");
+        click(&mut h, other);
+        assert_eq!(h.state().osm_editor.id, Some(ObjectId::Node(NodeId(2))));
+    }
+
+    fn drag(h: &mut Harness<'static, crate::RustGisApp>, from: Pos2, by: egui::Vec2) {
+        step(h, egui::Event::PointerMoved(from));
+        step(h, press(from, true));
+        step(h, egui::Event::PointerMoved(from + by));
+        step(h, press(from + by, false));
+        h.run_steps(3);
+    }
+
+    const WAY: &str = r#"<osm version="0.6"><node id="1" lat="50" lon="4"/><node id="2" lat="50.001" lon="4.001"/>
+        <node id="3" lat="49.999" lon="4.001"/>
+        <way id="1"><nd ref="1"/><nd ref="2"/><tag k="cycleway:right" v="track"/><tag k="oneway" v="yes"/></way></osm>"#;
+
+    /// In the JOSM profile a drag is done when it is let go, in one step Undo takes back: a node,
+    /// a whole way and a new vertex. The iD profile still asks (above).
+    #[test]
+    fn a_josm_drag_is_applied_as_it_is_let_go() {
+        let mut h = harness(WAY);
+        h.state_mut().osm_editor.load_style("josm");
+        let text =
+            |h: &Harness<'static, crate::RustGisApp>| h.state().osm_editor.editor.as_ref().map(|e| xml::write(e.document()).unwrap());
+        let before = text(&h);
+        let screen = |h: &Harness<'static, crate::RustGisApp>, lon: i64, lat: i64| {
+            let (rect, _) = h.state().map.view_rect.expect("a view");
+            project(h.state(), rect, Position { lon_e7: lon, lat_e7: lat }).expect("on the map")
+        };
+        let check = |h: &mut Harness<'static, crate::RustGisApp>, what: &str| {
+            let p = &h.state().osm_editor;
+            assert!(p.question().is_none() && !p.occupied() && p.message.is_empty(), "{what}: {}", p.message);
+            assert_ne!(text(h), before, "{what}");
+            key(h, egui::Key::Z, egui::Modifiers::COMMAND);
+            assert_eq!(text(h), before, "{what} is one step");
+        };
+        let from = node(&h);
+        drag(&mut h, from, egui::vec2(-40., 30.));
+        check(&mut h, "node");
+        h.state_mut().osm_editor.focus(ObjectId::Way(1));
+        h.run_steps(3);
+        let quarter = screen(&h, 40_002_500, 500_002_500);
+        drag(&mut h, quarter, egui::vec2(30., 40.));
+        check(&mut h, "way");
+        let middle = screen(&h, 40_005_000, 500_005_000);
+        drag(&mut h, middle, egui::vec2(30., 40.));
+        check(&mut h, "vertex");
+    }
+
+    /// Nothing need be selected: a click on empty map or Escape leaves nothing, a command then says
+    /// what it needs, and a way is drawn all the same.
+    #[test]
+    fn nothing_selected_is_a_state_like_another() {
+        let mut h = harness(WAY);
+        h.state_mut().osm_editor.load_style("josm");
+        let empty = node(&h) + egui::vec2(-120., -90.);
+        click(&mut h, empty);
+        assert_eq!((h.state().osm_editor.id, h.state().osm_editor.selection_count()), (None, 0));
+        key(&mut h, egui::Key::R, egui::Modifiers::NONE);
+        assert_eq!(h.state().osm_editor.message, "Select an object first.");
+        assert!(!h.state().osm_editor.needs_inspector());
+        let at = node(&h);
+        click(&mut h, at);
+        assert_eq!(h.state().osm_editor.id, Some(ObjectId::Node(NodeId(1))));
+        key(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(h.state().osm_editor.id, None);
+
+        key(&mut h, egui::Key::A, egui::Modifiers::NONE);
+        click(&mut h, empty);
+        click(&mut h, empty + egui::vec2(60., -60.));
+        key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+        assert!(matches!(h.state().osm_editor.id, Some(ObjectId::Way(-1))), "{:?}", h.state().osm_editor.id);
+        // Undone, the way is gone and nothing else is chosen in its place.
+        key(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
+        key(&mut h, egui::Key::Z, egui::Modifiers::COMMAND);
+        assert_eq!(h.state().osm_editor.id, None);
+        assert!(!h.state().osm_editor.dirty());
+    }
+
+    /// Reversing says which tags turn and which to look at, before it is applied.
+    #[test]
+    fn reversing_a_way_turns_its_tags() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = harness(WAY);
+        h.state_mut().osm_editor.load_style("josm");
+        h.state_mut().osm_editor.focus(ObjectId::Way(1));
+        h.run_steps(3);
+        key(&mut h, egui::Key::R, egui::Modifiers::NONE);
+        let question = h.state().osm_editor.question().unwrap_or_default();
+        assert_eq!(question, "Reverse way 1? Tags that change with it: 1. Tags to check: 1.");
+        assert!(h.query_by_label("cycleway:right=track → cycleway:left=track").is_some());
+        assert!(h.query_by_label("oneway=yes").is_some());
+        key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+        let p = &h.state().osm_editor;
+        assert!(p.question().is_none() && p.dirty(), "{}", p.message);
+        let data = &p.editor.as_ref().unwrap().document().snapshot;
+        let way = data.get(ObjectId::Way(1)).unwrap();
+        assert!(way.tags.iter().any(|(k, v)| k == "cycleway:left" && v == "track"));
+        assert!(matches!(&way.element, Element::Way { nodes, .. } if nodes[..] == [NodeId(2), NodeId(1)]));
     }
 
     /// Zoomed out until the view is too dense to draw, a drag still ends when its button is let go.

@@ -166,6 +166,18 @@ pub fn matching(object: &Object) -> Option<&'static Preset> {
     PRESETS.iter().filter(|p| p.fits(object)).filter(held).rev().max_by_key(|p| p.tags.len())
 }
 
+/// The preset that says what `object` is, for a name to show: [`matching`], or one whose telling
+/// tags are held while the rest, such as which vehicles stop here, are left out.
+pub fn describing(object: &Object) -> Option<&'static Preset> {
+    const REST: &[&str] = &["public_transport", "public_transport:version", "bus", "tram"];
+    let value = |key: &str| object.tags.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+    let holds = |p: &&Preset| {
+        p.tags.iter().any(|(key, _)| *key != "type" && !REST.contains(key))
+            && p.tags.iter().all(|(key, own)| value(key).map_or(REST.contains(key), |v| v == *own))
+    };
+    matching(object).or_else(|| PRESETS.iter().filter(|p| p.fits(object)).find(holds))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

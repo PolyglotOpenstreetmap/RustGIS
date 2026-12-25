@@ -1,14 +1,32 @@
 //! MapCSS for this working copy. A draft can be repaired while the last good sheet remains active.
 use super::{Done, Panel, open_guard, write_new};
-use rustgis_osm_editor::mapcss::{EXAMPLE, MAX_BYTES, Sheet};
-use std::{io::Read, path::Path, sync::Arc};
+use rustgis_osm_editor::mapcss::{CHECKS, EXAMPLE, MAX_BYTES, STANDARD, Sheet, TRANSIT};
+use std::{
+    io::Read,
+    path::Path,
+    sync::{Arc, LazyLock},
+};
 
-#[derive(Default)]
 pub(super) struct Styles {
     pub open: bool,
+    /// The sheet applied last: what is checked, and drawn with unless it only checks.
     pub sheet: Arc<Sheet>,
     draft: String,
+    /// The mapper's own rules, put aside while a bundled style is in the box.
+    own: Option<String>,
     status: String,
+}
+
+/// The style of a new working copy. A test reads it, so it always parses.
+fn standard() -> Arc<Sheet> {
+    static SHEET: LazyLock<Arc<Sheet>> = LazyLock::new(|| Arc::new(Sheet::parse(STANDARD).unwrap_or_default()));
+    SHEET.clone()
+}
+
+impl Default for Styles {
+    fn default() -> Self {
+        Self { open: false, sheet: standard(), draft: String::new(), own: None, status: String::new() }
+    }
 }
 
 fn read(path: &Path) -> Result<String, String> {
@@ -39,6 +57,20 @@ fn error_text(error: &str) -> String {
 }
 
 impl Styles {
+    /// What the map is drawn with: a sheet of validation rules alone leaves the standard style.
+    pub fn drawn(&self) -> Arc<Sheet> {
+        if self.sheet.draws() { self.sheet.clone() } else { standard() }
+    }
+
+    fn load(&mut self, source: &str) {
+        let bundled = [STANDARD, EXAMPLE, TRANSIT, CHECKS].contains(&self.draft.as_str());
+        if !bundled && !self.draft.trim().is_empty() {
+            self.own = Some(std::mem::take(&mut self.draft));
+        }
+        self.draft = source.into();
+        self.status.clear();
+    }
+
     fn apply(&mut self) {
         match Sheet::parse(&self.draft) {
             Ok(sheet) => {
@@ -72,26 +104,37 @@ impl Panel {
     pub(super) fn style_controls(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         ui.label(tl!("Style the current working copy. Save a separate .mapcss file to reuse the style."));
         ui.add_enabled_ui(!self.busy(), |ui| {
+            // Nothing chosen yet: the copy is drawn with the standard style.
+            let fresh = self.styles.draft.is_empty() && !self.styles.sheet.checks();
+            // One click shows a style on the map. Its rules are then in the box to change.
+            ui.horizontal_wrapped(|ui| {
+                for (title, source) in
+                    [(tl!("Standard"), STANDARD), (tl!("Streets example"), EXAMPLE), (tl!("Public transport example"), TRANSIT)]
+                {
+                    if ui.selectable_label(self.styles.draft == source || (fresh && source == STANDARD), title).clicked() {
+                        self.styles.load(source);
+                        self.styles.apply();
+                    }
+                }
+                if self.styles.own.is_some()
+                    && ui.selectable_label(false, tl!("My rules")).clicked()
+                    && let Some(own) = self.styles.own.take()
+                {
+                    self.styles.load(&own);
+                    self.styles.apply();
+                }
+            });
             ui.horizontal_wrapped(|ui| {
                 if ui.button(tl!("Open MapCSS…")).clicked()
                     && let Some(path) = crate::dialogs::pick_open(&["mapcss"], "MapCSS")
                 {
                     self.start(ctx, false, move |_| Ok(Done::Style(read(Path::new(&path)).map(Some))));
                 }
-                if ui.button(tl!("Public transport example")).clicked() {
-                    self.styles.draft = rustgis_osm_editor::mapcss::TRANSIT.into();
-                    self.styles.status.clear();
-                }
                 if ui.button(tl!("Validation example")).clicked() {
-                    self.styles.draft = rustgis_osm_editor::mapcss::CHECKS.into();
-                    self.styles.status.clear();
+                    self.styles.load(CHECKS);
                 }
                 if ui.button(tl!("Copy")).clicked() {
                     ctx.copy_text(self.styles.draft.clone());
-                }
-                if ui.button(tl!("Load example")).clicked() {
-                    self.styles.draft = EXAMPLE.into();
-                    self.styles.status.clear();
                 }
                 if ui.add_enabled(self.styles.draft.len() <= MAX_BYTES, egui::Button::new(tl!("Save copy…"))).clicked()
                     && let Some(path) = crate::dialogs::pick_save("style.mapcss", &["mapcss"], "MapCSS")
@@ -132,10 +175,6 @@ impl Panel {
                 if ui.add_enabled(self.styles.draft.len() <= MAX_BYTES, egui::Button::new(tl!("Apply"))).clicked() {
                     self.styles.apply();
                 }
-                if ui.button(tl!("Use default colours")).clicked() {
-                    self.styles.sheet = Default::default();
-                    self.styles.status = tl!("Default style active. Apply to restore the draft.").into();
-                }
             });
         });
         if !self.styles.status.is_empty() {
@@ -162,6 +201,19 @@ mod tests {
         let way = doc.snapshot.get(ObjectId::Way(-2)).ok_or("Missing path")?;
         assert_eq!(fresh.styles.sheet.style(way, 15, false).width, Some(2.));
         Ok(())
+    }
+
+    #[test]
+    fn own_rules_come_back_and_checks_alone_keep_the_drawing() {
+        assert!(Sheet::parse(STANDARD).is_ok_and(|sheet| sheet.draws()));
+        let mut styles = Styles::default();
+        styles.load(EXAMPLE);
+        assert_eq!(styles.own, None, "a bundled style is not the mapper's");
+        styles.draft = "way { width: 9; }".into();
+        styles.load(CHECKS);
+        assert_eq!(styles.own.as_deref(), Some("way { width: 9; }"));
+        styles.apply();
+        assert!(styles.sheet.checks() && !styles.sheet.draws() && styles.drawn().draws());
     }
 
     #[test]

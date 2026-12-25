@@ -1,5 +1,5 @@
 //! Single-pass parser. No imports, nested blocks, evaluation or external resources.
-use super::{Comparison, Kind, Level, MAX_BYTES, Op, Property, Rule, Selector, Sheet, Symbol, Test};
+use super::{Comparison, Keys, Kind, Level, MAX_BYTES, Op, Property, Rule, Selector, Sheet, Symbol, Test};
 
 /// Enough for a rule to name each kind of vehicle.
 const MAX_TESTS: usize = 12;
@@ -74,7 +74,8 @@ impl<'a> Parser<'a> {
         loop {
             self.space()?;
             if self.0.is_empty() {
-                return Ok(Sheet(rules));
+                let keys = Keys::index(&mut rules);
+                return Ok(Sheet(rules, keys));
             }
             let mut selectors = Vec::new();
             loop {
@@ -180,7 +181,7 @@ impl<'a> Parser<'a> {
                 return Err("At most twelve tests per selector".into());
             }
         }
-        Ok(Selector { parent, kind, zoom: zoom.unwrap_or(0..=u8::MAX), tests })
+        Ok(Selector { parent, kind, zoom: zoom.unwrap_or(0..=u8::MAX), tests, needs: 0 })
     }
 
     fn condition(&mut self) -> Result<Test, String> {
@@ -281,6 +282,8 @@ impl<'a> Parser<'a> {
             "opacity" => Opacity(number(0., 1.)?),
             "casing-color" => CasingColor(color()?),
             "casing-width" => CasingWidth(number(0., 32.)?),
+            "dashes" => Dashes(dashes(value)?),
+            "z-index" => ZIndex(value.parse().ok().filter(|v| (-100.0..=100.).contains(v)).ok_or("Expected z-index between -100 and 100")?),
             "fill-color" => FillColor(color()?),
             "fill-opacity" => FillOpacity(number(0., 1.)?),
             "symbol-fill-color" => SymbolColor(color()?),
@@ -294,10 +297,33 @@ impl<'a> Parser<'a> {
                 _ => return Err("Expected circle, square or triangle".into()),
             }),
             "text-color" => TextColor(color()?),
+            "text-halo-color" => HaloColor(color()?),
+            "text-halo-radius" => HaloRadius(number(0., 8.)?),
             "font-size" => FontSize(number(6., 48.)?),
             _ => return Err(format!("Unsupported property {key}")),
         };
         self.0 = &self.0[end..];
         Ok(prop)
     }
+}
+
+/// `none`, or up to eight lengths separated by commas. An odd count is used twice over, as CSS
+/// does, so what is drawn and what is left out alternate.
+fn dashes(value: &str) -> Result<Vec<f32>, String> {
+    const WRONG: &str = "Expected dashes: none, or up to 8 lengths between 1 and 64";
+    if value == "none" {
+        return Ok(Vec::new());
+    }
+    let mut lengths = Vec::new();
+    for part in value.split(',') {
+        let length = part.trim().parse::<f32>().ok().filter(|v| (1. ..=64.).contains(v)).ok_or(WRONG)?;
+        if lengths.len() >= 8 {
+            return Err(WRONG.into());
+        }
+        lengths.push(length);
+    }
+    if lengths.len() % 2 == 1 {
+        lengths.extend_from_within(..);
+    }
+    Ok(lengths)
 }

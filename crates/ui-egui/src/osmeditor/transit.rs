@@ -32,15 +32,9 @@ pub(super) enum Row {
     },
 }
 
+/// Its own name, or its ID: this runs off the UI thread, where a kind has no language.
 fn title(data: &Snapshot, id: ObjectId) -> String {
-    let tag = |key: &str| data.get(id)?.tags.iter().find(|(k, v)| k == key && !v.trim().is_empty()).map(|(_, v)| v.trim());
-    let text = match (tag("ref"), tag("name")) {
-        (Some(number), Some(name)) if !name.contains(number) => format!("{number} · {name}"),
-        (_, Some(name)) => name.to_owned(),
-        (Some(number), None) => number.to_owned(),
-        (None, None) => String::new(),
-    };
-    if text.is_empty() { label(id) } else { text.chars().take(120).collect() }
+    names::own(data, id).unwrap_or_else(|| label(id))
 }
 
 fn read(data: &Snapshot, cancel: &AtomicBool) -> Result<Vec<Row>, String> {
@@ -93,14 +87,16 @@ impl Panel {
         self.transit.stale = false;
     }
 
-    pub(super) fn transit_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, id: ObjectId) {
-        self.stops_button(ui, id);
+    pub(super) fn transit_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, id: Option<ObjectId>) {
+        if let Some(id) = id {
+            self.stops_button(ui, id);
+        }
         self.stop_visits(ui);
         ui.separator();
         self.lines(ui, ctx, id);
     }
 
-    fn lines(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, id: ObjectId) {
+    fn lines(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, id: Option<ObjectId>) {
         ui.horizontal(|ui| {
             ui.strong(tl!("Lines"));
             let read_again = if self.transit.lines.is_some() { tl!("Read again") } else { tl!("Find lines") };
@@ -125,6 +121,7 @@ impl Panel {
         let text = self.transit.filter.trim().to_lowercase();
         let shown: Vec<&Row> = rows.iter().filter(|r| r.holds(&text)).collect();
         let mut open = None;
+        let detail = |id| self.editor.as_ref().map_or_else(|| label(id), |e| names::detail(&e.document().snapshot, id));
         let height = ui.spacing().interact_size.y;
         egui::ScrollArea::vertical().id_salt("osm-lines").max_height(12. * height).auto_shrink([false, true]).show_rows(
             ui,
@@ -134,8 +131,8 @@ impl Panel {
                 for row in shown.get(range).unwrap_or_default() {
                     ui.horizontal(|ui| {
                         let mut choose = |ui: &mut egui::Ui, target: ObjectId, text: String| {
-                            let row = egui::Button::selectable(id == target, text).truncate();
-                            if ui.add(row).on_hover_text(label(target)).clicked() {
+                            let row = egui::Button::selectable(id == Some(target), text).truncate();
+                            if ui.add(row).on_hover_text(detail(target)).clicked() {
                                 open = Some(target);
                             }
                         };

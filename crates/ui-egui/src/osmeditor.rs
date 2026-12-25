@@ -101,7 +101,8 @@ enum Done {
     Authorized(rustgis_osm_editor::api::Account),
     Uploaded(rustgis_osm_editor::api::Receipt),
     Incoming(xml::Document),
-    Opened(Editor, ObjectId, Option<[f64; 4]>, OpenSource),
+    /// The copy, what to select in it, and its extent.
+    Opened(Editor, Option<ObjectId>, Option<[f64; 4]>, OpenSource),
     /// Where the data of a file is, for a part of it to be chosen.
     Located(Option<rustgis_engine::data::osm::spatial::Whereabouts>),
     Session,
@@ -298,7 +299,17 @@ impl Panel {
         let _ = editor.apply([Edit::Tag(id, "note".into(), Some("edited".into()))]);
     }
 
+    /// Selects nothing, as a click on empty map does.
+    fn deselect(&mut self) {
+        self.choose(None);
+    }
+
     fn focus(&mut self, id: ObjectId) {
+        self.choose(Some(id));
+    }
+
+    /// Changes the selection. What was typed or pending for the last one goes with it.
+    fn choose(&mut self, id: Option<ObjectId>) {
         self.basic = Default::default();
         self.tags = Default::default();
         self.tool = Tool::Select;
@@ -310,7 +321,7 @@ impl Panel {
         self.target.clear();
         self.role.clear();
         self.relation = relation::Selection::default();
-        self.id = Some(id);
+        self.id = id;
         self.proposed = None;
         self.key.clear();
         self.value.clear();
@@ -352,7 +363,7 @@ impl Panel {
                 }
             }
             Some(Queued::Output(path, session)) => {
-                if let (Some(id), Some(editor)) = (self.id, self.editor.clone()) {
+                if let (id, Some(editor)) = (self.id, self.editor.clone()) {
                     self.start(ctx, true, move |cancel| files::output(&editor, id, Path::new(&path), session, cancel));
                 }
             }
@@ -410,7 +421,7 @@ impl Panel {
                 Ok(Ok(Done::Loaded(_))) => self.message = "Cancelled".into(),
                 Ok(Ok(Done::Opened(editor, id, extent, source))) if !job.cancel.load(Ordering::Relaxed) => {
                     self.editor = Some(Arc::new(editor));
-                    self.focus(id);
+                    self.choose(id);
                     self.extent = extent;
                     self.home = extent;
                     self.reveal();
@@ -513,12 +524,25 @@ impl Panel {
             .resizable(true)
             .vscroll(true)
             .show(ctx, |ui| {
-                self.inspector(ui, ctx, id);
+                self.inspector(ui, ctx, Some(id));
             });
     }
 
-    fn inspector(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, id: ObjectId) {
-        ui.heading(label(id));
+    fn inspector(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, id: Option<ObjectId>) {
+        match (id, &self.editor) {
+            (Some(id), Some(editor)) => {
+                let data = &editor.document().snapshot;
+                let name = names::short(data, id);
+                ui.heading(names::line(&[&name]));
+                let detail = names::detail(data, id);
+                if detail != name {
+                    ui.label(detail);
+                }
+            }
+            (id, _) => {
+                ui.heading(id.map_or_else(|| tl!("Nothing selected").to_owned(), label));
+            }
+        }
         ui.add(egui::Label::new(egui::RichText::new(&self.source).weak()).truncate()).on_hover_text(&self.source);
         if let Some(job) = &self.job {
             ui.spinner();
@@ -554,6 +578,7 @@ impl Panel {
         if self.editor.is_none() {
             ui.label(tl!("Choose the original .osm file to edit a separate copy. It opens in a view tab of its own beside the map."));
             if ui.button(tl!("Choose OSM file…")).clicked()
+                && let Some(id) = id
                 && let Some(path) = crate::dialogs::pick_open(&["osm"], "OpenStreetMap XML")
             {
                 self.source = path.clone();
@@ -568,19 +593,26 @@ impl Panel {
                 self.merge_form(ui);
                 return;
             }
-            if self.review.is_none() && !self.is_open(layout::Which::Transit) {
-                self.stops_button(ui, id);
-            }
-            if self.basic_controls(ui, id) {
-                return;
+            if let Some(id) = id {
+                if self.review.is_none() && !self.is_open(layout::Which::Transit) {
+                    self.stops_button(ui, id);
+                }
+                if self.basic_controls(ui, id) {
+                    return;
+                }
+            } else if self.basic.request.take().is_some() {
+                self.message = tl!("Select an object first.").into();
             }
             self.form(ui, id);
             ui.separator();
-            self.update_buttons(ui, ctx, id);
+            if let Some(id) = id {
+                self.update_buttons(ui, ctx, id);
+            }
             self.publish_controls(ui, ctx);
             ui.weak(tl!("Save, session and export are on the OSM tab, separate from project saves. Export does not save the session."));
         }
-        if !self.message.is_empty() {
+        // With a copy open it is read over the map ([`context::show`]).
+        if self.editor.is_none() && !self.message.is_empty() {
             ui.label(&self.message);
         }
         // A copy that is open closes from the OSM tab or its view tab; before a file was
@@ -590,7 +622,7 @@ impl Panel {
         }
     }
 
-    fn form(&mut self, ui: &mut egui::Ui, id: ObjectId) {
+    fn form(&mut self, ui: &mut egui::Ui, id: Option<ObjectId>) {
         let Some(editor) = self.editor.as_mut().and_then(Arc::get_mut) else { return };
         let data = &editor.document().snapshot;
         if let Some((op, description)) = &mut self.review {
@@ -619,7 +651,16 @@ impl Panel {
                 }
             }
             match op {
-                Operation::Reverse(way) => basic::way_review(ui, data, *way, None),
+                Operation::Reverse(way) => {
+                    match editor.reverse_preview(*way) {
+                        Ok(seen) => basic::reversal(ui, &seen),
+                        Err(e) => {
+                            ready = false;
+                            ui.label(crate::i18n::t(&e));
+                        }
+                    }
+                    basic::way_review(ui, data, *way, None);
+                }
                 Operation::Join { way, other } => basic::way_review(ui, data, *way, Some(*other)),
                 _ => {}
             }
@@ -636,7 +677,9 @@ impl Panel {
                         for i in range {
                             let Some(v) = visits.get_mut(i) else { continue };
                             ui.horizontal(|ui| {
-                                ui.label(format!("{} #{}", v.relation, v.index + 1));
+                                let relation = ObjectId::Relation(v.relation);
+                                let name = names::line(&[&names::short(data, relation), &format!("#{}", v.index + 1)]);
+                                ui.add(egui::Label::new(name).truncate()).on_hover_text(names::detail(data, relation));
                                 if matches!(v.role.as_deref(), Some("forward" | "backward")) {
                                     ui.label(if v.backward == Some(true) {
                                         tl!("backward · reverse order")
@@ -661,6 +704,12 @@ impl Panel {
             let mut cancel = false;
             ui.horizontal(|ui| {
                 accept = ui.add_enabled(ready, egui::Button::new(tl!("Apply geometry"))).clicked();
+                if std::mem::take(&mut self.basic.accept) {
+                    accept |= ready;
+                    if !ready {
+                        self.message = tl!("Answer the questions in the inspector before applying.").into();
+                    }
+                }
                 cancel = ui.button(tl!("Cancel")).clicked();
             });
             if cancel {
@@ -677,7 +726,7 @@ impl Panel {
         if matches!(self.tool, Tool::Area | Tool::Draw | Tool::Extend(_)) && self.operation.is_none() {
             return;
         }
-        if let Some(o) = data.get(id) {
+        if let Some((id, o)) = id.and_then(|id| Some((id, data.get(id)?))) {
             ui.separator();
             if let Element::Node { id: node, position: Some(p) } = &o.element {
                 ui.strong(tl!("Node position"));
@@ -685,7 +734,7 @@ impl Panel {
                 if let Some(q) = self.proposed {
                     ui.monospace(format!("→ {:.7}, {:.7}", q.lat_e7 as f64 / 1e7, q.lon_e7 as f64 / 1e7));
                     ui.horizontal(|ui| {
-                        if ui.button(tl!("Apply move")).clicked() {
+                        if ui.button(tl!("Apply move")).clicked() | std::mem::take(&mut self.basic.accept) {
                             edit = Some(Edit::Move(*node, q));
                             self.proposed = None;
                         }
@@ -694,13 +743,17 @@ impl Panel {
                         }
                     });
                 } else {
-                    ui.weak(tl!("Drag the blue handle to preview a move."));
+                    ui.weak(if self.profile == interaction::Profile::Josm {
+                        tl!("Drag the node to move it. Undo takes it back.")
+                    } else {
+                        tl!("Drag the blue handle to preview a move.")
+                    });
                     ui.collapsing(tl!("Merge into another node"), |ui| {
                         ui.label(tl!("Keep target position and redirect all loaded references."));
                         ui.text_edit_singleline(&mut self.other);
                         if ui.button(tl!("Merge into node ID")).clicked() {
                             match self.other.trim().parse() {
-                                Ok(n) => self.review = Some((Operation::Merge { source: *node, keep: NodeId(n) },crate::i18n::fmt("Redirect {count} loaded references to node {keep} and retire node {node}. Unloaded references cannot be checked.", &[("count", &data.parents(id).count().to_string()), ("keep", &n.to_string()), ("node", &node.0.to_string())]))),
+                                Ok(n) => self.review = Some((Operation::Merge { source: *node, keep: NodeId(n) },crate::i18n::fmt("Redirect {count} loaded references to {keep} and retire {node}. Unloaded references cannot be checked.", &[("count", &data.parents(id).count().to_string()), ("keep", &names::full(data, ObjectId::Node(NodeId(n)))), ("node", &names::full(data, id))]))),
                                 Err(_) => self.message = tl!("Enter a numeric target node ID").into(),
                             }
                         }
@@ -714,7 +767,8 @@ impl Panel {
                         ui.label(tl!("Node position"));
                         ui.add(egui::DragValue::new(&mut self.vertex).range(1..=nodes.len().max(1)));
                         if let Some(n) = nodes.get(self.vertex.saturating_sub(1)) {
-                            ui.monospace(format!("node {}", n.0));
+                            let n = ObjectId::Node(*n);
+                            ui.label(names::line(&[&names::short(data, n)])).on_hover_text(names::detail(data, n));
                         }
                     });
                     let at = self.vertex.saturating_sub(1);
@@ -725,8 +779,8 @@ impl Panel {
                                     self.review = Some((
                                         Operation::RouteSplit { way: *way, at, visits },
                                         crate::i18n::fmt(
-                                            "Split way {way} at position {at}. Both parts keep the tags. Only loaded relations are checked.",
-                                            &[("way", &way.to_string()), ("at", &(at + 1).to_string())],
+                                            "Split {way} at position {at}. Both parts keep the tags. Only loaded relations are checked.",
+                                            &[("way", &names::short(data, id)), ("at", &(at + 1).to_string())],
                                         ),
                                     ))
                                 }
@@ -737,7 +791,10 @@ impl Panel {
                             self.operation = Some(Operation::Disconnect { way: *way, at });
                         }
                         if ui.button(tl!("Reverse")).clicked() {
-                            self.review = Some((Operation::Reverse(*way), crate::i18n::fmt("Reverse way {way}?", &[("way", &way.to_string())])));
+                            match basic::reverse_question(editor, *way) {
+                                Ok(question) => self.review = Some(question),
+                                Err(e) => self.message = crate::i18n::t(&e).to_owned(),
+                            }
                         }
                     });
                     ui.label(tl!("Other way ID (retain selected way)"));
@@ -748,8 +805,8 @@ impl Panel {
                                 self.review = Some((
                                     Operation::Join { way: *way, other },
                                     crate::i18n::fmt(
-                                        "Join way {other} into way {way} and retire way {other}. Only loaded references can be checked.",
-                                        &[("other", &i64::to_string(&other)), ("way", &way.to_string())],
+                                        "Join {other} into {way} and retire {other}. Only loaded references can be checked.",
+                                        &[("other", &names::full(data, ObjectId::Way(other))), ("way", &names::full(data, id))],
                                     ),
                                 ))
                             }
@@ -774,22 +831,27 @@ impl Panel {
             }
             ui.collapsing(tl!("References"), |ui| {
                 for p in data.parents(id).take(100) {
-                    if ui.link(format!("↑ {}  #{}", label(p.parent), p.position + 1)).clicked() {
+                    let text = format!("↑ {}", names::line(&[&names::short(data, p.parent), &format!("#{}", p.position + 1)]));
+                    if ui.link(text).on_hover_text(names::detail(data, p.parent)).clicked() {
                         next = Some(p.parent);
                     }
                 }
                 match &o.element {
                     Element::Relation { members, .. } => {
                         for (i, m) in members.iter().enumerate().take(100) {
-                            if ui.link(format!("#{}  {}  {}", i + 1, label(m.target), m.role.as_deref().unwrap_or(""))).clicked() {
+                            let row = [&names::short(data, m.target), m.role.as_deref().unwrap_or("")];
+                            let text = format!("#{}  {}", i + 1, names::line(&row));
+                            if ui.link(text).on_hover_text(names::detail(data, m.target)).clicked() {
                                 next = Some(m.target);
                             }
                         }
                     }
                     Element::Way { nodes, .. } => {
                         for (i, n) in nodes.iter().enumerate().take(100) {
-                            if ui.link(format!("#{}  node {}", i + 1, n.0)).clicked() {
-                                next = Some(ObjectId::Node(*n));
+                            let n = ObjectId::Node(*n);
+                            let text = format!("#{}  {}", i + 1, names::line(&[&names::short(data, n)]));
+                            if ui.link(text).on_hover_text(names::detail(data, n)).clicked() {
+                                next = Some(n);
                             }
                         }
                     }
@@ -797,6 +859,10 @@ impl Panel {
                 }
                 ui.weak(tl!("Up to 100 parents and 100 members shown."));
             });
+        } else if id.is_none() {
+            if self.tool == Tool::Select {
+                ui.weak(tl!("Click an object on the map to select it."));
+            }
         } else {
             ui.label(tl!("Object missing from this extract."));
         }
@@ -823,22 +889,15 @@ impl Panel {
             }
         }
         let data = &editor.document().snapshot;
-        let focus = next.map(|n| {
-            if data.get(n).is_some_and(|o| o.metadata.action != Some(Action::Delete)) {
-                Ok(n)
-            } else if !deleted {
-                // A reference to an object this copy doesn't hold: the selection stays.
-                Err(n)
-            } else {
-                data.objects().find(|o| o.metadata.action != Some(Action::Delete)).map(|o| o.id()).ok_or(n)
-            }
-        });
+        let there = next.is_some_and(|n| data.get(n).is_some_and(|o| o.metadata.action != Some(Action::Delete)));
         if changed {
             self.touched();
         }
-        match focus {
-            Some(Ok(other)) => self.focus(other),
-            Some(Err(n)) => self.message = crate::i18n::fmt("Missing {object}", &[("object", &label(n))]),
+        match next {
+            _ if deleted => self.deselect(),
+            Some(other) if there => self.focus(other),
+            // A reference to an object this copy doesn't hold: the selection stays.
+            Some(n) => self.message = crate::i18n::fmt("Missing {object}", &[("object", &label(n))]),
             None => {}
         }
     }
@@ -867,6 +926,7 @@ mod imagery;
 mod interaction;
 mod layout;
 mod mapcss;
+mod names;
 mod picker;
 mod publish;
 mod relation;
@@ -946,9 +1006,9 @@ mod tests {
         assert_eq!(h.state().osm_editor.id, Some(ObjectId::Relation(42)));
     }
 
-    /// A link to an object the copy doesn't hold leaves the selection; a deletion moves it on.
+    /// A link to an object the copy doesn't hold leaves the selection; a deletion ends it.
     #[test]
-    fn a_missing_reference_keeps_the_selection_and_a_deletion_moves_it() {
+    fn a_missing_reference_keeps_the_selection_and_a_deletion_ends_it() {
         use egui_kittest::kittest::Queryable;
         let mut app = crate::RustGisApp::with_sample();
         app.start(&Default::default()).unwrap();
@@ -972,7 +1032,10 @@ mod tests {
         h.state_mut().osm_editor.focus(gone);
         h.state_mut().osm_editor.operation = Some(Operation::Delete(gone));
         settle(&mut h);
-        assert_eq!(h.state().osm_editor.id, Some(ObjectId::Node(NodeId(2))));
+        assert_eq!(h.state().osm_editor.id, None);
+        // Undo and redo go on with nothing selected.
+        h.state_mut().osm_editor.history(true);
+        assert!(!h.state().osm_editor.dirty(), "{}", h.state().osm_editor.message);
     }
 
     #[test]
@@ -1001,8 +1064,8 @@ mod tests {
         assert!(h.query_by_label("Open OSM file…").is_some());
         assert!(h.query_by_label("Download OSM data…").is_some());
 
-        let doc = xml::read(b"<osm version='0.6'><node id='1' lat='50' lon='4'/></osm>").unwrap();
-        let id = ObjectId::Node(NodeId(1));
+        let doc = xml::read(b"<osm version='0.6'><node id='1' lat='50' lon='4'/><node id='2' lat='50' lon='4'/></osm>").unwrap();
+        let id = ObjectId::Node(NodeId(2));
         let mut editor = Editor::new(doc).unwrap();
         editor.apply([Edit::Tag(id, "name".into(), Some("Local edit".into()))]).unwrap();
         std::fs::write(&path, editor.session_bytes(id).unwrap()).unwrap();
@@ -1173,6 +1236,8 @@ mod tests {
         h.get_by_role_and_label(Role::Button, "Open OSM file…").click();
         settle(&mut h);
         assert!(h.state().osm_editor.active(), "{}", h.state().osm_editor.message);
+        assert_eq!(h.state().osm_editor.id, None, "a file opens with nothing selected");
+        h.state_mut().osm_editor.focus(ObjectId::Way(-2));
         h.state_mut().osm_editor.edit_for_test();
         let id = h.state().osm_editor.id;
         let steps = |h: &mut egui_kittest::Harness<'static, crate::RustGisApp>| {
