@@ -7,7 +7,6 @@ use std::collections::BTreeMap;
 
 pub(super) struct Report {
     pub(super) route: i64,
-    title: String,
     summary: Summary,
     pub(super) show_legs: bool,
     pub(super) colors: BTreeMap<(i64, usize), Color32>,
@@ -79,14 +78,14 @@ impl Summary {
 }
 
 fn inspect(data: &Snapshot, route: i64) -> Result<Report, String> {
+    let name = names::own(data, ObjectId::Relation(route)).unwrap_or_else(|| label(ObjectId::Relation(route)));
     let trip = pt::trip(data, route).map_err(|e| match e {
         pt::RouteError::TooLarge => {
-            format!("Route {route} passes too many way segments to trace in the memory left. Open a smaller area or close other data.")
+            format!("{name} passes too many way segments to trace in the memory left. Open a smaller area or close other data.")
         }
-        e => format!("Cannot inspect route {route} ({e:?})"),
+        e => format!("Cannot inspect {name} ({e:?})"),
     })?;
     let summary = Summary { shape: trip.shape, resolved: trip.resolved(), legs: trip.legs.paths.len(), repeated: trip.repeated().len() };
-    let title = format!("{} {}", label(ObjectId::Relation(route)), relation::name_of(data, ObjectId::Relation(route)));
     let pt::Trip { stops, legs, .. } = trip;
     let issues = stops.issues.iter().map(|(slot, issue)| format!("#{}  {issue:?}", slot.position + 1)).collect();
     let mut rows = Vec::new();
@@ -109,7 +108,9 @@ fn inspect(data: &Snapshot, route: i64) -> Result<Report, String> {
             }
         }
         let mut detail = match visit.pairing {
-            Some(Pairing::StopArea(id)) => format!("{} {id}", tl!("Stop area")),
+            Some(Pairing::StopArea(id)) => {
+                format!("{} {}", tl!("Stop area"), names::own(data, ObjectId::Relation(id)).unwrap_or_else(|| id.to_string()))
+            }
             Some(Pairing::Name) => tl!("Same name").to_string(),
             Some(Pairing::Nearby) => tl!("Within 30 m").to_string(),
             Some(Pairing::Provisional) => tl!("Provisional").to_string(),
@@ -146,7 +147,7 @@ fn inspect(data: &Snapshot, route: i64) -> Result<Report, String> {
         }));
     }
     let colors = mixes.into_iter().map(|(key, mix)| (key, mix.color())).collect();
-    Ok(Report { route, title: title.trim().to_owned(), summary, rows, issues, show_legs: false, colors, departures })
+    Ok(Report { route, summary, rows, issues, show_legs: false, colors, departures })
 }
 
 impl Panel {
@@ -181,7 +182,13 @@ impl Panel {
         let mut slot_chosen = None;
         let (mut open, mut close) = (false, false);
         ui.horizontal_wrapped(|ui| {
-            open = ui.link(&report.title).clicked();
+            let id = ObjectId::Relation(route);
+            // Named here, where the language is set.
+            let (name, detail) = self.editor.as_ref().map_or_else(
+                || (label(id), label(id)),
+                |e| (names::short(&e.document().snapshot, id), names::detail(&e.document().snapshot, id)),
+            );
+            open = ui.link(names::line(&[&name])).on_hover_text(detail).clicked();
             close = ui.button(tl!("Back to members")).clicked();
         });
         ui.horizontal_wrapped(|ui| {

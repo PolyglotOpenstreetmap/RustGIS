@@ -68,8 +68,8 @@ impl Panel {
             self.message.clear();
             self.start(ctx, false, move |cancel| {
                 let doc = api::area(bounds, cancel)?;
-                let id = doc.snapshot.objects().next().ok_or("Empty area")?.id();
-                Ok(files::opened(Editor::new(doc)?, id, OpenSource::Download))
+                doc.snapshot.objects().next().ok_or("Empty area")?;
+                Ok(files::opened(Editor::new(doc)?, None, OpenSource::Download))
             });
             return;
         }
@@ -91,7 +91,7 @@ impl Panel {
             self.message.clear();
             self.start(ctx, false, move |cancel| {
                 let doc = rustgis_osm_editor::api::download(id, cancel)?;
-                Ok(files::opened(Editor::new(doc)?, id, OpenSource::Download))
+                Ok(files::opened(Editor::new(doc)?, Some(id), OpenSource::Download))
             });
         }
     }
@@ -123,7 +123,9 @@ impl Panel {
         }
         let mut get = None;
         ui.collapsing(tl!("Update from OpenStreetMap"), |ui| {
-            if identity_positive(id) && ui.button(format!("Refresh {}", label(id))).clicked() {
+            if identity_positive(id)
+                && ui.button(crate::i18n::fmt("Refresh {object}", &[("object", &names::short(&e.document().snapshot, id))])).clicked()
+            {
                 get = Some(id);
             }
             let missing: Vec<_> = e.document().snapshot.unresolved().filter(|id| identity_positive(*id)).collect();
@@ -160,7 +162,7 @@ impl Panel {
         for &id in &r.conflicts {
             let (Some(local), Some(remote)) = (e.document().snapshot.get(id), p.doc.snapshot.get(id)) else { continue };
             ui.push_id(id, |ui| {
-                ui.collapsing(label(id), |ui| {
+                ui.collapsing(crate::i18n::fmt("{text}", &[("text", &names::full(&e.document().snapshot, id))]), |ui| {
                     ui.monospace(format!("Local\n{local:#?}\nServer\n{remote:#?}"));
                     let mut take = p.take.contains(&id);
                     if ui.checkbox(&mut take, tl!("Replace local object with server version")).changed() {

@@ -1,5 +1,6 @@
-//! The operations that suit the selected object, beside it on the map: the iD profile's way of
-//! editing. They ask for the same previews as the menus and shortcuts.
+//! What is said and asked over the map: the edit waiting to be applied, the last message, and in
+//! the iD profile the operations that suit the selected object, beside it. They ask for the same
+//! previews as the menus and shortcuts.
 use super::*;
 use crate::RustGisApp;
 use egui::{Pos2, Rect};
@@ -65,8 +66,58 @@ fn anchor(app: &RustGisApp, data: &Snapshot, id: ObjectId, rect: Rect) -> Option
     bounds.is_finite().then(|| bounds.center_top())
 }
 
+/// A box over the map, `below` its top or above its bottom edge.
+fn notice(ui: &egui::Ui, name: &str, rect: Rect, below: bool, body: impl FnOnce(&mut egui::Ui)) {
+    let (pivot, at) = if below {
+        (egui::Align2::CENTER_TOP, rect.center_top() + egui::vec2(0., 10.))
+    } else {
+        (egui::Align2::CENTER_BOTTOM, rect.center_bottom() - egui::vec2(0., 10.))
+    };
+    egui::Area::new(egui::Id::unique(("osm-notice", name)))
+        .order(egui::Order::Middle)
+        .fixed_pos(at)
+        .pivot(pivot)
+        .constrain_to(rect.shrink(4.))
+        .show(ui.ctx(), |ui| {
+            ui.set_max_width((rect.width() - 40.).clamp(120., 680.));
+            egui::Frame::popup(ui.style()).show(ui, |ui| ui.horizontal_wrapped(body));
+        });
+}
+
+/// The pending edit's question, where the mapper is looking, and the last message. Until the
+/// question is answered the map takes no other edit, which has to be seen there.
+fn notices(app: &mut RustGisApp, ui: &egui::Ui, rect: Rect) {
+    let p = &mut app.osm_editor;
+    if !p.active() {
+        return;
+    }
+    if let Some(question) = p.question() {
+        notice(ui, "question", rect, true, |ui| {
+            ui.label(question);
+            if ui.button(tl!("Apply (Enter)")).clicked() {
+                p.basic.accept = true;
+            }
+            if ui.button(tl!("Cancel (Esc)")).clicked() {
+                p.decline();
+            }
+        });
+        if p.basic.accept {
+            ui.ctx().request_repaint();
+        }
+    }
+    if !p.message.is_empty() {
+        notice(ui, "message", rect, false, |ui| {
+            ui.label(&p.message);
+            if crate::widgets::flat_icon_button(ui, "close", tl!("Dismiss"), tl!("Dismiss"), true).clicked() {
+                p.message.clear();
+            }
+        });
+    }
+}
+
 /// Draws the operations over the map. Called after the map, so its clicks are not the map's.
 pub(super) fn show(app: &mut RustGisApp, ui: &egui::Ui, rect: Rect) {
+    notices(app, ui, rect);
     let p = &app.osm_editor;
     if !p.active() || p.profile != interaction::Profile::Id || p.tool != Tool::Select || p.needs_inspector() || !p.basic.extra.is_empty() {
         return;

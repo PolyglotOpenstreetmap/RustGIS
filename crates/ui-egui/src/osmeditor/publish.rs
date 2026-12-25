@@ -139,17 +139,11 @@ impl Panel {
 
     pub(super) fn uploaded(&mut self, r: Receipt) {
         let snapshot = &r.editor.document().snapshot;
-        let selected = self
-            .id
-            .map(|id| r.remapped.get(&id).copied().unwrap_or(id))
-            .filter(|id| snapshot.get(*id).is_some())
-            .or_else(|| snapshot.objects().next().map(|o| o.id()));
+        let selected = self.id.map(|id| r.remapped.get(&id).copied().unwrap_or(id)).filter(|id| snapshot.get(*id).is_some());
         self.publish = Publish::default();
         self.touched();
         self.changes_open = false;
-        if let Some(id) = selected {
-            self.focus(id);
-        }
+        self.choose(selected);
         self.editor = Some(Arc::new(r.editor));
         self.message = format!(
             "Uploaded changeset {}. {} Save a fresh copy before reusing local data.",

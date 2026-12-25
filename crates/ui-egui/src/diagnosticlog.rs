@@ -272,13 +272,12 @@ fn advice(ui: &mut Ui, t: &Tokens, action: &str, guide: &str, finger: Option<f32
     }
     ui.horizontal_wrapped(|ui| {
         ui.label(words);
-        // Kept whole: it moves to the next line rather than breaking in two.
-        ui.scope(|ui| {
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            if learn_more(ui, guide, None) {
-                *open_url = Some(guide.to_string());
-            }
-        });
+        // Kept whole: it moves to the next line rather than breaking in two. Not in a scope, which
+        // starts where the words end and would run past the pane.
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+        if learn_more(ui, guide, None) {
+            *open_url = Some(guide.to_string());
+        }
     });
 }
 

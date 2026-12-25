@@ -8,11 +8,11 @@ pub(super) enum Profile {
     Id,
 }
 
-pub(super) fn finish(id: ObjectId, tool: &Tool, profile: Profile, vertices: &[Vertex]) -> Option<Operation> {
+pub(super) fn finish(id: Option<ObjectId>, tool: &Tool, profile: Profile, vertices: &[Vertex]) -> Option<Operation> {
     if *tool == Tool::Area {
         return (vertices.len() >= 3).then(|| Operation::Area(vertices.to_vec()));
     }
-    if let (ObjectId::Way(way), Tool::Extend(start)) = (id, tool) {
+    if let (Some(ObjectId::Way(way)), Tool::Extend(start)) = (id, tool) {
         return (vertices.len() > 1).then(|| Operation::Extend { way, start: *start, points: vertices.to_vec() });
     }
     match vertices {
@@ -24,8 +24,31 @@ pub(super) fn finish(id: ObjectId, tool: &Tool, profile: Profile, vertices: &[Ve
 }
 
 impl Panel {
+    /// Undo and Redo are the copy's own while it is in view: passed on, they would change the
+    /// project behind it unseen. Undo takes back a pending edit or a vertex of the sketch first.
+    fn undo_key(&mut self, ctx: &egui::Context) -> bool {
+        use egui::{Key, Modifiers};
+        let pressed = |modifiers, key| ctx.input_mut(|i| i.consume_key(modifiers, key));
+        // The longer one first: egui takes Ctrl+Shift+Z for Ctrl+Z too.
+        let redo = pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) || pressed(Modifiers::COMMAND, Key::Y);
+        if !redo && !pressed(Modifiers::COMMAND, Key::Z) {
+            return false;
+        }
+        if !redo && self.question().is_some() {
+            self.decline();
+        } else if !redo && !self.vertices.is_empty() {
+            self.vertices.pop();
+        } else if let Err(why) = self.act(if redo { "redo" } else { "undo" }, [0.; 4]) {
+            self.message = crate::i18n::t(&why).to_owned();
+        }
+        true
+    }
+
     pub(crate) fn shortcut(&mut self, ctx: &egui::Context) -> bool {
         use egui::{Key, Modifiers};
+        if self.active() && self.undo_key(ctx) {
+            return true;
+        }
         if !self.active()
             || self.incoming.is_some()
             || self.publish.reviewing()
@@ -37,6 +60,10 @@ impl Panel {
             return false;
         }
         let pressed = |key| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key));
+        if self.question().is_some() && pressed(Key::Enter) {
+            self.basic.accept = true;
+            return true;
+        }
         // Escape is taken only while there is something of the editor's to cancel; otherwise it
         // is the app's own.
         if self.review.is_some() {
@@ -62,12 +89,16 @@ impl Panel {
             self.tool = Tool::Select;
             return true;
         }
+        if !cancellable && self.id.is_some() && pressed(Key::Escape) {
+            self.deselect();
+            return true;
+        }
         if self.proposed.is_some() {
             return false;
         }
         if matches!(self.tool, Tool::Draw | Tool::Area | Tool::Extend(_)) {
             if pressed(Key::Enter) {
-                self.operation = self.id.and_then(|id| finish(id, &self.tool, self.profile, &self.vertices));
+                self.operation = finish(self.id, &self.tool, self.profile, &self.vertices);
                 return true;
             }
             if pressed(Key::Backspace) {
@@ -97,7 +128,7 @@ impl Panel {
 /// Sketch steps stay beside the vertex count. The status bar chooses the interaction style.
 pub(super) fn draft(
     ui: &mut egui::Ui,
-    id: ObjectId,
+    id: Option<ObjectId>,
     profile: Profile,
     tool: &mut Tool,
     vertices: &mut Vec<Vertex>,

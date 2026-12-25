@@ -86,8 +86,9 @@ fn rows(ui: &mut egui::Ui, data: &Snapshot, group: &[Finding], selected: Option<
                 group.len(),
                 |ui, range| {
                     for finding in group.get(range).unwrap_or_default() {
-                        let text = format!("{} {}", label(finding.id), relation::name_of(data, finding.id));
-                        if ui.add(egui::Button::selectable(selected == Some(finding.id), text.trim()).truncate()).clicked() {
+                        let text = names::line(&[&names::short(data, finding.id)]);
+                        let row = ui.add(egui::Button::selectable(selected == Some(finding.id), text).truncate());
+                        if row.on_hover_text(names::detail(data, finding.id)).clicked() {
                             open = Some(finding.id);
                         }
                     }

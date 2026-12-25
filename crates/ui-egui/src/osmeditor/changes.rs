@@ -49,7 +49,10 @@ impl Panel {
                         _ => "Changed",
                     };
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(ready && live(after), egui::Button::new(label(id))).clicked() {
+                        // An object that is gone keeps the name it had.
+                        let name = after.or(before).map_or_else(|| label(id), names::short_of);
+                        let button = ui.add_enabled(ready && live(after), egui::Button::new(names::line(&[&name])));
+                        if button.on_hover_text(label(id)).on_disabled_hover_text(label(id)).clicked() {
                             select = Some(id);
                         }
                         let mut parts = Vec::new();
@@ -84,10 +87,9 @@ impl Panel {
             self.confirm = false;
             self.changes_open = false;
             let data = &editor.document().snapshot;
-            select = self.id.filter(|id| live(data.get(*id))).or_else(|| data.objects().find(|o| live(Some(o))).map(Object::id));
-        }
-        if restore {
+            select = self.id.filter(|id| live(data.get(*id)));
             self.touched();
+            self.deselect();
         }
         if let Some(id) = select {
             self.focus(id);

@@ -24,12 +24,6 @@ pub(super) fn next_slot(members: &[Member], target: ObjectId, slot: usize) -> Op
     (after..members.len()).chain(0..after).find(|&i| members[i].target == target).map(|i| i + 1)
 }
 
-/// The object's name, or its number for a route without one.
-pub(super) fn name_of(data: &Snapshot, id: ObjectId) -> &str {
-    let tag = |key: &str| data.get(id)?.tags.iter().find(|(k, v)| k == key && !v.trim().is_empty()).map(|(_, v)| v.as_str());
-    tag("name").or_else(|| tag("ref")).unwrap_or_default()
-}
-
 fn is_route(data: &Snapshot, id: ObjectId) -> bool {
     data.get(id).is_some_and(|o| o.tags.iter().any(|(k, v)| k == "type" && v == "route"))
 }
@@ -136,22 +130,20 @@ impl Selection {
             for i in range {
                 let Some(m) = members.get(i) else { continue };
                 let status = match data.get(m.target) {
-                    None => tl!("missing"),
-                    Some(o) if o.metadata.visible == Some(false) || o.metadata.action == Some(Action::Delete) => tl!("deleted"),
+                    None => tl_raw!("missing"),
+                    Some(o) if o.metadata.visible == Some(false) || o.metadata.action == Some(Action::Delete) => tl_raw!("deleted"),
                     _ => "",
                 };
                 let role =
                     m.role.as_deref().filter(|r| !r.is_empty()).map_or_else(|| "—".into(), |r| r.chars().take(80).collect::<String>());
-                let name: String = name_of(data, m.target).chars().take(80).collect();
-                let text = [format!("#{}  {}", i + 1, label(m.target)), role, name, status.to_owned()];
-                let text = text.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+                let text = format!("#{}  {}", i + 1, names::line(&[&names::short(data, m.target), &role, status]));
                 ui.horizontal(|ui| {
                     if let Some((_, joins)) = &joins {
                         paint_join(ui, joins.get(i).copied().unwrap_or(Join::None), height);
                     }
                     let row = egui::Button::selectable(self.rows.contains(&i), text).truncate();
                     ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
-                        if ui.add(row).clicked() {
+                        if ui.add(row).on_hover_text(names::detail(data, m.target)).clicked() {
                             self.choose(i, slot, modifiers);
                         }
                     });
@@ -256,6 +248,10 @@ impl Panel {
         ui.collapsing(tl!("Insert member here"), |ui| {
             let name = ui.label(tl!("Enter a loaded object, for example way -2"));
             ui.text_edit_singleline(&mut self.target).labelled_by(name.id);
+            // What the ID stands for, before it is used.
+            if let Some(name) = identity(self.target.trim()).ok().filter(|id| data.get(*id).is_some()).map(|id| names::short(data, id)) {
+                ui.weak(names::line(&[&name]));
+            }
             ui.horizontal(|ui| {
                 let name = ui.label(tl!("Role"));
                 ui.text_edit_singleline(&mut self.relation.insert_role).labelled_by(name.id);
@@ -276,7 +272,7 @@ impl Panel {
 
     /// Every place the object has in a relation, repeats included.
     fn memberships(&mut self, ui: &mut egui::Ui, data: &Snapshot, id: ObjectId, asked: &mut Asked) {
-        ui.strong(crate::i18n::fmt("Relations with {object}", &[("object", &label(id))]));
+        ui.strong(crate::i18n::fmt("Relations with {object}", &[("object", &names::short(data, id))]));
         let mut count = 0;
         for place in data.parents(id) {
             let ObjectId::Relation(_) = place.parent else { continue };
@@ -286,8 +282,8 @@ impl Panel {
                 continue;
             }
             let role = members.get(place.position).and_then(|m| m.role.as_deref()).filter(|r| !r.is_empty()).unwrap_or("—");
-            let text = format!("{} {} · #{} · {role}", label(place.parent), name_of(data, place.parent), place.position + 1);
-            if ui.link(text).clicked() {
+            let text = names::line(&[&names::short(data, place.parent), &format!("#{}", place.position + 1), role]);
+            if ui.link(text).on_hover_text(names::detail(data, place.parent)).clicked() {
                 asked.open = Some((place.parent, place.position + 1));
             }
         }
@@ -311,6 +307,11 @@ impl Panel {
                 {
                     asked.edits = vec![Edit::InsertMember { relation, at, member: Member { target: id, role: Some(String::new()) } }];
                 }
+                found
+            })
+            .inner
+            .inspect(|(relation, _)| {
+                ui.weak(names::line(&[&names::short(data, ObjectId::Relation(*relation))]));
             });
         });
     }
@@ -370,7 +371,7 @@ mod tests {
         };
         h.run_steps(3);
         assert_eq!(roles(&h), ["forward", "", "backward"]);
-        h.get_by_label_contains("#3  way -2").click();
+        h.get_by_label_contains("#3  Main path").click();
         h.run_steps(3);
         assert_eq!((h.state().slot, h.state().role.as_str()), (3, "backward"));
         h.get_by_label("Move up").click();
@@ -387,8 +388,7 @@ mod tests {
         h.get_by_label("Open member").click();
         h.run_steps(3);
         assert!(matches!(h.state().id, Some(ObjectId::Way(_))));
-        let link = format!("{} Demo walk · #", label(ObjectId::Relation(-1)));
-        h.get_all_by_label_contains(&link).last().unwrap().click();
+        h.get_all_by_label_contains("Demo walk · #").last().unwrap().click();
         h.run_steps(3);
         assert_eq!(h.state().id, Some(ObjectId::Relation(-1)));
     }

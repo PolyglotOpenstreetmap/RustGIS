@@ -76,6 +76,9 @@ impl Panel {
     /// The edits that apply `preset` to the whole selection, or why it can't be.
     pub(super) fn preset_edits(&self, preset: &Preset) -> Result<Vec<Edit>, &'static str> {
         let data = &self.editor.as_ref().ok_or("Open an OSM working copy first.")?.document().snapshot;
+        if self.id.is_none() {
+            return Err("Select an object first.");
+        }
         let mut edits = Vec::new();
         for id in self.selection() {
             let object = data.get(id).ok_or("Object missing from this extract.")?;
@@ -102,7 +105,8 @@ impl Panel {
             ui.label(tl!("Object missing from this extract."));
             return;
         };
-        ui.weak(label(id));
+        let name = names::line(&[&names::full(data, id)]);
+        ui.add(egui::Label::new(egui::RichText::new(name).weak()).truncate());
         let mut edits = self.preset_controls(ui, data, object);
         if edits.is_empty() {
             edits = self.table(ui, object);

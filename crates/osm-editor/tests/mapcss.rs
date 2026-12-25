@@ -180,3 +180,80 @@ fn a_sheet_checks_the_copy_without_styling_it() -> Result<(), String> {
     }
     Ok(())
 }
+
+/// The style a copy opens with tells apart what a mapper looks for, areas and points included.
+#[test]
+fn the_standard_style_tells_the_usual_objects_apart() -> Result<(), String> {
+    use rustgis_osm_editor::mapcss::STANDARD;
+    let sheet = Sheet::parse(STANDARD)?;
+    let ring = r#"<nd ref="1"/><nd ref="2"/><nd ref="3"/><nd ref="1"/>"#;
+    let line = r#"<nd ref="1"/><nd ref="2"/>"#;
+    let ways = [
+        (line, "highway", "motorway"),
+        (line, "highway", "trunk"),
+        (line, "highway", "primary"),
+        (line, "highway", "secondary"),
+        (line, "highway", "tertiary"),
+        (line, "highway", "residential"),
+        (line, "highway", "footway"),
+        (line, "highway", "cycleway"),
+        (line, "highway", "track"),
+        (line, "railway", "rail"),
+        (line, "railway", "tram"),
+        (line, "waterway", "stream"),
+        (ring, "building", "yes"),
+        (ring, "landuse", "forest"),
+        (ring, "natural", "water"),
+    ];
+    let mut text =
+        String::from(r#"<osm version="0.6"><node id="1" lat="0" lon="0"/><node id="2" lat="0" lon="1"/><node id="3" lat="1" lon="1"/>"#);
+    for (id, (nodes, key, value)) in ways.iter().enumerate() {
+        text += &format!(r#"<way id="{}">{nodes}<tag k="{key}" v="{value}"/></way>"#, id + 1);
+    }
+    text += r#"<node id="4" lat="0" lon="0"><tag k="highway" v="bus_stop"/></node>
+        <node id="5" lat="0" lon="0"><tag k="public_transport" v="stop_position"/></node></osm>"#;
+    let data = xml::read(text.as_bytes()).map_err(|e| e.to_string())?.snapshot;
+    let mut colors = std::collections::BTreeSet::new();
+    for (id, (nodes, key, value)) in ways.iter().enumerate() {
+        let style = sheet.style(data.get(ObjectId::Way(id as i64 + 1)).ok_or("Missing way")?, 17, false);
+        // Water is one blue, as a line and as an area.
+        assert!(colors.insert(style.color) || *value == "water", "{key}={value} looks like another");
+        assert_eq!(style.fill_color.is_some(), *nodes == ring, "{key}={value}");
+        let dashed = style.dashes.is_some_and(|d| !d.is_empty());
+        assert_eq!(dashed, ["footway", "cycleway", "track", "rail"].contains(value), "{key}={value}");
+    }
+    let point = |id| data.get(ObjectId::Node(NodeId(id))).map(|o| sheet.style(o, 17, false)).ok_or("Missing node");
+    assert_ne!(point(4)?.symbol_fill_color, point(5)?.symbol_fill_color);
+    assert!(point(4)?.symbol_size > point(1)?.symbol_size);
+    Ok(())
+}
+
+#[test]
+fn dashes_alternate_and_are_bounded() -> Result<(), String> {
+    let e = walk()?;
+    let way = object(&e, ObjectId::Way(-2))?;
+    for (value, expected) in [("6, 3", vec![6., 3.]), ("4", vec![4., 4.]), ("none", vec![])] {
+        let sheet = Sheet::parse(&format!("way {{ dashes: {value}; z-index: -2.5; }}"))?;
+        let style = sheet.style(way, 15, false);
+        assert_eq!((style.dashes, style.z_index), (Some(expected.as_slice()), Some(-2.5)));
+    }
+    for bad in ["dashes: 0, 3", "dashes: ", "dashes: 1,2,3,4,5,6,7,8,9", "dashes: NaN", "z-index: NaN", "z-index: 101"] {
+        assert!(Sheet::parse(&format!("way {{ {bad}; }}")).is_err(), "{bad}");
+    }
+    Ok(())
+}
+
+/// More keys than there are bits to pass selectors over by: the last ones match all the same.
+#[test]
+fn a_sheet_of_many_keys_still_matches_the_last() -> Result<(), String> {
+    let mut e = walk()?;
+    let id = ObjectId::Way(-2);
+    let rules: String = (0..200).map(|n| format!("way[key{n}=yes] {{ width: {}; }}\n", 1 + n % 60)).collect();
+    let sheet = Sheet::parse(&rules)?;
+    assert_eq!(sheet.style(object(&e, id)?, 15, false).width, None);
+    for (n, width) in [(5, 6.), (127, 8.), (128, 9.), (199, 20.)] {
+        e.apply([Edit::Tag(id, format!("key{n}"), Some("yes".into()))])?;
+        assert_eq!(sheet.style(object(&e, id)?, 15, false).width, Some(width), "key{n}");
+    }
+    Ok(())
+}

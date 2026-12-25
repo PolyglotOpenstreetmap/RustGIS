@@ -1,7 +1,7 @@
 //! Shared selection and edit previews. Gestures are translated here before editing the snapshot.
 use super::*;
 use interaction::Profile;
-use rustgis_osm_editor::edit::{Transform, transform};
+use rustgis_osm_editor::edit::{Reversal, Transform, transform};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
@@ -11,6 +11,10 @@ pub(super) struct State {
     pub moving: bool,
     pub anchor: Option<Position>,
     pub request: Option<&'static str>,
+    /// The map's Apply or Enter answered the pending edit: its form applies it when next drawn.
+    pub accept: bool,
+    /// A drag that is applied without a question, once the map is drawn ([`Panel::drop_now`]).
+    pub dropped: bool,
     pub outline: Vec<egui::Pos2>,
     pub drag_way: bool,
     pub spin: bool,
@@ -52,6 +56,8 @@ impl State {
         dropped
     }
     pub fn cancel(&mut self) {
+        self.accept = false;
+        self.dropped = false;
         self.moves.clear();
         self.moving = false;
         self.anchor = None;
@@ -70,6 +76,25 @@ impl Panel {
     /// Whether a question or running work holds the map's gestures back.
     pub(super) fn held(&self) -> bool {
         self.confirm || self.job.is_some() || self.incoming.is_some() || self.publish.reviewing() || self.review.is_some()
+    }
+    /// What waits to be applied or cancelled, in a few words; `None` when nothing does.
+    pub(super) fn question(&self) -> Option<String> {
+        if let Some((_, text)) = &self.review {
+            return Some(text.clone());
+        }
+        if self.proposed.is_some() {
+            let object = self.id.zip(self.editor.as_ref()).map(|(id, e)| names::short(&e.document().snapshot, id));
+            return Some(crate::i18n::fmt("Move {object} here?", &[("object", &object.unwrap_or_default())]));
+        }
+        let placed = !self.basic.moves.is_empty() && !self.basic.moving && !self.basic.drag_way && self.basic.drag_node.is_none();
+        placed.then(|| self.basic.warning.clone())
+    }
+    /// Drops what [`Panel::question`] asks about. Nothing was changed yet.
+    pub(super) fn decline(&mut self) {
+        self.review = None;
+        self.proposed = None;
+        self.basic.cancel();
+        self.message.clear();
     }
     pub(crate) fn selection_count(&self) -> usize {
         self.basic.extra.len() + usize::from(self.id.is_some())
@@ -116,9 +141,14 @@ impl Panel {
             self.focus(target);
             return;
         }
-        let Some(id) = self.id else { return };
+        let Some(id) = self.id else {
+            self.focus(target);
+            return;
+        };
         if target == id {
-            if toggle && !self.basic.extra.is_empty() {
+            if toggle && self.basic.extra.is_empty() {
+                self.deselect();
+            } else if toggle {
                 let n = self.basic.extra.remove(0);
                 let rest = std::mem::take(&mut self.basic.extra);
                 self.focus(n);
@@ -134,6 +164,28 @@ impl Panel {
             } else {
                 self.message = tl!("Select at most 2000 objects.").into();
             }
+        }
+    }
+    /// Applies a drag as it was let go, as JOSM does: Undo takes it back. An edit that can't be made
+    /// says why and leaves everything where it was.
+    pub(super) fn drop_now(&mut self) {
+        let mut edits: Vec<_> = std::mem::take(&mut self.basic.moves).into_iter().map(|(n, p)| Edit::Move(n, p)).collect();
+        if let (Some(p), Some(ObjectId::Node(n))) = (self.proposed.take(), self.id) {
+            edits.push(Edit::Move(n, p));
+        }
+        self.basic.cancel();
+        if let Some((op, _)) = self.review.take() {
+            let Some(editor) = self.editor.as_mut().and_then(Arc::get_mut) else { return };
+            match editor.geometry(op) {
+                Ok(id) => {
+                    self.touched();
+                    self.focus(id);
+                }
+                Err(e) => self.message = crate::i18n::t(&e).to_owned(),
+            }
+        } else if !edits.is_empty() && self.commit(edits) {
+            // The map shows it.
+            self.message.clear();
         }
     }
     pub(super) fn basic_shortcut(&mut self, ctx: &egui::Context) -> bool {
@@ -208,8 +260,8 @@ impl Panel {
                     self.review = Some((
                         Operation::Merge { keep: *keep, source: *source },
                         crate::i18n::fmt(
-                            "Merge node {node} into {keep} and redirect loaded references?",
-                            &[("node", &source.0.to_string()), ("keep", &keep.0.to_string())],
+                            "Merge {node} into {keep} and redirect loaded references?",
+                            &[("node", &names::full(data, ObjectId::Node(*source))), ("keep", &names::full(data, ObjectId::Node(*keep)))],
                         ),
                     ));
                     return Ok(());
@@ -222,7 +274,7 @@ impl Panel {
                         Operation::Delete(id),
                         crate::i18n::fmt(
                             "Delete {object}? Unreferenced vertices will be retained. Only loaded references are known.",
-                            &[("object", &label(id))],
+                            &[("object", &names::short(data, id))],
                         ),
                     ));
                     return Ok(());
@@ -237,7 +289,7 @@ impl Panel {
                 if name == "Combine" && ways.len() == 2 && nodes.is_empty() {
                     self.review = Some((
                         Operation::Join { way, other: ways[1] },
-                        crate::i18n::fmt("Combine ways and retain way {way}?", &[("way", &way.to_string())]),
+                        crate::i18n::fmt("Combine ways and retain {way}?", &[("way", &names::full(data, ObjectId::Way(way)))]),
                     ));
                     return Ok(());
                 }
@@ -260,8 +312,8 @@ impl Panel {
                     self.review = Some((
                         Operation::Cuts { way, at, visits },
                         crate::i18n::fmt(
-                            "Split way {way} at positions {positions}? All parts inherit the tags. Only loaded relations are checked.",
-                            &[("way", &way.to_string()), ("positions", &positions)],
+                            "Split {way} at positions {positions}? All parts inherit the tags. Only loaded relations are checked.",
+                            &[("way", &names::short(data, ObjectId::Way(way))), ("positions", &positions)],
                         ),
                     ));
                     return Ok(());
@@ -287,7 +339,10 @@ impl Panel {
                 let operation = match name {
                     "Split" => Operation::RouteSplit { way, at, visits: editor.split_preview(way, at)? },
                     "Disconnect" => Operation::Disconnect { way, at },
-                    "Reverse" => Operation::Reverse(way),
+                    "Reverse" => {
+                        self.review = Some(reverse_question(editor, way)?);
+                        return Ok(());
+                    }
                     "Remove vertex" => Operation::Remove { way, at },
                     "Join node" => {
                         Operation::Insert { way, at: at + 1, point: Vertex::Existing(*nodes.first().ok_or("Select a way and a node")?) }
@@ -307,8 +362,8 @@ impl Panel {
                 self.review = Some((
                     operation,
                     crate::i18n::fmt(
-                        "{action} · way {way} · position {at}. Only loaded references are known.",
-                        &[("action", tl_raw!(name)), ("way", &way.to_string()), ("at", &(at + 1).to_string())],
+                        "{action} · {way} · position {at}. Only loaded references are known.",
+                        &[("action", tl_raw!(name)), ("way", &names::short(data, ObjectId::Way(way))), ("at", &(at + 1).to_string())],
                     ),
                 ));
                 return Ok(());
@@ -338,7 +393,7 @@ impl Panel {
             } else {
                 ui.label(&self.basic.warning);
                 ui.weak(tl!("Check connected ways and tagged nodes before applying."));
-                if ui.button(tl!("Apply geometry")).clicked()
+                if (ui.button(tl!("Apply geometry")).clicked() | std::mem::take(&mut self.basic.accept))
                     && let Some(editor) = self.editor.as_mut().and_then(Arc::get_mut)
                 {
                     match editor.apply(self.basic.moves.iter().map(|(&n, &p)| Edit::Move(n, p))) {
@@ -354,7 +409,6 @@ impl Panel {
             if ui.button(tl!("Cancel")).clicked() {
                 self.basic.cancel();
             }
-            ui.label(&self.message);
             return true;
         }
         if !self.basic.extra.is_empty() {
@@ -392,16 +446,48 @@ impl Panel {
         });
         if let Some(name) = self.basic.request.take() {
             if let Err(e) = self.action(id, name) {
-                self.message = e;
-                ui.label(&self.message);
-                return true;
-            } else {
-                return true;
+                self.message = crate::i18n::t(&e).to_owned();
             }
+            return true;
         }
         false
     }
 }
+/// The question a reversal asks, or why it can't be done: said before it is asked.
+pub(super) fn reverse_question(editor: &Editor, way: i64) -> Result<(Operation, String), String> {
+    let seen = editor.reverse_preview(way)?;
+    let mut text = crate::i18n::fmt("Reverse {way}?", &[("way", &names::short(&editor.document().snapshot, ObjectId::Way(way)))]);
+    if !seen.changes.is_empty() {
+        text += " ";
+        text += &crate::i18n::fmt("Tags that change with it: {n}.", &[("n", &seen.changes.len().to_string())]);
+    }
+    if !seen.check.is_empty() {
+        text += " ";
+        text += &crate::i18n::fmt("Tags to check: {n}.", &[("n", &seen.check.len().to_string())]);
+    }
+    Ok((Operation::Reverse(way), text))
+}
+
+/// The tags a reversal rewrites, and those it leaves to the mapper.
+pub(super) fn reversal(ui: &mut egui::Ui, seen: &Reversal) {
+    if !seen.changes.is_empty() {
+        ui.strong(tl!("Changes with the direction"));
+        egui::ScrollArea::vertical().id_salt("reverse-changes").max_height(140.).show(ui, |ui| {
+            for c in &seen.changes {
+                ui.label(format!("{}={} → {}={}", c.from.0, c.from.1, c.to.0, c.to.1)).on_hover_text(label(c.id));
+            }
+        });
+    }
+    if !seen.check.is_empty() {
+        ui.strong(tl!("Check whether these still hold"));
+        egui::ScrollArea::vertical().id_salt("reverse-check").max_height(140.).show(ui, |ui| {
+            for (id, tag) in &seen.check {
+                ui.label(tag).on_hover_text(label(*id));
+            }
+        });
+    }
+}
+
 /// Show original slots, including repeated uses of either way, in member order.
 pub(super) fn way_review(ui: &mut egui::Ui, data: &Snapshot, way: i64, other: Option<i64>) {
     ui.weak(if other.is_some() {
@@ -432,7 +518,11 @@ pub(super) fn way_review(ui: &mut egui::Ui, data: &Snapshot, way: i64, other: Op
         |ui, range| {
             for &(parent, index, id, role) in &rows[range] {
                 let role = role.map_or_else(|| "—".to_owned(), |r| format!("{r:?}"));
-                ui.add(egui::Label::new(format!("{} #{} · {} · {role}", label(parent), index + 1, label(ObjectId::Way(id)))).truncate());
+                let id = ObjectId::Way(id);
+                let place = format!("#{}", index + 1);
+                let text = names::line(&[&names::short(data, parent), &place, &names::short(data, id), &role]);
+                let hint = format!("{}\n{}", names::detail(data, parent), names::detail(data, id));
+                ui.add(egui::Label::new(text).truncate()).on_hover_text(hint);
             }
         },
     );

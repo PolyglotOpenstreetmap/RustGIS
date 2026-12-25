@@ -14,16 +14,18 @@ pub(super) fn resume(path: &Path, cancel: &AtomicBool) -> Result<Done, String> {
         return Err("Cancelled".into());
     }
     let (editor, id) = Editor::resume(&bytes)?;
+    // The first object stands for no selection ([`output`]).
+    let id = (first_object(&editor) != Some(id)).then_some(id);
     Ok(opened(editor, id, OpenSource::Session))
 }
 
-/// A whole `.osm` file as a working copy, with its first object that is not deleted selected.
+/// A whole `.osm` file as a working copy, with nothing selected.
 pub(super) fn open(path: &Path, cancel: &AtomicBool) -> Result<Done, String> {
     let editor = read_copy(path, cancel)?;
     if cancel.load(Ordering::Relaxed) {
         return Err("Cancelled".into());
     }
-    first(editor, "The OSM file contains no objects")
+    filled(editor, "The OSM file contains no objects")
 }
 
 /// The file at `path` for both passes of an area read: the one file opened here, from its start
@@ -109,25 +111,19 @@ pub(super) fn open_area(path: &Path, bounds: [f64; 4], cancel: &AtomicBool) -> R
     if doc.is_ok() && !unchanged() {
         return Err("The OSM file changed while it was being read. Open the area again.".into());
     }
-    first(
+    filled(
         Editor::new(doc.map_err(|e| e.to_string())?)?,
         "The file has no OSM objects in the area chosen. Choose another area and try again.",
     )
 }
 
-/// The copy with its first object that is not deleted selected; `empty` when it has none.
-fn first(editor: Editor, empty: &str) -> Result<Done, String> {
-    let data = &editor.document().snapshot;
-    let id = data
-        .objects()
-        .find(|o| o.metadata.visible != Some(false) && o.metadata.action != Some(Action::Delete))
-        .or_else(|| data.objects().next())
-        .ok_or(empty)?
-        .id();
-    Ok(opened(editor, id, OpenSource::File))
+/// The copy with nothing selected, or `empty` when it has no objects.
+fn filled(editor: Editor, empty: &str) -> Result<Done, String> {
+    first_object(&editor).ok_or(empty)?;
+    Ok(opened(editor, None, OpenSource::File))
 }
 
-pub(super) fn opened(editor: Editor, id: ObjectId, source: OpenSource) -> Done {
+pub(super) fn opened(editor: Editor, id: Option<ObjectId>, source: OpenSource) -> Done {
     let bounds = bounds(&editor);
     Done::Opened(editor, id, bounds, source)
 }
@@ -157,12 +153,19 @@ pub(super) fn bounds(editor: &Editor) -> Option<[f64; 4]> {
     bounds
 }
 
-pub(super) fn output(editor: &Editor, id: ObjectId, path: &Path, session: bool, cancel: &AtomicBool) -> Result<Done, String> {
+fn first_object(editor: &Editor) -> Option<ObjectId> {
+    editor.document().snapshot.objects().next().map(|o| o.id())
+}
+
+/// A session names a selected object, which older versions need: with none selected it names the
+/// first object, and [`resume`] reads that as none.
+pub(super) fn output(editor: &Editor, id: Option<ObjectId>, path: &Path, session: bool, cancel: &AtomicBool) -> Result<Done, String> {
     let ext = if session { "rgosm" } else { "osc" };
     if !path.extension().is_some_and(|s| s.eq_ignore_ascii_case(ext)) {
         return Err(format!("Choose a new .{ext} file"));
     }
     let bytes = if session {
+        let id = id.or_else(|| first_object(editor)).ok_or("The working copy holds no objects")?;
         let bytes = editor.session_bytes(id)?;
         let (other, selected) = Editor::resume(&bytes)?;
         if selected != id || other.document() != editor.document() {
@@ -345,21 +348,29 @@ mod tests {
         let path = dir.path().join("recover.rgosm");
         let osc = dir.path().join("review.osc");
         let cancel = AtomicBool::new(false);
-        let id = ObjectId::Node(NodeId(1));
-        let mut editor =
-            Editor::new(xml::read(br#"<osm version="0.6"><node id="1" lat="50" lon="4" version="3"/></osm>"#).map_err(|e| e.to_string())?)?;
+        let id = ObjectId::Node(NodeId(2));
+        let mut editor = Editor::new(
+            xml::read(
+                br#"<osm version="0.6"><node id="1" lat="50" lon="4" version="3"/><node id="2" lat="50" lon="4" version="3"/></osm>"#,
+            )
+            .map_err(|e| e.to_string())?,
+        )?;
         editor.apply([Edit::Tag(id, "name".into(), Some("Test".into()))])?;
-        assert!(output(&editor, id, &path, true, &AtomicBool::new(true)).is_err());
+        assert!(output(&editor, Some(id), &path, true, &AtomicBool::new(true)).is_err());
         assert!(!path.exists());
-        output(&editor, id, &path, true, &cancel)?;
+        output(&editor, Some(id), &path, true, &cancel)?;
         drop(editor);
         let Done::Opened(mut editor, selected, Some(_), OpenSource::Session) = resume(&path, &cancel)? else {
             return Err("Session lost".into());
         };
-        assert_eq!(selected, id);
-        assert!(output(&editor, id, &path, true, &cancel).is_err());
-        output(&editor, id, &osc, false, &cancel)?;
-        assert!(output(&editor, id, &osc, false, &cancel).is_err());
+        assert_eq!(selected, Some(id));
+        // Saved with nothing selected, it opens so.
+        let none = dir.path().join("none.rgosm");
+        output(&editor, None, &none, true, &cancel)?;
+        assert!(matches!(resume(&none, &cancel)?, Done::Opened(_, None, Some(_), OpenSource::Session)));
+        assert!(output(&editor, Some(id), &path, true, &cancel).is_err());
+        output(&editor, Some(id), &osc, false, &cancel)?;
+        assert!(output(&editor, Some(id), &osc, false, &cancel).is_err());
         assert!(std::fs::read_to_string(osc).map_err(|e| e.to_string())?.contains("<modify>"));
         assert!(editor.undo());
         assert_eq!(editor.changes().len(), 0);
@@ -464,7 +475,10 @@ mod tests {
             let Done::Opened(editor, selected, Some(_), OpenSource::File) = open_area(&path, view, &cancel)? else {
                 return Err("Not opened".into());
             };
-            assert_eq!((selected, editor.document().snapshot.objects().len()), (ObjectId::Node(NodeId(7)), 1));
+            assert_eq!(
+                (selected, first_object(&editor), editor.document().snapshot.objects().len()),
+                (None, Some(ObjectId::Node(NodeId(7))), 1)
+            );
         }
         assert!(open_area(&dir.path().join("town.osm.pbf"), [10., 10., 11., 11.], &cancel).is_err_and(|e| e.contains("no OSM objects")));
         let other = dir.path().join("town.osm");
