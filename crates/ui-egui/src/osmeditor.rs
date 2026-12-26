@@ -1409,7 +1409,7 @@ mod tests {
         assert!(h.state().osm_editor.active() && !h.state().osm_editor.message.contains("Close the current"));
 
         // From the start screen: the file dialog's answer is the file opened.
-        h.state_mut().osm_editor = Panel::default();
+        *h.state_mut().osm_editor = Panel::default();
         h.state_mut().run("ui.osmEdit", Value::Null).unwrap();
         assert!(!h.state().osm_editor.visible, "a cancelled dialog opens nothing");
         crate::dialogs::PICKED.with(|p| *p.borrow_mut() = Some(source));

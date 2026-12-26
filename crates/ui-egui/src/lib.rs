@@ -2301,7 +2301,8 @@ pub struct RustGisApp {
     pub ui: UiState,
     pub map: mapview::MapView,
     #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
-    osm_editor: osmeditor::Panel,
+    /// Boxed: a large state, and the app is moved about whole on test threads' small stacks.
+    osm_editor: Box<osmeditor::Panel>,
     pub dialogs: dialogs::Dialogs,
     /// The Query tab's preview and the last UI pass that requested it.
     definition_query_count: Option<(u64, matchcount::Count)>,
