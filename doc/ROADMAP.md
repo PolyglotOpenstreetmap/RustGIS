@@ -715,8 +715,9 @@ Write independent functional specifications and worked examples for PtStop,
 BundleSegment, Leg, Trip and Line before implementing each layer. Derive them from
 OSM alone and retain source occurrences and diagnostics. Verify incremental updates
 against a complete rebuild. PT corrections produce ordinary OSM transactions.
-Do not copy or translate PT Assistant code. Scheduling and real-time data stay outside
-the model.
+[PT-ORIGIN.md](PT-ORIGIN.md) says which PT Assistant code may be ported and which is written
+new. [PT-PARITY.md](PT-PARITY.md) lists the plugin's functions and their status. Scheduling
+and real-time data stay outside the model. GTFS is only compared with it.
 
 ### 10a. PtStop — route visits and inspector
 
