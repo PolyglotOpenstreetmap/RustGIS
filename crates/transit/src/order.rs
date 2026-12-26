@@ -1,0 +1,634 @@
+//! The order of ways and stops, the gaps and both ends of a route, and what line it belongs to.
+use crate::check::{Finding, Level, Options, Recipe, Route, is, live, sources, tag};
+use crate::travel::{Travel, Way, follow};
+use rustgis_data::osm::model::{Element, Member, NodeId, ObjectId};
+use rustgis_data::osm::pt::{Direction, Evidence, Mode, Place, Spot, Why, along, passage, roads_near};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A stop is passed on every way of the route this close to it, besides those it is placed on: the
+/// nearest carriageway needn't be the one it is served from.
+const PASSED: f64 = 30.;
+/// Two stops of which the first lies up to this much further on are still in order.
+const SLACK: f64 = 20.;
+
+/// Puts ways in an order with fewer gaps, each once. Pieces that already join stay together when `runs`.
+/// At a fork it takes the way that comes next in the present order.
+fn chain(ways: &[Way<'_>], gaps: &[usize], runs: bool) -> Vec<usize> {
+    let mut units: Vec<Vec<usize>> = vec![];
+    for i in 0..ways.len() {
+        match units.last_mut() {
+            Some(unit) if runs && !gaps.contains(&i) => unit.push(i),
+            _ => units.push(vec![i]),
+        }
+    }
+    let over = |start: Option<BTreeSet<NodeId>>, unit: &[usize]| {
+        unit.iter().try_fold(start, |at, i| {
+            let next = ways.get(*i)?.through(at.as_ref());
+            (!next.is_empty()).then_some(Some(next))
+        })
+    };
+    // Units by the nodes they can be entered at.
+    let mut at: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
+    for (u, unit) in units.iter().enumerate() {
+        for i in unit.first().into_iter().chain(unit.last()) {
+            for node in ways.get(*i).map(|w| w.through(None)).unwrap_or_default() {
+                at.entry(node).or_default().push(u);
+            }
+        }
+    }
+    let mut left: BTreeSet<usize> = (0..units.len()).collect();
+    let mut result = vec![];
+    while let Some(seed) = left.pop_first() {
+        let mut line = units.get(seed).cloned().unwrap_or_default();
+        // On from its end, then on from its start.
+        for _ in 0..2 {
+            let mut reach = over(None, &line).flatten().unwrap_or_default();
+            loop {
+                let last = line.last().copied().unwrap_or_default();
+                let near: BTreeSet<usize> =
+                    reach.iter().filter_map(|n| at.get(n)).flatten().copied().filter(|u| left.contains(u)).collect();
+                let next = near
+                    .into_iter()
+                    .filter_map(|u| {
+                        let unit = units.get(u)?;
+                        let turned: Vec<usize> = unit.iter().rev().copied().collect();
+                        [unit.clone(), turned].into_iter().find_map(|unit| {
+                            let reach = over(Some(reach.clone()), &unit).flatten()?;
+                            Some((unit.first()?.abs_diff(last), u, unit, reach))
+                        })
+                    })
+                    .min_by_key(|(far, u, ..)| (*far, *u));
+                let Some((_, u, unit, beyond)) = next else { break };
+                left.remove(&u);
+                line.extend(unit);
+                reach = beyond;
+            }
+            line.reverse();
+        }
+        let ahead = line.iter().zip(line.iter().skip(1)).filter(|(a, b)| a < b).count();
+        if ahead * 2 + 1 < line.len() {
+            line.reverse();
+        }
+        result.push(line);
+    }
+    result.concat()
+}
+
+/// The longest run of visits that are passed in order, with where each is. `None` for the others.
+fn in_order(passes: &[Vec<f64>]) -> Vec<Option<f64>> {
+    // For each pass of each visit: how many are in order up to it, and the one before.
+    let mut best: Vec<Vec<(usize, Option<(usize, usize)>)>> = vec![];
+    for (v, visit) in passes.iter().enumerate() {
+        let row = visit
+            .iter()
+            .map(|at| {
+                let mut most = (1, None);
+                for (u, (earlier, counts)) in passes.iter().zip(&best).enumerate().take(v) {
+                    for (p, (before, (count, _))) in earlier.iter().zip(counts).enumerate() {
+                        if *before <= at + SLACK && count + 1 > most.0 {
+                            most = (count + 1, Some((u, p)));
+                        }
+                    }
+                }
+                most
+            })
+            .collect();
+        best.push(row);
+    }
+    let mut kept = vec![None; passes.len()];
+    let ends = best.iter().enumerate().flat_map(|(v, row)| row.iter().enumerate().map(move |(p, (count, _))| (*count, v, p)));
+    let mut at = ends.max_by_key(|(count, v, _)| (*count, std::cmp::Reverse(*v))).map(|(_, v, p)| (v, p));
+    while let Some((v, p)) = at {
+        if let Some(slot) = kept.get_mut(v) {
+            *slot = passes.get(v).and_then(|row| row.get(p)).copied();
+        }
+        at = best.get(v).and_then(|row| row.get(p)).and_then(|(_, before)| *before);
+    }
+    kept
+}
+
+impl<'a> Route<'a> {
+    /// How far along the route each visit is passed. `None` when the direction of a way isn't known.
+    fn passes(&self, travel: &Travel<'a>, beside: &[Vec<(i64, Spot)>]) -> Option<Vec<Vec<f64>>> {
+        let mut on: BTreeMap<i64, Vec<(f64, f64, Direction, Vec<f64>)>> = BTreeMap::new();
+        let mut sum = 0.;
+        for (way, drive) in travel.ways.iter().zip(&travel.drives) {
+            let drive = (*drive)?;
+            let at = along(self.data, way.nodes)?;
+            let (enter, leave, length) = (*at.get(drive.enter)?, *at.get(drive.leave)?, *at.last()?);
+            on.entry(way.id).or_default().push((sum, enter, drive.direction, at));
+            let driven = if drive.direction == Direction::Forward { leave - enter } else { enter - leave };
+            sum += if way.closed() && driven <= 0. { driven + length } else { driven };
+        }
+        let place = |(way, spot): &(i64, Spot)| {
+            let passes = on.get(way).into_iter().flatten();
+            let spot = *spot;
+            passes.filter_map(move |(start, enter, direction, at)| {
+                let from = *at.get(spot.index)?;
+                let here = from + spot.t * (at.get(spot.index + 1).unwrap_or(&from) - from);
+                let driven = if *direction == Direction::Forward { here - enter } else { enter - here };
+                // Round a closed way past its first node.
+                Some(start + if driven < 0. { driven + at.last()? } else { driven })
+            })
+        };
+        Some(beside.iter().map(|visit| visit.iter().flat_map(place).collect()).collect())
+    }
+
+    /// Whether the route has the road of a visit. One across the block isn't it when a road
+    /// that the route doesn't have is much closer.
+    pub(crate) fn served(&self, visit: usize) -> bool {
+        let (Some(visit), Some(placed)) = (self.stops.visits.get(visit), self.places.get(visit)) else { return true };
+        let Some(first) = placed.places.first() else { return false };
+        let metres = placed.places.iter().map(|p| p.metres).fold(f64::INFINITY, f64::min);
+        first.why != Why::Near
+            || metres <= PASSED
+            || !roads_near(self.data, ground(visit.evidence), self.mode, metres / 2.).iter().any(|p| p.metres < metres / 2.)
+    }
+
+    /// For each visit the ways of the route it can be served from.
+    fn beside(&self) -> Vec<Vec<(i64, Spot)>> {
+        let ways: BTreeSet<i64> = self.travel.ways.iter().map(|w| w.id).collect();
+        (self.stops.visits.iter().zip(&self.places))
+            .map(|(visit, placed)| {
+                let mut found: BTreeMap<i64, Spot> = BTreeMap::new();
+                if !placed.places.is_empty() {
+                    let target = ground(visit.evidence);
+                    let near = roads_near(self.data, target, self.mode, PASSED);
+                    found.extend(near.iter().filter(|p| ways.contains(&p.way)).map(|p| (p.way, p.spot)));
+                }
+                found.extend(placed.places.iter().map(|p| (p.way, p.spot)));
+                found.into_iter().collect()
+            })
+            .collect()
+    }
+
+    /// The members with those in `slots` in the order of `new`.
+    fn reordered(&self, slots: &[usize], new: &[usize]) -> Option<Vec<Member>> {
+        let mut members = self.members.to_vec();
+        for (to, from) in slots.iter().zip(new) {
+            *members.get_mut(*to)? = self.members.get(*from)?.clone();
+        }
+        Some(members)
+    }
+
+    fn members_fix(&self, members: Vec<Member>, sorted: bool) -> Option<crate::check::Fix> {
+        Some(self.fix(Recipe::Members { members, sorted }))
+    }
+
+    pub(crate) fn order(&self, out: &mut Vec<Finding>) {
+        let ways = &self.travel.ways;
+        let gaps = self.travel.gaps.len();
+        let tagged = is(self.object, "fixme:relation", "order members");
+        let beside = self.beside();
+        let slots: Vec<usize> = ways.iter().map(|w| w.slot).collect();
+        // Gaps left, stops out of order, ways against a oneway.
+        let score = |order: &[usize]| {
+            let travel = follow(order.iter().filter_map(|i| ways.get(*i).copied()).collect(), self.mode);
+            let late = self.passes(&travel, &beside).map_or(0, |p| misplaced(&p));
+            let against = travel.ways.iter().zip(&travel.drives).filter(|(w, d)| d.is_some_and(|d| !open(w, d.direction, self.mode)));
+            (travel.gaps.len(), late, against.count())
+        };
+        let mut sorted = None;
+        if gaps > 0 {
+            let mut orders: Vec<Vec<usize>> = [true, false].map(|runs| chain(ways, &self.travel.gaps, runs)).into();
+            orders.extend(orders.clone().into_iter().map(|o| o.into_iter().rev().collect()));
+            sorted = orders.into_iter().map(|o| (score(&o), o)).min_by_key(|(s, _)| *s).filter(|(s, _)| s.0 < gaps);
+        }
+        let fix = sorted.as_ref().and_then(|((left, ..), order)| {
+            let new: Vec<usize> = order.iter().filter_map(|i| slots.get(*i).copied()).collect();
+            self.members_fix(self.reordered(&slots, &new)?, *left == 0)
+        });
+        if tagged {
+            let mut finding =
+                self.finding(18, Level::Warning, vec![], "Route needs to be sorted: it has the tag fixme:relation=order members");
+            // Without gaps only the tag is left to take away.
+            finding.fix = if gaps == 0 { self.members_fix(self.members.to_vec(), true) } else { fix.clone() };
+            out.push(finding);
+        }
+        let at_gaps = || self.travel.gaps.iter().filter_map(|i| slots.get(*i).copied()).collect::<Vec<_>>();
+        if let Some(((left, ..), _)) = sorted {
+            let (test, text) = if left == 0 {
+                (4, "Route contains a gap that can be fixed by sorting")
+            } else {
+                (19, "Route gaps can decrease by sorting members. Further validations will be required")
+            };
+            let mut finding = self.finding(test, Level::Warning, at_gaps(), text);
+            finding.fix = fix;
+            out.push(finding);
+        } else {
+            self.gaps(out);
+        }
+        if gaps == 0
+            && let Some(passes) = self.passes(&self.travel, &beside)
+        {
+            self.stop_order(&passes, out);
+        }
+    }
+
+    /// Gaps that sorting doesn't close.
+    fn gaps(&self, out: &mut Vec<Finding>) {
+        let ways = &self.travel.ways;
+        for &gap in &self.travel.gaps {
+            let (Some(before), Some(after)) = (gap.checked_sub(1).and_then(|i| ways.get(i)), ways.get(gap)) else { continue };
+            // The nodes the route comes to and goes on from.
+            let node = |at: usize, end: fn(crate::travel::Drive) -> usize| {
+                let way = ways.get(at)?;
+                match self.travel.drives.get(at)? {
+                    Some(drive) => way.nodes.get(end(*drive)).map(|n| BTreeSet::from([*n])),
+                    None => Some(way.through(None)),
+                }
+            };
+            let (Some(from), Some(to)) = (node(gap - 1, |d| d.leave), node(gap, |d| d.enter)) else { continue };
+            let linking: BTreeSet<i64> = from
+                .iter()
+                .flat_map(|n| self.data.parents(ObjectId::Node(*n)))
+                .filter_map(|p| if let ObjectId::Way(id) = p.parent { Some(id) } else { None })
+                .filter(|id| ![before.id, after.id].contains(id) && self.links(*id, &from, &to))
+                .collect();
+            if let Some(first) = linking.first() {
+                let mut finding =
+                    self.finding(20, Level::Warning, vec![before.slot, after.slot], "Route gap can be closed by adding a single way");
+                // Which of several it is, is for the mapper to say.
+                if linking.len() == 1 {
+                    let mut members = self.members.to_vec();
+                    members.insert(after.slot, Member { target: ObjectId::Way(*first), role: Some(String::new()) });
+                    finding.fix = self.members_fix(members, false);
+                }
+                out.push(finding);
+                continue;
+            }
+            let spare = [vec![gap - 1], vec![gap], vec![gap.wrapping_sub(2), gap - 1], vec![gap, gap + 1], vec![gap - 1, gap]];
+            let spare = spare.into_iter().find(|spare| self.can_go(spare));
+            if let Some(spare) = spare {
+                let text = if spare.len() == 1 {
+                    "Route gap can be closed by removing a single way"
+                } else {
+                    "Route gap can be closed by removing two ways"
+                };
+                let slots: Vec<usize> = spare.iter().filter_map(|i| ways.get(*i)).map(|w| w.slot).collect();
+                let left = self.members.iter().enumerate().filter(|(i, _)| !slots.contains(i)).map(|(_, m)| m.clone()).collect();
+                let mut finding = self.finding(33, Level::Warning, slots, text);
+                finding.fix = self.members_fix(left, false);
+                out.push(finding);
+            }
+        }
+    }
+
+    /// Whether the route's vehicles can drive a way from one of `from` to one of `to`.
+    fn links(&self, id: i64, from: &BTreeSet<NodeId>, to: &BTreeSet<NodeId>) -> bool {
+        let Some(object) = live(self.data, ObjectId::Way(id)) else { return false };
+        let Element::Way { nodes, .. } = &object.element else { return false };
+        let open = passage(object, self.mode);
+        let (Some(first), Some(last)) = (nodes.first(), nodes.last()) else { return false };
+        if ["public_transport", "highway", "railway"].iter().any(|k| is(object, k, "platform")) {
+            return false;
+        }
+        if first == last {
+            return open.any().open() && nodes.iter().any(|n| from.contains(n)) && nodes.iter().any(|n| to.contains(n));
+        }
+        open.forward.open() && from.contains(first) && to.contains(last)
+            || open.backward.open() && from.contains(last) && to.contains(first)
+    }
+
+    /// Whether these ways, by position, only make a gap: neither end of the route, nor where a stop is.
+    fn can_go(&self, spare: &[usize]) -> bool {
+        let ways = &self.travel.ways;
+        if spare.iter().any(|i| *i == 0 || *i >= ways.len().saturating_sub(1)) {
+            return false;
+        }
+        let slots: Vec<usize> = spare.iter().filter_map(|i| ways.get(*i)).map(|w| w.slot).collect();
+        let gone = |p: &Place| p.slot.is_some_and(|s| slots.contains(&s));
+        if self.places.iter().any(|v| !v.places.is_empty() && v.places.iter().all(gone)) {
+            return false;
+        }
+        let left = ways.iter().enumerate().filter(|(i, _)| !spare.contains(i)).map(|(_, w)| *w).collect();
+        follow(left, self.mode).gaps.len() < self.travel.gaps.len()
+    }
+
+    fn stop_order(&self, passes: &[Vec<f64>], out: &mut Vec<Finding>) {
+        let members: Vec<Vec<usize>> = self.stops.visits.iter().map(|v| sources(v).iter().map(|s| s.0).collect()).collect();
+        let mut slots = members.concat();
+        slots.sort_unstable();
+        // The two halves of one stop, each on its own in the list.
+        let halves = self.halves(passes);
+        if !halves.is_empty() {
+            let mut order = members.clone();
+            let mut apart = vec![];
+            for (stop, platform) in &halves {
+                let moved = order.get_mut(*platform).map(std::mem::take).unwrap_or_default();
+                apart.extend(moved.iter().chain(members.get(*stop).into_iter().flatten()).copied());
+                if let Some(to) = order.get_mut(*stop) {
+                    to.extend(moved);
+                }
+            }
+            apart.sort_unstable();
+            let mut finding =
+                self.finding(35, Level::Warning, apart, "Stop position and platform of a stop are not next to each other in the route");
+            finding.fix = self.reordered(&slots, &order.concat()).and_then(|m| self.members_fix(m, false));
+            out.push(finding);
+            return;
+        }
+        let kept = in_order(passes);
+        let late: Vec<usize> =
+            kept.iter().zip(passes).enumerate().filter(|(_, (kept, p))| kept.is_none() && !p.is_empty()).map(|(v, _)| v).collect();
+        if late.is_empty() {
+            return;
+        }
+        let slots_of = |visits: &[usize]| {
+            let mut all: Vec<usize> = visits.iter().filter_map(|v| members.get(*v)).flatten().copied().collect();
+            all.sort_unstable();
+            all
+        };
+        let turned: Vec<Vec<f64>> = passes.iter().map(|p| p.iter().map(|at| -at).collect()).collect();
+        if misplaced(&turned) < late.len() {
+            out.push(self.finding(36, Level::Warning, slots_of(&late), "The ways run the wrong way past some of the stops of the route"));
+            return;
+        }
+        let mut finding = self.finding(34, Level::Warning, slots_of(&late), "Stops are not in the order in which the route passes them");
+        // One that is passed twice could go to either place.
+        if late.iter().all(|v| passes.get(*v).is_some_and(|p| p.len() == 1)) {
+            let mut at = f64::NEG_INFINITY;
+            // A stop the route doesn't serve stays behind the one before it.
+            let mut order: Vec<(f64, &Vec<usize>)> = vec![];
+            for (v, slots) in members.iter().enumerate() {
+                let own = kept.get(v).copied().flatten();
+                at = own.map_or(at, |own| own.max(at));
+                let single = late.contains(&v).then(|| passes.get(v).and_then(|p| p.first()).copied()).flatten();
+                order.push((single.unwrap_or(at), slots));
+            }
+            order.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let order: Vec<usize> = order.into_iter().flat_map(|(_, s)| s).copied().collect();
+            finding.fix = self.reordered(&slots, &order).and_then(|m| self.members_fix(m, false));
+        }
+        out.push(finding);
+    }
+
+    /// A stop position and a platform that belong together but are visits of their own.
+    fn halves(&self, passes: &[Vec<f64>]) -> Vec<(usize, usize)> {
+        let areas = |id: ObjectId| -> BTreeSet<ObjectId> {
+            let area = |p: &ObjectId| live(self.data, *p).is_some_and(|o| is(o, "public_transport", "stop_area"));
+            self.data.parents(id).map(|p| p.parent).filter(area).collect()
+        };
+        let name = |id: ObjectId| live(self.data, id).and_then(|o| tag(o, "name")).filter(|n| !n.is_empty());
+        let (mut stops, mut platforms) = (vec![], vec![]);
+        for (v, visit) in self.stops.visits.iter().enumerate() {
+            match visit.evidence {
+                Evidence::Stop(s) => stops.push((v, s.member.target)),
+                Evidence::Platform(s) => platforms.push((v, s.member.target)),
+                Evidence::Pair { .. } => {}
+            }
+        }
+        let same = |(v, stop): &(usize, ObjectId), (w, platform): &(usize, ObjectId)| {
+            let near = passes.get(*v).into_iter().flatten().any(|a| passes.get(*w).into_iter().flatten().any(|b| (a - b).abs() <= 50.));
+            near && (!areas(*stop).is_disjoint(&areas(*platform)) || name(*stop).is_some() && name(*stop) == name(*platform))
+        };
+        let pairs: Vec<(usize, usize)> =
+            stops.iter().flat_map(|s| platforms.iter().filter(move |p| same(s, p)).map(move |p| (s.0, p.0))).collect();
+        // Only where neither could belong to another.
+        let alone = |pair: &&(usize, usize)| pairs.iter().filter(|q| q.0 == pair.0 || q.1 == pair.1).count() == 1;
+        pairs.iter().filter(alone).copied().collect()
+    }
+
+    pub(crate) fn ends(&self, options: Options, out: &mut Vec<Finding>) {
+        let named: Vec<usize> = out.iter().filter(|f| f.route == self.id && f.test == 21).flat_map(|f| f.slots.clone()).collect();
+        let texts = [
+            [
+                "The way of the first stop is not in the route",
+                "The first stop of the route does not match the first way",
+                "Route should start with a stop position",
+                "First way needs to be split",
+            ],
+            [
+                "The way of the last stop is not in the route",
+                "The last stop of the route does not match the last way",
+                "Route should end with a stop position",
+                "Last way needs to be split",
+            ],
+        ];
+        // Which way is first isn't known before the ways are in order and run the right way.
+        let unordered = out.iter().any(|f| f.route == self.id && [4, 19, 36].contains(&f.test));
+        let count = self.stops.visits.len();
+        for (last, [absent, other, without, split]) in [false, true].into_iter().zip(texts) {
+            let v = if last { count.saturating_sub(1) } else { 0 };
+            let (Some(visit), Some(placed)) = (self.stops.visits.get(v), self.places.get(v)) else { continue };
+            let Some(way) = (if last { self.travel.ways.last() } else { self.travel.ways.first() }) else { continue };
+            let slots: Vec<usize> = sources(visit).iter().map(|s| s.0).collect();
+            if !self.served(v) {
+                let mut finding = self.finding(32, Level::Warning, slots, absent);
+                let near = roads_near(self.data, ground(visit.evidence), self.mode, 100.);
+                // The way of the stop, by preference one that joins the route.
+                let ends = way.through(None);
+                let joins = |p: &&Place| matches!(live(self.data, ObjectId::Way(p.way)).map(|o| &o.element), Some(Element::Way { nodes, .. }) if nodes.first().into_iter().chain(nodes.last()).any(|n| ends.contains(n)));
+                if let Some(add) = near.iter().find(joins).or(near.first()) {
+                    let mut members = self.members.to_vec();
+                    members.insert(way.slot + usize::from(last), Member { target: ObjectId::Way(add.way), role: Some(String::new()) });
+                    finding.fix = self.members_fix(members, false);
+                }
+                out.push(finding);
+                continue;
+            }
+            let on = placed.places.iter().find(|p| p.way == way.id);
+            let Some(place) = on else {
+                // Beside the junction the nearest way can be the next.
+                let reach = placed.places.iter().map(|p| p.metres).fold(0., f64::max) + SLACK;
+                let close = roads_near(self.data, ground(visit.evidence), self.mode, reach).iter().any(|p| p.way == way.id);
+                if !close && !unordered && !slots.iter().any(|s| named.contains(s)) {
+                    out.push(self.finding(22, Level::Warning, slots, other));
+                }
+                continue;
+            };
+            if !options.ends {
+                continue;
+            }
+            let along = place.spot.index as f64 + place.spot.t;
+            if place.why == Why::Near {
+                out.push(self.finding(6, Level::Warning, slots, without));
+            } else if !way.closed() && along > 0. && along < (way.nodes.len() - 1) as f64 {
+                out.push(self.finding(7, Level::Warning, vec![way.slot], split));
+            }
+        }
+    }
+
+    /// What the route's `ref` and mode say beside those of its stops and its line.
+    pub(crate) fn lines(&self, out: &mut Vec<Finding>) {
+        let plain = |s: &str| s.trim().to_lowercase();
+        let Some(own) = tag(self.object, "ref").map(plain).filter(|r| !r.is_empty()) else { return };
+        let lacking: Vec<usize> = (self.stops.visits.iter().flat_map(sources))
+            .filter(|(_, target)| {
+                let refs = live(self.data, *target).and_then(|o| tag(o, "route_ref"));
+                refs.is_some_and(|refs| !refs.split([';', ',']).any(|r| plain(r) == own))
+            })
+            .map(|(slot, _)| slot)
+            .collect();
+        if !lacking.is_empty() {
+            let mut finding = self.finding(23, Level::Warning, lacking, "The route_ref of these stops doesn't have the route's ref: {ref}");
+            finding.args = vec![("ref", tag(self.object, "ref").unwrap_or_default().to_owned())];
+            out.push(finding);
+        }
+        let masters: BTreeSet<ObjectId> = self.data.parents(self.object.id()).map(|p| p.parent).collect();
+        for master in masters.into_iter().filter_map(|m| live(self.data, m)).filter(|m| is(m, "type", "route_master")) {
+            let differs = |a: Option<&str>, b: Option<&str>| matches!((a, b), (Some(a), Some(b)) if plain(a) != plain(b));
+            // 43b runs in the line 43.
+            let variant = |r: &str| {
+                own.strip_prefix(r).is_some_and(|rest| r.ends_with(|c: char| c.is_ascii_digit()) && rest.chars().all(char::is_alphabetic))
+            };
+            let mut keys: Vec<&str> = vec![];
+            if differs(tag(self.object, "route"), tag(master, "route_master")) {
+                keys.push("route");
+            }
+            if tag(master, "ref").map(plain).is_some_and(|r| !r.is_empty() && r != own && !variant(&r)) {
+                keys.push("ref");
+            }
+            let refs = self.object.tags.iter().filter(|(k, _)| k.starts_with("ref:"));
+            keys.extend(refs.filter(|(k, v)| differs(Some(v), tag(master, k))).map(|(k, _)| k.as_str()));
+            if let (false, ObjectId::Relation(id)) = (keys.is_empty(), master.id()) {
+                let mut finding =
+                    self.finding(37, Level::Warning, vec![], "Route in the route_master of another line: {master} differs in {keys}");
+                finding.args = vec![("master", id.to_string()), ("keys", keys.join(", "))];
+                out.push(finding);
+            }
+        }
+    }
+}
+
+fn misplaced(passes: &[Vec<f64>]) -> usize {
+    in_order(passes).iter().zip(passes).filter(|(kept, p)| kept.is_none() && !p.is_empty()).count()
+}
+
+fn open(way: &Way<'_>, direction: Direction, mode: Mode) -> bool {
+    passage(way.object, mode).get(direction).open()
+}
+
+/// What stands beside the road: the platform when there is one.
+fn ground(evidence: Evidence<'_>) -> ObjectId {
+    match evidence {
+        Evidence::Stop(s) | Evidence::Platform(s) => s.member.target,
+        Evidence::Pair { platform, .. } => platform.member.target,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::check::{Options, Report, check};
+    use rustgis_data::osm::{model::*, xml};
+    use rustgis_osm_editor::edit::Editor;
+
+    /// Ways 1 to 5 east along one street, nodes 1 to 6 some 111 m apart, platforms 11 to 15 beside
+    /// the middle of each, a spur 6 at node 3 and a route over `members`.
+    fn street(members: &str, more: &str) -> Result<xml::Document, String> {
+        let mut text = String::from("<osm version='0.6'>");
+        for n in 1..=6 {
+            text += &format!("<node id='{n}' lat='0' lon='0.00{n}'/>");
+        }
+        text += "<node id='7' lat='0.001' lon='0.003'/>";
+        for n in 1..=5 {
+            text += &format!(
+                "<node id='1{n}' lat='0.0001' lon='0.00{n}5'><tag k='public_transport' v='platform'/><tag k='name' v='S{n}'/></node>"
+            );
+            text += &format!("<way id='{n}'><nd ref='{n}'/><nd ref='{}'/><tag k='highway' v='primary'/></way>", n + 1);
+        }
+        text += "<way id='6'><nd ref='3'/><nd ref='7'/><tag k='highway' v='primary'/></way><relation id='9'>";
+        for m in members.split(' ') {
+            let (kind, role) = if m.len() == 2 { ("node", "platform") } else { ("way", "") };
+            text += &format!("<member type='{kind}' ref='{m}' role='{role}'/>");
+        }
+        text += &format!(
+            "<tag k='type' v='route'/><tag k='route' v='bus'/><tag k='ref' v='43b'/><tag k='public_transport:version' v='2'/>{more}</osm>"
+        );
+        xml::read(text.as_bytes()).map_err(|e| e.to_string())
+    }
+
+    fn report(data: &Snapshot) -> Result<Report, String> {
+        check(data, None, Options { ends: false }, &|| true).ok_or("stopped".into())
+    }
+
+    fn members(data: &Snapshot) -> String {
+        let Some(Element::Relation { members, .. }) = data.get(ObjectId::Relation(9)).map(|o| &o.element) else { return String::new() };
+        let ids = members.iter().map(|m| xml::identity(m.target).1.to_string());
+        ids.collect::<Vec<_>>().join(" ")
+    }
+
+    /// The tests that report, the members after the first fix, and that nothing is left then.
+    fn fixed(before: &str, more: &str, tests: &[u8], after: &str) -> Result<(), String> {
+        let doc = street(before, more)?;
+        let old = xml::write(&doc).map_err(|e| e.to_string())?;
+        let found = report(&doc.snapshot)?;
+        assert_eq!(found.findings.iter().map(|f| f.test).collect::<Vec<_>>(), tests, "{before}: {found:?}");
+        let fix = found.findings.first().and_then(|f| f.fix.clone()).ok_or("no fix")?;
+        let mut editor = Editor::new(doc)?;
+        editor.apply(fix.edits(&editor.document().snapshot)?)?;
+        assert_eq!(members(&editor.document().snapshot), after, "{before}");
+        assert_eq!(report(&editor.document().snapshot)?.findings, [], "{before}");
+        assert!(editor.undo());
+        assert_eq!(xml::write(editor.document()).map_err(|e| e.to_string())?, old);
+        Ok(())
+    }
+
+    const END: &str = "</relation>";
+
+    #[test]
+    fn each_fault_of_order_is_found_and_put_right() -> Result<(), String> {
+        for good in ["11 13 15 1 2 3 4 5", "15 13 11 5 4 3 2 1", "11 15 1 2 6 6 3 4 5"] {
+            assert_eq!(report(&street(good, END)?.snapshot)?.findings, [], "{good}");
+        }
+        // Sorting, with the stops telling which end is first.
+        fixed("11 13 15 1 2 4 3 5", END, &[4], "11 13 15 1 2 3 4 5")?;
+        fixed("11 13 15 4 2 5 1 3", END, &[4], "11 13 15 1 2 3 4 5")?;
+        fixed("15 13 11 1 3 2 4 5", END, &[4], "15 13 11 5 4 3 2 1")?;
+        let tag = "<tag k='fixme:relation' v='order members'/></relation>";
+        fixed("11 15 1 3 2 4 5", tag, &[4, 18], "11 15 1 2 3 4 5")?;
+        fixed("11 15 1 2 3 4 5", tag, &[18], "11 15 1 2 3 4 5")?;
+        // A way missing, and one too many.
+        fixed("11 15 1 2 4 5", END, &[20], "11 15 1 2 3 4 5")?;
+        fixed("11 15 1 2 6 3 4 5", END, &[33], "11 15 1 2 3 4 5")?;
+        // Stops out of order, and past the end of the ways.
+        fixed("11 14 13 15 1 2 3 4 5", END, &[34], "11 13 14 15 1 2 3 4 5")?;
+        fixed("11 13 15 1 2 3 4", END, &[32], "11 13 15 1 2 3 4 5")?;
+        Ok(())
+    }
+
+    #[test]
+    fn what_cannot_be_put_right_has_no_fix() -> Result<(), String> {
+        for (members, tests) in [("11 12 14 15 5 4 3 2 1", &[36][..]), ("12 14 1 2 3 4", &[22]), ("13 15 1 2 3 4 5", &[22])] {
+            let found = report(&street(members, END)?.snapshot)?.findings;
+            assert_eq!(found.iter().map(|f| f.test).collect::<Vec<_>>(), tests, "{members}: {found:?}");
+            assert!(found.iter().all(|f| f.fix.is_none()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_line_of_a_route_and_twins() -> Result<(), String> {
+        let master = |tags: &str| {
+            format!(
+                "</relation><relation id='10'><member type='relation' ref='9' role=''/><tag k='type' v='route_master'/>{tags}</relation>"
+            )
+        };
+        for (tags, tests) in [
+            ("<tag k='ref' v='43'/><tag k='route_master' v='bus'/>", &[][..]),
+            ("<tag k='ref' v='4'/>", &[37]),
+            ("<tag k='ref' v='43b'/><tag k='route_master' v='tram'/>", &[37]),
+        ] {
+            let found = report(&street("11 15 1 2 3 4 5", &master(tags))?.snapshot)?.findings;
+            assert_eq!(found.iter().map(|f| f.test).collect::<Vec<_>>(), tests, "{tags}");
+        }
+        let walk = |id: i64, way: i64| {
+            format!(
+                "<relation id='{id}'><member type='way' ref='{way}' role=''/><tag k='type' v='route'/><tag k='route' v='foot'/></relation>"
+            )
+        };
+        for (way, tests) in [(1, &[31][..]), (2, &[])] {
+            let found = report(&street("11 15 1 2 3 4 5", &format!("</relation>{}{}", walk(20, 1), walk(21, way)))?.snapshot)?.findings;
+            assert_eq!(found.iter().map(|f| f.test).collect::<Vec<_>>(), tests);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_ends_are_optional() -> Result<(), String> {
+        let doc = street("11 15 1 2 3 4 5", END)?;
+        let found = check(&doc.snapshot, None, Options::default(), &|| true).ok_or("stopped")?.findings;
+        assert_eq!(found.iter().map(|f| f.test).collect::<Vec<_>>(), [6, 6]);
+        Ok(())
+    }
+}

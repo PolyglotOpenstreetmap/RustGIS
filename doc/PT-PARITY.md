@@ -7,40 +7,40 @@ What the JOSM plugin does and where RustGIS stands. The baseline is plugin `mast
 changes are added at the end by pull request number. [PT-ORIGIN.md](PT-ORIGIN.md) says what
 may be ported.
 
-Status: **–** not started, **part** partly there, **done**.
+Status: **–** not started, **rule** the check and its fix exist but nothing shows them yet, **part** partly there, **done**.
 
 ## Checks (phase 2 unless noted)
 
 | Test | Subject | Fix in the plugin | Status |
 | ---: | --- | --- | --- |
-| 1 | Route type doesn't match the road | open the route | – |
-| 2 | Road under construction | open the route | – |
-| 3 | Oneway passed in the wrong direction | open the route | – |
-| 4 | Gap that sorting closes | sort | – |
-| 5 | Roles don't match tags | none | – |
-| 6 | Route should start and end at a stop position | open the route | – |
-| 7 | First or last way needs a split | none | – |
-| 8 | Stop position not on a way | none | – |
-| 9 | Platform is part of a way | make it a stop position | – |
-| 10 | Stop not served | open with the stop selected | – |
+| 1 | Route type doesn't match the road | open the route | rule |
+| 2 | Road under construction | open the route | rule |
+| 3 | Oneway passed in the wrong direction | open the route | rule |
+| 4 | Gap that sorting closes | sort | rule |
+| 5 | Roles don't match tags | none | rule |
+| 6 | Route should start and end at a stop position | open the route | rule |
+| 7 | First or last way needs a split | none | rule |
+| 8 | Stop position not on a way | none | rule |
+| 9 | Platform is part of a way | make it a stop position | rule |
+| 10 | Stop not served | open with the stop selected | rule |
 | 11–13 | Ways between two stops: one, several or no fixes | replace the stretch | – |
 | 14–17 | Stop areas (optional) | none | – |
-| 18 | `fixme:relation=order members` | sort | – |
-| 19 | Sorting closes some gaps | sort | – |
-| 20 | One way missing | add it | – |
-| 21 | `from` and `to` differ from the stop names | none | – |
-| 22 | First or last stop not on the first or last way | open the route | – |
-| 23 | `route_ref` differs from the routes | none | – |
+| 18 | `fixme:relation=order members` | sort | rule |
+| 19 | Sorting closes some gaps | sort | rule |
+| 20 | One way missing | add it | rule |
+| 21 | `from` and `to` differ from the stop names | none | rule |
+| 22 | First or last stop not on the first or last way | open the route | rule |
+| 23 | `route_ref` differs from the routes | none | rule |
 | 24–26 | Comparison with a GPX track (phase 5) | mark as false positive (25) | – |
 | 27–29 | Comparison with a GTFS variant (phase 8) | add or review stops | – |
 | 30 | Gap in a bicycle, foot or horse route (optional) | none | – |
-| 31 | Duplicate bicycle, foot or horse route | none | – |
-| 32 | Way of the first or last stop not in the route | add it | – |
-| 33 | One or two ways too many at a gap | remove them | – |
-| 34 | Stops not in travel order | order the stops | – |
-| 35 | Stop position and platform apart | order the stops | – |
-| 36 | Ways run the wrong way past stops | none | – |
-| 37 | Route in the route master of another line | none | – |
+| 31 | Duplicate bicycle, foot or horse route | none | rule |
+| 32 | Way of the first or last stop not in the route | add it | rule |
+| 33 | One or two ways too many at a gap | remove them | rule |
+| 34 | Stops not in travel order | order the stops | rule |
+| 35 | Stop position and platform apart | order the stops | rule |
+| 36 | Ways run the wrong way past stops | none | rule |
+| 37 | Route in the route master of another line | none | rule |
 
 ## Everything else
 

@@ -42,6 +42,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("tiles", 2),
     ("keychain", 2),
     ("render", 3),
+    ("transit", 3),
     ("geolibre", 3),
     ("plugins", 3),
     ("engine", 4),
