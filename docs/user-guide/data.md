@@ -49,7 +49,8 @@ database or a file read through GDAL) asks which to add when it is picked, dropp
 double-clicked in the Browser: **Choose Layers** lists them, all ticked, with **Select All**,
 **Select None** and a filter for a long list. Turn **Ask Which Layers to Add** off in the Add Data
 menu to add every layer, as before. Scripts pick one with `layer.addData`'s `"layer"`;
-`info.fileLayers` lists them.
+`info.fileLayers` lists them. A File Geodatabase added whole (everything ticked) puts the layers
+of each feature dataset in a group named after it.
 A DXF drawing opens **Import DXF** when it is picked, dropped or double-clicked: it asks for the
 coordinate system the drawing's coordinates are in (the map's, to start with; blank keeps them as
 they are) and whether its blocks (图块) are drawn. Drawings dropped together ask one after the
@@ -61,9 +62,10 @@ You can also put each set in a separate folder.
 
 A KML, KMZ, GPX, OpenStreetMap, DXF, LandXML or GeoRSS file, a zip of Shapefiles or a File
 Geodatabase that RustGIS reads itself, with layers of several geometry types, adds its polygons
-first and its points last, so its points are drawn on top, and a KML's ground overlays go under
-them. A name given goes to the first map layer added, the bottom one (a standalone table only gets
-it when the file has no map layer). A GeoPackage adds its tables in name order, and a file read
+first and its points last, so its points are drawn on top (in a geodatabase with feature
+datasets, within each dataset), and a KML's ground overlays go under them. A name given goes to the
+first map layer added, the bottom one (a standalone table only gets it when the file has no map
+layer). A GeoPackage adds its tables in name order, and a file read
 through GDAL keeps its layers in the file's order and orders only the types within each layer.
 GeoPackage attribute-only tables are not supported. Adding a whole file reports their count in one
 notice. Tile and other unsupported GeoPackage contents are also counted by type. The omission counts
@@ -479,6 +481,10 @@ FROM read_parquet('s3://overturemaps-us-west-2/release/2026-09-23.1/theme=places
 WHERE bbox.xmin BETWEEN -83.95 AND -83.89 AND bbox.ymin BETWEEN 35.94 AND 35.98
 ```
 
+A KML read with `ST_Read`, including one inside a KMZ (`/vsizip/places.kmz/doc.kml`), may give only
+each placemark's name and description, without its ExtendedData fields; `layer.addSql` says so.
+**Add Data** reads those fields, up to its size limit.
+
 The first geometry column becomes the layer's geometry; other columns become its attributes (types
 RustGIS doesn't read, such as lists, as text). `DATE` columns become dates, `TIMESTAMP` columns
 date-times without a zone and `TIMESTAMPTZ` columns instants in UTC; a `TIMESTAMP_NS` is a
@@ -552,10 +558,12 @@ uses TLS but doesn't check the server's certificate. On networks you don't trust
 web's roots. `disable` turns TLS off. The connection is a libpq connection string
 (`host=localhost port=5432 dbname=gis user=postgres`) or a `postgresql://user@host/dbname`
 address; what it leaves out comes from `PGHOST`, `PGPORT`, `PGUSER` and `PGDATABASE`, as with
-libpq. **List Tables** (`info.databaseTables`) shows the tables and views with a geometry or
-geography column, and every one of them becomes a layer unless one is chosen (`table`,
-`schema.table`, or `table:column` for one of several geometry columns). The connection is read
-only.
+libpq. Multiple hosts can be listed and optionally ordered with `load_balance_hosts=random`, and
+an explicit `password` in the connection string takes precedence over `PGPASSWORD` and the
+password file (matched per host), as in libpq. **List Tables** (`info.databaseTables`) shows the
+tables and views with a geometry or geography column, and every one of them becomes a layer unless
+one is chosen (`table`, `schema.table`, or `table:column` for one of several geometry columns).
+The connection is read only.
 
 A table of more than 100,000 rows (or any, with `"stream": true`) is read in place a view at a
 time, like a large GeoParquet: the view's box is matched against the column's spatial index, and
@@ -1041,10 +1049,13 @@ are looked up, each distinct address once. The result is a new point layer holdi
 plus `geocoded`, what the geocoder called the place, and a text field `match_status`:
 
 - `matched`: the geocoder returned a usable point for the row's address.
-- `unmatched`: the row has no usable point, including an empty address or a failed lookup.
+- `unmatched`: the geocoder returned no place, or the row's address is empty.
+- `failed`: the lookup failed (a timeout, a refusal, or no place with a usable position), or the address
+  was not sent: it is too long, or the run stopped after repeated errors.
 
-Rows that weren't found stay in its table without a point, and a notice counts them; filter
-`match_status = 'unmatched'` to review them. A field of the same name in the input is kept, and
+Rows without a point stay in its table. One notice counts the `unmatched` rows, another the distinct
+addresses that failed; filter
+`match_status = 'unmatched'` or `match_status = 'failed'` to review them. A field of the same name in the input is kept, and
 the generated field gets underscores appended until its name is unique (`match_status_`,
 `match_status__`, and so on); filter the generated field. `matched` means the geocoder returned a point, not that
 it is the exact address: it may be placed along the street or at a broader place. The geocoders
@@ -1956,7 +1967,7 @@ rustgis-cli run --data Reflectance.tif --cmd 'share.exportRaster={"layer":"Refle
 
 GeoTIFFs may be regular or cloud-optimised: grey, RGB(A), palette (coloured by the file's colour
 table, as land cover such as the NLCD is) or multiband, of any pixel type, tiled or striped, and
-compressed with Deflate, LZW, PackBits, JPEG, Zstandard or LERC (alone, or wrapped in Deflate or
+compressed with Deflate, LZW, PackBits, JPEG, WebP, Zstandard or LERC (alone, or wrapped in Deflate or
 Zstandard, as GDAL writes it; samples LERC marks invalid are no-data, and an alpha GDAL kept as
 LERC's mask is put back). JPEG-compressed YCbCr images are shown
 as RGB; other YCbCr and CMYK images aren't read. A rotated or skewed image is resampled (nearest pixel)
@@ -2645,10 +2656,15 @@ the styles without what they use. Other style files are written as before.
 Packages are zip files. Project and map packages can newly embed a combined 512 MiB of linked
 raster files on the desktop (128 MiB in the web app); a raster that doesn't fit stays linked.
 Already embedded uploads are retained. Local streamed vector files, databases and web layers
-stay linked to their sources. A mobile map package keeps only the visible layers and simplifies their
-geometry, for phones and tablets; what simplifying changes or leaves alone (a latitude past a pole
-taken as the pole, a one-vertex line part left out, a feature left as it was or too intricate to
-simplify whole) is said, as Simplify says it. Styles can also be imported from the layers of a
+stay linked to their sources. A mobile map package keeps visible layers and the hidden layers
+that terrain, block diagrams, labels and masks depend on. Those layers stay hidden, but their
+data may be included in the package. Where a block needs a unique layer name, the package keeps matching
+layers together so a duplicate name stays ambiguous.
+
+For phones and tablets the package simplifies geometry. It reports what simplifying changes
+or leaves alone (a latitude past a pole taken as the pole, a one-vertex line part left out,
+a feature left as it was or too intricate to
+simplify whole), as Simplify does. Styles can also be imported from the layers of a
 layer file, map file or project. Data › Layer Templates adds empty layers with ready-made schemas
 (places, routes, areas, observations…) to draw into. Add Folder connects a folder to the Browser,
 which also lists the project's layouts, styles and tasks. A task's steps each run a command; New Task

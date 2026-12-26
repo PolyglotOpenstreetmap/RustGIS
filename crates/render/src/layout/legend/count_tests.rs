@@ -145,6 +145,7 @@ fn asked(all_classes: bool, show_no_data: bool, show_counts: bool) -> LegendAske
         class_labels: &NO_CLASS_LABELS,
         hidden_classes: &NO_HIDDEN_CLASSES,
         headings: &[],
+        class_details: None,
         patches: &NO_PATCHES,
         show_counts,
         sizes: Default::default(),
@@ -161,10 +162,10 @@ fn texts(map: &mut Map, asked: &LegendAsked) -> Option<Vec<String>> {
     asked_rows(map, 1e6, asked, |rows, _| {
         rows.iter()
             .map(|r| match r {
-                LegendRow::Head(n) => n.to_string(),
+                LegendRow::Head(n, ..) => n.to_string(),
                 LegendRow::Plain(_, n, _) => n.to_string(),
                 LegendRow::Class(_, e, _) => e.label.clone(),
-                LegendRow::Picture(_) => "picture".into(),
+                LegendRow::Picture(..) => "picture".into(),
                 LegendRow::Sizes(..) => "sizes".into(),
                 LegendRow::Heat(..) => "heat".into(),
                 LegendRow::Break | LegendRow::OneRow => "break".into(),
@@ -469,6 +470,7 @@ fn counts_page(all_classes: bool) -> rustgis_map::layout::Layout {
             class_labels: Default::default(),
             hidden_classes: Default::default(),
             headings: Default::default(),
+            class_details: Default::default(),
             patches: Default::default(),
             show_counts: rustgis_map::layout::FeatureCounts::from_shown(true),
             subtitle: Default::default(),

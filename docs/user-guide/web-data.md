@@ -119,16 +119,19 @@ choose **Download selected** and a folder. Each ticked item saves the asset chos
 with progress by file and Cancel. Cancelling removes what that run had saved. Each file's name ends
 in a short code made from its address, so files from different places don't overwrite each other;
 a file already downloaded from the same address is kept and not fetched again, and a notice says
-how many. A very long name is cut short, and a notice says so. Items that fail are named in
-a notice and the others are saved. A file over 16 GiB is not downloaded. Each file is written to
-disk as it arrives, so a large one doesn't fill memory, and Cancel is looked at between its chunks.
-A file may take 30 minutes at most, so a very large one needs a fast link (16 GiB in that time is
-about 9 MB a second). On macOS and Linux, each file is created readable by you alone (on Windows it
-inherits the folder's access rules). If the app is closed in the middle of one, its unfinished file
-stays in the folder under a name that starts with a dot and ends in `.tmp`: delete it. An item on a
-private network that has no address of its own can't be ticked. The files are saved, not added to
-the map: add them with **Add Data**. When a saved connection is picked for the API, its login is
-sent for the items and files at the connection's own address, and for no other address.
+how many. A very long name is cut short, and a notice says so. Up to four files arrive at once
+(fewer with a lower thread setting), and a server that asks to be left alone for up to 30 seconds
+(a 429 or 503 that says how long) is waited for once; the files, the list and the answer are those
+of one at a time. Items that fail are named in a notice and the others are saved. A file over
+16 GiB is not downloaded. Each file is written to disk as it arrives, so a large one doesn't fill
+memory, and Cancel is looked at between its chunks. A file may take 30 minutes at most, so a very
+large one needs a fast link (16 GiB in that time is about 9 MB a second). On macOS and Linux, each
+file is created readable by you alone (on Windows it inherits the folder's access rules). If the
+app is closed in the middle of one, its unfinished file stays in the folder under a name that
+starts with a dot and ends in `.tmp` or `.part`: delete it. An item on a private network that has
+no address of its own can't be ticked. The files are saved, not added to the map: add them with
+**Add Data**. When a saved connection is picked for the API, its login is sent for the items and
+files at the connection's own address, and for no other address.
 
 From the command line or Python it is `stac.download`, with `items` (as `stac.search` returns
 them, or `{"url": …}`), an optional `asset` key and a `folder`. Add `"list": "mosaic.json"` and it
@@ -156,10 +159,20 @@ rustgis-cli run --cmd 'stac.download={"items":[…],"folder":"tiles","list":"mos
 ```
 
 - The tiles must be files on this computer, in one coordinate system, with the same bands,
-  colours, no-data value and cell type; each
-  item gives its `data` asset (or, with no `data` asset, its first GeoTIFF), or the asset named by
-  `asset`. A tile that can't be read, or an item with no usable file, is named in a notice and the
-  rest are shown. Where tiles overlap with different values, a notice says how many.
+  colours, no-data value, cell type, bit depth, scales and band descriptions; each
+  item gives its `data` asset (or, with no `data` asset, its one GeoTIFF), or the asset named by
+  `asset`, matched exactly. An item with several GeoTIFFs and no `data` asset is left out: name
+  the one to read with `asset`. A tile that can't be read, an item with no usable file, and a tile
+  much smaller than the mosaic's cells, which no cell shows, are named in a notice and the rest
+  are shown. A tile with a world file beside it is placed by its own coordinates, and a notice says
+  when its world file places it elsewhere; a tile placed only by a world file is left out. Where
+  tiles overlap with different values, a notice says how many. The whole, gaps between tiles
+  included, holds at most 120 million values. A `crs` given for the list is ignored, as the tiles
+  give their own, and a notice says so.
+- `stac.download` saves the list only where it looked: never through a link, over a file made
+  there while the files were fetched, or over a downloaded file whose name differs in case only;
+  and only as large as `stac.addMosaic` reads back (64 MB). A file one download reused is left
+  in place when another run that made it is cancelled.
 - When the tiles hold more cells than a screen needs, the layer is an **overview**: a notice says
   its size and the full size, and zooming in doesn't read the tiles again at full detail.
   Statistics and built-in tools see the overview. GeoLibre suite tools refuse the mosaic because
@@ -668,8 +681,10 @@ The token is kept until RustGIS closes, unless you tick **Remember on this compu
 default; `earthdata.login` with `"remember": true`). The desktop app then keeps it in the system's
 credential store (macOS Keychain, Windows Credential Manager, or the Secret Service on Linux) and
 reads it back the next time it is needed: when the pane opens or a file is read from a data
-server. A token saved without the box ticked deletes the one remembered before. An expired token
-is forgotten, here and in the credential store, and the pane asks for a new one.
+server. A token saved without the box ticked deletes the one remembered before. A token other than
+the one kept, or given when none is kept, empties the download cache, so what was read before is
+read again when next needed. An expired token is forgotten, here and in the credential store, and the pane asks for a
+new one.
 `earthdata.status` reports whether a token is kept, its expiry, whether it is remembered and
 whether an expired one was forgotten; `earthdata.logout` (**Remove token**) forgets it, deletes
 the remembered one and empties the download cache, so files and documents read with the token

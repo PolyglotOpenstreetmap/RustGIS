@@ -247,14 +247,14 @@ fn a_scan_on_an_engineering_map_is_not_placed_on_the_globe() {
     let points = json!({"layer": "scan", "points": [[0, 0, 10.0, 50.0], [2, 2, 10.1, 49.9]]});
     let e = s.run("raster.georeference", &points).unwrap_err();
     assert!(e.contains("can't show it placed by longitude/latitude"), "{e}");
-    let scan = s.map().layer_by_name("scan").unwrap().raster.as_ref().unwrap().data.clone().unwrap();
+    let scan = s.map().layer_by_name("scan").unwrap().raster.as_ref().unwrap().preview_ok("test fixture").cloned().unwrap();
     assert!(!scan.georeferenced);
     assert_eq!(s.map().projection, Projection::Engineering);
     // Fitted to the view, it is placed in the drawing's metres, on the drawing's map.
     s.view_size = (800.0, 600.0);
     s.run("raster.georeference", &json!({"layer": "scan", "extent": "view"})).unwrap();
     let layer = s.map().layer_by_name("scan").unwrap();
-    let scan = layer.raster.as_ref().unwrap().data.clone().unwrap();
+    let scan = layer.raster.as_ref().unwrap().preview_ok("test fixture").cloned().unwrap();
     assert!(scan.georeferenced);
     assert_eq!(scan.crs, Crs::Engineering);
     assert_eq!(crate::cmd::navigate::placed_system(layer), Some(Crs::Engineering));
@@ -270,11 +270,7 @@ fn a_linked_table_now_read_as_a_drawing_is_not_reopened_in_place() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("pts.gpkg");
     let mut pts = rustgis_data::Dataset::new("pts", GeometryType::Point, vec![]);
-    pts.features.push_row(rustgis_data::Feature {
-        id: 1,
-        geometry: Some(Geometry::Point(rustgis_geom::Coord::new(7.4, 47.0))),
-        attrs: vec![],
-    });
+    pts.features.push_row(rustgis_data::Feature::new(1, Some(Geometry::Point(rustgis_geom::Coord::new(7.4, 47.0))), vec![]));
     rustgis_data::source::gpkg::write_in(&pts, &path, Crs::LonLat).unwrap();
     let mut s = Session::new(Project::default());
     s.run("layer.addData", &json!({"path": path, "stream": true})).unwrap();
@@ -297,11 +293,7 @@ fn an_editable_table_now_read_as_a_drawing_is_not_reloaded_onto_its_map() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("pts.gpkg");
     let mut pts = rustgis_data::Dataset::new("pts", GeometryType::Point, vec![]);
-    pts.features.push_row(rustgis_data::Feature {
-        id: 1,
-        geometry: Some(Geometry::Point(rustgis_geom::Coord::new(7.4, 47.0))),
-        attrs: vec![],
-    });
+    pts.features.push_row(rustgis_data::Feature::new(1, Some(Geometry::Point(rustgis_geom::Coord::new(7.4, 47.0))), vec![]));
     rustgis_data::source::gpkg::write_in(&pts, &path, Crs::LonLat).unwrap();
     let mut s = Session::new(Project::default());
     s.run("gpkg.addLayer", &json!({"path": path, "table": "pts", "name": "P"})).unwrap();
@@ -509,7 +501,7 @@ fn an_engineering_grid_stays_off_the_globe() {
     std::fs::write(&asc, "ncols 2\nnrows 2\nxllcorner 0\nyllcorner 5000000\ncellsize 10\n1 2\n3 4\n").unwrap();
     s.run("layer.addData", &json!({"path": asc, "crs": "ENGINEERING"})).unwrap();
     let grid = s.map().layer_by_name("grid").unwrap();
-    assert_eq!(grid.raster.as_ref().unwrap().data.as_ref().unwrap().crs, Crs::Engineering);
+    assert_eq!(grid.raster.as_ref().unwrap().preview_ok("test fixture").unwrap().crs, Crs::Engineering);
     let tiles =
         json!({"tool": "rasterToPmtiles", "params": {"input": "grid", "minZoom": 0, "maxZoom": 2, "output": dir.file("grid.pmtiles")}});
     assert!(s.run("gp.run", &tiles).unwrap_err().contains("no place on the globe"));

@@ -78,7 +78,7 @@ pub(super) fn prepare(s: &Session, p: &Value) -> Result<Plan, String> {
             raster.path.as_deref().ok_or("the in-place raster has no source file")?,
         ),
         name: layer.name.clone(),
-        raster: raster.data.clone().ok_or("raster pixels are not loaded")?,
+        raster: raster.preview_ok("zone sampling uses the tile reader where available").cloned().ok_or("raster pixels are not loaded")?,
         crs,
         rings,
         #[cfg(not(target_arch = "wasm32"))]
@@ -601,7 +601,7 @@ mod tests {
         std::fs::write(path, bytes).map_err(|e| e.to_string())?;
         let revision = rustgis_data::raster::FileRevision::of(path).ok_or("no source revision")?;
         let held = s.map_mut().layer_mut(layer).and_then(|l| l.raster.as_mut()).and_then(|r| r.data.as_mut()).ok_or("no held raster")?;
-        Arc::make_mut(held).set_source_revision(revision);
+        held.update("preparing raster test data", |raster| raster.set_source_revision(revision));
         Ok(())
     }
 
@@ -644,7 +644,11 @@ mod tests {
             ]]
         };
         let parts = vec![square(10.004, 45.996), square(15.164, 40.836), square(10.004, 45.996), square(16., 45.), square(11., 40.)];
-        s.map_mut().layer_mut(polygon).unwrap().dataset.features.set_geometry(0, Some(Geometry::Polygon(parts)));
+        s.map_mut().layer_mut(polygon).unwrap().dataset.features.set_geometry(
+            0,
+            Some(Geometry::Polygon(parts)),
+            &mut rustgis_data::ZmDrops::default(),
+        );
         let plan = prepare(&s, &json!({"layer":id,"zone":"zone"})).unwrap();
         let info = cog::area::info_blocking(&path).unwrap();
         let mut scan = Scan::new(plan, info).unwrap();
@@ -895,7 +899,7 @@ mod tests {
             let done = ahead.run(&control).unwrap();
             match changed {
                 "polygon" => {
-                    s.map_mut().layer_mut(polygon).unwrap().dataset.features.set_geometry(0, None);
+                    s.map_mut().layer_mut(polygon).unwrap().dataset.features.set_geometry(0, None, &mut rustgis_data::ZmDrops::default());
                 }
                 "selection" => {
                     s.map_mut().layer_mut(polygon).unwrap().selection = vec![1];

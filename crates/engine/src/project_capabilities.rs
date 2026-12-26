@@ -70,6 +70,12 @@ impl Project {
         if !required.contains(&super::POLYGON_ON_LEFT) && self.tables.iter().any(|t| t.dataset.polygon_on_left) {
             required.push(super::POLYGON_ON_LEFT);
         }
+        if !required.contains(&super::FEATURE_HEIGHTS)
+            && (self.tables.iter().any(|t| t.dataset.saves_zm())
+                || self.offline_areas.iter().flat_map(|a| &a.conflicts).any(|c| c.z.is_some() || c.m.is_some()))
+        {
+            required.push(super::FEATURE_HEIGHTS);
+        }
         if !required.contains(&super::DBF_ENCODING) && self.tables.iter().any(|t| t.dataset.dbf_encoding.is_some()) {
             required.push(super::DBF_ENCODING);
         }
@@ -860,6 +866,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("geotiff-crs", command_gives_geotiff_crs),
     ("slope-percent", command_uses_percent_slope),
     ("terrain-method", command_uses_terrain_method),
+    ("terrain-edges", command_uses_terrain_edges),
     ("layer-credit", command_sets_layer_credit),
     (super::ATTENTION_EXCLUSIONS, command_uses_attention_exclusions),
     ("tabulate-intersection-unit", command_uses_tabulate_unit),
@@ -915,6 +922,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-legend-class-labels", command_uses_legend_class_labels),
     ("layout-legend-hidden-classes", command_uses_legend_hidden_classes),
     ("layout-legend-headings", command_uses_legend_headings),
+    ("layout-legend-class-titles", command_uses_legend_class_titles),
     ("layout-legend-patches", command_uses_legend_patches),
     ("layout-legend-counts", command_uses_legend_counts),
     ("layout-legend-subtitle", command_uses_legend_subtitle),
@@ -965,8 +973,11 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     (super::LINE_ARROWS, command_draws_arrows),
     ("layer-glow", command_casts_glow),
     ("layer-tone", command_sets_tone),
+    ("layer-tone-mask", command_masks_tone),
     ("tile-resampling", command_resamples_tiles),
     ("tile-mask", command_masks_tiles),
+    ("earth-engine-source", command_computes_in_earth_engine),
+    ("earth-engine-composite", command_composites_in_earth_engine),
     ("raster-scaled", command_scales_tiles),
     ("scan-exif", command_imports_jpeg),
     ("scan-fit", command_keeps_scan_fit),
@@ -1435,6 +1446,16 @@ fn command_sets_tone(id: &str, params: &Value) -> bool {
     }
 }
 
+/// A saved `layer.tone` step that masks the tone or takes its mask off (#5200): an older reader
+/// passes the key over, so the tone would cover the whole layer.
+fn command_masks_tone(id: &str, params: &Value) -> bool {
+    match id {
+        "layer.tone" => params.get("mask").is_some(),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_masks_tone)),
+        _ => false,
+    }
+}
+
 /// A saved `layer.mask` that masks by a raster's values (#3147): an older reader refuses the
 /// object, so the step fails where it would mask.
 fn command_masks_by_raster(id: &str, params: &Value) -> bool {
@@ -1562,6 +1583,23 @@ fn command_masks_tiles(id: &str, params: &Value) -> bool {
     match id {
         "map.setTiles" | "map.addTiles" | "service.add" => params.get("mask").and_then(Value::as_str).is_some_and(|n| !n.trim().is_empty()),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_masks_tiles)),
+        _ => false,
+    }
+}
+
+/// A reader can understand a saved expression without knowing how to build a composite.
+fn command_composites_in_earth_engine(id: &str, params: &Value) -> bool {
+    id == "ee.composite"
+        || (id == "script.run"
+            && params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_composites_in_earth_engine)))
+}
+
+/// A saved `ee.add` with an expression or `ee.renew` (#5550).
+fn command_computes_in_earth_engine(id: &str, params: &Value) -> bool {
+    match id {
+        "ee.add" => params.get("expression").is_some_and(|e| !e.is_null()),
+        "ee.renew" => true,
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_computes_in_earth_engine)),
         _ => false,
     }
 }
@@ -1870,6 +1908,26 @@ fn command_uses_legend_headings(id: &str, params: &Value) -> bool {
 /// Whether a layout element is a legend with headings.
 fn legend_has_headings(e: &rustgis_map::layout::Element) -> bool {
     e.kind.legend_has_headings()
+}
+
+/// A layout command that gives a legend's class a title (#5196): an older reader ignores
+/// `classDetails`, and a legend saved with them, writing the labels alone. `null`, a blank title and
+/// an empty object only take them off.
+fn command_uses_legend_class_titles(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => params.get("classDetails").and_then(Value::as_object).is_some_and(|layers| {
+            let mut classes = layers.values().filter_map(Value::as_object).flat_map(|c| c.values());
+            classes.any(|d| d.get("title").and_then(Value::as_str).is_some_and(|t| !t.trim().is_empty()))
+        }),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"class_details\""], legend_details_classes),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_class_titles)),
+        _ => false,
+    }
+}
+
+/// Whether a layout element is a legend that gives a class a code, title or text.
+fn legend_details_classes(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.legend_details_classes()
 }
 
 /// A layout command that gives a legend's layer or class a patch of its own (#3735): an older reader
@@ -3464,6 +3522,24 @@ fn command_uses_terrain_method(id: &str, params: &serde_json::Value) -> bool {
     }
 }
 
+/// A saved `raster.function` or `raster.functionChain` terrain step whose `computeEdges`
+/// evaluates to false (#5520): an older reader ignores `computeEdges` and computes the clamped
+/// or centre-filled edges. Uses [`crate::cmd::bool_param_value`] so it matches `cmd::b`.
+fn command_uses_terrain_edges(id: &str, params: &serde_json::Value) -> bool {
+    let empty = |p: &serde_json::Value| {
+        matches!(p.get("function").and_then(serde_json::Value::as_str), Some("slope" | "aspect" | "hillshade"))
+            && p.get("computeEdges").and_then(crate::cmd::bool_param_value) == Some(false)
+    };
+    match id {
+        "raster.function" => empty(params),
+        "raster.functionChain" => params.get("steps").and_then(serde_json::Value::as_array).is_some_and(|steps| steps.iter().any(empty)),
+        "script.run" => {
+            params.get("script").and_then(serde_json::Value::as_str).is_some_and(|s| script_uses(s, command_uses_terrain_edges))
+        }
+        _ => false,
+    }
+}
+
 /// Blank and km² unit choices need no capability.
 fn command_uses_tabulate_unit(id: &str, params: &Value) -> bool {
     tabulate_uses(id, params, |p| {
@@ -3798,7 +3874,15 @@ fn zarr_window(layer: &Layer) -> bool {
 /// read to scale whose file gives no scale reads the same either way, and needs nothing; one not
 /// read yet is counted, as its file may give one.
 fn raster_scaled(layer: &Layer) -> bool {
-    layer.raster.as_ref().is_some_and(|r| r.scaled && r.data.as_ref().is_none_or(|d| d.in_physical_units))
+    layer
+        .raster
+        .as_ref()
+        .is_some_and(|r| r.scaled && r.preview_ok("checking the displayed bands' units").is_none_or(|d| d.in_physical_units))
+}
+
+/// Whether a raster keeps the Earth Engine image and box its cells were read from (#5550).
+fn earth_engine_source(layer: &Layer) -> bool {
+    layer.raster.as_ref().is_some_and(|r| r.earth_engine.is_some())
 }
 
 /// Whether a scan keeps the control points it was fitted to (`raster.georeference` with
@@ -3845,6 +3929,19 @@ fn held_natively(ds: &rustgis_data::Dataset) -> bool {
 /// onto a source too, which an older reader would save again without.
 fn has_crs_block(ds: &rustgis_data::Dataset) -> bool {
     ds.crs_block.is_some()
+}
+
+/// Whether a layer is saved with heights or measures of its features' vertices (#726), in its
+/// features or in the features its archive of edits keeps: an older reader would open them in x
+/// and y alone and save the project again without them.
+fn saves_heights(layer: &Layer) -> bool {
+    layer.dataset.saves_zm()
+        || layer
+            .design
+            .archive
+            .iter()
+            .flatten()
+            .any(|entry| [&entry.before, &entry.after].into_iter().flatten().any(|feature| feature.zm().is_some()))
 }
 
 /// Whether a layer's labels follow a guide line layer (#2262): an older reader would drop the
@@ -4101,11 +4198,15 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (layer.glow.is_some(), "layer-glow"),
         // Its own tone (#5200): an older reader would draw it in its own colours and save it so.
         (layer.tone.is_some(), "layer-tone"),
+        // Only inside or outside a polygon layer's shapes: an older reader would tone it whole.
+        (layer.tone.as_ref().is_some_and(|t| t.mask.is_some()), "layer-tone-mask"),
         // A credit of its own: an older reader would show the file's, or none, and save it so.
         (layer.credit.is_some(), "layer-credit"),
         // Exclusions from Needs attention: an older reader would drop them on saving.
         (!layer.exclusions.is_empty(), super::ATTENTION_EXCLUSIONS),
         (raster_scaled(layer), "raster-scaled"),
+        // The Earth Engine box its cells came from: an older reader would save it without.
+        (earth_engine_source(layer), "earth-engine-source"),
         (scan_exif(layer), "scan-exif"),
         (scan_fit(layer), "scan-fit"),
         (keeps_class_order(&layer.renderer), UNIQUE_KEEP_ORDER),
@@ -4129,6 +4230,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (held_natively(&layer.dataset), super::NATIVE_COORDINATES),
         (has_crs_block(&layer.dataset), super::CRS_BLOCK),
         (layer.dataset.polygon_on_left, super::POLYGON_ON_LEFT),
+        (saves_heights(layer), super::FEATURE_HEIGHTS),
         (has_dbf_encoding(layer), super::DBF_ENCODING),
         (has_lidar_crs_override(layer), super::LIDAR_CRS_OVERRIDE),
         (has_parquet_columns(layer), super::PARQUET_COLUMNS),
@@ -4172,7 +4274,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut fill_levels = false;
     let mut arrows = false;
     let mut centre_outline = false;
-    let (mut shadow, mut glow, mut tone) = (false, false, false);
+    let (mut shadow, mut glow, mut tone, mut tone_mask) = (false, false, false, false);
     let (mut offline_area_id, mut paper, mut native, mut guided, mut weighed, mut cleared, mut deduped, mut stacked) =
         (false, false, false, false, false, false, false, false);
     let mut obstructing = false;
@@ -4185,6 +4287,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut dbf_encoding = false;
     let mut crs_block = false;
     let mut polygon_on_left = false;
+    let mut heights = false;
     let mut lidar_crs = false;
     let mut parquet_columns = false;
     let mut parquet_crs = false;
@@ -4193,6 +4296,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (false, false, false, false, false, false, false, false);
     let mut style_file = false;
     let mut tile_mask = false;
+    let mut earth_engine = false;
     let mut ascii_crs = false;
     let mut tiff_crs = false;
     let mut light_color = false;
@@ -4243,6 +4347,9 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         crisp |= map.tiles.iter().any(|t| t.resampling != rustgis_map::raster::Resampling::Bilinear);
         // A tile layer masked by a polygon layer (#2530), which an older reader would draw whole.
         tile_mask |= map.tiles.iter().any(|t| t.mask.is_some());
+        // What an Earth Engine layer shows (#5550), which an older reader would save it without:
+        // once its map expired nothing could make it again, nor say where a raster's cells came from.
+        earth_engine |= map.tiles.iter().any(|t| t.earth_engine.is_some()) || map.layers.iter().any(earth_engine_source);
         ascii_crs |= map.layers.iter().any(ascii_grid_crs);
         tiff_crs |= map.layers.iter().any(geotiff_crs);
         undef_kept |= map.layers.iter().any(grads_undef_kept);
@@ -4301,10 +4408,12 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         native |= map.layers.iter().any(|layer| held_natively(&layer.dataset));
         crs_block |= map.layers.iter().any(|layer| has_crs_block(&layer.dataset));
         polygon_on_left |= map.layers.iter().any(|layer| layer.dataset.polygon_on_left);
+        heights = heights || map.layers.iter().any(saves_heights);
         raster_mask |= map.layers.iter().any(|layer| layer.raster_mask.is_some());
         shadow |= map.layers.iter().any(|layer| layer.shadow.is_some());
         glow |= map.layers.iter().any(|layer| layer.glow.is_some());
         tone |= map.layers.iter().any(|layer| layer.tone.is_some()) || map.tiles.iter().any(|t| t.tone.is_some());
+        tone_mask |= map.layers.iter().map(|l| &l.tone).chain(map.tiles.iter().map(|t| &t.tone)).flatten().any(|t| t.mask.is_some());
         credit |= map.layers.iter().any(|layer| layer.credit.is_some());
         exclusions |= map.layers.iter().any(|layer| !layer.exclusions.is_empty());
         scaled |= map.layers.iter().any(raster_scaled) || map.tiles.iter().any(tile_scaled);
@@ -4360,6 +4469,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (shadow, "layer-shadow"),
         (glow, "layer-glow"),
         (tone, "layer-tone"),
+        (tone_mask, "layer-tone-mask"),
         (credit, "layer-credit"),
         (exclusions, super::ATTENTION_EXCLUSIONS),
         (scaled, "raster-scaled"),
@@ -4384,12 +4494,14 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (callout_lines, "label-callout-line"),
         (crisp, "tile-resampling"),
         (tile_mask, "tile-mask"),
+        (earth_engine, "earth-engine-source"),
         (style_file, "tile-style-file"),
         (offline_area_id, "offline-map-area-id"),
         (paper, "blank-paper"),
         (native, super::NATIVE_COORDINATES),
         (crs_block, super::CRS_BLOCK),
         (polygon_on_left, super::POLYGON_ON_LEFT),
+        (heights, super::FEATURE_HEIGHTS),
         (dbf_encoding, super::DBF_ENCODING),
         (lidar_crs, super::LIDAR_CRS_OVERRIDE),
         (parquet_columns, super::PARQUET_COLUMNS),
@@ -4426,6 +4538,7 @@ fn project_any_saved_crs(project: &Project, pred: impl Fn(rustgis_data::raster::
         removed_shared_keys: _,
         read_notices: _,
         styles_unread: _,
+        class_texts_undrawn: _,
         unread_rasters: _,
         halos_unread: _,
         turns_dropped: _,
@@ -4507,7 +4620,7 @@ fn uses_engineering(map: &Map) -> bool {
 /// Whether `layer` is a raster in a local engineering system, read or given as text.
 fn layer_raster_is_engineering(layer: &Layer) -> bool {
     layer.raster.as_ref().is_some_and(|r| {
-        r.data.as_ref().is_some_and(|d| d.crs == rustgis_data::raster::Crs::Engineering)
+        r.preview_ok("checking coordinate system metadata").is_some_and(|d| d.crs == rustgis_data::raster::Crs::Engineering)
             || r.crs.as_deref().is_some_and(rustgis_data::raster::Crs::names_engineering)
     })
 }
@@ -4631,6 +4744,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(legend_labels_classes), "layout-legend-class-labels"),
         (elements().any(legend_hides_classes), "layout-legend-hidden-classes"),
         (elements().any(legend_has_headings), "layout-legend-headings"),
+        (elements().any(legend_details_classes), "layout-legend-class-titles"),
         (elements().any(legend_has_patches), "layout-legend-patches"),
         (elements().any(legend_counts_features), "layout-legend-counts"),
         (elements().any(legend_subtitle_features), "layout-legend-subtitle"),
@@ -5589,6 +5703,32 @@ mod tests {
         assert!(!command_resamples_tiles("map.setTiles", &json!({"index": 0, "resampling": "bilinear"})));
     }
 
+    #[test]
+    fn a_saved_composite_step_needs_the_command() {
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/earth_engine_composite.rgis")).unwrap();
+        assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["earth-engine-composite"]));
+    }
+
+    /// What Earth Engine layers show (#5550), a stored image's and a computed one's, reads back as
+    /// it was and saving names `earth-engine-source`; layers without it name nothing.
+    #[test]
+    fn earth_engine_source_fixture_reads_what_its_layers_show() {
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/earth_engine_source.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["earth-engine-source"]));
+        let shows = |i: usize| fixture.maps[0].tiles[i].earth_engine.clone().unwrap();
+        assert!(shows(0).expression.as_ref().unwrap().contains("USGS/SRTMGL1_003"));
+        assert_eq!((shows(0).min, shows(0).max, shows(0).palette.len()), (Some(0.0), Some(1.0), 2));
+        assert_eq!((shows(1).asset.as_deref(), shows(1).bands.len()), (Some("USGS/SRTMGL1_003"), 1));
+        let reopened = Project::from_json(&saved.to_string()).unwrap();
+        assert_eq!(serde_json::to_value(&reopened).unwrap(), saved);
+        let mut plain = fixture;
+        for t in &mut plain.maps[0].tiles {
+            t.earth_engine = None;
+        }
+        assert!(serde_json::to_value(&plain).unwrap().get("requires").is_none());
+    }
+
     /// A tile layer masked by a polygon layer (#2530) reads back with its mask and saving names
     /// `tile-mask`; one unmasked, as an older reader would save it, names nothing.
     #[test]
@@ -6165,6 +6305,15 @@ mod tests {
             (&["slope-percent"], "raster.functionChain", json!({"steps": [{"function": "slope", "units": "percent"}]})),
             (&["terrain-method"], "raster.function", json!({"function": "slope", "method": "ground"})),
             (&["terrain-method"], "raster.functionChain", json!({"steps": [{"function": "hillshade", "method": "ground"}]})),
+            (&["terrain-edges"], "raster.function", json!({"function": "hillshade", "computeEdges": false})),
+            (&["terrain-edges"], "raster.functionChain", json!({"steps": [{"function": "slope", "computeEdges": false}]})),
+            (&["terrain-edges"], "raster.function", json!({"function": "slope", "computeEdges": "maybe"})),
+            (&["terrain-edges"], "raster.functionChain", json!({"steps": [{"function": "aspect", "computeEdges": "auto"}]})),
+            (&[], "raster.function", json!({"function": "hillshade", "computeEdges": true})),
+            (&[], "raster.function", json!({"function": "hillshade"})),
+            (&[], "raster.function", json!({"function": "slope", "computeEdges": 2})),
+            (&[], "raster.function", json!({"function": "threshold", "computeEdges": false})),
+            (&[], "raster.function", json!({"function": "threshold", "computeEdges": "maybe"})),
             (&["tabulate-intersection-unit"], "tabulateIntersection", json!({"areaUnit": "ac"})),
             (&["tabulate-intersection-empty-zones"], "tabulateIntersection", json!({"includeEmptyZones": true})),
             (&["layout-element-background"], "layout.update", json!({"element": 1, "background": {}})),
@@ -6207,6 +6356,7 @@ mod tests {
             (&["layout-legend-class-labels"], "layout.update", json!({"element": 1, "classLabels": {"a": {"x": "X"}}})),
             (&["layout-legend-hidden-classes"], "layout.update", json!({"element": 1, "hiddenClasses": {"a": ["x"]}})),
             (&["layout-legend-headings"], "layout.update", json!({"element": 1, "headings": [{"text": "H"}]})),
+            (&["layout-legend-class-titles"], "layout.update", json!({"element": 1, "classDetails": {"a": {"x": {"title": "T"}}}})),
             (&["layout-legend-patches"], "layout.update", json!({"element": 1, "patches": {"a": {"fill": "#8C8C8C"}}})),
             (&["layout-legend-patches"], "layout.update", json!({"element": 1, "patches": {"a": {"x": {"outline": "#FFFFFF"}}}})),
             (&["layout-legend-counts"], "layout.update", json!({"element": 1, "showCounts": true})),
@@ -6313,6 +6463,9 @@ mod tests {
             (&[], "labels.placement", json!({"lineStyle": null})),
             (&["tile-resampling"], "map.addTiles", json!({"resampling": "nearest"})),
             (&["tile-mask"], "map.setTiles", json!({"index": 0, "mask": "Countries"})),
+            (&["earth-engine-source"], "ee.add", json!({"expression": {"result": "0", "values": {"0": {}}}})),
+            (&["earth-engine-source"], "ee.renew", json!({})),
+            (&["earth-engine-composite"], "ee.composite", json!({"collection": "MODIS/061/MOD11A1"})),
             (&[], "map.setTiles", json!({"index": 0, "mask": null})),
             (&[], "map.setTiles", json!({"index": 0, "mask": " "})),
             (&["tile-mask"], "map.addTiles", json!({"url": "https://tiles.example.com/{z}/{x}/{y}.png", "mask": "Countries"})),
@@ -6440,6 +6593,8 @@ mod tests {
             (&["layer-glow"], "layer.glow", json!({"off": true})),
             (&["layer-tone"], "layer.tone", json!({"saturation": -100})),
             (&["layer-tone"], "layer.tone", json!({"reset": true})),
+            (&["layer-tone", "layer-tone-mask"], "layer.tone", json!({"saturation": -100, "mask": {"layer": "Area"}})),
+            (&["layer-tone", "layer-tone-mask"], "layer.tone", json!({"mask": null})),
             (&["layer-credit"], "layer.credit", json!({"credit": "Example Agency"})),
             (&["layer-credit"], "layer.credit", json!({"credit": ""})),
             (&["layer-credit"], "layer.credit", json!({"credit": null})),
@@ -7275,6 +7430,84 @@ mod tests {
         }
         let mut document = base;
         let script = "raster.function {\"function\":\"hillshade\",\"method\":\"ground\"}";
+        document["notebooks"] = json!([
+            {"name": "Notes", "cells": [{"kind": "markdown", "source": script}]},
+            {"name": "Foreign", "cells": [{"kind": "code", "source": script}],
+             "jupyter": {"metadata": {"kernelspec": {"language": "python"}}}}
+        ]);
+        let project = Project::from_json(&document.to_string()).unwrap();
+        assert!(serde_json::to_value(&project).unwrap().get("requires").is_none());
+    }
+
+    /// Every saved executable container protects `computeEdges: false` terrain steps, while
+    /// default/explicit edge computation, non-terrain steps carrying the key and non-executable
+    /// notebook text stay readable without the capability.
+    #[test]
+    fn terrain_edges_capability_follows_saved_executables() {
+        let mut fixture = Project::from_json(include_str!("../../../schema/fixtures/terrain_edges.rgis")).unwrap();
+        assert_eq!(fixture.models[0].steps[0].params["computeEdges"], false);
+        assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["terrain-edges"]));
+        fixture.models.clear();
+        let base = serde_json::to_value(&fixture).unwrap();
+        for function in ["slope", "aspect", "hillshade"] {
+            for edges in [
+                None,
+                Some(json!(true)),
+                Some(json!(null)),
+                Some(json!(2)),
+                Some(json!(false)),
+                Some(json!("false")),
+                Some(json!("maybe")),
+                Some(json!("auto")),
+            ] {
+                let mut step = json!({"function": function, "layer": "DEM"});
+                if let Some(edges) = &edges {
+                    step["computeEdges"] = edges.clone();
+                }
+                for (id, params) in [("raster.function", step.clone()), ("raster.functionChain", json!({"layer": "DEM", "steps": [step]}))]
+                {
+                    let script = format!("# Terrain\n{id}= {params}");
+                    for (field, value) in [
+                        ("models", json!([{"name": "Steps", "steps": [{"tool": id, "params": params}]}])),
+                        (
+                            "models",
+                            json!([{"name": "Graph", "graph": {"nodes": [{"id": "s", "kind": "tool", "tool": id, "params": params}]}}]),
+                        ),
+                        ("tasks", json!([{"name": "Task", "steps": [{"title": "Terrain", "command": id, "params": params}]}])),
+                        (
+                            "tasks",
+                            json!([{"name": "Script", "steps": [{"title": "Terrain", "command": "script.run", "params": {"script": script}}]}]),
+                        ),
+                        ("notebooks", json!([{"name": "Notebook", "cells": [{"kind": "code", "source": script}]}])),
+                        (
+                            "gp_history",
+                            json!([{"tool": "Terrain", "params": {}, "command": [id, params], "ok": true, "messages": [], "millis": 0}]),
+                        ),
+                    ] {
+                        let mut document = base.clone();
+                        document[field] = value;
+                        let project = Project::from_json(&document.to_string()).unwrap();
+                        let saved = serde_json::to_value(&project).unwrap();
+                        let off = edges
+                            .as_ref()
+                            .is_some_and(|e| *e == json!(false) || *e == json!("false") || *e == json!("maybe") || *e == json!("auto"));
+                        if off {
+                            assert_eq!(saved["requires"], json!(["terrain-edges"]), "{function} {id} {field}");
+                        } else {
+                            assert!(saved.get("requires").is_none(), "{function} {id} {field} {edges:?}");
+                        }
+                    }
+                }
+            }
+        }
+        // A non-terrain step carrying the key changes nothing an older reader would compute.
+        let step = json!({"function": "threshold", "layer": "DEM", "computeEdges": false});
+        let mut document = base.clone();
+        document["models"] = json!([{"name": "Steps", "steps": [{"tool": "raster.function", "params": step}]}]);
+        let project = Project::from_json(&document.to_string()).unwrap();
+        assert!(serde_json::to_value(&project).unwrap().get("requires").is_none());
+        let mut document = base;
+        let script = "raster.function {\"function\":\"hillshade\",\"computeEdges\":false}";
         document["notebooks"] = json!([
             {"name": "Notes", "cells": [{"kind": "markdown", "source": script}]},
             {"name": "Foreign", "cells": [{"kind": "code", "source": script}],

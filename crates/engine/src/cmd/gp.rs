@@ -48,7 +48,7 @@ pub fn commands() -> Vec<C> {
             Ok(Value::Array(
                 rustgis_analysis::published_tools()
                     .map(|t| {
-                        json!({"id": t.id, "name": t.name, "toolbox": t.toolbox, "summary": t.summary,
+                        json!({"id": t.id, "name": t.name, "toolbox": t.toolbox, "summary": t.summary, "heights": t.heights().map(rustgis_analysis::heights::Heights::help),
                             "params": t.params.iter().map(|p| json!({"name": p.name, "label": p.label, "required": p.required, "kind": format!("{:?}", p.kind)})).collect::<Vec<_>>()})
                     })
                     .collect(),
@@ -1385,7 +1385,7 @@ fn same_read(was: &Snapshot, now: &Snapshot) -> bool {
         let raster = match (&a.raster, &b.raster) {
             (Some(x), Some(y)) => {
                 x.path == y.path
-                    && match (&x.data, &y.data) {
+                    && match (x.preview_ok("tracking the tool input allocation"), y.preview_ok("tracking the tool input allocation")) {
                         (Some(p), Some(q)) => std::sync::Arc::ptr_eq(p, q),
                         (None, None) => true,
                         _ => false,
@@ -2313,7 +2313,8 @@ pub(crate) fn tiled_inputs(
         // A layer with no pixels says why (the error its read gave), by name, rather than being
         // passed over or refused in words that name neither.
         if tiled == Tiled::Overview {
-            let overview = super::raster::pixels_of(Some(rl), &l.name, String::new)?;
+            let overview =
+                super::raster::pixels_of(Some(rl), &l.name, "preparing and reporting inputs for a tiled raster tool", String::new)?;
             if let Some((fw, fh)) = overview.overview {
                 held_overviews.push(format!(
                     "{} at the {} × {} overview of the {fw} × {fh} raster it holds",
@@ -2322,7 +2323,7 @@ pub(crate) fn tiled_inputs(
             }
             continue;
         }
-        let pixels = super::raster::pixels_of(Some(rl), &l.name, String::new)?;
+        let pixels = super::raster::pixels_of(Some(rl), &l.name, "preparing and reporting inputs for a tiled raster tool", String::new)?;
         let displayed = &*pixels;
         // In the units the layer holds.
         let (r, count, lost) = read_tiled(&l.name, path, displayed, &rl.open_guard)?;
@@ -4002,6 +4003,7 @@ impl Inputs for MapInputs<'_> {
         let map = &self.snap.map;
         let layer = map.layer_by_name(layer).ok_or_else(|| format!("no raster layer named '{layer}'"))?;
         let raster = layer.raster.as_ref().ok_or_else(|| format!("no raster layer named '{}'", layer.name))?;
+        super::effects::whole_for_tiles(map, layer)?;
         // The export waits for an overview still being read (up to two minutes): only where this
         // run may wait.
         if raster.overview_reading() && !self.waits {
@@ -4011,7 +4013,8 @@ impl Inputs for MapInputs<'_> {
         // Drawn from its file as the map draws it, under the open guard the layer kept (#4005).
         self.file_within(file_name, |limit| {
             raster.open_guard.with(|| {
-                crate::render::raster_export::export_within(raster, layer.anonymous, layer.tone, min_zoom, max_zoom, opacity, limit)
+                let tone = layer.tone.as_ref();
+                crate::render::raster_export::export_within(raster, layer.anonymous, tone, min_zoom, max_zoom, opacity, limit)
             })
         })
     }
@@ -4167,7 +4170,7 @@ impl Inputs for MapInputs<'_> {
         // A suite tool stages a file read in place by its path: a preview without its overview
         // gives its header's grid for what the tool checks of it (its coordinates), not pixels.
         let staged = || rl.drawing_grid().map(std::sync::Arc::as_ref).filter(|_| self.by_path && rl.tiled && whole && rl.path.is_some());
-        let pixels = read.or(rl.data.as_deref());
+        let pixels = read.or(rl.preview_ok("when no full read was requested, the tool uses its held input").map(std::sync::Arc::as_ref));
         let header_only = pixels.is_none();
         Some(RasterInput {
             raster: pixels.or_else(staged)?,
@@ -4741,16 +4744,16 @@ pub fn run_batch_with(s: &mut Session, p: &Value, control: &std::sync::Arc<rustg
 
                 if let Some(lid) = res.get("layer").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok()) {
                     #[cfg(not(target_arch = "wasm32"))]
-                    if let Some(temp_id) = temp_layer_id.take() {
-                        super::layer::drop_layers(s, &[temp_id]);
-                    }
-                    #[cfg(not(target_arch = "wasm32"))]
-                    let should_rename = s.map().layer(lid).map(|l| l.name == format!("{final_out_name} (2)")).unwrap_or(false)
-                        && s.map().layer_by_name(&final_out_name).is_none();
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if should_rename && let Some(l) = s.map_mut().layer_mut(lid) {
-                        l.name = final_out_name.clone();
-                        l.dataset.name = final_out_name.clone();
+                    {
+                        let promote = s.map().layer(lid).is_some_and(|l| l.name == format!("{final_out_name} (2)"))
+                            && !s.map().layers.iter().any(|l| Some(l.id) != temp_layer_id && l.name.eq_ignore_ascii_case(&final_out_name));
+                        if let Some(temp_id) = temp_layer_id.take() {
+                            super::layer::drop_layers_before_rename(s, &[temp_id], promote.then_some((lid, final_out_name.as_str())));
+                        }
+                        if promote && let Some(l) = s.map_mut().layer_mut(lid) {
+                            l.name = final_out_name.clone();
+                            l.dataset.name = final_out_name.clone();
+                        }
                     }
                     layer_ids.push(lid);
                     let actual_name = s.map().layer(lid).map(|l| l.name.clone()).unwrap_or_else(|| final_out_name.clone());
@@ -7194,9 +7197,14 @@ mod file_tests {
             // Opened again, it reads its copy in the same units.
             let mut again = Session::new(crate::Project::default());
             again.run("project.openText", &json!({"text": serde_json::to_string(&s.project).unwrap()})).unwrap();
-            let reopened = again.map().layer_by_name("aeti").and_then(|l| l.raster.clone()).and_then(|r| r.data).unwrap();
-            assert_eq!(reopened.data_type, r.data.as_ref().unwrap().data_type);
-            (r.data.unwrap().data_type.clone(), not_applied, requires)
+            let reopened = again
+                .map()
+                .layer_by_name("aeti")
+                .and_then(|l| l.raster.clone())
+                .and_then(|r| r.preview_ok("checking the written raster").cloned())
+                .unwrap();
+            assert_eq!(reopened.data_type, r.preview_ok("test fixture").unwrap().data_type);
+            (r.preview_ok("checking the written raster").unwrap().data_type.clone(), not_applied, requires)
         };
         assert_eq!(land(true), ("Float32".to_string(), false, true));
         assert_eq!(land(false), ("UInt8".to_string(), false, false));
@@ -7875,6 +7883,16 @@ mod batch_tests {
         std::fs::write(&path, r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[10.0,20.0]},"properties":{}}]}"#).unwrap();
 
         let mut s = Session::new(crate::Project::default());
+        s.run(
+            "model.new",
+            &json!({"name":"Buffers", "steps":[
+                {"tool":"buffer","params":{"input":"cities","distance":10}}
+            ]}),
+        )
+        .unwrap();
+        s.run("map.addTiles", &json!({"url":"https://tiles.example.com/{z}/{x}/{y}.png","name":"Overlay","overlay":true})).unwrap();
+        // A saved mask can name a layer that is currently absent.
+        s.map_mut().tiles[0].mask = Some("cities".into());
         let res = s
             .run(
                 "gp.batch",
@@ -7893,6 +7911,9 @@ mod batch_tests {
         assert_eq!(outputs[0], "cities");
         assert!(s.map().layer_by_name("cities").is_some());
         assert!(!s.notices.iter().any(|n| n.text.contains("output name(s) collided and were renamed")));
+        assert!(!s.notices.iter().any(|n| n.text.contains("model input")), "{:?}", s.notices);
+        assert_eq!(s.map().tiles[0].mask, None);
+        assert!(s.notices.iter().any(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedMask)));
         let _ = std::fs::remove_dir_all(root);
     }
 

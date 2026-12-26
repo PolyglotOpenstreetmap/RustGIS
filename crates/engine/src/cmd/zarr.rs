@@ -415,7 +415,8 @@ pub fn pick_variable(store: &zarr::Store, sel: &mut zarr::Selection) -> Result<(
 
 /// Keep a typed WKT's compatibility choice, or a shift it gives that isn't applied, with the decoded
 /// raster's other read notices, when the raster is in the typed system ([`zarr::typed_crs_note`]):
-/// a store that gives its own system, or a longitude/latitude grid, doesn't use it.
+/// a store that gives its own system, or a longitude/latitude grid, doesn't use it. For a web
+/// read, which assembles the raster itself; a folder's read says it ([`zarr::read_dir_in`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn crs_lost(r: &mut raster::Raster, text: Option<&str>, store: &zarr::Store, variable: &str) {
     if let Some(note) = text.and_then(|t| zarr::typed_crs_note(store, variable, r, t))
@@ -528,10 +529,12 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
         // The layer is its GeoTIFF's bytes (`from_bytes`: no path), so it's never read again from
         // the store and `subdataset` only names it: a slice by its variable and steps, a summary
         // (said by the app that worked it out) by nothing, so it isn't taken for a slice.
-        layer.subdataset = (super::b(p, "summary") != Some(true)).then(|| sel.label());
-        // The coordinate system given for a store that doesn't say, kept for its series and
-        // summaries, as a folder's slice keeps it.
-        layer.crs = crs.map(str::to_string);
+        let summary = super::b(p, "summary") == Some(true);
+        layer.subdataset = (!summary).then(|| sel.label());
+        // The coordinate system given for a store that doesn't say (the app, which has the store,
+        // gives none for one that does), kept for a slice's series and summaries, as a folder's
+        // slice keeps it. A summary has neither, and its GeoTIFF names its own (#5540).
+        layer.crs = crs.filter(|_| !summary).map(str::to_string);
         return super::raster::add_raster(s, &name, layer);
     }
     #[cfg(target_arch = "wasm32")]
@@ -547,7 +550,6 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
             let cut = place_window(&d, &store, &mut sel, asked, false)?;
             let mut r = zarr::read_dir_in(&store, Path::new(&d), &sel.label(), crs).map_err(|e| format!("{d}: {e}"))?;
             r.lost.extend(cut);
-            crs_lost(&mut r, crs, &store, &sel.variable);
             let name = ps(p, "name").map(str::to_string).unwrap_or_else(|| r.name.clone());
             // Absolute, so the project finds the store again from anywhere.
             let full = std::path::absolute(&d).map(|p| p.display().to_string()).unwrap_or(d);
@@ -567,7 +569,10 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
                 RasterLayer::from_path(r, full)
             };
             layer.subdataset = Some(sel.label());
-            layer.crs = crs.map(str::to_string);
+            // A window's GeoTIFF is reopened without its store, so it keeps the typed system only
+            // where the store gives none: the only case that used it (#5540).
+            let unused = sel.window.is_some() && zarr::grid_crs(&store, &sel.variable).is_some();
+            layer.crs = crs.filter(|_| !unused).map(str::to_string);
             super::raster::add_raster(s, &name, layer)
         }
         Source::Url(u) => {
@@ -596,8 +601,9 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
             let mut layer = RasterLayer::from_written(r, format!("{}.tif", store_name(&u)), tif);
             layer.subdataset = Some(sel.label());
             // The coordinate system given for a store that doesn't say, kept as a folder's slice
-            // keeps it, so a time series read from the layer finds it.
-            layer.crs = crs.map(str::to_string);
+            // keeps it, so a time series read from the layer finds it; only where the store gives
+            // none, the only case that used it (#5540).
+            layer.crs = crs.filter(|_| zarr::grid_crs(&store, &sel.variable).is_none()).map(str::to_string);
             let out = super::raster::add_raster(s, &name, layer)?;
             if anonymous
                 && let Some(id) = s.active_layer
@@ -894,7 +900,9 @@ pub(crate) fn read_slice_with(zt: &ZarrTime, i: usize, anonymous: bool) -> Resul
     // apart by its error kind, not its message.
     match read {
         Ok(mut r) => {
-            crs_lost(&mut r, crs, &st, &zt.variable);
+            if is_web(&zt.store) {
+                crs_lost(&mut r, crs, &st, &zt.variable);
+            }
             Ok(Some(r))
         }
         Err(rustgis_data::DataError::NoChunks(_)) => Ok(None),
@@ -977,7 +985,7 @@ pub(crate) fn relink_following(
     zt.shown = want;
     let mut new = rl.clone();
     new.path = Some(full.into());
-    new.data = want.map(|_| r);
+    new.data = want.map(|_| rustgis_data::raster::LayerPixels::new(r));
     new.error = None;
     new.time_zarr = Some(zt);
     Ok(new)
@@ -1253,7 +1261,7 @@ fn follow(s: &mut Session, wait: bool) {
                         let result = result.map(|r| crate::render::rustgis_tiles::cache::check_still(&read.still).and(r));
                         match result {
                             Some(Ok(r)) => {
-                                rl.data = Some(r);
+                                rl.data = Some(rustgis_data::raster::LayerPixels::new(r));
                                 zt.shown = Some(i);
                                 if is_web(&zt.store) {
                                     ahead.push((zt.clone(), i, read.still.clone(), layer_anonymous));
@@ -1274,7 +1282,7 @@ fn follow(s: &mut Session, wait: bool) {
                     }
                     Some(i) => match read_waiting(zt, i, layer_anonymous) {
                         Ok(r) => {
-                            rl.data = Some(r);
+                            rl.data = Some(rustgis_data::raster::LayerPixels::new(r));
                             zt.shown = Some(i);
                             if is_web(&zt.store) {
                                 ahead.push((zt.clone(), i, crate::render::rustgis_tiles::cache::current_still(), layer_anonymous));
@@ -1459,7 +1467,7 @@ fn add_following(s: &mut Session, p: &Value, asked: Option<Asked>) -> CmdResult 
         if is_web(&root) {
             layer.path = None;
         }
-        layer.data = want.map(|_| r.clone());
+        layer.data = want.map(|_| rustgis_data::raster::LayerPixels::new(r.clone()));
         // One stretch for every step: the first slice's range, fixed.
         let band = layer.style.renderer.bands().first().copied().unwrap_or(0);
         if !matches!(layer.style.stretch, rustgis_map::raster::Stretch::Custom { .. })
@@ -1545,7 +1553,7 @@ fn series_source(s: &Session, p: &Value) -> Result<SeriesSource, String> {
         let root = rl
             .path
             .clone()
-            .or_else(|| rl.data.as_ref().and_then(|d| d.source.clone()))
+            .or_else(|| rl.preview_ok("finding the data source address").and_then(|d| d.source.clone()))
             .ok_or_else(|| format!("{}: its store isn't known", l.name))?;
         return Ok(SeriesSource {
             root,
@@ -1804,7 +1812,7 @@ impl SeriesRun {
             let text = src.crs.as_deref().ok_or("the store doesn't say its coordinate system; give \"crs\" (such as EPSG:3035)")?;
             // Read as `parse_crs` reads it, its note said with the series'.
             let crs = Crs::parse(text)?;
-            // With its code, as the raster read says it (`crs_lost`): a formula chosen for
+            // With its code, as the raster read says it (`zarr::typed_crs_note`): a formula chosen for
             // compatibility joined to a shift not applied takes the shift's.
             if let Some(note) = raster::wkt::typed_crs_note(text, crs) {
                 notes.push(note.prefixed("crs"));

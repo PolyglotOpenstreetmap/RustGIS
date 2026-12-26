@@ -134,6 +134,10 @@ end, by double-clicking a tab, or with ++ctrl+f1++ (++cmd+f1++ on macOS, where F
 key). Click a tab to peek at its commands while collapsed. When the window is narrower than the
 ribbon, arrows at its ends scroll it.
 
+A submenu that lists more than 12 fields, bands or colour ramps starts with a search box: type part
+of a name to keep only the rows that contain it, whatever its case. ++down++ goes from the box to
+the rows. ++esc++ clears the text, and on an empty box closes the menu.
+
 ### Messages
 
 Open **View › Windows › Messages**, click the status-bar notice or **Messages** button,
@@ -680,6 +684,8 @@ record), row groups of its largest group's size, its Parquet version and its met
 `geo` metadata's `bbox` and geometry types set for the rows written. A GeoParquet 2.0 file stays
 2.0: its geometry column keeps Parquet's `GEOMETRY` type with its coordinate system, each row
 group's statistics give its box and geometry types, and it has a bbox column only if it had one.
+A shape of one part keeps the type the file has such shapes in, `Polygon` or `MultiPolygon` for
+example; in a file with both, all take the more common one, and the publish says how many had the other.
 The rows stay in the layer's order: unlike Export, a publish doesn't sort them in space. A
 pandas range index is updated for the rows written. A row group's declared sort order isn't kept,
 and the publish says so. When the
@@ -696,7 +702,8 @@ written as it is, as its winding says which side is inside. It refuses, with not
   column), or nested columns read as JSON text: the message names them, as writing it again
   would lose them;
 - a column has a type RustGIS doesn't write back as it was (decimals, unsigned integers, INT96
-  and time-of-day values), or its geometry column is Parquet's `GEOGRAPHY` type;
+  and time-of-day values), or its geometry column is Parquet's `GEOGRAPHY` type or holds geometry
+  collections;
 - reading it says anything (a value rounded, Z values dropped), or it splits into layers of
   several geometry types;
 - the layer's fields aren't the file's (one added, removed, renamed or of another type), or its
@@ -741,10 +748,11 @@ with `{"layer":"parcels"}`.
 | ++home++ | Full extent |
 | ++esc++ | Back to Explore; cancel a sketch |
 | ++backspace++ | While drawing a line, polygon or measurement on the map, remove its last vertex (in the layer list it still removes the selected layers) |
-| ++delete++ | Delete selected features; with Edit Vertices, the chosen vertex; in a layout, the selected element; in the layer list, remove the selected layers (++backspace++ too) |
+| ++delete++ | Delete selected features; in the attribute table, only its selected rows; with Edit Vertices, the chosen vertex; in a layout, the selected element; in the layer list, remove the selected layers (++backspace++ too) |
 | ++ctrl+d++ | Duplicate the selected layout element |
 | Arrow keys / ++shift++ + arrow keys | Nudge the selected layout element / nudge it further |
 | Arrow keys / ++enter++ | In the attribute table, move the current cell / edit it |
+| ++tab++ / ++shift+tab++ | While typing in a table cell, keep the value and edit the next / previous cell |
 | ++alt+shift+right++ / ++alt+shift+left++ | Indent the active layer into the group above it / outdent it out of its group |
 | ++alt+shift+up++ / ++alt+shift+down++ | Move the active layer up / down one step in the Layers pane |
 | ++f2++ | Rename the active layer; on the map and layout tabs, and in a layout, the map or layout in view |

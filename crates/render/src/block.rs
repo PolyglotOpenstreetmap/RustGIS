@@ -1292,7 +1292,7 @@ pub(crate) fn water_runs(map: &Map, b: &Block, ground: &Ground, res: f64, scale:
     if let Some(l) = named.filter(|l| l.raster.is_none()) {
         crate::approximations::bed_not_raster(&l.name);
     }
-    let bed = named.and_then(|l| Some((l.name.as_str(), l.raster.as_ref()?.data.as_ref()?)));
+    let bed = named.and_then(|l| Some((l.name.as_str(), l.raster.as_ref()?.preview_ok("drawing the water surface at map resolution")?)));
     let cut = layer_cut(layer, b, true, bed, env);
     // Styled at the view centre's drawing scale, as the water layer is drawn on the surface.
     let styler = layer.styler_with(env.at_scale(Some(scale)));
@@ -2959,7 +2959,7 @@ mod tests {
         // The same places in rows of their own, read for the first time.
         let (own, afresh) = read(&|d| {
             let first = d.features.row(0).and_then(|r| r.geometry().cloned());
-            d.features.set_geometry(0, first).expect("a row");
+            d.features.set_geometry(0, first, &mut rustgis_data::ZmDrops::default()).expect("a row");
         });
         assert!(!same.ptr_eq(&own), "rows of their own");
         assert_eq!(redefined, afresh, "where they are now");
@@ -2992,8 +2992,8 @@ mod tests {
         let deg = |x: f64, y: f64| rustgis_geom::merc_to_lonlat(Coord::new(x, y));
         let a = vec![deg(-5000.0, -5000.0), deg(-gap, -5000.0), deg(-gap, 5000.0), deg(-5000.0, 5000.0), deg(-5000.0, -5000.0)];
         let bb = vec![deg(gap, 0.0), deg(5000.0, 0.0), deg(5000.0, 5000.0), deg(gap, 5000.0), deg(gap, 0.0)];
-        l.dataset.features.set_geometry(0, Some(Geometry::Polygon(vec![vec![a]])));
-        l.dataset.features.set_geometry(1, Some(Geometry::Polygon(vec![vec![bb]])));
+        l.dataset.features.set_geometry(0, Some(Geometry::Polygon(vec![vec![a]])), &mut rustgis_data::ZmDrops::default());
+        l.dataset.features.set_geometry(1, Some(Geometry::Polygon(vec![vec![bb]])), &mut rustgis_data::ZmDrops::default());
         l.touch_geometry();
         let u = units(m.layer_by_name("geo").unwrap(), &b, false, &Default::default()).units;
         u.get(2).cloned().unwrap_or_default()

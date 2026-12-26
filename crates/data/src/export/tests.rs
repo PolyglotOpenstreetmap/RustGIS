@@ -643,7 +643,16 @@ fn a_streamed_export_into_an_existing_geopackage_starts_again_inside_its_transac
     assert_eq!(src.passes.load(std::sync::atomic::Ordering::Relaxed), 3, "written three times");
     assert_eq!(
         (e.written, table),
-        (20, Some(GpkgWritten { table: "both".into(), replaced: false, dependents: vec![], declaration_changes: Default::default() }))
+        (
+            20,
+            Some(GpkgWritten {
+                table: "both".into(),
+                replaced: false,
+                dependents: vec![],
+                declaration_changes: Default::default(),
+                dropped: Default::default()
+            })
+        )
     );
     let whole = d.join("whole.gpkg");
     crate::io::write_path(&both, &whole).unwrap();
@@ -826,7 +835,7 @@ fn a_mixed_layer_added_to_a_geopackage_keeps_every_kind() {
     let mut mixed = squares();
     mixed.name = "mixed".into();
     for i in [1usize, 298] {
-        mixed.features.set_geometry(i, Some(Geometry::Point(Coord::new(i as f64, 1.0))));
+        mixed.features.set_geometry(i, Some(Geometry::Point(Coord::new(i as f64, 1.0))), &mut crate::ZmDrops::default());
     }
     let layer = Dataset::new(mixed.name.clone(), mixed.geometry_type, mixed.fields.clone());
     let add = GpkgTable { mode: crate::io::GpkgMode::AddTable, name: None };
@@ -895,7 +904,12 @@ fn a_streamed_export_writes_a_feature_it_cant_place_without_its_geometry_and_cou
         let mut ds = Dataset::new("lines", GeometryType::Polyline, vec![Field::new("name", FieldType::Text)]);
         ds.push_next(line((451_000.0, 5_411_000.0), (452_000.0, 5_412_000.0)), vec![Value::Text("paris".into())]);
         if far {
-            ds.push_next(line((451_500.0, 5_411_500.0), (1e9, 5_411_500.0)), vec![Value::Text("far east".into())]);
+            // Its measures, which GeoJSON has no place for, are counted though its geometry goes too.
+            let far_east = line((451_500.0, 5_411_500.0), (1e9, 5_411_500.0));
+            ds.push_next(far_east.clone(), vec![Value::Text("far east".into())]);
+            let zm = crate::Zm::new(None, Some(vec![1.0, 2.0])).unwrap();
+            let measured = crate::Shape::with_zm(far_east.unwrap(), zm).unwrap();
+            ds.features.set_shape(1, Some(measured), &mut crate::ZmDrops::default());
         }
         ds.held_in = utm;
         let mut src = Runs::new(&ds, 1);
@@ -903,6 +917,7 @@ fn a_streamed_export_writes_a_feature_it_cant_place_without_its_geometry_and_cou
         let path = d.join(format!("lines-{far}.geojson"));
         let e = write_source_in(&src, &ds, &path, Crs::LonLat).unwrap();
         assert_eq!((e.written, e.unplaced), (ds.features.len(), want));
+        assert_eq!(e.format_notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedZm)).count(), want);
         let (back, _) = crate::io::read_path(&path).unwrap();
         assert_eq!(back.features.iter().filter(|f| f.geometry.is_none()).count(), want);
         // In its own system nothing is converted, and nothing is counted.
@@ -979,6 +994,28 @@ fn streamed_xml_matches_whole_writer_and_counts_losses() {
         let notes = crate::io::export_losses_notes(&ds, ext, name, &path.to_string_lossy()).unwrap();
         assert_eq!(exported.format_notes, notes, "{ext}");
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// However many chunks a KML is written in, its first placemark alone names the columns it has no
+/// value for, even after a chunk with nothing to draw; with no placemark at all, a `Schema` does.
+#[test]
+fn a_kml_written_in_chunks_names_its_empty_columns_once() {
+    let dir = folder("kml-empty-columns");
+    let fields = vec![Field::new("n", FieldType::Integer), Field::new("never", FieldType::Text)];
+    let mut ds = Dataset::new("t", GeometryType::Point, fields);
+    for i in 0..9i64 {
+        ds.push((i >= 3).then(|| Geometry::Point(Coord::new(i as f64, 40.0))), vec![Value::Int(i), Value::Null]);
+    }
+    let path = dir.join("t.kml");
+    let written = |ds: &Dataset| {
+        write_source_in(&Runs::new(ds, 2), ds, &path, Crs::LonLat).unwrap();
+        let xml = std::fs::read_to_string(&path).unwrap();
+        (xml.matches("<Data name=\"never\"/>").count(), xml.matches("<SimpleField").count())
+    };
+    assert_eq!(written(&ds), (1, 0));
+    ds.features.edit_rows(|rows| rows.truncate(3));
+    assert_eq!(written(&ds), (0, 2));
     std::fs::remove_dir_all(dir).unwrap();
 }
 

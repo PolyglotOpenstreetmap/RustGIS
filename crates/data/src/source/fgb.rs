@@ -297,13 +297,16 @@ impl FgbSource {
             })
             .unwrap_or(Extent::EMPTY);
         let count = h.features_count();
+        // An index can't be written without the count, so 0 is no features there. A file without
+        // one may say 0 for a count its writer didn't know: it may have features, and Z values.
+        let known_count = (count > 0 || h.index_node_size() > 0).then_some(count);
         let mut info = SourceInfo {
             name: h.name().filter(|n| !n.trim().is_empty()).unwrap_or(name).to_string(),
             format: "FlatGeobuf",
             geometry_type,
             fields,
             extent,
-            count: (count > 0).then_some(count),
+            count: known_count,
             crs: reproject.info_crs(),
             // The crate's index search assumes the default node size; other files are scanned.
             indexed: h.index_node_size() == flatgeobuf::packed_r_tree::PackedRTree::DEFAULT_NODE_SIZE && count > 0,
@@ -315,7 +318,7 @@ impl FgbSource {
             ["of a type RustGIS has no field for was left out", "of types RustGIS has no field for were left out"],
         );
         if h.has_z() || h.has_m() {
-            info.drop_zm((count > 0).then_some(count));
+            info.drop_zm(known_count);
         }
         let src = FgbSource {
             guard: crate::open_guard::Kept::now(),
@@ -458,7 +461,7 @@ impl FgbSource {
             }
             super::add_unread_dates(&mut out.unread_dates, &props.unread_dates);
             super::add_unread_dates(&mut out.rounded_dates, &props.rounded_dates);
-            sample.keep((Feature { id, geometry: Some(geometry), attrs: props.values }, part));
+            sample.keep((Feature::new(id, Some(geometry), props.values), part));
         }
         out.matched = if late || matched == 0 { sample.seen() } else { matched };
         out.complete = sample.complete();
@@ -526,7 +529,7 @@ impl FgbSource {
                 out.skipped += 1;
                 continue;
             }
-            let feature = Feature { id, geometry: Some(geometry), attrs: props.values };
+            let feature = Feature::new(id, Some(geometry), props.values);
             if filter.is_some_and(|query| !query.matches(&feature)) {
                 continue;
             }
@@ -898,7 +901,7 @@ impl FgbSource {
                 out.skipped += 1;
                 continue;
             }
-            let feature = Feature { id, geometry: Some(geometry), attrs: props.values };
+            let feature = Feature::new(id, Some(geometry), props.values);
             if filter.is_some_and(|query| !query.matches(&feature)) {
                 continue;
             }
@@ -1681,6 +1684,27 @@ mod geometry_fits_tests {
         }
     }
 
+    /// An indexed file whose header says 0 features has none, and is said to: 0, not an unknown
+    /// count, and no Z values dropped (#5798). Without an index a 0 may be a count its writer
+    /// didn't know.
+    #[test]
+    fn an_empty_indexed_file_reports_no_features() {
+        for index in [true, false] {
+            let options = flatgeobuf::FgbWriterOptions { write_index: index, has_z: true, ..Default::default() };
+            let writer = flatgeobuf::FgbWriter::create_with_options("empty", GeometryKind::Point, options).unwrap();
+            let mut bytes = Vec::new();
+            writer.write(&mut bytes).unwrap();
+            // An indexed file with data after its header isn't empty: it is refused, not read as such.
+            let more = [&bytes[..], &[8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]].concat();
+            let read = super::super::open_bytes("more.fgb", more, None).and_then(|s| super::super::materialize(s.as_ref()));
+            assert!(!index || read.is_err());
+            let source = super::super::open_bytes("empty.fgb", bytes, None).unwrap();
+            assert_eq!(source.info().count, index.then_some(0), "index: {index}");
+            assert_eq!(source.info().notes.is_empty(), index, "{:?}", source.info().notes);
+            assert!(super::super::materialize(source.as_ref()).unwrap().0.features.is_empty());
+        }
+    }
+
     /// A collection of a point and a polygon keeps its point, which every read of the file says
     /// with the count (#4837), unless a sample leaves that feature out; one of two points keeps
     /// both, and nothing is said.
@@ -1990,8 +2014,8 @@ mod write_tests {
     fn a_streamed_point_layer_mixing_points_and_multipoints_starts_again() {
         use crate::{Coord, Geometry};
         let chunks = [
-            vec![Feature { id: 1, geometry: Some(Geometry::Point(Coord::new(1.0, 2.0))), attrs: vec![] }],
-            vec![Feature { id: 2, geometry: Some(Geometry::MultiPoint(vec![Coord::new(3.0, 4.0), Coord::new(5.0, 6.0)])), attrs: vec![] }],
+            vec![Feature::new(1, Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![])],
+            vec![Feature::new(2, Some(Geometry::MultiPoint(vec![Coord::new(3.0, 4.0), Coord::new(5.0, 6.0)])), vec![])],
         ];
         let mut runs = 0;
         let mut out = Vec::new();
@@ -2005,7 +2029,7 @@ mod write_tests {
         let mut got: Vec<_> = back.features.iter().filter_map(|f| f.geometry.clone()).collect();
         got.sort_by_key(|g| matches!(g, Geometry::MultiPoint(_)));
         assert_eq!(got, chunks.iter().flatten().filter_map(|f| f.geometry.clone()).collect::<Vec<_>>());
-        let line = Feature { id: 3, geometry: Some(Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(1.0, 1.0)]])), attrs: vec![] };
+        let line = Feature::new(3, Some(Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(1.0, 1.0)]])), vec![]);
         let with_line = [chunks[0].clone(), chunks[1].clone(), vec![line]];
         let e = write_features("m", GeometryType::Point, &[], Crs::LonLat, &mut Vec::new(), &mut |add| {
             with_line.iter().try_for_each(|c| add(c))

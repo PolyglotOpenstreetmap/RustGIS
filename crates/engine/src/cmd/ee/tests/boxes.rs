@@ -44,12 +44,12 @@ fn earth_engine_file(body: Vec<u8>) -> (String, std::sync::mpsc::Receiver<String
 /// answer gives no no-data value.
 #[test]
 fn a_box_s_notice_says_masked_cells_only_without_a_no_data_value() {
-    let read = "Relief: 2048 × 1536 cells of 0.00025° read from Earth Engine in 2 requests, counted against the project's quota. The project keeps these cells, never the sign-in: reopened, it doesn't ask Earth Engine again.";
-    assert_eq!(box_note("Relief", (2048, 1536, 0.00025), 2, false), read);
+    let read = "Relief: 2048 × 1536 cells of 0.00025° read from Earth Engine (requests: 2), counted against the project's quota. The project keeps these cells and what they were read from, never the sign-in: reopened, it doesn't ask Earth Engine again.";
+    assert_eq!(box_note("Relief", (2048, 1536, 0.00025), 2, false).english(), read);
     assert_eq!(
-        box_note("Relief", (2048, 1536, 0.00025), 2, true),
+        box_note("Relief", (2048, 1536, 0.00025), 2, true).english(),
         format!(
-            "{read} Earth Engine's answer gives no no-data value, so cells it masks may come as 0: unmask the asset to another value in Earth Engine to tell them apart."
+            "{read} Earth Engine's answer gives no no-data value, so cells it masks may come as 0: unmask the image to another value in Earth Engine to tell them apart."
         )
     );
 }
@@ -122,8 +122,13 @@ fn a_box_is_read_as_a_raster_the_project_keeps() {
     assert!(head.to_ascii_lowercase().contains("authorization: bearer ee-token"), "{head}");
     assert!(head.to_ascii_lowercase().contains("x-goog-user-project: my-ee-project"), "{head}");
     let grid = ee_pixels::plan([10.0, 20.0, 10.3, 20.2], 0.1, vec!["elevation".into()]).unwrap();
-    assert_eq!(serde_json::from_str::<Value>(body).unwrap(), ee_pixels::pixels_request(&grid, &grid.tiles[0]));
+    assert_eq!(
+        serde_json::from_str::<Value>(body).unwrap(),
+        serde_json::from_str::<Value>(&ee_pixels::pixels_request(&ee_maps::Image::Asset("USGS/SRTMGL1_003".into()), &grid, &grid.tiles[0]))
+            .unwrap()
+    );
     let layer = s.map().layers.last().unwrap();
+    let layer_id = layer.id;
     assert_eq!(layer.name, "Relief");
     let shown = layer.raster.as_ref().unwrap();
     assert!(
@@ -131,18 +136,25 @@ fn a_box_is_read_as_a_raster_the_project_keeps() {
         "{:?}",
         shown.style.stretch
     );
-    let r = shown.data.as_ref().unwrap();
+    let r = shown.preview_ok("test fixture").unwrap();
     assert_eq!((r.width, r.height, r.bands[0].name.as_str()), (3, 2, "elevation"));
     assert_eq!(r.bands[0].data, [0.0, 10.0, 20.0, 1.0, 11.0, 21.0]);
-    let note = "Relief: 3 × 2 cells of 0.1° read from Earth Engine in 1 request, counted against the project's quota. The project keeps these cells, never the sign-in: reopened, it doesn't ask Earth Engine again. Earth Engine's answer gives no no-data value, so cells it masks may come as 0: unmask the asset to another value in Earth Engine to tell them apart.";
+    let note = "Relief: 3 × 2 cells of 0.1° read from Earth Engine (requests: 1), counted against the project's quota. The project keeps these cells and what they were read from, never the sign-in: reopened, it doesn't ask Earth Engine again. Earth Engine's answer gives no no-data value, so cells it masks may come as 0: unmask the image to another value in Earth Engine to tell them apart.";
     assert!(s.notices.iter().any(|n| n.text == note), "{:?}", s.notices);
 
+    // Where the cells came from is kept by ee.add's own parameters, so it can be run again.
+    let source = s.run("raster.info", &json!({"layer": layer_id})).unwrap()["earthEngine"].clone();
+    let asked = json!({"asset": "USGS/SRTMGL1_003", "bands": ["elevation"], "min": 0.0, "max": 4000.0, "bbox": [10.0, 20.0, 10.3, 20.2], "cellSize": 0.1});
+    assert_eq!(source, asked);
+
     let saved = serde_json::to_string(&s.project).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&saved).unwrap()["requires"], json!(["earth-engine-source"]));
     assert!(!saved.contains("ee-token") && !saved.contains(&base) && !saved.contains("getPixels"));
     let mut restored: crate::Project = serde_json::from_str(&saved).unwrap();
     let reopened = restored.maps[0].layers.last_mut().unwrap().raster.as_mut().unwrap();
     reopened.reload().unwrap();
-    assert_eq!(reopened.data.as_ref().unwrap().bands[0].data, [0.0, 10.0, 20.0, 1.0, 11.0, 21.0]);
+    assert_eq!(json!(reopened.earth_engine), asked);
+    assert_eq!(reopened.preview_ok("test fixture").unwrap().bands[0].data, [0.0, 10.0, 20.0, 1.0, 11.0, 21.0]);
 }
 
 /// The box is read off the window's thread even when no session was kept then; Cancel there leaves
@@ -183,4 +195,25 @@ fn a_box_is_never_read_on_the_window_thread_and_cancel_adds_nothing() {
     assert!(cancelled.is_err(), "{cancelled:?}");
     assert!(!reached, "Earth Engine was asked");
     assert!(s.map().layers.iter().all(|l| l.raster.is_none()));
+}
+
+/// A scoped box with an explicit range needs no second command approval to set its stretch.
+#[test]
+fn an_approved_box_applies_its_stretch() {
+    use crate::policy::{Call, Outcome};
+    let _turn = one_at_a_time();
+    let (base, _asked) = earth_engine_file(answer());
+    ee_maps::set_test_api(Some(&base));
+    signed_in(None);
+    let mut s = Session::new(crate::Project::default());
+    let call = Call::command("ee.add", boxed()).with_request("box");
+    let Outcome::NeedsApproval(pending) = s.review(&assistant_scope(), &call) else {
+        panic!("expected approval for a scoped box");
+    };
+    let added = s.run_permitted(assistant_scope(), pending.allow(), &call);
+    let _ = ee_auth::sign_out();
+    ee_maps::set_test_api(None);
+    added.unwrap();
+    let shown = s.map().layers.last().unwrap().raster.as_ref().unwrap();
+    assert!(matches!(shown.style.stretch, rustgis_map::raster::Stretch::Custom { min, max, .. } if min == 0.0 && max == 4000.0));
 }

@@ -25,7 +25,7 @@ fn fixture(kind: GeometryType, shapes: Vec<Geometry>) -> (Session, u32) {
     data.features = shapes
         .into_iter()
         .enumerate()
-        .map(|(i, g)| Feature { id: i as u64, geometry: Some(g), attrs: vec![Cell::Text(format!("p{i}"))] })
+        .map(|(i, g)| Feature::new(i as u64, Some(g), vec![Cell::Text(format!("p{i}"))]))
         .collect::<Vec<_>>()
         .into();
     let id = s.map_mut().add_dataset(data);
@@ -66,6 +66,16 @@ fn cut_polygon_splits_the_selected_parcel_keeping_its_attributes() {
     // One undo step puts it back.
     s.run("edit.undo", &Value::Null).unwrap();
     assert_eq!(features(&s, id), before);
+}
+
+/// The pieces of several parcels end up selected in row order, as selecting leaves a selection.
+#[test]
+fn cut_polygon_of_two_parcels_keeps_the_selection_in_row_order() {
+    let (mut s, id) = fixture(GeometryType::Polygon, vec![rectangle(0., 0., 1., 1.), rectangle(0., 2., 1., 3.)]);
+    s.run("select.rows", &json!({"layer": id, "rows": [0, 1]})).unwrap();
+    let r = s.run("edit.cutPolygon", &json!({"line": line(&[[0.5, -1.], [0.5, 4.]])})).unwrap();
+    assert_eq!(r, json!({"cut": 2, "pieces": 4, "missed": 0}));
+    assert_eq!(s.map().layer(id).unwrap().selection, [0, 1, 2, 3]);
 }
 
 #[test]

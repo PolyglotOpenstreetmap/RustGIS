@@ -155,7 +155,7 @@ fn bare(layer: &Layer) -> Layer {
         raster_mask: raster_mask.clone(),
         shadow: *shadow,
         glow: *glow,
-        tone: *tone,
+        tone: tone.clone(),
         display_filters: display_filters.clone(),
         aggregation: aggregation.clone(),
         extrusion: extrusion.clone(),
@@ -506,6 +506,8 @@ impl MapLook {
             body,
             next_layer_id,
             instance_id,
+            // What a dialog tells groups apart by; nothing drawn.
+            group_instances: _,
             reads_left: _,
         } = map;
         MapLook {
@@ -539,6 +541,7 @@ impl MapLook {
                 body: body.clone(),
                 next_layer_id: *next_layer_id,
                 instance_id: *instance_id,
+                group_instances: Default::default(),
                 reads_left: false,
             },
         }
@@ -581,6 +584,7 @@ impl MapLook {
             body,
             next_layer_id: _,
             instance_id,
+            group_instances: _,
             reads_left: _,
         } = &self.map;
         *name == map.name
@@ -697,7 +701,7 @@ mod tests {
         assert_eq!(before.change(&look(&l)), Change::Drawn, "its style");
         let before = look(&l);
         if let Some(rl) = &mut l.raster {
-            rl.data = Some(std::sync::Arc::new(r));
+            rl.data = Some(rustgis_data::raster::LayerPixels::new(std::sync::Arc::new(r)));
         }
         assert_eq!(before.change(&look(&l)), Change::Drawn, "its pixels");
         if let Some(rl) = &mut l.raster {

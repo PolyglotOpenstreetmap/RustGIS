@@ -32,6 +32,8 @@ pub(super) struct Dialog {
     result: mpsc::Receiver<Result<Vec<Choice>, String>>,
     cancel: Arc<AtomicBool>,
     done: Arc<AtomicUsize>,
+    /// Just asked for: the window comes to the front, even if it was open already.
+    forward: bool,
 }
 
 impl Drop for Dialog {
@@ -58,6 +60,7 @@ impl Dialog {
             result,
             cancel: Arc::new(AtomicBool::new(false)),
             done: Arc::new(AtomicUsize::new(0)),
+            forward: true,
         };
         dialog.start();
         dialog
@@ -156,11 +159,14 @@ pub(super) fn show(app: &mut RustGisApp, ctx: &egui::Context) {
         }
     }
     let (mut open, mut convert, mut restart, mut cancel) = (true, false, false, false);
-    egui::Window::new(tl!("Convert Field to Dates"))
+    let forward = std::mem::take(&mut dialog.forward);
+    let shown = egui::Window::new(tl!("Convert Field to Dates"))
         .id(egui::Id::unique("convert_dates"))
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.content_rect().center() + vec2(0.0, -40.0))
         .show(ctx, |ui| {
             ui.set_max_width(540.0);
             if let Some(field) = dialog.dataset.fields.get(dialog.field) {
@@ -228,6 +234,9 @@ pub(super) fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 }
             });
         });
+    if let Some(shown) = shown.filter(|_| forward) {
+        ctx.move_to_top(shown.response.layer_id);
+    }
     // Window::open handles its close button; Cancel uses the explicit flag below too.
     if convert {
         if let Some((_, pattern)) = dialog.selected.and_then(|i| PRESETS.get(i)) {
@@ -439,6 +448,23 @@ mod tests {
         assert_eq!(labels(&["6/3/2021", "6/23/2021"]), ["MM/DD/YYYY"]);
         assert_eq!(labels(&["06/03/2021", "6/3/2021"]), ["MM/DD/YYYY", "DD/MM/YYYY"]);
         assert!(labels(&["6-3-2021"]).is_empty());
+    }
+
+    /// #5620: seven-digit ROC dates list their preset beside Spreadsheet days, and one day that
+    /// doesn't exist takes it off the list.
+    #[test]
+    fn date_scan_offers_roc_for_seven_digit_dates() {
+        let labels = |texts: &[&str]| {
+            let mut ds = Dataset::new("dates", rustgis_engine::data::GeometryType::None, vec![Field::new("d", FieldType::Text)]);
+            for text in texts {
+                ds.push(None, vec![V::Text((*text).into())]);
+            }
+            let choices = scan(&ds, 0, FieldType::Date, None, &AtomicBool::new(false), &AtomicUsize::new(0)).unwrap();
+            choices.iter().map(|c| PRESETS[c.index].0).collect::<Vec<_>>()
+        };
+        let spreadsheet = ["Spreadsheet days (1900)", "Spreadsheet days (1904)"];
+        assert_eq!(labels(&["1091123", "0900611", "1130229"]), ["YYYMMDD (ROC calendar)", spreadsheet[0], spreadsheet[1]]);
+        assert_eq!(labels(&["1091123", "1140229"]), spreadsheet);
     }
 
     /// Inline date conversion drops the dialog's dataset snapshot before running

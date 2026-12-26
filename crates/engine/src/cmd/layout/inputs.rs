@@ -156,6 +156,7 @@ fn element_reads(input: &crate::cmd::InputContext<'_>, p: &Value, kind: &str) ->
         && legend_class_labels(input, layout, frame, p)?.is_none()
         && legend_hidden_classes(input, (layout, frame), &HiddenClasses::NONE, p)?.is_none()
         && legend_headings(input, (layout, frame), &[], p)?.is_none_or(|h| h.is_empty())
+        && legend_class_details(input, (layout, frame), p)?.is_none()
         && legend_patches(input, (layout, frame), &LegendPatches::NONE, p)?.is_none()
     {
         let mut inputs = object_inputs(input, p)?;
@@ -185,6 +186,7 @@ fn element_reads(input: &crate::cmd::InputContext<'_>, p: &Value, kind: &str) ->
             legend_hidden_classes(input, (layout, frame), &HiddenClasses::NONE, p)?,
             legend_headings(input, (layout, frame), &[], p)?,
             legend_patches(input, (layout, frame), &LegendPatches::NONE, p)?,
+            legend_class_details(input, (layout, frame), p)?,
         );
         legend_inputs(&mut inputs, map, names, [order, breaks], labels, classes);
     }
@@ -195,6 +197,15 @@ fn element_reads(input: &crate::cmd::InputContext<'_>, p: &Value, kind: &str) ->
 /// Resolves the same active/name/index layout used by export before its dependency walk.
 pub(in crate::cmd::layout) fn layout_inputs(input: &crate::cmd::InputContext<'_>, p: &Value) -> Result<crate::cmd::Inputs, String> {
     Ok(render_inputs_at(input, index(input, p)?))
+}
+/// [`layout_inputs`], with the files the export reads and writes when they can all be listed.
+pub(in crate::cmd::layout) fn export_inputs(input: &crate::cmd::InputContext<'_>, p: &Value) -> Result<crate::cmd::Inputs, String> {
+    let mut inputs = layout_inputs(input, p)?;
+    if !inputs.unresolved {
+        let drawn: Vec<_> = input.project.maps.iter().filter(|m| inputs.maps.contains(&m.instance_id())).collect();
+        inputs.list_export(drawn, p);
+    }
+    Ok(inputs)
 }
 /// Collects only maps actually referenced by renderer frames; never renders or opens a source.
 pub(crate) fn render_inputs_at(input: &impl crate::cmd::InputSource, li: usize) -> crate::cmd::Inputs {
@@ -374,6 +385,7 @@ fn update_reads(input: &crate::cmd::InputContext<'_>, p: &Value) -> Result<crate
                 legend_hidden_classes(input, (l, *frame), hidden_classes, p)?,
                 legend_headings(input, (l, *frame), &headings.list, p)?,
                 legend_patches(input, (l, *frame), patches, p)?,
+                legend_class_details(input, (l, *frame), p)?,
             );
             let lists = [legend_layer_order(input, l, *frame, p)?, legend_column_breaks(input, l, *frame, p)?];
             let others = names.is_some()
@@ -381,7 +393,8 @@ fn update_reads(input: &crate::cmd::InputContext<'_>, p: &Value) -> Result<crate
                 || labels.is_some()
                 || classes.0.is_some()
                 || classes.1.is_some()
-                || classes.3.is_some();
+                || classes.3.is_some()
+                || classes.4.is_some();
             if !others && classes.2.as_ref().is_some_and(Vec::is_empty) {
                 // Headings taken off name no layer: no map to read, so one deleted since doesn't block it.
                 inputs.state = json!({"headings": []});
@@ -396,7 +409,7 @@ fn update_reads(input: &crate::cmd::InputContext<'_>, p: &Value) -> Result<crate
 }
 
 /// The layers a legend's `exclude`, `layerOrder`, `columnBreaks`, `labels`, `classLabels`, `hiddenClasses`,
-/// `headings` and `patches` name,
+/// `headings`, `patches` and `classDetails` name,
 /// as inputs: every layer of a name, in any case, as the legend applies its lists, each once. Tile
 /// layers' names are stored selector text, not invented layer/table identities.
 pub(in crate::cmd::layout) fn legend_inputs(
@@ -405,11 +418,12 @@ pub(in crate::cmd::layout) fn legend_inputs(
     names: Option<Vec<String>>,
     [order, breaks]: [Option<Vec<String>>; 2],
     labels: Option<Vec<(String, Option<String>)>>,
-    (classes, hidden, headings, patches): (
+    (classes, hidden, headings, patches, details): (
         Option<GivenClassLabels>,
         Option<GivenHiddenClasses>,
         Option<Vec<LegendHeading>>,
         Option<GivenPatches>,
+        Option<GivenClassDetails>,
     ),
 ) {
     let named = names
@@ -421,11 +435,12 @@ pub(in crate::cmd::layout) fn legend_inputs(
         .chain(classes.iter().flatten().map(|(n, _)| n))
         .chain(hidden.iter().flatten().map(|(n, _)| n))
         .chain(headings.iter().flatten().flat_map(|h| h.layers.iter().chain(h.classes.keys())))
-        .chain(patches.iter().flatten().map(|(n, _)| n));
+        .chain(patches.iter().flatten().map(|(n, _)| n))
+        .chain(details.iter().flatten().map(|(n, _)| n));
     // Walking the map's layers, not the names, binds a layer two lists name once.
     let reached = map.layers.iter().filter(|l| named.clone().any(|n| l.name.eq_ignore_ascii_case(n)));
     inputs.layers.extend(reached.map(|l| (map.instance_id(), l.id)));
-    inputs.state = json!({"exclude": names, "layerOrder": order, "columnBreaks": breaks, "labels": labels, "classLabels": classes, "hiddenClasses": hidden, "headings": headings, "patches": patches});
+    inputs.state = json!({"exclude": names, "layerOrder": order, "columnBreaks": breaks, "labels": labels, "classLabels": classes, "hiddenClasses": hidden, "headings": headings, "patches": patches, "classDetails": details});
 }
 
 /// Reference-only operations bind the actual chosen layout, without reading its stored maps.
@@ -466,9 +481,19 @@ pub(in crate::cmd::layout) fn element_selectors(kind: &ElementKind) -> Option<Va
             json!({"frame":frame,"layer":layer,"field":field,"label":label,"group":group,"stack":stack})
         }
         ElementKind::Legend {
-            frame, exclude, layer_order, column_breaks, labels, class_labels, hidden_classes, headings, patches, ..
+            frame,
+            exclude,
+            layer_order,
+            column_breaks,
+            labels,
+            class_labels,
+            hidden_classes,
+            headings,
+            class_details,
+            patches,
+            ..
         } => {
-            json!({"frame":frame,"exclude":exclude,"layerOrder":layer_order,"columnBreaks":column_breaks,"labels":labels,"classLabels":class_labels,"hiddenClasses":hidden_classes,"headings":headings,"patches":patches})
+            json!({"frame":frame,"exclude":exclude,"layerOrder":layer_order,"columnBreaks":column_breaks,"labels":labels,"classLabels":class_labels,"hiddenClasses":hidden_classes,"headings":headings,"classDetails":class_details,"patches":patches})
         }
         ElementKind::Colorbar { frame, layer, .. } => json!({"frame":frame,"layer":layer}),
         ElementKind::Bivariate(key) => json!({"frame":key.frame,"layer":key.layer}),

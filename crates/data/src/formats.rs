@@ -193,7 +193,7 @@ pub const FORMATS: &[Format] = &[
             "shp on its own: add it together with its .dbf, which it needs, and its .shx and .prj if it has them (pick or drop them at once), or add them zipped",
         ))),
         companions: &["dbf", "shx", "prj", "cpg", "cst"],
-        write: Some(Write { dialog_order: Some(3), path: PathWriter::Special(vector_write::shapefile), ..ZIPPED_SHAPEFILE }),
+        write: Some(Write { dialog_order: Some(3), path: PathWriter::Shapefile, ..ZIPPED_SHAPEFILE }),
         ask_link: true,
         linked_files: LinkedFiles::Shapefile,
         batch: true,
@@ -216,7 +216,7 @@ pub const FORMATS: &[Format] = &[
     Format {
         name: "KML",
         extensions: &["kml"],
-        read: Some(ReadBackend::Native(Reader::new(vector_read::kml, FirstLayer::Bytes).added_on_frame())),
+        read: Some(ReadBackend::Native(Reader::new(vector_read::kml, FirstLayer::Bytes).added_on_frame().with_path(vector_read::kml_path))),
         write: Some(Write { dialog_order: Some(6), losses: Losses::Kml, ..Write::text(TextWriter::KML) }),
         batch: true,
         ..LAYERS
@@ -224,7 +224,7 @@ pub const FORMATS: &[Format] = &[
     Format {
         name: "KMZ",
         extensions: &["kmz"],
-        read: Some(ReadBackend::Native(Reader::new(vector_read::kml, FirstLayer::Bytes).added_on_frame())),
+        read: Some(ReadBackend::Native(Reader::new(vector_read::kml, FirstLayer::Bytes).added_on_frame().with_path(vector_read::kml_path))),
         write: Some(Write { dialog_order: Some(7), losses: Losses::Kml, ..Write::text(TextWriter::KMZ) }),
         batch: true,
         ..LAYERS

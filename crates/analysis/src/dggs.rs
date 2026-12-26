@@ -19,6 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
 
 use geo::{PreparedGeometry, Relate};
+use rustgis_data::loss::{LossCode, LossMessage};
 use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value};
 use rustgis_geom::{Coord, Extent};
 use s2::region::Region;
@@ -1046,8 +1047,9 @@ fn tessellate(inp: &dyn Inputs, p: &Json, system: System) -> Result<ToolResult, 
     };
     let g = Grid::new(system, res, inp);
     // Polygons left out for want of a usable outline, and holes for want of one: the area a
-    // hole left out would have kept out is covered.
-    let (mut skipped, mut holes) = (0usize, 0usize);
+    // hole left out would have kept out is covered. And the features with nothing to cover, and
+    // the points and lines with no usable position.
+    let (mut skipped, mut holes, mut shapeless, mut placeless, mut partial) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let off = "is outside the globe's longitudes and latitudes (−180° to 180°, −90° to 90°)";
     let cells: Vec<u64> = if area == "World" {
         g.world(center)?
@@ -1066,7 +1068,8 @@ fn tessellate(inp: &dyn Inputs, p: &Json, system: System) -> Result<ToolResult, 
                     return Err(control::Cancelled.into());
                 }
                 match ds.features.geometry(r) {
-                    Some(Geometry::Polygon(polys)) => {
+                    // A polygon with no vertex in any part is an empty one, not a part left out.
+                    Some(Geometry::Polygon(polys)) if polys.iter().flatten().flatten().next().is_some() => {
                         // A polygon whose outline isn't a ring is left out; so is a hole that isn't one.
                         for poly in polys {
                             if !poly.first().is_some_and(|r| usable(r)) {
@@ -1077,17 +1080,49 @@ fn tessellate(inp: &dyn Inputs, p: &Json, system: System) -> Result<ToolResult, 
                             shapes.push(poly.iter().filter(|r| usable(r)).cloned().collect());
                         }
                     }
-                    Some(g) => extent = extent.union(&g.extent()),
-                    None => {}
+                    // A point's or a line's extent. With no vertex, like a polygon with no parts, it
+                    // has nothing to cover, as a feature with no geometry has. A vertex is one it
+                    // can use when it is a number, not past a pole and within ±180° longitude:
+                    // with none of those, its place can't be read; with some, the extent is of
+                    // those alone.
+                    Some(other) => {
+                        let (mut e, mut all, mut used) = (Extent::EMPTY, 0usize, 0usize);
+                        other.for_each_coord(|c| {
+                            all += 1;
+                            if c.is_finite() && c.y.abs() <= 90.0 && c.x.abs() <= 180.0 {
+                                e.expand(c);
+                                used += 1;
+                            }
+                        });
+                        if used > 0 {
+                            extent = extent.union(&e);
+                            partial += usize::from(used < all);
+                        } else if all == 0 {
+                            shapeless += 1;
+                        } else {
+                            placeless += 1;
+                        }
+                    }
+                    None => shapeless += 1,
                 }
             }
             if !extent.is_empty() {
                 shapes.push(vec![extent_ring(on_the_globe(extent).ok_or_else(|| format!("The extent of {name} {off}"))?)]);
             }
             if shapes.is_empty() {
-                return Err(match skipped {
-                    0 => format!("{name} has no features to cover"),
-                    n => format!("{name} has nothing to cover: {}", left_out(n, "polygon part", "outline")),
+                let left: Vec<String> = (skipped > 0)
+                    .then(|| left_out(skipped, "polygon part", "outline"))
+                    .into_iter()
+                    .chain((placeless > 0).then(|| left_out(placeless, "feature", "position")))
+                    .chain((shapeless > 0).then(|| match shapeless {
+                        1 => "1 feature has no geometry or an empty one".to_string(),
+                        n => format!("{n} features have no geometry or an empty one"),
+                    }))
+                    .collect();
+                return Err(if left.is_empty() {
+                    format!("{name} has no features to cover")
+                } else {
+                    format!("{name} has nothing to cover: {}", left.join("; "))
                 });
             }
             shapes
@@ -1138,7 +1173,7 @@ fn tessellate(inp: &dyn Inputs, p: &Json, system: System) -> Result<ToolResult, 
         return Err(format!("No cell at resolution {res} could be drawn: {}", undrawable(undrawn, &g)));
     }
     let n = out.features.len();
-    let mut msg = match system {
+    let msg = match system {
         System::A5 => format!("A5 grid: {n} cells at resolution {res}, each {:.6} km²", a5::cell_area(res) / 1e6),
         System::Hexagon => format!(
             "Hexagon grid on {}: {n} cells at resolution {res}, {:.6} km² each on average on the ground",
@@ -1147,23 +1182,37 @@ fn tessellate(inp: &dyn Inputs, p: &Json, system: System) -> Result<ToolResult, 
         ),
         s => format!("{} grid: {n} cells at resolution {res}, {:.6} km² each on average", s.name(), total / n.max(1) as f64),
     };
-    if skipped > 0 {
-        msg.push_str(&format!("; {}", left_out(skipped, "polygon part", "outline")));
+    // One notice for each code: the polygon parts, the points and lines with no usable position
+    // and the cells, each left out whole, with the vertices left out of a point's or a line's
+    // extent, the holes left out of a polygon that's covered, and the area the plane doesn't reach.
+    let said = |notes: &[String]| format!("Generate Tessellation: {}", notes.join("; "));
+    let skipped_note = (skipped > 0).then(|| left_out(skipped, "polygon part", "outline"));
+    let placeless_note = (placeless > 0).then(|| left_out(placeless, "feature", "position"));
+    let partial_note = (partial > 0).then(|| {
+        let has = if partial == 1 { "1 feature has".to_string() } else { format!("{partial} features have") };
+        format!("{has} vertices without a usable position, which were left out of the area to cover")
+    });
+    let undrawn_note = (undrawn > 0).then(|| undrawable(undrawn, &g));
+    let whole: Vec<String> = skipped_note.into_iter().chain(placeless_note).chain(partial_note).chain(undrawn_note).collect();
+    let mut losses = Vec::new();
+    if !whole.is_empty() {
+        losses.push(LossMessage { code: LossCode::DroppedGeometry, text: said(&whole) });
     }
     if holes > 0 {
-        msg.push_str(&format!("; {}, so the area inside is covered too", left_out(holes, "hole", "outline")));
+        let note = format!("{}, so the area inside is covered too", left_out(holes, "hole", "outline"));
+        losses.push(LossMessage { code: LossCode::DroppedRing, text: said(&[note]) });
     }
     if let Some(sides) = g.cut_sides() {
-        msg.push_str(&format!(
-            "; the area beyond {:.2}° {sides}, which {} doesn't reach, was left out",
-            rustgis_geom::MAX_LAT,
-            g.plane.name()
-        ));
+        let note = format!("the area beyond {:.2}° {sides}, which {} doesn't reach, was left out", rustgis_geom::MAX_LAT, g.plane.name());
+        losses.push(LossMessage { code: LossCode::DroppedCells, text: said(&[note]) });
     }
-    if undrawn > 0 {
-        msg.push_str(&format!("; {}", undrawable(undrawn, &g)));
+    // A feature with nothing to cover changes no cell, so its notice is plain: the grid is the
+    // one the layer's other features give.
+    let mut messages = vec![msg];
+    if shapeless > 0 {
+        messages.push(said(&[format!("{shapeless} feature(s) left out, covering nothing: no geometry or an empty one")]));
     }
-    Ok(ToolResult { findings: None, losses: Vec::new(), output: Output::Layer(out), messages: vec![msg] })
+    Ok(ToolResult { findings: None, losses, output: Output::Layer(out), messages })
 }
 
 /// The Aggregate Points to Grid tool (`a5Aggregate`): [`aggregate_in`] the system the `system`
@@ -1191,7 +1240,8 @@ fn aggregate_in(inp: &dyn Inputs, p: &Json, system: System) -> Result<ToolResult
     // Per cell: its points, and the field's sum and how many values it had (a feature's value
     // once in each cell, however many of a multipoint's points fall in it).
     let mut by: HashMap<u64, (u64, f64, u64)> = HashMap::new();
-    let mut outside = 0usize;
+    // Features with no point to count, and points no cell can be found for.
+    let (mut skipped, mut outside) = (0usize, 0usize);
     control::check()?;
     let mut pace = Pace::default();
     control::begin(rows.len());
@@ -1203,8 +1253,11 @@ fn aggregate_in(inp: &dyn Inputs, p: &Json, system: System) -> Result<ToolResult
         }
         let pts: Vec<Coord> = match ds.features.geometry(r) {
             Some(Geometry::Point(c)) => vec![*c],
-            Some(Geometry::MultiPoint(cs)) => cs.clone(),
-            _ => continue,
+            Some(Geometry::MultiPoint(cs)) if !cs.is_empty() => cs.clone(),
+            _ => {
+                skipped += 1;
+                continue;
+            }
         };
         let v = field.and_then(|i| ds.value(r, i).as_f64()).filter(|v| v.is_finite());
         let mut credited: HashSet<u64> = HashSet::new();
@@ -1235,8 +1288,12 @@ fn aggregate_in(inp: &dyn Inputs, p: &Json, system: System) -> Result<ToolResult
         }
     }
     control::finish();
+    let skipped_note = (skipped > 0)
+        .then(|| format!("{skipped} feature(s) left out: no geometry, an empty one, or a line or polygon rather than a point"));
+    let outside_note = (outside > 0).then(|| left_out(outside, "point", "position"));
     if by.is_empty() {
-        let why = if outside > 0 { format!(": {}", left_out(outside, "point", "position")) } else { String::new() };
+        let notes: Vec<&str> = skipped_note.iter().chain(outside_note.iter()).map(String::as_str).collect();
+        let why = if notes.is_empty() { String::new() } else { format!(": {}", notes.join("; ")) };
         return Err(format!("{name} has no points to count{why}"));
     }
     let mut fields = g.fields();
@@ -1269,28 +1326,35 @@ fn aggregate_in(inp: &dyn Inputs, p: &Json, system: System) -> Result<ToolResult
         }
         out.push(Some(polygon), attrs);
     }
+    let undrawn_note = (undrawn > 0).then(|| format!("{}, and so were the {unplaced} points in them", undrawable(undrawn, &g)));
     if out.features.is_empty() && undrawn > 0 {
-        return Err(format!(
-            "No cell holding {name}'s points could be drawn: {}, and so were the {unplaced} points in them",
-            undrawable(undrawn, &g)
-        ));
+        // What was left out before the cells were drawn is said with them.
+        let notes: Vec<&str> = undrawn_note.iter().chain(&skipped_note).chain(&outside_note).map(String::as_str).collect();
+        return Err(format!("No cell holding {name}'s points could be drawn: {}", notes.join("; ")));
     }
     let n = out.features.len();
-    let mut msg = match system {
+    let msg = match system {
         System::A5 => format!("{n} cells at resolution {res} ({:.6} km² each) hold the points", a5::cell_area(res) / 1e6),
         s => format!("{n} {} cells at resolution {res} ({:.6} km² each on average) hold the points", s.name(), total / n.max(1) as f64),
     };
-    if outside > 0 {
-        msg.push_str(&format!("; {}", left_out(outside, "point", "position")));
+    // One notice for each kind: the features left out whole, and the points with no place, their
+    // own or their cell's.
+    let said = |notes: &[String]| format!("Aggregate Points to Grid: {}", notes.join("; "));
+    let unplaced_notes: Vec<String> = outside_note.into_iter().chain(undrawn_note).collect();
+    let mut losses = Vec::new();
+    if let Some(note) = skipped_note {
+        losses.push(LossMessage { code: LossCode::DroppedFeature, text: said(&[note]) });
     }
-    if undrawn > 0 {
-        msg.push_str(&format!("; {}, and so were the {unplaced} points in them", undrawable(undrawn, &g)));
+    if !unplaced_notes.is_empty() {
+        losses.push(LossMessage { code: LossCode::DroppedGeometry, text: said(&unplaced_notes) });
     }
-    Ok(ToolResult { findings: None, losses: Vec::new(), output: Output::Layer(out), messages: vec![msg] })
+    Ok(ToolResult { findings: None, losses, output: Output::Layer(out), messages: vec![msg] })
 }
 
 #[cfg(test)]
 mod tests {
+    use rustgis_data::loss::LossCode::{DroppedCells, DroppedFeature, DroppedGeometry, DroppedRing};
+
     use super::*;
 
     /// Inputs with one layer and a view.
@@ -1320,6 +1384,11 @@ mod tests {
             Output::Layer(d) => d,
             _ => panic!("a layer"),
         }
+    }
+
+    /// The losses a run gives, each its code and text.
+    fn coded(r: &ToolResult) -> Vec<(LossCode, &str)> {
+        r.losses.iter().map(|l| (l.code, l.text.as_str())).collect()
     }
 
     /// Equal areas at a resolution, against A5's own count of the Earth's cells; every cell's
@@ -1393,7 +1462,7 @@ mod tests {
             vec![],
         );
         let r = grid(&One(shapes, None), &serde_json::json!({"resolution": 7, "area": "Input Layer", "input": "pts"})).unwrap();
-        assert!(r.messages[0].contains("2 polygon parts without a usable outline"), "{:?}", r.messages);
+        assert_eq!(coded(&r), [(DroppedGeometry, "Generate Tessellation: 2 polygon parts without a usable outline were left out")]);
         assert!(!layer(r).features.is_empty());
         // Corners past the poles aren't a longitude and latitude: with nothing else, the error says
         // why. A ring that runs on past the antimeridian is covered.
@@ -1504,7 +1573,7 @@ mod tests {
         let d = layer(aggregate(&inp, &serde_json::json!({"input": "pts", "resolution": 12, "field": "v"})).unwrap());
         assert_eq!(d.features.len(), 2);
         let left = aggregate(&inp, &serde_json::json!({"input": "pts", "resolution": 12})).unwrap();
-        assert!(left.messages[0].contains("1 point without a usable position was left out"), "{:?}", left.messages);
+        assert_eq!(coded(&left), [(DroppedGeometry, "Aggregate Points to Grid: 1 point without a usable position was left out")]);
         let row = (0..2).find(|r| d.value(*r, 3).as_f64() == Some(3.0)).expect("three points in Sorriso's cell");
         let area = d.value(row, 2).as_f64().unwrap();
         assert!((d.value(row, 4).as_f64().unwrap() - 3.0 / area).abs() < 1e-9);
@@ -1533,6 +1602,255 @@ mod tests {
             serde_json::json!({"input": "pts", "resolution": 40}),
         ] {
             assert!(aggregate(&inp, &bad).is_err(), "{bad}");
+        }
+    }
+
+    /// The features with no point to count are a coded loss with their count, and so are the points
+    /// a system can't place, in every system; the rest are counted as before. A clean layer gives
+    /// no loss, and one with nothing to count is refused, and said why.
+    #[test]
+    fn the_features_and_points_left_out_are_coded() {
+        let line = || Some(Geometry::Line(vec![vec![Coord::new(10.75, 59.91), Coord::new(10.76, 59.92)]]));
+        let ring = vec![Coord::new(10.0, 59.0), Coord::new(11.0, 59.0), Coord::new(11.0, 60.0), Coord::new(10.0, 59.0)];
+        // A multipoint with one point to count and one without a position: its value still counts.
+        let half = Geometry::MultiPoint(vec![Coord::new(10.75, 59.91), Coord::new(f64::NAN, 0.0)]);
+        let features =
+            "Aggregate Points to Grid: 4 feature(s) left out: no geometry, an empty one, or a line or polygon rather than a point";
+        let one = "Aggregate Points to Grid: 1 point without a usable position was left out";
+        let two = "Aggregate Points to Grid: 2 points without a usable position were left out";
+        for (system, res) in SYSTEMS {
+            let p = serde_json::json!({"system": system, "resolution": res.min(5), "input": "pts", "field": "v"});
+            let clean = aggregate(&One(points(&[(10.75, 59.91, 5.0)]), None), &p).unwrap();
+            assert!(clean.losses.is_empty(), "{system}: {:?}", clean.losses);
+            let mut mixed = points(&[(10.75, 59.91, 5.0), (0.0, 89.0, 1.0)]);
+            let polygon = Some(Geometry::Polygon(vec![vec![ring.clone()]]));
+            for (g, v) in
+                [(None, 20.0), (line(), 40.0), (Some(Geometry::MultiPoint(vec![])), 80.0), (polygon, 160.0), (Some(half.clone()), 2.0)]
+            {
+                mixed.push(g, vec![Value::Float(v)]);
+            }
+            let r = aggregate(&One(mixed, None), &p).unwrap();
+            // Only the hexagon grid, on Web Mercator here, doesn't reach 89° north.
+            let (position, held) = match system {
+                "Hexagon" => (two, (2.0, 7.0)),
+                _ => (one, (3.0, 8.0)),
+            };
+            assert_eq!(coded(&r), [(DroppedFeature, features), (DroppedGeometry, position)], "{system}");
+            // Said once: the run's message is of the cells alone.
+            assert!(!r.messages[0].contains("left out"), "{system}: {:?}", r.messages);
+            let d = layer(r);
+            let total = |name: &str| {
+                let i = d.field_index(name).unwrap();
+                (0..d.features.len()).map(|r| d.value(r, i).as_f64().unwrap()).sum::<f64>()
+            };
+            assert_eq!((total("count"), total("v_sum")), held, "{system}");
+        }
+        let mut none = points(&[(f64::NAN, 0.0, 1.0)]);
+        none.push(line(), vec![Value::Float(1.0)]);
+        let e = aggregate(&One(none, None), &serde_json::json!({"input": "pts"})).unwrap_err();
+        assert!(e.contains("1 feature(s) left out") && e.contains("1 point without a usable position was left out"), "{e}");
+    }
+
+    /// The polygon parts, the holes and a point with no usable position that a layer's area leaves
+    /// out are coded losses with their counts, in every system. The features with no geometry or
+    /// an empty one are a plain notice with their count, as they have nothing to cover: the cells
+    /// are those of the usable polygon alone. A clean layer gives neither.
+    #[test]
+    fn the_parts_and_holes_left_out_are_coded() {
+        let square =
+            vec![Coord::new(-74.2, 4.5), Coord::new(-74.0, 4.5), Coord::new(-74.0, 4.7), Coord::new(-74.2, 4.7), Coord::new(-74.2, 4.5)];
+        // A hole of two points, an outline past the pole, and one with a corner that isn't a number.
+        let hole = vec![Coord::new(-74.1, 4.6), Coord::new(-74.05, 4.6)];
+        let tall = vec![Coord::new(0.0, 80.0), Coord::new(10.0, 80.0), Coord::new(10.0, 95.0), Coord::new(0.0, 80.0)];
+        let broken = vec![Coord::new(f64::NAN, 0.0), Coord::new(1.0, 0.0), Coord::new(1.0, 1.0), Coord::new(0.0, 0.0)];
+        let parts = "2 polygon parts without a usable outline were left out; 1 feature without a usable position was left out";
+        let whole = format!("Generate Tessellation: {parts}");
+        let holes = "Generate Tessellation: 1 hole without a usable outline was left out, so the area inside is covered too";
+        let nothing = "Generate Tessellation: 2 feature(s) left out, covering nothing: no geometry or an empty one";
+        for (system, res) in SYSTEMS {
+            let p = serde_json::json!({"system": system, "resolution": res, "area": "Input Layer", "input": "pts"});
+            let mut clean = Dataset::new("pts", GeometryType::Polygon, vec![]);
+            clean.push(Some(Geometry::Polygon(vec![vec![square.clone()]])), vec![]);
+            let clean = grid(&One(clean, None), &p).unwrap();
+            assert!(clean.losses.is_empty(), "{system}: {:?}", clean.losses);
+            assert_eq!(clean.messages.len(), 1, "{system}: {:?}", clean.messages);
+            let mut mixed = Dataset::new("pts", GeometryType::Polygon, vec![]);
+            for g in [
+                Some(Geometry::Polygon(vec![vec![square.clone(), hole.clone()], vec![tall.clone()]])),
+                Some(Geometry::Polygon(vec![vec![broken.clone()]])),
+                None,
+                Some(Geometry::Polygon(vec![])),
+                Some(Geometry::Point(Coord::new(f64::NAN, 0.0))),
+            ] {
+                mixed.push(g, vec![]);
+            }
+            let r = grid(&One(mixed, None), &p).unwrap();
+            assert_eq!(coded(&r), [(DroppedGeometry, whole.as_str()), (DroppedRing, holes)], "{system}");
+            // Said once: the run's message is of the cells alone, and what covers nothing is no loss.
+            assert!(!r.messages[0].contains("left out"), "{system}: {:?}", r.messages);
+            assert_eq!(r.messages[1..], [nothing], "{system}");
+            // The cells are the square's, as they were.
+            let ids = |d: &Dataset| (0..d.features.len()).map(|row| d.value(row, 0).to_string()).collect::<Vec<_>>();
+            assert_eq!(ids(&layer(r)), ids(&layer(clean)), "{system}");
+        }
+    }
+
+    /// A line or multipoint with a vertex that isn't a number, or past a pole, gives the extent of
+    /// its other vertices, and the run says so with a code. With no vertex it can use, it is left
+    /// out as having no usable position. The cells are those of the usable vertices either way, and
+    /// a line whose vertices are all usable gives no notice.
+    #[test]
+    fn a_line_with_a_vertex_it_cant_use_is_coded() {
+        let (a, b) = (Coord::new(-74.2, 4.5), Coord::new(-74.0, 4.7));
+        let (nan, past) = (Coord::new(f64::NAN, 4.6), Coord::new(-74.1, 95.0));
+        let some = "Generate Tessellation: 1 feature has vertices without a usable position, which were left out of the area to cover";
+        let none = "Generate Tessellation: 1 feature without a usable position was left out";
+        let ids = |r: ToolResult| {
+            let d = layer(r);
+            (0..d.features.len()).map(|row| d.value(row, 0).to_string()).collect::<Vec<_>>()
+        };
+        for (system, res) in SYSTEMS {
+            let p = serde_json::json!({"system": system, "resolution": res, "area": "Input Layer", "input": "roads"});
+            let run = |shapes: Vec<Geometry>| {
+                let mut d = Dataset::new("roads", GeometryType::Polyline, vec![]);
+                for g in shapes {
+                    d.push(Some(g), vec![]);
+                }
+                grid(&One(d, None), &p).unwrap()
+            };
+            let clean = run(vec![Geometry::Line(vec![vec![a, b]])]);
+            assert!(clean.losses.is_empty(), "{system}: {:?}", clean.losses);
+            assert_eq!(clean.messages.len(), 1, "{system}: {:?}", clean.messages);
+            let clean = ids(clean);
+            let cases = [
+                (vec![Geometry::Line(vec![vec![a, nan, b]])], some),
+                (vec![Geometry::Line(vec![vec![a, past, b]])], some),
+                (vec![Geometry::MultiPoint(vec![a, nan, b])], some),
+                (vec![Geometry::Line(vec![vec![a, b]]), Geometry::Line(vec![vec![past, Coord::new(-74.0, -95.0)]])], none),
+            ];
+            for (n, (shapes, said)) in cases.into_iter().enumerate() {
+                let lossy = run(shapes);
+                assert_eq!(coded(&lossy), [(DroppedGeometry, said)], "{system}, case {n}");
+                assert_eq!(lossy.messages.len(), 1, "{system}, case {n}: {:?}", lossy.messages);
+                assert_eq!(ids(lossy), clean, "{system}, case {n}");
+            }
+        }
+    }
+
+    /// A point past ±180° is left out instead of stretching the input layer's extent to the
+    /// edge of the globe.
+    #[test]
+    fn a_point_past_the_antimeridian_is_left_out_of_the_extent() {
+        let placeless = "Generate Tessellation: 1 feature without a usable position was left out";
+        let ids = |r: ToolResult| {
+            let d = layer(r);
+            (0..d.features.len()).map(|row| d.value(row, 0).to_string()).collect::<Vec<_>>()
+        };
+        let expected = ["8766e0905ffffff", "8e3f991", "211b262000000000", "-11171,774"];
+        for ((system, res), expected) in SYSTEMS.into_iter().zip(expected) {
+            let p = serde_json::json!({"system": system, "resolution": res, "area": "Input Layer", "input": "pts"});
+            let mixed = grid(&One(points(&[(-74.1, 4.6, 1.0), (190.0, 4.6, 2.0)]), None), &p).unwrap();
+            assert_eq!(coded(&mixed), [(DroppedGeometry, placeless)], "{system}");
+            assert_eq!(ids(mixed), [expected], "{system}");
+        }
+    }
+
+    /// A line vertex past ±180° is left out of its extent and reported as a partial loss.
+    #[test]
+    fn a_line_vertex_past_the_antimeridian_is_left_out_of_the_extent() {
+        let partial = "Generate Tessellation: 1 feature has vertices without a usable position, which were left out of the area to cover";
+        let (a, b, past) = (Coord::new(-74.1, 4.6), Coord::new(-74.10001, 4.60001), Coord::new(190.0, 4.6));
+        let ids = |r: ToolResult| {
+            let d = layer(r);
+            (0..d.features.len()).map(|row| d.value(row, 0).to_string()).collect::<Vec<_>>()
+        };
+        let expected = ["8766e0905ffffff", "8e3f991", "211b262000000000", "-11171,774"];
+        for ((system, res), expected) in SYSTEMS.into_iter().zip(expected) {
+            let p = serde_json::json!({"system": system, "resolution": res, "area": "Input Layer", "input": "roads"});
+            let run = |line: Vec<Coord>| {
+                let mut d = Dataset::new("roads", GeometryType::Polyline, vec![]);
+                d.push(Some(Geometry::Line(vec![line])), vec![]);
+                grid(&One(d, None), &p).unwrap()
+            };
+            let lossy = run(vec![a, past, b]);
+            assert_eq!(coded(&lossy), [(DroppedGeometry, partial)], "{system}");
+            assert_eq!(ids(lossy), [expected], "{system}");
+        }
+    }
+
+    /// When every feature lacks a usable position, the refusal gives the count that was left out.
+    #[test]
+    fn an_all_placeless_layer_refusal_names_the_count() {
+        for (system, res) in SYSTEMS {
+            let p = serde_json::json!({"system": system, "resolution": res, "area": "Input Layer", "input": "pts"});
+            let e = grid(&One(points(&[(190.0, 4.6, 1.0), (-190.0, 4.7, 2.0)]), None), &p).unwrap_err();
+            assert_eq!(e, "pts has nothing to cover: 2 features without a usable position were left out", "{system}");
+        }
+    }
+
+    /// A refusal names the features with no geometry too: on their own, and beside the ones
+    /// without a usable position. A layer with no features at all keeps its own message.
+    #[test]
+    fn a_refusal_names_the_features_with_no_geometry() {
+        let layer_of = |placeless: usize, shapeless: usize| {
+            let mut d = Dataset::new("pts", GeometryType::Point, vec![]);
+            for _ in 0..placeless {
+                d.push(Some(Geometry::Point(Coord::new(190.0, 4.6))), vec![]);
+            }
+            for _ in 0..shapeless {
+                d.push(None, vec![]);
+            }
+            d
+        };
+        for (system, res) in SYSTEMS {
+            let p = serde_json::json!({"system": system, "resolution": res, "area": "Input Layer", "input": "pts"});
+            let refused = |d: Dataset| grid(&One(d, None), &p).unwrap_err();
+            assert_eq!(refused(layer_of(0, 3)), "pts has nothing to cover: 3 features have no geometry or an empty one", "{system}");
+            assert_eq!(
+                refused(layer_of(2, 1)),
+                "pts has nothing to cover: 2 features without a usable position were left out; 1 feature has no geometry or an empty one",
+                "{system}"
+            );
+            assert_eq!(refused(layer_of(0, 0)), "pts has no features to cover", "{system}");
+        }
+    }
+
+    /// A polygon with no vertex, however its empty parts are nested, covers nothing and is no loss.
+    /// A point past a pole has no usable position: it is coded, and the area isn't stretched to it.
+    #[test]
+    fn an_empty_polygon_is_no_loss_and_a_point_past_a_pole_is_one() {
+        let square =
+            vec![Coord::new(-74.2, 4.5), Coord::new(-74.0, 4.5), Coord::new(-74.0, 4.7), Coord::new(-74.2, 4.7), Coord::new(-74.2, 4.5)];
+        let nothing = "Generate Tessellation: 2 feature(s) left out, covering nothing: no geometry or an empty one";
+        let placeless = "Generate Tessellation: 1 feature without a usable position was left out";
+        let ids = |d: &Dataset| (0..d.features.len()).map(|row| d.value(row, 0).to_string()).collect::<Vec<_>>();
+        for (system, res) in SYSTEMS {
+            let p = serde_json::json!({"system": system, "resolution": res, "area": "Input Layer", "input": "pts"});
+            let mut d = Dataset::new("pts", GeometryType::Polygon, vec![]);
+            for g in [vec![vec![square.clone()]], vec![vec![]], vec![vec![vec![]]]] {
+                d.push(Some(Geometry::Polygon(g)), vec![]);
+            }
+            let r = grid(&One(d, None), &p).unwrap();
+            assert!(r.losses.is_empty(), "{system}: {:?}", r.losses);
+            assert_eq!(r.messages[1..], [nothing], "{system}");
+            // An empty part beside a usable one is a part left out: the feature covers something.
+            let mut d = Dataset::new("pts", GeometryType::Polygon, vec![]);
+            d.push(Some(Geometry::Polygon(vec![vec![square.clone()], vec![]])), vec![]);
+            let r = grid(&One(d, None), &p).unwrap();
+            let part = "Generate Tessellation: 1 polygon part without a usable outline was left out";
+            assert_eq!(coded(&r), [(DroppedGeometry, part)], "{system}");
+            let points = |more: &[Coord]| {
+                let mut d = Dataset::new("pts", GeometryType::Point, vec![]);
+                for c in [Coord::new(-74.2, 4.5), Coord::new(-74.0, 4.7)].iter().chain(more) {
+                    d.push(Some(Geometry::Point(*c)), vec![]);
+                }
+                grid(&One(d, None), &p).unwrap()
+            };
+            let clean = points(&[]);
+            assert!(clean.losses.is_empty(), "{system}: {:?}", clean.losses);
+            let r = points(&[Coord::new(-74.1, 95.0)]);
+            assert_eq!(coded(&r), [(DroppedGeometry, placeless)], "{system}");
+            assert_eq!(ids(&layer(r)), ids(&layer(clean)), "{system}");
         }
     }
 
@@ -1677,7 +1995,8 @@ mod tests {
                     // never put in the edge cell its latitude would be clamped to.
                     let inp = One(points(&[(x, y, 1.0), (-74.08, 4.6, 1.0)]), None);
                     let r = aggregate(&inp, &serde_json::json!({"system": system, "resolution": res, "input": "pts"})).unwrap();
-                    assert!(r.messages[0].contains("1 point without a usable position was left out"), "{x},{y}: {:?}", r.messages);
+                    let left = "Aggregate Points to Grid: 1 point without a usable position was left out";
+                    assert_eq!(coded(&r), [(DroppedGeometry, left)], "{x},{y}");
                     assert_eq!(layer(r).features.len(), 1);
                     continue;
                 }
@@ -1840,15 +2159,27 @@ mod tests {
             let expected = if system == "S2" { "too many" } else { "looking at more than" };
             assert!(e.contains(expected), "{system}: {one} cells, {n} copies: {e}");
         }
-        // Past 85.05° Web Mercator doesn't reach: the hexagon grid's area is cut there, and said to be.
-        let north =
-            grid(&One(points(&[]), Some(Extent::new(-10.0, 80.0, 10.0, 89.0))), &serde_json::json!({"system": "Hexagon", "resolution": 6}))
-                .unwrap();
-        assert!(
-            north.messages[0].contains("the area beyond 85.05° north, which Web Mercator doesn't reach, was left out"),
-            "{:?}",
-            north.messages
-        );
+        // Past 85.05° Web Mercator doesn't reach: the hexagon grid's area is cut there, which is a
+        // coded loss naming the side, and not in the tool's own message.
+        let seen = |system: &str, south: f64, north: f64| {
+            let p = serde_json::json!({"system": system, "resolution": 6});
+            grid(&One(points(&[]), Some(Extent::new(-10.0, south, 10.0, north))), &p).unwrap()
+        };
+        let cut =
+            |side: &str| format!("Generate Tessellation: the area beyond 85.05° {side}, which Web Mercator doesn't reach, was left out");
+        let north = seen("Hexagon", 80.0, 89.0);
+        assert_eq!(coded(&north), [(DroppedCells, cut("north").as_str())]);
+        assert_eq!(north.messages.len(), 1, "{:?}", north.messages);
+        assert!(!north.messages[0].contains("85.05"), "{:?}", north.messages);
+        assert_eq!(coded(&seen("Hexagon", -89.0, -80.0)), [(DroppedCells, cut("south").as_str())]);
+        let world = grid(&One(points(&[]), None), &serde_json::json!({"system": "Hexagon", "resolution": 2, "area": "World"})).unwrap();
+        assert_eq!(coded(&world), [(DroppedCells, cut("north and south").as_str())]);
+        // A hair past the limit (85.051128…) is cut, and said, too.
+        assert_eq!(coded(&seen("Hexagon", 80.0, 85.051_129)), [(DroppedCells, cut("north").as_str())]);
+        // An area within the limit loses nothing, nor does one past it in a system that reaches the poles.
+        for clean in [seen("Hexagon", 80.0, 85.0), seen("H3", 80.0, 89.0)] {
+            assert!(clean.losses.is_empty(), "{:?}", clean.losses);
+        }
         let cells = layer(north);
         assert!(!cells.features.is_empty());
         assert!(cells.features.iter().all(|f| match &f.geometry {
@@ -1872,14 +2203,13 @@ mod tests {
         holed.push(Some(Geometry::Polygon(vec![vec![square.clone(), vec![Coord::new(-74.1, 4.6), Coord::new(-74.05, 4.6)]]])), vec![]);
         let p = serde_json::json!({"system": "H3", "resolution": 7, "area": "Input Layer", "input": "pts"});
         let r = grid(&One(holed, None), &p).unwrap();
-        assert!(
-            r.messages[0].contains("1 hole without a usable outline was left out, so the area inside is covered too"),
-            "{:?}",
-            r.messages
-        );
+        let hole = "Generate Tessellation: 1 hole without a usable outline was left out, so the area inside is covered too";
+        assert_eq!(coded(&r), [(DroppedRing, hole)]);
         let mut plain = Dataset::new("pts", GeometryType::Polygon, vec![]);
         plain.push(Some(Geometry::Polygon(vec![vec![square]])), vec![]);
-        assert!(!grid(&One(plain, None), &p).unwrap().messages[0].contains("hole"));
+        let clean = grid(&One(plain, None), &p).unwrap();
+        assert!(clean.losses.is_empty(), "{:?}", clean.losses);
+        assert!(!clean.messages[0].contains("hole"), "{:?}", clean.messages);
         for bad in [
             serde_json::json!({"system": 5}),
             serde_json::json!({"system": "H3", "resolution": 16}),
@@ -1957,11 +2287,11 @@ mod tests {
             &serde_json::json!({"system": "Hexagon", "resolution": 9}),
         )
         .unwrap();
-        assert!(
-            edge.messages[0].contains("cells were left out: their corners are outside what Plate Carrée reaches"),
-            "{:?}",
-            edge.messages
-        );
+        let [(DroppedGeometry, text)] = coded(&edge)[..] else { panic!("{:?}", edge.losses) };
+        assert!(text.starts_with("Generate Tessellation: "), "{text}");
+        assert!(text.ends_with(" cells were left out: their corners are outside what Plate Carrée reaches"), "{text}");
+        // Said once: the run's message is of the cells alone.
+        assert!(!edge.messages[0].contains("left out"), "{:?}", edge.messages);
         // A view whose every cell is such a cell makes no layer: it's refused, and said why.
         let e = grid(
             &Flat(points(&[]), Some(Extent::new(174.97, 0.0, 174.99, 0.02))),
@@ -1972,21 +2302,24 @@ mod tests {
             e.contains("No cell at resolution 5 could be drawn: 1 cell was left out: its corners are outside what Plate Carrée reaches"),
             "{e}"
         );
-        // Points in such a cell are left out with it, and said to be.
-        let at_edge = Flat(points(&[(174.999, 1.0, 1.0), (174.998, 1.2, 1.0), (172.5, 1.0, 1.0)]), None);
+        // Points in such a cell are left out with it, and said to be, in the one notice that
+        // also counts a point with no position.
+        let at_edge = Flat(points(&[(174.999, 1.0, 1.0), (174.998, 1.2, 1.0), (172.5, 1.0, 1.0), (f64::NAN, 0.0, 1.0)]), None);
         let by = aggregate(&at_edge, &serde_json::json!({"system": "Hexagon", "input": "pts", "resolution": 9})).unwrap();
-        assert!(by.messages[0].contains("reaches, and so were the 2 points in them"), "{:?}", by.messages);
+        let [(DroppedGeometry, text)] = coded(&by)[..] else { panic!("{:?}", by.losses) };
+        assert!(text.contains("1 point without a usable position was left out; 2 cells were left out"), "{text}");
+        assert!(text.contains("reaches, and so were the 2 points in them"), "{text}");
         assert_eq!(layer(by).features.len(), 1);
-        // With every point in such a cell there's no layer: refused, and said why.
-        let e = aggregate(
-            &Flat(points(&[(174.999, 1.0, 1.0), (174.998, 1.2, 1.0)]), None),
-            &serde_json::json!({"system": "Hexagon", "input": "pts", "resolution": 9}),
-        )
-        .unwrap_err();
+        // With every point in such a cell there's no layer: refused, and said why, with what else
+        // was left out.
+        let mut none = points(&[(174.999, 1.0, 1.0), (174.998, 1.2, 1.0), (f64::NAN, 0.0, 1.0)]);
+        none.push(Some(Geometry::Line(vec![vec![Coord::new(172.5, 1.0), Coord::new(172.6, 1.0)]])), vec![Value::Float(1.0)]);
+        let e = aggregate(&Flat(none, None), &serde_json::json!({"system": "Hexagon", "input": "pts", "resolution": 9})).unwrap_err();
         assert!(
             e.contains("No cell holding pts's points could be drawn: 2 cells were left out") && e.contains("so were the 2 points in them"),
             "{e}"
         );
+        assert!(e.contains("1 feature(s) left out") && e.contains("1 point without a usable position was left out"), "{e}");
         let kept = layer(edge);
         assert!(!kept.features.is_empty());
         assert!(kept.features.iter().all(|f| match &f.geometry {

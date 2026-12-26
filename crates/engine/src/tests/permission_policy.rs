@@ -769,8 +769,13 @@ fn permission_policy_export_worker_keeps_its_initiating_owner() {
         if committed {
             assert!(error.contains(&output.display().to_string()), "the committed drawing is reported: {error}");
         }
-        let notices: Vec<_> = s.notices_since(mark).iter().map(|notice| (notice.error, notice.text.as_str())).collect();
-        assert_eq!(notices, [(true, error.as_str())], "only the refusal is delivered; its finalizer stays blocked");
+        let (losses, said): (Vec<_>, Vec<_>) = s.notices_since(mark).iter().partition(|notice| notice.loss().is_some());
+        let said: Vec<_> = said.iter().map(|notice| (notice.error, notice.text.as_str())).collect();
+        assert_eq!(said, [(true, error.as_str())], "only the refusal is delivered; its finalizer stays blocked");
+        // The committed file's loss, which the error lists, is said with its code too.
+        let codes: Vec<_> = losses.iter().filter_map(|notice| notice.loss()).collect();
+        let lost: &[_] = if committed { &[rustgis_data::loss::LossCode::DroppedViewExtent] } else { &[] };
+        assert_eq!(codes, lost, "{losses:?}");
         assert_eq!(serde_json::to_value(&s.project).unwrap(), replacement);
     }
     s.run("project.sample", &Value::Null).unwrap();
@@ -2992,6 +2997,111 @@ fn permission_policy_full_access_adds_and_changes_layout_elements() {
     std::fs::remove_file(path).unwrap();
 }
 
+/// Full access exports a layout, and a map, whose maps' files can all be listed: held in memory, or
+/// read in place from files on this computer. Ask still asks, a file in RustGIS's own settings is
+/// refused whether it is read or written, and a layer read from elsewhere still asks.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn permission_policy_full_access_exports_a_layout() {
+    if isolate_process_test("tests::permission_policy::permission_policy_full_access_exports_a_layout") {
+        return;
+    }
+    let folder = std::path::PathBuf::from(temp_path(&format!("policy-layout-export-{}", std::process::id())));
+    let protected = folder.join("settings");
+    std::fs::create_dir_all(&protected).unwrap();
+    let full = outside_agent(AssistantAccess::Full);
+    let exports = |at: &std::path::Path| {
+        [
+            Call::command("layout.export", json!({"path": at.join("page.png"), "dpi": 36})),
+            Call::command("layout.export", json!({"path": at.join("page.pdf"), "dpi": 36})),
+            Call::command("share.exportMap", json!({"path": at.join("map.png"), "width": 64, "height": 48})),
+        ]
+    };
+    let runs = |s: &mut Session, what: &str| {
+        for call in exports(&folder) {
+            let path = std::path::PathBuf::from(
+                s.run_scoped(full.clone(), &call).unwrap_or_else(|e| panic!("{what}: {e}"))["path"].as_str().unwrap(),
+            );
+            assert!(path.is_file(), "{what}: {path:?}");
+            std::fs::remove_file(path).unwrap();
+        }
+    };
+
+    // Held in memory, vector and raster.
+    let mut s = super::with_raster();
+    // Once the sample session has set the tests' own.
+    rustgis_plugins::store::set_dir(Some(protected.clone()));
+    s.run("layout.new", &json!({"page": "a5", "template": "map"})).unwrap();
+    runs(&mut s, "in memory");
+    for call in exports(&folder) {
+        pending(&s, &outside_agent(AssistantAccess::Ask), &call);
+    }
+    for call in exports(&protected) {
+        let error = s.run_scoped(full.clone(), &call).unwrap_err();
+        assert!(error.contains("is in, or links into, RustGIS's own settings"), "{error}");
+    }
+
+    // Read in place from files.
+    let _held = super::tiled_files::HeldWhole::at(1_000_000);
+    let tiled = super::tiled_files::checkerboard(&folder);
+    let streamed = grid_fgb("policy-layout-export", 4);
+    s.run("layer.addData", &json!({"path": tiled, "name": "Tiled"})).unwrap();
+    s.run("layer.addData", &json!({"path": streamed, "stream": true, "name": "Streamed"})).unwrap();
+    assert!(s.map().layer_by_name("Tiled").unwrap().raster.as_ref().unwrap().tiled);
+    assert!(s.map().layer_by_name("Streamed").unwrap().is_streamed());
+    runs(&mut s, "in place");
+
+    // One of those files in the settings, then one on the web, then tiles from a local archive.
+    let refused = |s: &mut Session, what: &str| {
+        for call in exports(&folder) {
+            let error = s.run_scoped(full.clone(), &call).unwrap_err();
+            assert!(error.contains("is in, or links into, RustGIS's own settings"), "{what}: {error}");
+        }
+    };
+    let layer = |s: &mut Session, name: &str| s.map().layers.iter().position(|l| l.name == name).unwrap();
+    let (raster, vector) = (layer(&mut s, "Tiled"), layer(&mut s, "Streamed"));
+    s.map_mut().layers[raster].raster.as_mut().unwrap().path = Some(protected.join("dem.tif").display().to_string());
+    std::fs::copy(&tiled, protected.join("dem.tif")).unwrap();
+    refused(&mut s, "raster");
+    s.map_mut().layers[raster].raster.as_mut().unwrap().path = Some(tiled.clone());
+    std::fs::copy(&streamed, protected.join("grid.fgb")).unwrap();
+    s.map_mut().layers[vector].source.as_mut().unwrap().path = Some(protected.join("grid.fgb").display().to_string());
+    refused(&mut s, "vector");
+    s.map_mut().layers[vector].source.as_mut().unwrap().path = Some("https://layers.invalid/grid.fgb".into());
+    for call in exports(&folder) {
+        pending(&s, &full, &call);
+    }
+    s.map_mut().layers[vector].source.as_mut().unwrap().path = Some(streamed.display().to_string());
+    s.map_mut().tiles.push(rustgis_map::TileLayer::new(
+        "Archive",
+        rustgis_map::TileKind::MbTiles,
+        folder.join("tiles.mbtiles").display().to_string(),
+    ));
+    for call in exports(&folder) {
+        pending(&s, &full, &call);
+    }
+    // Hidden, the archive isn't drawn, and the exports run; but a map export would still read it
+    // for the view it was added with, if that is awaited, whatever other tiles the map draws.
+    let hidden = s.map_mut().tiles.last_mut().unwrap();
+    hidden.visible = false;
+    let hidden = hidden.clone();
+    let upload = rustgis_map::TileLayer::new("Upload", rustgis_map::TileKind::MbTiles, format!("{}none", rustgis_map::tiles::UPLOAD));
+    s.map_mut().tiles.push(upload);
+    let [png, pdf, map] = exports(&folder);
+    s.style_view = Some((hidden, s.map().camera, s.map().instance_id()));
+    pending(&s, &full, &map);
+    for call in [png, pdf] {
+        assert!(matches!(s.review(&full, &call), Outcome::Allowed));
+    }
+    s.style_view = None;
+    assert!(matches!(s.review(&full, &map), Outcome::Allowed), "nothing awaited");
+    s.map_mut().tiles.pop();
+    runs(&mut s, "a hidden archive");
+    drop(s);
+    std::fs::remove_file(streamed).unwrap();
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
 /// A north arrow's SVG file is bound as a picture's file is (#4308): one in RustGIS's own settings
 /// is refused at Full access, on add and on update.
 #[cfg(not(target_arch = "wasm32"))]
@@ -3508,7 +3618,7 @@ fn permission_policy_assistant_add_data_lists_a_style_before_it_appears() {
     // The assistant's commands run in the command, never through Add Data's read ahead (where the
     // style read is placed beside the file's): a scoped read refuses it.
     let refused = s.start_scoped_archive_read(full.clone(), &styled, None).err().unwrap();
-    assert!(refused.starts_with("only standalone identify"), "{refused}");
+    assert_eq!(refused, "only a command that declares a scoped read can prepare one");
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -3597,6 +3707,9 @@ fn permission_policy_assistant_project_folder_reads_and_creates_inside() {
     }
     // What was just made is there now: writing it again is overwriting.
     pending(&s, &folder, &calls[3]);
+    // A map with a layer read in place opens its file again as it is drawn, and asks.
+    assert!(s.map().layer_by_name("Linked cities").unwrap().is_streamed());
+    pending(&s, &folder, &Call::command("share.exportMap", json!({"path": at("again.png")})));
     // The same session with no file of its own has no folder.
     let mut unsaved = world();
     assert_eq!(unsaved.assistant_project_folder(), Err(crate::policy::NoProjectFolder::Unsaved));
@@ -4465,4 +4578,93 @@ fn adding_tiles_after_a_map_rename_is_refused_only_with_a_mask() {
         let refusal = "a later map selector follows a rename whose namespace cannot be frozen; split the request or run it yourself";
         assert_eq!(why, format!("line 2 ({id}): {refusal}"));
     }
+}
+
+/// A declaration can opt an additional command into scoped preparation only deliberately.
+#[test]
+fn scoped_background_read_declarations_have_the_reviewed_ids() {
+    let mut declared: Vec<_> =
+        crate::cmd::all().into_iter().filter(crate::CommandSpec::declares_scoped_read).map(|command| command.id).collect();
+    declared.sort_unstable();
+    assert_eq!(
+        declared,
+        [
+            "analysis.route",
+            "analysis.simulate",
+            "data.similar",
+            "edit.addBox",
+            "edit.addCircle",
+            "edit.addFeature",
+            "edit.addPoint",
+            "edit.calculateGeometry",
+            "edit.paste",
+            "edit.previewShapeConversion",
+            "edit.traverse",
+            "ee.add",
+            "ee.composite",
+            "ee.renew",
+            "identify",
+            "info.chart",
+            "info.fileLayers",
+            "labels.convert",
+            "labels.report",
+            "layer.pasteSymbology",
+            "layer.sizeBy",
+            "map.reloadTiles",
+            "map.repairTiles",
+            "raster.imageGrid",
+            "raster.scaled",
+            "raster.spectral",
+            "style.apply",
+            "table.statistics",
+            "topology.validate",
+        ]
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn scoped_background_read_keeps_each_callers_routing_rules() {
+    use crate::BackgroundCaller::{Assistant, Mcp};
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
+    use rustgis_map::raster::RasterLayer;
+
+    let mut session = super::world();
+    let grid = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 1.0, pixel_height: -1.0 };
+    let mut pixels = Raster::new("Scale", 1, 1, vec![vec![2.0]], grid, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    pixels.in_physical_units = true;
+    let scaled = session.map_mut().add_raster("Scale", RasterLayer::from_path(pixels.clone(), "scale.tif"));
+    let mut tiled = RasterLayer::from_path(pixels, "tiled.tif");
+    tiled.tiled = true;
+    session.map_mut().add_raster("Tiled", tiled);
+    session.run("style.new", &json!({"layer": "Countries", "name": "Area labels"})).unwrap();
+    session.project.styles[0].labels.default.by.text = Some("$area".into());
+
+    // Expected pairs are (Assistant, MCP) from the two adapters before they shared a selector.
+    // The native and browser columns check their distinct platform guards.
+    let cases = [
+        ("identify", json!({"defer": true}), (false, true), (false, true)),
+        ("identify", json!({}), (true, true), (true, true)),
+        ("raster.scaled", json!({"layer": scaled, "scaled": false}), (true, true), (false, true)),
+        ("raster.scaled", json!({"layer": scaled, "scaled": true}), (false, false), (false, false)),
+        ("info.fileLayers", json!({"path": "map.gpkg"}), (false, false), (false, false)),
+        ("info.fileLayers", json!({"path": "map.lpk"}), (true, true), (false, false)),
+        ("style.apply", json!({"layer": "Countries", "name": "Area labels"}), (true, true), (false, false)),
+        ("analysis.route", json!({}), (true, true), (false, true)),
+    ];
+    for (id, params, native, browser) in cases {
+        for (target_is_native, expected) in [(true, native), (false, browser)] {
+            let actual = (
+                session.starts_in_background_on(id, &params, Assistant, target_is_native),
+                session.starts_in_background_on(id, &params, Mcp, target_is_native),
+            );
+            assert_eq!(actual, expected, "{id} {params}, native: {target_is_native}");
+        }
+    }
+
+    assert!(session.starts_in_background("info.fileLayers", &json!(r#"{"path":"map.lpk"}"#), Mcp));
+    assert!(!session.starts_in_background("identify", &json!("[]"), Mcp));
+    let empty = Session::new(crate::Project::default());
+    assert!(!empty.starts_in_background("identify", &Value::Null, Assistant));
+    assert!(empty.starts_in_background("identify", &Value::Null, Mcp));
 }

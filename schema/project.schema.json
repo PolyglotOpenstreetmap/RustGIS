@@ -38,6 +38,20 @@
         "layer_name": {
           "type": "string"
         },
+        "m": {
+          "description": "The measure (M) of each vertex, as `z` gives the heights.",
+          "items": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "package": {
           "description": "The field package that brought it ([`FieldOrigin::package`]); empty for a sync, or for a\npackage made before packages had one.",
           "type": "string"
@@ -62,6 +76,20 @@
             "type": "array"
           },
           "type": "array"
+        },
+        "z": {
+          "description": "The height (Z) of each vertex of [`AreaConflict::geometry`], as a feature's `z`: absent when\nit has none. A project that has one requires `feature-heights`.",
+          "items": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         }
       },
       "required": [
@@ -248,6 +276,36 @@
           "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
+        },
+        "m": {
+          "default": null,
+          "description": "The measure (M) of each vertex, as `z` gives the heights.",
+          "items": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "z": {
+          "default": null,
+          "description": "The height (Z) of each vertex of the geometry, in the order the geometry lists them;\n`null` for a vertex without one. Absent when the feature has no heights. A project that\nhas one requires `feature-heights`.",
+          "items": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         }
       },
       "required": [
@@ -1331,6 +1389,7 @@
           "field-origin",
           "slope-percent",
           "terrain-method",
+          "terrain-edges",
           "shaded-relief-light",
           "table-export-order",
           "tabulate-intersection-unit",
@@ -1397,12 +1456,14 @@
           "native-coordinates",
           "crs-block",
           "polygon-on-left",
+          "feature-heights",
           "engineering-crs",
           "layout-text-size",
           "layout-legend-fit",
           "layout-legend-class-labels",
           "layout-legend-hidden-classes",
           "layout-legend-headings",
+          "layout-legend-class-titles",
           "layout-legend-patches",
           "layout-legend-counts",
           "layout-legend-subtitle",
@@ -1448,6 +1509,7 @@
           "layer-shadow",
           "layer-glow",
           "layer-tone",
+          "layer-tone-mask",
           "layer-credit",
           "attention-exclusions",
           "unique-keep-order",
@@ -1456,6 +1518,8 @@
           "line-arrows",
           "tile-resampling",
           "tile-mask",
+          "earth-engine-source",
+          "earth-engine-composite",
           "layout-page-color",
           "layout-day-first-date",
           "layout-publication-language",
@@ -1503,7 +1567,7 @@
         ],
         "type": "string"
       },
-      "maxItems": 256,
+      "maxItems": 512,
       "type": [
         "array",
         "null"
@@ -1579,6 +1643,7 @@
     "field-origin",
     "slope-percent",
     "terrain-method",
+    "terrain-edges",
     "shaded-relief-light",
     "table-export-order",
     "tabulate-intersection-unit",
@@ -1645,12 +1710,14 @@
     "native-coordinates",
     "crs-block",
     "polygon-on-left",
+    "feature-heights",
     "engineering-crs",
     "layout-text-size",
     "layout-legend-fit",
     "layout-legend-class-labels",
     "layout-legend-hidden-classes",
     "layout-legend-headings",
+    "layout-legend-class-titles",
     "layout-legend-patches",
     "layout-legend-counts",
     "layout-legend-subtitle",
@@ -1696,6 +1763,7 @@
     "layer-shadow",
     "layer-glow",
     "layer-tone",
+    "layer-tone-mask",
     "layer-credit",
     "attention-exclusions",
     "unique-keep-order",
@@ -1704,6 +1772,8 @@
     "line-arrows",
     "tile-resampling",
     "tile-mask",
+    "earth-engine-source",
+    "earth-engine-composite",
     "layout-page-color",
     "layout-day-first-date",
     "layout-publication-language",

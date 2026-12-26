@@ -12,6 +12,7 @@ mod grid_halo;
 mod grid_labels_outside;
 mod grid_step_y;
 mod legend_breaks;
+mod legend_details;
 mod legend_effects;
 mod legend_flush;
 mod legend_font;
@@ -20,6 +21,7 @@ mod legend_halo;
 mod legend_headings;
 mod legend_heat;
 mod legend_hidden;
+mod legend_left_out;
 mod legend_levels;
 mod legend_own_patch;
 mod legend_patch;
@@ -50,6 +52,9 @@ thread_local! {
     /// `(text, x, y, px)`.
     pub(super) static LINES_AT: std::cell::RefCell<Option<Vec<(String, f32, f32, f32)>>> = const { std::cell::RefCell::new(None) };
 }
+
+/// The page under a legend drawn on its own.
+const WHITE: Rgba = Rgba::rgb(0xFF, 0xFF, 0xFF);
 
 /// `rows` at 1:`scale`, measured at `size` times the default as the drawing measures them
 /// ([`Measured`]), given to `with`.
@@ -683,11 +688,11 @@ fn series_style_follows_the_index_feature_in_both_frames() {
     let mut ds = Dataset::new("Tracts", GeometryType::Polygon, vec![Field::new("name", FieldType::Text)]);
     for (x, id, name) in [(-0.18, 71, "West"), (0.04, 295, "East")] {
         let ring = [(x, -0.06), (x + 0.14, -0.06), (x + 0.14, 0.06), (x, 0.06), (x, -0.06)];
-        ds.features.push_row(Feature {
+        ds.features.push_row(Feature::new(
             id,
-            geometry: Some(Geometry::Polygon(vec![vec![ring.map(|(x, y)| Coord::new(x, y)).to_vec()]])),
-            attrs: vec![Value::Text(name.into())],
-        });
+            Some(Geometry::Polygon(vec![vec![ring.map(|(x, y)| Coord::new(x, y)).to_vec()]])),
+            vec![Value::Text(name.into())],
+        ));
     }
     let mut main = Map::new("Main");
     let mut locator = Map::new("Locator");
@@ -1149,6 +1154,7 @@ fn layout_text_clipping_uses_ink_and_visibility() {
             class_labels: Default::default(),
             hidden_classes: Default::default(),
             headings: Default::default(),
+            class_details: Default::default(),
             patches: Default::default(),
             show_counts: Default::default(),
             subtitle: Default::default(),
@@ -1220,6 +1226,7 @@ fn legend_page(url: &str) -> (Layout, Vec<Map>) {
             class_labels: Default::default(),
             hidden_classes: Default::default(),
             headings: Default::default(),
+            class_details: Default::default(),
             patches: Default::default(),
             show_counts: Default::default(),
             subtitle: Default::default(),
@@ -1347,6 +1354,7 @@ fn an_svg_export_gives_up_on_held_legends_at_one_deadline() {
             class_labels: Default::default(),
             hidden_classes: Default::default(),
             headings: Default::default(),
+            class_details: Default::default(),
             patches: Default::default(),
             show_counts: Default::default(),
             subtitle: Default::default(),
@@ -1839,7 +1847,7 @@ fn a_web_layers_legend_is_its_services_picture() {
     let names: Vec<String> = legend_rows(&map, None, &opts)
         .iter()
         .filter_map(|r| match r {
-            LegendRow::Head(n) => Some(n.to_string()),
+            LegendRow::Head(n, ..) => Some(n.to_string()),
             _ => None,
         })
         .collect();
@@ -1852,7 +1860,7 @@ fn a_web_layers_legend_is_its_services_picture() {
     let listed: Vec<String> = legend_rows(&map, None, &opts)
         .iter()
         .filter_map(|r| match r {
-            LegendRow::Head(n) => Some(n.to_string()),
+            LegendRow::Head(n, ..) => Some(n.to_string()),
             LegendRow::Plain(_, name, _) => Some(name.to_string()),
             _ => None,
         })
@@ -2230,11 +2238,11 @@ fn a_legends_rows_go_into_columns() {
     assert_eq!((starts, fits), (vec![0, 5, 10], false));
     // A layer's name isn't left at the foot of a column; the last, with none under it, can be.
     let heads = [
-        LegendRow::Head("a".into()),
-        LegendRow::Head("b".into()),
-        LegendRow::Head("c".into()),
-        LegendRow::Head("d".into()),
-        LegendRow::Head("e".into()),
+        LegendRow::Head("a".into(), None),
+        LegendRow::Head("b".into(), None),
+        LegendRow::Head("c".into(), None),
+        LegendRow::Head("d".into(), None),
+        LegendRow::Head("e".into(), None),
     ];
     assert_eq!(flow_at(&heads, 3, 3.0 * LEGEND_ROW, (1e6, 1.0)), (vec![0, 2], true));
 
@@ -2591,9 +2599,9 @@ fn row_kinds(rows: &[LegendRow]) -> Vec<String> {
     rows.iter()
         .map(|row| match row {
             LegendRow::Plain(_, name, _) => format!("Plain({name})"),
-            LegendRow::Head(_) => "Head".into(),
+            LegendRow::Head(..) => "Head".into(),
             LegendRow::Class(..) => "Class".into(),
-            LegendRow::Picture(_) => "Picture".into(),
+            LegendRow::Picture(..) => "Picture".into(),
             LegendRow::Sizes(..) => "Sizes".into(),
             LegendRow::Break | LegendRow::OneRow => "Break".into(),
             LegendRow::Under => "Under".into(),
@@ -2652,6 +2660,7 @@ fn layer_names_can_be_left_off_a_legend() {
             class_labels: &NO_CLASS_LABELS,
             hidden_classes: &NO_HIDDEN_CLASSES,
             headings: &[],
+            class_details: None,
             patches: &NO_PATCHES,
             show_counts: false,
             sizes: Default::default(),
@@ -2767,6 +2776,7 @@ fn fit_page(map: Map, (w, h): (f64, f64), (columns, fit): (usize, LegendFit), (t
             class_labels: Default::default(),
             hidden_classes: Default::default(),
             headings: Default::default(),
+            class_details: Default::default(),
             patches: Default::default(),
             show_counts: Default::default(),
             subtitle: Default::default(),
@@ -2805,6 +2815,7 @@ fn a_legends_fit_is_the_same_at_every_resolution() {
         class_labels: &NO_CLASS_LABELS,
         hidden_classes: &NO_HIDDEN_CLASSES,
         headings: &[],
+        class_details: None,
         patches: &NO_PATCHES,
         show_counts: false,
         sizes: Default::default(),
@@ -2856,6 +2867,7 @@ fn a_fitted_legend_exports_as_a_manual_legend_of_its_fitted_size() {
         class_labels: &NO_CLASS_LABELS,
         hidden_classes: &NO_HIDDEN_CLASSES,
         headings: &[],
+        class_details: None,
         patches: &NO_PATCHES,
         show_counts: false,
         sizes: Default::default(),
@@ -3016,7 +3028,7 @@ fn a_legend_picture_is_measured_as_its_column_draws_it() {
     wait_for_tile_legends(&map, 1e6, &[], web_time::Instant::now() + LEGEND_WAIT).unwrap();
     let rows = legend_rows(&map, None, &opts(false));
     assert_eq!(row_kinds(&rows), ["Picture"]);
-    let LegendRow::Picture(p) = &rows[0] else { panic!("not a picture row") };
+    let LegendRow::Picture(p, _) = &rows[0] else { panic!("not a picture row") };
     let rustgis_tiles::cache::Payload::Image(pic) = &**p else { panic!("not a picture") };
     // The painter narrows it to its column: whole in 300 points, not in 100.
     let k = picture_scale(Rect::from_xywh(0.0, 0.0, 200.0, 300.0).unwrap(), pic, 1.0);
@@ -3028,6 +3040,35 @@ fn a_legend_picture_is_measured_as_its_column_draws_it() {
         assert!(f.fits() && f.text_size == 9.0, "{fit:?}: {f:?}");
         let f = fit_legend(&rows, (1, fit), (200.0, 100.0), (1e6, 9.0));
         assert!(f.too_tall && !f.too_wide, "{fit:?} cut: {f:?}");
+    }
+}
+
+/// Pictures that closed-up columns narrow, and so shorten, until they are drawn whole aren't said to
+/// be left out, by a fit as by hand, though measured before that they are taller than the box; in a
+/// lower box they are cut, and said.
+#[test]
+fn a_fit_whose_pictures_are_drawn_whole_leaves_nothing_out() {
+    let mut map = Map::new("m");
+    for i in 0..2 {
+        let url = format!("https://tiles.test/waits/closed-up-{i}-legend.png");
+        let fetch = crate::tiles::tests::hold_fetch(&url);
+        let mut tile = rustgis_map::TileLayer::new("Walls", rustgis_map::TileKind::Raster, "https://tiles.test/red/{z}/{x}/{y}.png");
+        tile.legends = vec![rustgis_data::ogc::Legend { url, ..Default::default() }];
+        map.tiles.push(tile);
+        assert!(tile_legends_pending(&map, 1e6, &[]), "the picture is asked for");
+        fetch.recv_timeout(std::time::Duration::from_secs(5)).unwrap()(Ok(red_picture_of(100)));
+        wait_for_tile_legends(&map, 1e6, &[], web_time::Instant::now() + LEGEND_WAIT).unwrap();
+    }
+    let mut pm = Pixmap::new(200, 200).unwrap();
+    let mut verdict = |h: f32, fit| {
+        crate::canvas::with_canvas(&mut pm, |c| {
+            let r = Rect::from_xywh(0.0, 0.0, 100.0, h).unwrap();
+            let f = legend_missing(c, r, &map, (("", ""), 2, fit), None, opts(false), INK, 1.0).1.unwrap();
+            (f.columns, f.too_wide, f.too_tall)
+        })
+    };
+    for fit in [LegendFit::Manual, LegendFit::AdjustColumns] {
+        assert_eq!((verdict(60.0, fit), verdict(20.0, fit)), ((2, true, false), (2, true, true)), "{fit:?}");
     }
 }
 
@@ -3101,7 +3142,7 @@ fn a_legends_rows_are_measured_once_a_size() {
     let map = rows_map(r);
     let rows = legend_rows(&map, None, &opts(true));
     assert_eq!(rows.len(), r);
-    assert!(!rows.iter().any(|row| matches!(row, LegendRow::Picture(_))), "every row has a text");
+    assert!(!rows.iter().any(|row| matches!(row, LegendRow::Picture(..))), "every row has a text");
     // Manual, in one column in a box ten rows tall at the default size. The drawing measures
     // the R rows' symbols once (`symbol_sides`) and their texts once (`RowSizes::of`), and
     // `legend_column` takes its swatch column and each row's height from those measures, so
@@ -3197,6 +3238,7 @@ fn a_legend_measured_in_its_own_columns_lays_out_only_those() {
         class_labels: &NO_CLASS_LABELS,
         hidden_classes: &NO_HIDDEN_CLASSES,
         headings: &[],
+        class_details: None,
         patches: &NO_PATCHES,
         show_counts: false,
         sizes: Default::default(),
@@ -3274,7 +3316,7 @@ fn a_legend_shows_a_layers_label() {
         legend_rows(&map, None, &opts)
             .iter()
             .filter_map(|r| match r {
-                LegendRow::Head(n) => Some(n.to_string()),
+                LegendRow::Head(n, ..) => Some(n.to_string()),
                 LegendRow::Plain(_, n, _) => Some(n.to_string()),
                 _ => None,
             })
@@ -3612,19 +3654,39 @@ fn a_page_says_why_a_frame_drew_no_cast_shadows() {
     let mut map = ramp_map(relief(1.0), rustgis_map::raster::Stretch::MinMax);
     let rl = map.layers.iter_mut().find_map(|l| l.raster.as_mut()).unwrap();
     rl.in_place = true;
-    let mut r = (**rl.data.as_ref().unwrap()).clone();
+    let mut r = (**rl.preview_ok("test fixture").unwrap()).clone();
     r.overview = Some((1000, 10));
-    rl.data = Some(std::sync::Arc::new(r));
+    rl.data = Some(rustgis_data::raster::LayerPixels::new(std::sync::Arc::new(r)));
     let (_, said) = crate::shadows_said(|| crate::without_shadow_wait(|| colorbar_page(&map, Orientation::Horizontal, false, "")));
     // And that its picture is less than the page needs: its file can't be read here.
     let undrawn = "a layer couldn't be drawn in full, so parts of it may be empty or coarse: dem: dem.tif: ";
     let said = said.notices;
     assert_eq!(said.len(), 2, "{said:?}");
     assert!(said[0].starts_with("dem: ") && said[0].contains("read in place"), "{said:?}");
+    assert_eq!(said[0].loss, Some(rustgis_data::loss::LossCode::DroppedReliefLight), "{said:?}");
     assert!(said[1].starts_with(undrawn), "{said:?}");
-    // What the map view's frame said is not a page's: a clean page drawn after it says nothing.
     let camera = rustgis_map::Camera { center: rustgis_geom::lonlat_to_merc(Coord::new(0.5, 0.5)), res: 2000.0, bearing: 0.0, pitch: 0.0 };
-    crate::render(&mut map, &crate::View { width: 64.0, height: 64.0, pixels_per_point: 1.0, camera, sky: false });
+    let view = crate::View { width: 64.0, height: 64.0, pixels_per_point: 1.0, camera, sky: false };
+    // A draw that may still be discarded returns its relief-light notices to its caller.
+    let (attempt, ambient) = crate::shadows_said(|| {
+        crate::render_frame_attempt(
+            &mut map,
+            &view,
+            true,
+            crate::Backend::Cpu,
+            crate::Labels::Own,
+            false,
+            &mut None,
+            &crate::Env::default(),
+            &mut crate::LinkedProjectionReuse::Fresh,
+        )
+    });
+    assert!(attempt.frame.is_some());
+    assert_eq!(attempt.reports.shadow_notices, [said[0].text.clone()]);
+    assert!(ambient.notices.iter().all(|n| n.loss != Some(rustgis_data::loss::LossCode::DroppedReliefLight)));
+
+    // What the map view's frame said is not a page's: a clean page drawn after it says nothing.
+    crate::render(&mut map, &view);
     let clean = ramp_map(relief(0.0), rustgis_map::raster::Stretch::MinMax);
     let (_, said) = crate::shadows_said(|| colorbar_page(&clean, Orientation::Horizontal, false, ""));
     assert!(said.notices.is_empty(), "{said:?}");
@@ -3638,9 +3700,9 @@ fn a_refused_export_says_the_refused_layers_own_reason() {
     let mut map = ramp_map(rustgis_map::raster::RasterRenderer::Rgb { red: 0, green: 0, blue: 0 }, rustgis_map::raster::Stretch::MinMax);
     let rl = map.layers.iter_mut().find_map(|l| l.raster.as_mut()).unwrap();
     rl.in_place = true;
-    let mut r = (**rl.data.as_ref().unwrap()).clone();
+    let mut r = (**rl.preview_ok("test fixture").unwrap()).clone();
     r.overview = Some((1000, 10));
-    rl.data = Some(std::sync::Arc::new(r));
+    rl.data = Some(rustgis_data::raster::LayerPixels::new(std::sync::Arc::new(r)));
     // Fails, and is drawn (and so said) before the raster.
     let failing = "https://tiles.test/unknown-refused/{z}/{x}/{y}.png";
     map.tiles = vec![rustgis_map::TileLayer::new("dem: tiles", rustgis_map::TileKind::Raster, failing)];
@@ -3660,9 +3722,9 @@ fn a_map_pdf_refuses_a_raster_read_in_place_drawn_from_less() {
     let mut map = ramp_map(rustgis_map::raster::RasterRenderer::Rgb { red: 0, green: 0, blue: 0 }, rustgis_map::raster::Stretch::MinMax);
     let rl = map.layers.iter_mut().find_map(|l| l.raster.as_mut()).unwrap();
     rl.in_place = true;
-    let mut r = (**rl.data.as_ref().unwrap()).clone();
+    let mut r = (**rl.preview_ok("test fixture").unwrap()).clone();
     r.overview = Some((1000, 10));
-    rl.data = Some(std::sync::Arc::new(r));
+    rl.data = Some(rustgis_data::raster::LayerPixels::new(std::sync::Arc::new(r)));
     let camera = rustgis_map::Camera { center: rustgis_geom::lonlat_to_merc(Coord::new(0.5, 0.995)), res: 100.0, bearing: 0.0, pitch: 0.0 };
     let view = crate::View { width: 64.0, height: 64.0, pixels_per_point: 1.0, camera, sky: false };
     let (pdf, said) = crate::shadows_said(|| crate::render_drawing(&mut map, &view));
@@ -3677,9 +3739,9 @@ fn layout_exports_refuse_incomplete_in_place_rasters() {
     let mut map = ramp_map(rustgis_map::raster::RasterRenderer::Rgb { red: 0, green: 0, blue: 0 }, rustgis_map::raster::Stretch::MinMax);
     let rl = map.layers.iter_mut().find_map(|l| l.raster.as_mut()).unwrap();
     rl.in_place = true;
-    let mut r = (**rl.data.as_ref().unwrap()).clone();
+    let mut r = (**rl.preview_ok("test fixture").unwrap()).clone();
     r.overview = Some((1000, 10));
-    rl.data = Some(std::sync::Arc::new(r));
+    rl.data = Some(rustgis_data::raster::LayerPixels::new(std::sync::Arc::new(r)));
     let camera = rustgis_map::Camera { center: rustgis_geom::lonlat_to_merc(Coord::new(0.5, 0.995)), res: 100.0, bearing: 0.0, pitch: 0.0 };
     let why = "dem: dem.tif: only http:// and https:// addresses are fetched";
     let result = frame_map(&mut map, camera, 64.0, 64.0, 1.0);
@@ -3717,9 +3779,9 @@ fn a_cancelled_export_of_a_raster_read_in_place_is_said_cancelled() {
     let mut map = ramp_map(rustgis_map::raster::RasterRenderer::Rgb { red: 0, green: 0, blue: 0 }, rustgis_map::raster::Stretch::MinMax);
     let rl = map.layers.iter_mut().find_map(|l| l.raster.as_mut()).unwrap();
     rl.in_place = true;
-    let mut r = (**rl.data.as_ref().unwrap()).clone();
+    let mut r = (**rl.preview_ok("test fixture").unwrap()).clone();
     r.overview = Some((1000, 10));
-    rl.data = Some(std::sync::Arc::new(r));
+    rl.data = Some(rustgis_data::raster::LayerPixels::new(std::sync::Arc::new(r)));
     let camera = rustgis_map::Camera { center: rustgis_geom::lonlat_to_merc(Coord::new(0.5, 0.995)), res: 100.0, bearing: 0.0, pitch: 0.0 };
     let view = crate::View { width: 64.0, height: 64.0, pixels_per_point: 1.0, camera, sky: false };
     let cancelled = rustgis_data::DataError::Cancelled.to_string();
@@ -4214,10 +4276,10 @@ fn a_legend_lists_a_classified_rasters_classes() {
     let labels = |rows: &[LegendRow]| -> Vec<String> {
         rows.iter()
             .map(|r| match r {
-                LegendRow::Head(name) => format!("[{name}]"),
+                LegendRow::Head(name, ..) => format!("[{name}]"),
                 LegendRow::Class(_, en, _) => en.label.clone(),
                 LegendRow::Plain(_, name, _) => format!("plain {name}"),
-                LegendRow::Picture(_) => "picture".into(),
+                LegendRow::Picture(..) => "picture".into(),
                 LegendRow::Sizes(..) => "sizes".into(),
                 LegendRow::Break | LegendRow::OneRow => "break".into(),
                 LegendRow::Under => "under".into(),
@@ -6131,6 +6193,7 @@ fn a_legends_title_lines_past_its_box_are_left_out_and_said() {
             class_labels: Default::default(),
             hidden_classes: Default::default(),
             headings: Default::default(),
+            class_details: Default::default(),
             patches: Default::default(),
             color: None,
             text_size: rustgis_map::layout::LEGEND_TEXT_PT,
@@ -6208,6 +6271,7 @@ fn a_legends_subtitle_is_checked_under_its_wrapped_title() {
             class_labels: Default::default(),
             hidden_classes: Default::default(),
             headings: Default::default(),
+            class_details: Default::default(),
             patches: Default::default(),
             color: None,
             text_size: rustgis_map::layout::LEGEND_TEXT_PT,
@@ -6267,6 +6331,7 @@ fn a_legends_wrapped_title_leaves_its_subtitle_room_in_the_box() {
             class_labels: Default::default(),
             hidden_classes: Default::default(),
             headings: Default::default(),
+            class_details: Default::default(),
             patches: Default::default(),
             color: None,
             text_size: rustgis_map::layout::LEGEND_TEXT_PT,
@@ -6342,6 +6407,7 @@ fn a_transparent_legends_title_is_not_lost_text() {
             class_labels: Default::default(),
             hidden_classes: Default::default(),
             headings: Default::default(),
+            class_details: Default::default(),
             patches: Default::default(),
             color,
             text_size: 9.0,
@@ -7522,7 +7588,8 @@ fn a_text_graphic_in_a_tilted_frame_is_drawn_over_a_grid_label() {
         }
         let over =
             FrameOver { grids: std::slice::from_ref(&grid), comma: false, sections: &[], fills: &[], shape: None, hide_graticule: false };
-        let canvas = frame_canvas(&mut m, &view, false, (&mut false, &mut false), over, &mut None, &Env::default()).unwrap().unwrap();
+        let canvas =
+            frame_canvas(&mut m, &view, false, (&mut false, &mut false), over, &mut None, &mut false, &Env::default()).unwrap().unwrap();
         canvas.pixmap().clone()
     };
     assert!(drawn(true).data() != drawn(false).data(), "a text graphic under a grid label of a tilted frame is drawn");
@@ -10936,6 +11003,7 @@ fn a_legend_labels_a_layers_classes_itself() {
             class_labels,
             hidden_classes: &NO_HIDDEN_CLASSES,
             headings: &[],
+            class_details: None,
             patches: &NO_PATCHES,
             show_counts: false,
             sizes: Default::default(),
@@ -11001,7 +11069,7 @@ fn a_legend_lists_its_layers_in_its_own_order() {
             .iter()
             .map(|r| match r {
                 LegendRow::Plain(l, _, _) => l.name.clone(),
-                LegendRow::Picture(_) => "picture".into(),
+                LegendRow::Picture(..) => "picture".into(),
                 LegendRow::Sizes(..) => "sizes".into(),
                 _ => "other".into(),
             })
@@ -11086,10 +11154,10 @@ fn a_legend_counts_the_features_of_each_row() {
         legend_rows(map, drawn.as_deref(), &opts)
             .iter()
             .map(|r| match r {
-                LegendRow::Head(n) => n.to_string(),
+                LegendRow::Head(n, ..) => n.to_string(),
                 LegendRow::Plain(_, n, _) => n.to_string(),
                 LegendRow::Class(_, e, _) => e.label.clone(),
-                LegendRow::Picture(_) => "picture".into(),
+                LegendRow::Picture(..) => "picture".into(),
                 LegendRow::Sizes(..) => "sizes".into(),
                 LegendRow::Break | LegendRow::OneRow => "break".into(),
                 LegendRow::Under => "under".into(),

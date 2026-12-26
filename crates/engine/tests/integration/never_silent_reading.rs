@@ -239,6 +239,11 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
         format!(r#"<gx:Track xmlns:gx="http://www.google.com/kml/ext/2.2">{body}</gx:Track>"#)
     };
     let parcel = r#"<Parcels><Parcel name="Lot"><CoordGeom><Line><Start>0 0</Start><End>0 10</End></Line><Line><Start>0 10</Start><End>10 10</End></Line><Line><Start>10 10</Start><End>0 0</End></Line></CoordGeom></Parcel></Parcels>"#;
+    let irregular_line = |list: &str| {
+        format!(
+            r#"<Alignments><Alignment name="Bank"><CoordGeom><IrregularLine><Start>0 0</Start><End>10 10</End>{list}</IrregularLine></CoordGeom></Alignment></Alignments>"#
+        )
+    };
     let gml_line = r#"<gml:LineString srsName="urn:ogc:def:crs:EPSG::4326"><gml:posList>48 10 49 11</gml:posList></gml:LineString>"#;
     let gml_polygon = |hole: &str| {
         format!(
@@ -463,6 +468,13 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
             kml(&[&format!("<MultiGeometry><Point><coordinates>1,2</coordinates></Point>{}</MultiGeometry>", track(&["0 0"]))]),
             Imported("1 KML line part with fewer than two usable coordinates was left out"),
         ),
+        case(
+            "KML: a placemark's time",
+            "a.kml",
+            kml(&["<Point><coordinates>1,2</coordinates></Point>"]),
+            kml(&["<TimeStamp><when>2024-07-01</when></TimeStamp><Point><coordinates>1,2</coordinates></Point>"]),
+            Expect::Classified(LossCode::DroppedElement, "TimeStamp on 1 placemark"),
+        ),
         // GPX.
         case(
             "GPX: a waypoint without usable coordinates",
@@ -664,6 +676,13 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
             georss(&["<georss:point>45 -71 46 -72</georss:point>"]),
             Imported("1 excess GeoRSS Point coordinate pair was left out"),
         ),
+        case(
+            "GeoRSS: an item's elevation",
+            "a.rss",
+            georss(&["<georss:point>45 -71</georss:point>"]),
+            georss(&["<georss:point>45 -71</georss:point><georss:elev>313</georss:elev>"]),
+            Expect::Classified(LossCode::DroppedElement, "elev on 1 item"),
+        ),
         // DXF.
         case(
             "DXF: an unreadable entity",
@@ -700,6 +719,31 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
             landxml(&format!("{}{parcel}", cg_points("1 1"))),
             landxml(&format!(r#"{}<Parcels><Parcel name="Lot"/></Parcels>"#, cg_points("1 1"))),
             Imported("1 LandXML parcel without CoordGeom was left out"),
+        ),
+        case(
+            "LandXML: heights along an irregular line",
+            "a.xml",
+            landxml(&irregular_line("<PntList2D>5 12</PntList2D>")),
+            landxml(&irregular_line("<PntList3D>5 12 30</PntList3D>")),
+            Expect::Classified(LossCode::DroppedZm, "Z or M"),
+        ),
+        case(
+            "LandXML: an unreadable point of an irregular line",
+            "a.xml",
+            landxml(&irregular_line("<PntList2D>5 12 8 9</PntList2D>")),
+            landxml(&irregular_line("<PntList2D>5 12 8 x</PntList2D>")),
+            Expect::Classified(LossCode::DroppedGeometry, "1 LandXML IrregularLine point couldn't be read"),
+        ),
+        case(
+            "LandXML: unreadable endpoint reference and irregular line point combine into one notice",
+            "a.xml",
+            landxml(
+                r#"<Alignments><Alignment name="Bank"><CoordGeom><Line><Start>0 0</Start><End>0 10</End></Line><IrregularLine><Start>0 10</Start><End>10 10</End><PntList2D>5 12 8 9</PntList2D></IrregularLine></CoordGeom></Alignment></Alignments>"#,
+            ),
+            landxml(
+                r#"<Alignments><Alignment name="Bank"><CoordGeom><Line><Start>0 0</Start><End>0 10</End></Line><IrregularLine><Start>bad</Start><End>10 10</End><PntList2D>5 12 8 x</PntList2D></IrregularLine></CoordGeom></Alignment></Alignments>"#,
+            ),
+            Expect::Classified(LossCode::DroppedGeometry, "2 LandXML shape points were left out"),
         ),
         // Shapefile. 臺北101 as UTF-8, and in Big5, which isn't UTF-8.
         case(
@@ -835,6 +879,32 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
         "1\n",
         Imported("1 MapInfo polygon ring with fewer than four coordinates after closure was omitted"),
     );
+    // The .mid's bytes, and the character set the .mif names for them.
+    type Named<'a> = (&'a str, &'a [u8]);
+    let mapinfo_text: [(&str, Named, Named, Expect); 2] = [
+        (
+            "MapInfo: a character set RustGIS can't read",
+            ("WindowsCyrillic", b"\xcc\xee\xf1\xea\xe2\xe0"),
+            ("LMBCS", b"\xcc\xee\xf1\xea\xe2\xe0"),
+            Expect::Classified(LossCode::AssumedEncoding, "'LMBCS' isn't one RustGIS reads"),
+        ),
+        (
+            "MapInfo: a byte its character set doesn't have",
+            ("WindowsGreek", b"\xc1\xe8\xde\xed\xe1"),
+            ("WindowsGreek", b"\xc1\xe8\xde\xed\xd2"),
+            Expect::Classified(LossCode::ChangedEncoding, "1 character of the file's text couldn't be read as windows-1253"),
+        ),
+    ];
+    for (name, clean, lossy, expect) in mapinfo_text {
+        let mif = |set: &str| {
+            format!("Version 300\nCharset \"{set}\"\nCoordSys Earth Projection 1, 104\nColumns 1\n  name Char(9)\nData\nPoint 0 0\n")
+        };
+        let mut c = case(name, "a.mif", mif(clean.0), mif(lossy.0), expect);
+        for (beside, text) in c.beside.iter_mut().zip([clean.1, lossy.1]) {
+            beside.push(("a.mid", [b"\"", text, b"\"\n"].concat()));
+        }
+        out.push(c);
+    }
     // The archive path must report the same losses as the loose KML reader. Derive both
     // fixtures from each KML row so a new loss cannot be tested in only one container.
     let kmz = out

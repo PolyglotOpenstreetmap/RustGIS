@@ -11,7 +11,7 @@ use rustgis_geom::{Coord, Extent, MAX_LAT, lonlat_to_merc};
 use rustgis_map::effects::Blend;
 use rustgis_map::layout::TextAlign;
 use rustgis_map::projection::Flat;
-use rustgis_map::{Map, Rgba, TileKind, TileLayer};
+use rustgis_map::{Camera, Map, Rgba, TileKind, TileLayer};
 use rustgis_tiles::{Frame, Kind, Spec};
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
 
@@ -46,17 +46,19 @@ pub(crate) struct TileOutput {
 }
 
 impl TileOutput {
-    /// Its labels and their icons in a layer's tone (#5200), as the pixels beneath them are.
-    pub fn tone(&mut self, tone: crate::post::Adjust) {
-        // Labels share their icons: each picture is toned once.
-        let mut icons: std::collections::HashMap<*const tiny_skia::Pixmap, Arc<tiny_skia::Pixmap>> = std::collections::HashMap::new();
+    /// Its labels and their icons in a layer's tone (#5200), as the pixels beneath them are: each
+    /// by the `share` of 255 the tone has at its anchor.
+    pub fn tone(&mut self, tone: crate::post::Adjust, share: impl Fn(&PlacedLabel) -> u8) {
+        // Labels share their icons: each picture is toned once for a share.
+        let mut icons: std::collections::HashMap<(*const tiny_skia::Pixmap, u8), Arc<tiny_skia::Pixmap>> = std::collections::HashMap::new();
         for (l, _) in &mut self.labels {
-            l.color = tone.color(l.color);
-            l.halo = l.halo.map(|h| tone.color(h));
+            let share = share(l);
+            l.color = tone.color(l.color, share);
+            l.halo = l.halo.map(|h| tone.color(h, share));
             if let Some(icon) = &mut l.icon {
-                let toned = icons.entry(Arc::as_ptr(&icon.image)).or_insert_with(|| {
+                let toned = icons.entry((Arc::as_ptr(&icon.image), share)).or_insert_with(|| {
                     let mut own = tiny_skia::Pixmap::clone(&icon.image);
-                    tone.pixels(&mut own);
+                    tone.pixels(&mut own, |_| share);
                     Arc::new(own)
                 });
                 icon.image = Arc::clone(toned);
@@ -265,6 +267,20 @@ pub fn draws_labels(t: &TileLayer) -> bool {
         rustgis_tiles::source::Resolve::Pending => true,
         rustgis_tiles::source::Resolve::Failed(_) => false,
     }
+}
+
+/// The tile layers of `map` (runtime identity and name), seen with `camera`, whose labels a label
+/// lock hides: drawn and able to draw labels of their own ([`draws_labels`]: not a style of pictures
+/// alone, raster tiles or an archive that can't be read). None unless the map is a flat Web Mercator
+/// one, the only one whose tiles are drawn with their labels (the globe and other projections draw
+/// them as a mosaic without); none tilted (a tilted view of a map with tile layers is drawn by
+/// `render_tilted`, which places every label afresh with the lock taken out, tile labels too); and
+/// none at opacity 0 (not drawn).
+pub fn labelled_tile_layers(map: &Map, camera: &Camera) -> Vec<(u64, String)> {
+    if map.projection.is_globe() || !matches!(map.flat(), Flat::Mercator) || rustgis_map::camera::normalize_pitch(camera.pitch) != 0.0 {
+        return Vec::new();
+    }
+    map.tiles.iter().filter(|t| t.draws() && t.opacity > 0.0 && draws_labels(t)).map(|t| (t.instance_id(), t.name.clone())).collect()
 }
 
 /// Where a MapLibre style layer's root properties place the map; `Ok(None)` while the style is
@@ -1106,6 +1122,28 @@ pub(crate) mod tests {
                 let _ = tx.send(done);
                 return;
             }
+            // A place's name in the middle of every vector tile; under `place-late/` it comes only
+            // after a while, so a first pass is drawn without it (#5115).
+            if url.starts_with("https://tiles.test/place/") || url.starts_with("https://tiles.test/place-late/") {
+                let place = rustgis_tiles::mvt::Feature {
+                    id: Some(1),
+                    kind: rustgis_tiles::mvt::GeomKind::Point,
+                    geometry: vec![vec![[2048.0, 2048.0]]],
+                    props: vec![("name".into(), rustgis_tiles::mvt::Value::String("Tileville".into()))],
+                };
+                let layer = rustgis_tiles::mvt::Layer { name: "place_labels".into(), extent: 4096, features: vec![place] };
+                let tile = rustgis_tiles::mvt::encode(&rustgis_tiles::mvt::Tile { layers: vec![layer] });
+                if url.contains("/place-late/") {
+                    let late = move || {
+                        std::thread::sleep(std::time::Duration::from_millis(500)); // test-wait: the tile lands after the first pass
+                        done(Ok(tile));
+                    };
+                    std::thread::Builder::new().spawn(late).unwrap();
+                } else {
+                    done(Ok(tile));
+                }
+                return;
+            }
             // A raster layer over a raster-dem source, for straight/live placement regressions.
             if let Some(rest) = url.strip_prefix("https://live-relief-gap.test/") {
                 if rest == "style.json" || rest == "gone-style.json" || rest == "mixed-style.json" {
@@ -1903,6 +1941,18 @@ pub(crate) mod tests {
         m.layer_mut(area).unwrap().visible = false;
         m.tiles[0].mask = Some("Nowhere".into());
         assert_eq!(at(&mut m), ([220, 20, 20, 255], [220, 20, 20, 255]), "no such polygon layer: whole");
+        // A tone masked by it (#5200) greys one side of its shapes, on the globe too.
+        m.tiles[0].mask = None;
+        for (globe, inside) in [(false, true), (false, false), (true, true), (true, false)] {
+            m.set_projection(if globe { Projection::Globe } else { Projection::WebMercator });
+            let mask = rustgis_map::effects::ToneMask { layer: "Area".into(), inside, feather: 0.0 };
+            m.tiles[0].tone = Some(rustgis_map::effects::Tone { saturation: -100.0, mask: Some(mask), ..Default::default() });
+            let grey = |c: [u8; 4]| c[0] == c[1] && c[1] == c[2];
+            let (west, east) = at(&mut m);
+            assert_eq!((grey(west), grey(east)), (inside, !inside), "globe {globe}: {west:?} {east:?}");
+            let other = if inside { east } else { west };
+            assert!(other[0] > 200, "red as it was: {other:?}");
+        }
     }
 
     /// A tile layer in a tone of its own (#5200) is grey, over another left as it was: on pixels,
@@ -1916,7 +1966,7 @@ pub(crate) mod tests {
         m.tiles.push(TileLayer::new("Red", TileKind::Raster, "https://tiles.test/red/{z}/{x}/{y}.png"));
         m.tiles.push(TileLayer::new("Green", TileKind::Raster, "https://tiles.test/green/{z}/{x}/{y}.png"));
         let grey = rustgis_map::effects::Tone { saturation: -100.0, ..Default::default() };
-        m.tiles[1].tone = Some(grey);
+        m.tiles[1].tone = Some(grey.clone());
         assert_eq!(pixel(&mut m), [220, 20, 20, 255], "the layer beneath is toned, not this one");
         m.tiles[1].tone = None;
         m.tiles[0].tone = Some(grey);
@@ -1961,7 +2011,7 @@ pub(crate) mod tests {
                 m.tiles[last].tone = None;
                 let plain = pixel(m);
                 assert!(plain[0] < 60 && plain[1] < 60, "{what}, {projection:?}: green multiplied with red: {plain:?}");
-                m.tiles[last].tone = Some(slight);
+                m.tiles[last].tone = Some(slight.clone());
                 let p = pixel(m);
                 assert!((0..3).all(|c| p[c].abs_diff(plain[c]) <= 3), "{what}, {projection:?}: {p:?}, not {plain:?}");
             };
@@ -2032,12 +2082,18 @@ pub(crate) mod tests {
         };
         let mut out = TileOutput { labels: vec![(label.clone(), 0.0), (label, 1.0)], ..Default::default() };
         let grey = rustgis_map::effects::Tone { saturation: -100.0, ..Default::default() };
-        out.tone(crate::post::Adjust::of(Some(grey)).unwrap());
+        out.tone(crate::post::Adjust::of(Some(&grey)).unwrap(), |_| 255);
         let icons: Vec<_> = out.labels.iter().filter_map(|(l, _)| l.icon.as_ref()).map(|i| Arc::clone(&i.image)).collect();
         assert!(Arc::ptr_eq(&icons[0], &icons[1]));
         assert_eq!(icons[0].pixel(1, 1).map(|p| (p.red(), p.green(), p.blue(), p.alpha())), Some((63, 63, 63, 255)));
         assert_eq!((out.labels[0].0.color, out.labels[0].0.halo), (Rgba([63, 63, 63, 128]), Some(Rgba([63, 63, 63, 200]))));
         assert_eq!(image.pixel(0, 0).map(|p| p.red()), Some(220), "the kept icon is as it was");
+        // By the share at each one's anchor.
+        let at = |x: f32| (PlacedLabel { x, ..crate::tests::label("Hoek", 5.0, None, 0.0) }, 0.0);
+        let mut out = TileOutput { labels: vec![at(10.0), at(90.0)], ..Default::default() };
+        out.labels.iter_mut().for_each(|(l, _)| l.color = Rgba([220, 20, 20, 255]));
+        out.tone(crate::post::Adjust::of(Some(&grey)).unwrap(), |l| if l.x < 50.0 { 0 } else { 255 });
+        assert_eq!(out.labels.iter().map(|(l, _)| l.color.0[0]).collect::<Vec<_>>(), [220, 63]);
     }
 
     /// A masked tile layer (#2530) leaves the other tile layers drawn together as without it: on
@@ -2870,5 +2926,75 @@ pub(crate) mod tests {
         own_no_sl.style_layers = r#"[{"id":"n","type":"symbol","layout":{"text-field":"{id}"}}]"#.into();
         assert!(matches!(rustgis_tiles::source::resolve(&super::spec(&own_no_sl)), rustgis_tiles::source::Resolve::Ready(_)));
         assert!(!super::draws_labels(&own_no_sl), "an own symbol layer without source-layer draws no labels");
+    }
+
+    /// A flat Web Mercator map with Lock on over one tile layer, seen from over the middle of tile
+    /// 1/1/0.
+    fn lock_over(tile: TileLayer) -> (Map, View) {
+        serve();
+        let mut map = Map::new("Map");
+        map.basemap = rustgis_map::Basemap::Blank;
+        map.projection = Projection::WebMercator;
+        map.tiles = vec![tile];
+        map.label_display.locked = true;
+        let quarter = 20_037_508.342_789 / 2.0;
+        let camera = Camera { center: Coord::new(quarter, quarter), res: quarter / 256.0, bearing: 0.0, pitch: 0.0 };
+        map.camera = camera;
+        (map, View { width: 512.0, height: 512.0, pixels_per_point: 1.0, camera, sky: false })
+    }
+
+    fn places(address: &str) -> TileLayer {
+        TileLayer::new("Places", TileKind::Vector, format!("https://tiles.test/{address}/{{z}}/{{x}}/{{y}}.pbf"))
+    }
+
+    /// The `dropped.locked-tile-label` notices and the label texts of the map drawn whole.
+    fn drawn_whole(map: &mut Map, view: &View) -> (Vec<String>, Vec<String>) {
+        let (r, said) = crate::shadows_said(|| crate::render_complete(map, view).unwrap());
+        let code = rustgis_data::loss::LossCode::DroppedLockedTileLabel;
+        let notices = said.notices.into_iter().filter(|n| n.loss == Some(code)).map(|n| n.text).collect();
+        (notices, r.labels.into_iter().map(|l| l.text).collect())
+    }
+
+    /// #5115: a picture drawn with a held lock says which tile layers' labels it leaves out.
+    #[test]
+    fn a_picture_with_a_held_lock_names_the_tile_labels_it_leaves_out() {
+        let (mut map, view) = lock_over(places("place/held"));
+        map.label_lock = Some(Vec::new());
+        let (notices, labels) = drawn_whole(&mut map, &view);
+        assert!(labels.is_empty(), "{labels:?}");
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains("(1): Places."), "{notices:?}");
+        let gaps = crate::render_placed(&mut map, &view).unwrap().gaps;
+        assert_eq!(gaps.iter().filter(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedLockedTileLabel)).count(), 1);
+        // A tilt too small to be one is drawn flat.
+        let mut camera = view.camera;
+        camera.pitch = 5e-7;
+        assert_eq!(super::labelled_tile_layers(&map, &camera).len(), 1);
+        camera.pitch = 30.0;
+        assert!(super::labelled_tile_layers(&map, &camera).is_empty());
+    }
+
+    /// #5115: none without a lock to hide them, or over a tile layer that draws no labels.
+    #[test]
+    fn a_picture_hiding_no_tile_labels_says_nothing_of_them() {
+        let (mut map, view) = lock_over(places("place/unlocked"));
+        map.label_display.locked = false;
+        let (notices, labels) = drawn_whole(&mut map, &view);
+        assert!(labels.iter().any(|l| l == "Tileville"), "{labels:?}");
+        assert!(notices.is_empty(), "{notices:?}");
+        let (mut map, view) = lock_over(TileLayer::new("Photo", TileKind::Raster, "https://tiles.test/red/{z}/{x}/{y}.png"));
+        map.label_lock = Some(Vec::new());
+        assert!(drawn_whole(&mut map, &view).0.is_empty());
+    }
+
+    /// #5115: the first picture, its tiles come after its first pass, draws their labels and takes
+    /// the lock from the last pass.
+    #[test]
+    fn a_first_picture_whose_tiles_come_late_draws_their_labels() {
+        let (mut map, view) = lock_over(places("place-late/first"));
+        let (notices, labels) = drawn_whole(&mut map, &view);
+        assert!(labels.iter().any(|l| l == "Tileville"), "{labels:?}");
+        assert!(notices.is_empty(), "{notices:?}");
+        assert!(map.label_lock.is_some());
     }
 }

@@ -57,7 +57,7 @@ pub fn commands() -> Vec<C> {
         }).null_path_in_memory()
             .read_ahead("Georeference", true, |s, p, _| georeference_ahead(s, p).map(Into::into))
             .params(
-            r#"{"layer": raster name|id, "points"?: [[column, row, lon, lat], …] (column and row in the file's pixels, also for a raster read reduced; two or more; each may end with on?: false to leave that point out; with "transform": [column, row, x, y, on?]), "extent"?: [minX, minY, maxX, maxY] in degrees, or in crs when given, | "view" (the map view, in the map's own system on a flat map of the Earth, so the raster fills the view as drawn); not with transform, "transform"?: "similarity"|"affine"|"projective"|"polynomial2"|"polynomial3"|"spline" (fits the points and warps the raster onto a north-up grid covering the warped image; without it the points and extent only shift and scale the grid), "pointsCrs"?: EPSG code or "EPSG:n" of the points' x and y (default 4326; with transform only, not with an extent), "crs"?: the output's (default pointsCrs); with an extent of four numbers, their system and the result's, "resampling"?: "nearest"|"bilinear"|"cubic" (default bilinear), "cellSize"?: output units (default about the source pixel's size on the ground), "name"?: new layer for the result (default replaces the layer's raster), "path"?: "*.tif" (also writes the warp as a cloud-optimised GeoTIFF), "keepSource"?: true (a scan with no coordinates, with transform: the layer keeps its file and the fit and is warped from them again, so a second fit starts from the file and the project saves the fit, not the warped pixels; not with name or path); resampling, cellSize, name, path and keepSource with transform only}"#,
+            r#"{"layer": raster name|id, "points"?: [[column, row, lon, lat], …] (column and row in the file's pixels, also for a raster read reduced; two or more; each may end with on?: false to leave that point out; with "transform": [column, row, x, y, on?]), "extent"?: [minX, minY, maxX, maxY] in degrees, or in crs when given, | "view" (the map view, in the map's own system on a flat map of the Earth, so the raster fills the view as drawn); not with transform, "transform"?: "similarity"|"affine"|"projective"|"polynomial2"|"polynomial3"|"spline" (fits the points and warps the raster onto a north-up grid covering the warped image; without it the points and extent only shift and scale the grid), "pointsCrs"?: EPSG code or "EPSG:n" of the points' x and y (default 4326; with transform only, not with an extent), "crs"?: the output's (default pointsCrs); with an extent of four numbers, their system and the result's, "resampling"?: "nearest"|"bilinear"|"cubic" (default bilinear), "cellSize"?: output units (default about the source pixel's size on the ground), "name"?: new layer for the result (default replaces the layer's raster; on a fitted scan, with transform and no keepSource or path, the new layer is made from its file and the scan stays as it is), "path"?: "*.tif" (also writes the warp as a cloud-optimised GeoTIFF), "keepSource"?: true (a scan with no coordinates, with transform: the layer keeps its file and the fit and is warped from them again, so a second fit starts from the file and the project saves the fit, not the warped pixels; not with name or path); resampling, cellSize, name, path and keepSource with transform only; with keepSource, or a name on a fitted scan, the answer carries rmse and residuals as raster.gcpFit gives them}"#,
         ),
         C::new("raster.project", "Project Raster", "Analyze › Raster", project_raster).inputs(project_inputs).roles(&[]).effects(crate::policy::Effects::NONE).null_path_in_memory().params(
             r#"{"layer": raster name|id, "crs"?: EPSG code or "EPSG:n" of the output (default the layer's), "cellSize"?: number or [x, y] in the output's units (default about the layer's pixel there), "origin"?: [x, y] a cell corner falls on (default [0, 0], so grids of the same cellSize line up), "extent"?: polygon layer (its selected or all features' bounds) | [west, south, east, north] in degrees | "view" (default the layer's footprint), "grid"?: raster layer whose coordinate system, cells and extent are taken exactly (instead of crs, cellSize, origin and extent), "resampling"?: "nearest" (default) | "bilinear" | "cubic" | "average" (the mean of the pixels whose centres fall in a cell) | "mode" (their most frequent value, the least of those tied), "name"?: new layer (default "<layer> projected"), "path"?: GeoTIFF to write it to}"#,
@@ -65,11 +65,15 @@ pub fn commands() -> Vec<C> {
         C::new("raster.rasterize", "Polygons to Raster", "Analyze › Raster", rasterize).inputs(rasterize_inputs).roles(&[]).effects(crate::policy::Effects::NONE).null_path_in_memory()
             .raster("Polygons to Raster", rasterize_work)
             .params(
-            r#"{"layer": polygon layer name|id (its selected or all features; a later one over an earlier), "field"?: numeric field (its values) or text field (codes 1 to n in sorted order of its values, listed in a table named after the result with classes), "value"?: number every polygon gives when there is no field (default 1), "nodata"?: number of the cells under no polygon (default 0), "crs"?: EPSG code or "EPSG:n" of the output (default the projected system the layer holds its coordinates in, else the one it was read in; degrees for a layer in degrees with neither), "cellSize"?: number or [x, y] in the output's units (required without grid), "origin"?: [x, y] a cell corner falls on (default [0, 0], so grids of the same cellSize line up), "extent"?: polygon layer (its selected or all features' bounds) | [west, south, east, north] in degrees | "view"; default the polygons' bounds, "grid"?: raster layer whose coordinate system, cells and extent are taken exactly (instead of crs, cellSize, origin and extent), "name"?: new layer (default "<layer> raster"), "path"?: GeoTIFF to write it to, "ran"?: (internal: a raster the app has worked out)}"#,
+            r#"{"layer": polygon layer name|id (its selected or all features, less those its definition query hides; a later one over an earlier), "field"?: numeric field (its values) or text field (codes 1 to n in sorted order of its values, listed in a table named after the result with classes), "value"?: number every polygon gives when there is no field (default 1), "nodata"?: number of the cells under no polygon (default 0), "crs"?: EPSG code or "EPSG:n" of the output (default the projected system the layer holds its coordinates in, else the one it was read in; degrees for a layer in degrees with neither), "cellSize"?: number or [x, y] in the output's units (required without grid), "origin"?: [x, y] a cell corner falls on (default [0, 0], so grids of the same cellSize line up), "extent"?: polygon layer (its selected or all features' bounds, including any its definition query hides) | [west, south, east, north] in degrees | "view"; default the polygons' bounds, "grid"?: raster layer whose coordinate system, cells and extent are taken exactly (instead of crs, cellSize, origin and extent), "name"?: new layer (default "<layer> raster"), "path"?: GeoTIFF to write it to, "ran"?: (internal: a raster the app has worked out)}"#,
         ),
         // A fit is a measurement of the points, not a project change: no undo step.
         C::new("raster.gcpFit", "Control Point Fit", "Imagery › Alignment", gcp_fit).roles(&[]).effects(crate::policy::Effects::NONE).view().read_ahead("Control Point Fit", true, |s, p, _| gcp_fit_ahead(s, p).map(Into::into)).params(
             r#"{"points": [[column, row, x, y, on?], …] (column and row in the file's pixels; on: 1/0 or true/false, default on), "transform"?: "similarity"|"affine"|"projective"|"polynomial2"|"polynomial3"|"spline" (default: similarity under 3 points, else affine), "compare"?: bool (fit every transform and recommend one; transform and leaveOneOut are then ignored), "leaveOneOut"?: bool (default true)}"#,
+        ),
+        // Where a place on a fitted scan lies in its file: a reading of the layer's kept fit, no project change.
+        C::new("raster.georefPixel", "Georeference Pixel", "Imagery › Alignment", georef_pixel).roles(&[]).effects(crate::policy::Effects::NONE).view().params(
+            r#"{"layer": raster name|id (a scan with its fit kept by keepSource), "lon": longitude in degrees, "lat": latitude in degrees; answers {column, row} in the file's pixels (the pixels the points are given in), taken back through the layer's own fit, or an error when the place is outside the image}"#,
         ),
         // Reading and writing a control point file is text in, text out: the program picks the file.
         C::new("raster.gcpRead", "Read Control Points", "Imagery › Alignment", gcp_read).roles(&[]).effects(crate::policy::Effects::NONE).view().params(
@@ -83,6 +87,7 @@ pub fn commands() -> Vec<C> {
             .params(r#"{"before": raster, "after": raster, "band"?: 1-based, "method"?: "difference"|"ratio"|"percent", "name"?, "ran"?: (internal: a raster the app has worked out)}"#),
         C::new("raster.spectral", "Spectral Analysis", "Imagery › Image Analysis", spectral).inputs(spectral_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
+            .scoped_read(crate::ScopedRead::Spectral)
             .read_ahead("Read Spectral Points", true, |s, p, _| spectral_ahead(s, p).map(Into::into))
             .view()
             .params(r#"{"layer": raster name|id, "lon"?, "lat"?, "points"?: [[lon, lat], …] (up to 1000: full-resolution pixels for in-place rasters; a profile each, in "profiles"; one off the raster has a null pixel and values, and is said), "zone"?: polygon layer name|id (the mean of the full-resolution pixels for in-place rasters, in every part of its selected or first polygon); a synchronous browser script without a prepared read uses the held overview of an in-place raster for points and zone, and says so}"#),
@@ -101,7 +106,7 @@ pub fn commands() -> Vec<C> {
         ),
         C::new("raster.process", "Process", "Analyze › Raster", process).inputs(process_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .raster("Process", process_work)
-            .params(r#"{"layer": raster name|id, "operation": "clip"|"resample", "extent"?: [minLon, minLat, maxLon, maxLat] (clip; the view when omitted), "polygon"?: polygon layer (clip to its selected or all polygons; cells outside become no-data, or see-through in a raster with alpha or a three-band colour one without no-data), "selectedOnly"?: bool (clip to selected polygons when true, all when false), "factor"?: a whole number from 2 to 64 (resample: factor × factor pixels become one; one above the raster's smaller side in pixels is taken as that side; default 2; for another cell size use raster.project with cellSize), "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#),
+            .params(r#"{"layer": raster name|id, "operation": "clip"|"resample", "extent"?: [minLon, minLat, maxLon, maxLat] (clip; the view when omitted), "polygon"?: polygon layer (clip to its selected or all polygons, less those its definition query hides; cells outside become no-data, or see-through in a raster with alpha or a three-band colour one without no-data), "selectedOnly"?: bool (clip to selected polygons when true, all when false), "factor"?: a whole number from 2 to 64 (resample: factor × factor pixels become one; one above the raster's smaller side in pixels is taken as that side; default 2; for another cell size use raster.project with cellSize), "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#),
         C::new("raster.mosaic", "Mosaic Rasters", "Analyze › Raster", raster_mosaic).inputs(mosaic_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).stays_in_project(mosaic_stays_in_project)
             .raster("Mosaic Rasters", mosaic_rasters_work)
             .params(
@@ -157,15 +162,15 @@ pub fn commands() -> Vec<C> {
     ]
 }
 
-fn raster_named(input: &impl super::InputSource, n: &str) -> Result<Arc<Raster>, String> {
+fn raster_named(input: &impl super::InputSource, n: &str, reason: &'static str) -> Result<Arc<Raster>, String> {
     let context = input.input_context();
     let s = &context;
     let layer = s.map().layer_by_name(n).and_then(|l| l.raster.as_ref());
-    super::raster::pixels_of(layer, n, || format!("no raster layer '{n}'"))
+    super::raster::pixels_of(layer, n, reason, || format!("no raster layer '{n}'"))
 }
 
-pub(crate) fn raster(s: &Session, p: &Value) -> Result<Arc<Raster>, String> {
-    raster_named(s, raster_name(s.map(), p)?)
+pub(crate) fn raster(s: &Session, p: &Value, reason: &'static str) -> Result<Arc<Raster>, String> {
+    raster_named(s, raster_name(s.map(), p)?, reason)
 }
 
 /// The raster layer `p` names, for a command that makes its raster in the background: a layer
@@ -208,7 +213,7 @@ fn layer_of(r: Raster) -> Result<rustgis_map::RasterLayer, String> {
 /// A raster of classes as a layer, each class a colour of its own.
 pub(crate) fn class_layer(r: Raster) -> Result<rustgis_map::RasterLayer, String> {
     let mut layer = layer_of(r)?;
-    if let Some(d) = layer.data.clone() {
+    if let Some(d) = layer.preview_ok("preparing the scan for georeferencing").cloned() {
         layer.style.renderer = rustgis_map::raster::unique_values(&d, 0, rustgis_map::Ramp::Harbour);
     }
     Ok(layer)
@@ -328,7 +333,7 @@ fn rebuild(r: &Raster, transform: GeoTransform, crs: Crs, points: bool) -> Resul
 fn georeference(s: &mut Session, p: &Value) -> CmdResult {
     let layer = raster_name(s.map(), p)?.to_string();
     refuse_fitted(s, p, &layer)?;
-    let r = raster(s, p)?;
+    let r = raster(s, p, "mapping an image point to the original grid")?;
     if p.get("transform").is_some_and(|v| !v.is_null()) {
         // A transform fits control points: an extent given beside it would be passed over.
         if p.get("extent").is_some_and(|e| !e.is_null()) {
@@ -346,7 +351,7 @@ fn georeference(s: &mut Session, p: &Value) -> CmdResult {
         Some(job) => job.done?,
         None => placement.run(&r, p)?,
     };
-    let e = ready.data.as_ref().ok_or("the placed raster has no pixels")?.extent();
+    let e = ready.preview_ok("finding the bounds of the placed scan").ok_or("the placed raster has no pixels")?.extent();
     let v = replace_layer(s, &layer, ready)?;
     Ok(json!({"layer": v["layer"], "extent": [e.min_x, e.min_y, e.max_x, e.max_y]}))
 }
@@ -623,22 +628,33 @@ impl WarpPlan {
         made::note();
         // The fit grows with the points (a spline's is cubic): made here, off the window.
         let fit = georef::fit(self.kind, &self.points)?;
+        self.run_with_fit(fit, encode)
+    }
+
+    fn run_with_fit(self, fit: georef::Fit, encode: bool) -> Result<Warped, String> {
         let source = match &self.from_file {
             // One step with no look inside it: Cancel is looked at before.
             Some(layer) => {
                 rustgis_data::progress::check().map_err(|e| e.to_string())?;
                 // The layer holds an earlier fit's pixels, and the file's are read beside them and the output:
-                // refused, with a way out, where the memory planned for a job can't hold the two.
+                // refused, with a way out, where the memory planned for a job can't hold them.
                 let made_on = layer.georef.as_ref().and_then(fit_source_size);
-                if let (Some((w, h)), Some(data)) = (made_on, &layer.data) {
-                    // The layer's own pixels (an earlier fit's, held until the warp ends), the file's read and the
-                    // output are alive together: three copies of the file's size.
-                    let file_bytes = w.saturating_mul(h).saturating_mul(data.band_count() as u64).saturating_mul(4);
-                    refuse_unplanned(file_bytes, 3, "fit again")?;
+                // A fit without its size (a hand-edited project) is refused before the file is read, not after.
+                let Some((w, h)) = made_on else {
+                    return Err("the fit has no valid picture size: Repair Data Source to the picture its fit was made on".into());
+                };
+                if let Some(data) = layer.preview_ok("checking source revision for georeferencing") {
+                    // The encoded copy a new layer is made as is compressed, and not counted.
+                    let (fw, fh) = layer.scan_exif.map_or((w, h), |exif| exif.file_size(w, h));
+                    let requested = warp::requested_output_size(fw, fh, &fit, &self.options);
+                    refuse_unplanned(
+                        held_by_a_refit(w, h, data, requested),
+                        1,
+                        if self.keep { "fit again" } else { "make a layer from its file" },
+                    )?;
                 }
                 let source = layer.read_source()?;
-                // The file may have been replaced since the fit: its points are not in another picture's pixels. A fit
-                // without its size is refused too, not warped unchecked.
+                // The file may have been replaced since the fit: its points are not in another picture's pixels.
                 if made_on != Some((u64::from(source.width), u64::from(source.height))) {
                     return Err("the file is not the size its fit was made on: Repair Data Source to the picture it was made on".into());
                 }
@@ -649,27 +665,31 @@ impl WarpPlan {
         if self.keep && self.from_file.is_none() {
             // As on open, the scan and the output are alive together: a first fit that would be refused there is
             // refused now, with the layer as it was.
-            let file_bytes = u64::from(source.width)
-                .saturating_mul(u64::from(source.height))
-                .saturating_mul(source.band_count() as u64)
-                .saturating_mul(4);
-            refuse_unplanned(file_bytes, 2, "fit")?;
+            let (fw, fh) = source.file_grid().size();
+            let requested = warp::requested_output_size(u64::from(fw), u64::from(fh), &fit, &self.options);
+            refuse_unplanned(held_by_a_fit(&source, requested), 1, "fit")?;
         }
-        if self.keep {
+        if self.keep || self.from_file.is_some() {
             // A file's own scale is applied after a read: the warp a project makes as it opens, before that,
             // would not equal the one made here.
+            // (keep_source_check and refuse_fitted already turn such a layer away; this stays as the last look at the file.)
             if source.in_physical_units {
-                return Err("keepSource is not for a raster read in physical units (its file gives a scale and offset)".into());
+                return Err(
+                    "a scan fitted to its control points is not for a raster read in physical units (its file gives a scale and offset)"
+                        .into(),
+                );
             }
             // Past the memory budget a picture is read at reduced size: a fit kept on it would be made from
             // those pixels, and the project would make it so again on open, with no notice.
             if source.overview.is_some() {
-                return Err("keepSource is not for a picture too large to read whole: it is read at reduced size".into());
+                return Err(
+                    "a scan fitted to its control points is not for a picture too large to read whole (it is read at reduced size): close other layers or crop the file first".into()
+                );
             }
         }
         let mut out = warp::warp(&source, &fit, &self.options)?;
         // What the file's read lost is the layer's too, as when the project opens it again.
-        if self.keep {
+        if self.keep || self.from_file.is_some() {
             out.lost = source.lost.clone();
         }
         let used = warp::Method::Sample(self.options.resampling).used_on(&source).id().to_string();
@@ -683,7 +703,24 @@ impl WarpPlan {
         });
         if self.keep {
             info["sourceSize"] = json!([source.width, source.height]);
+            // The same in the file's own order: a scan turned by its EXIF orientation has its sides the other way round, and
+            // the control points (and a click taken back through the fit) are in the file's pixels.
+            let (file_width, file_height) = source.file_size();
+            info["sourceFileSize"] = json!([file_width, file_height]);
         }
+        if self.keep || self.from_file.is_some() {
+            // The fit's misses, as Check Fit gives them for these points, for the pane to show after Apply.
+            let per_point = georef::residuals(&fit, &self.points);
+            info["rmse"] = pair(georef::rmse_of(&self.points, &per_point));
+            info["residuals"] = per_point
+                .into_iter()
+                .map(|res| {
+                    res.map_or(Value::Null, |x| json!({"pixels": [x.pixels.0, x.pixels.1], "map": [x.map.0, x.map.1], "leaveOneOut": null}))
+                })
+                .collect();
+        }
+        // The file's read is not needed past the warp: freed before the result is encoded.
+        drop(source);
         // A kept scan's pixels are not encoded: only the raster is held.
         let encode = encode && !self.keep;
         let out = if encode {
@@ -719,15 +756,25 @@ fn keep_source_check(s: &Session, p: &Value) -> Result<(), String> {
 }
 
 /// The layer's own raster with the warped pixels in it and the fit kept: what replaces it.
-fn kept_source(s: &Session, layer: &str, warped: Arc<Raster>, p: &Value, source_size: Option<Value>) -> Result<RasterLayer, String> {
+fn kept_source(
+    s: &Session,
+    layer: &str,
+    warped: Arc<Raster>,
+    p: &Value,
+    source_size: Option<Value>,
+    file_size: Option<Value>,
+) -> Result<RasterLayer, String> {
     let mut kept = s.map().layer_by_name(layer).and_then(|l| l.raster.clone()).ok_or_else(|| format!("no raster layer '{layer}'"))?;
     // A read still under way for the old fit must not land over this one.
     kept.reset_replacement_read();
-    kept.data = Some(warped);
+    kept.data = Some(raster::LayerPixels::new(warped));
     let mut fit = fit_of(p);
     // The size of the picture the points are in, to tell it from another when the file is read again.
     if let (Some(size), Some(fit)) = (source_size, fit.as_object_mut()) {
         fit.insert("sourceSize".into(), size);
+    }
+    if let (Some(size), Some(fit)) = (file_size, fit.as_object_mut()) {
+        fit.insert("sourceFileSize".into(), size);
     }
     kept.georef = Some(fit);
     Ok(kept)
@@ -753,11 +800,51 @@ fn fit_source_size(fit: &Value) -> Option<(u64, u64)> {
     }
 }
 
+/// The width and height of the picture a saved fit was made on, in the file's own pixels (the sides swapped for a scan turned by
+/// its EXIF orientation); a fit saved before that was kept has only the displayed size, which is the file's only for a square
+/// picture (turning it changes nothing), so any other is refused and fitted again.
+fn fit_file_size(fit: &Value) -> Option<(u64, u64)> {
+    match fit.get("sourceFileSize").and_then(Value::as_array).map(Vec::as_slice) {
+        Some([w, h]) => Some((w.as_u64()?, h.as_u64()?)),
+        _ => fit_source_size(fit).filter(|(w, h)| w == h),
+    }
+}
+
+/// What a refit holds together: the layer's own pixels (an earlier fit's, on the warp's grid, held until the warp
+/// ends), the file's read (on the file's) and the output (from the requested `cellSize` grid when given, else
+/// about as large as the larger of the file and held grids).
+fn held_by_a_refit(file_width: u64, file_height: u64, own: &Raster, requested_output: Option<(u64, u64)>) -> u64 {
+    let bands = own.band_count() as u64;
+    let file = file_width.saturating_mul(file_height).saturating_mul(bands).saturating_mul(4);
+    let held = u64::from(own.width).saturating_mul(u64::from(own.height)).saturating_mul(bands).saturating_mul(4);
+    let out = match requested_output {
+        Some((ow, oh)) => ow.saturating_mul(oh).saturating_mul(bands).saturating_mul(4),
+        None => file.max(held),
+    };
+    file.saturating_add(held).saturating_add(out)
+}
+
+/// What a first fit or a project reopen holds together: the scan's pixels and the warped output
+/// (from the requested `cellSize` grid when given, else about as large as the scan).
+fn held_by_a_fit(source: &Raster, requested_output: Option<(u64, u64)>) -> u64 {
+    let file =
+        u64::from(source.width).saturating_mul(u64::from(source.height)).saturating_mul(source.band_count() as u64).saturating_mul(4);
+    let out = match requested_output {
+        Some((ow, oh)) => ow.saturating_mul(oh).saturating_mul(warp::output_band_count(source) as u64).saturating_mul(4),
+        None => file,
+    };
+    file.saturating_add(out)
+}
+
 /// Refuses a fit that holds `copies` times `file_bytes` where the memory planned for a job can't hold them, with
 /// a way out.
 fn refuse_unplanned(file_bytes: u64, copies: u64, what: &str) -> Result<(), String> {
-    let need = file_bytes.saturating_mul(copies);
-    if need > rustgis_data::memory::planned(256 << 20, usize::MAX, 1) as u64 {
+    refuse_over(file_bytes.saturating_mul(copies), rustgis_data::memory::planned(256 << 20, usize::MAX, 1) as u64, what)
+}
+
+/// The refusal for `need` bytes held together where `planned` can be held: what it says and the way out.
+fn refuse_over(need: u64, planned: u64, what: &str) -> Result<(), String> {
+    if need > planned {
         return Err(format!(
             "this scan is too large to {what} with the memory free now ({} MiB for its pixels held together): close other layers or crop the file first",
             need >> 20
@@ -774,10 +861,6 @@ pub(crate) fn warp_fitted_scan(r: Raster, fit: &Value) -> Result<Raster, String>
     if r.overview.is_some() {
         return Err("the picture is too large to read whole here: its fit is in the pixels of the whole picture".into());
     }
-    // The scan as read and the warped output are alive together: refused, with the layer opening with no pixels
-    // and its notice, where the memory planned for a job can't hold the two.
-    let file_bytes = u64::from(r.width).saturating_mul(u64::from(r.height)).saturating_mul(r.band_count() as u64).saturating_mul(4);
-    refuse_unplanned(file_bytes, 2, "fit as the project opens")?;
     // The points are in the pixels of the file the fit was made on: another size is another picture. A fit
     // without its size, or with one that isn't two whole numbers, is refused too, not warped unchecked.
     if fit_source_size(fit) != Some((u64::from(r.width), u64::from(r.height))) {
@@ -787,8 +870,16 @@ pub(crate) fn warp_fitted_scan(r: Raster, fit: &Value) -> Result<Raster, String>
         ));
     }
     let (plan, _, _, notes) = warp_plan_of(fit, &Arc::new(r))?;
+    let fitted = georef::fit(plan.kind, &plan.points)?;
+    // The scan as read and the warped output are alive together: refused, with the layer opening with no pixels
+    // and its notice, where the memory planned for a job can't hold them.
+    let (fw, fh) = plan.source.file_grid().size();
+    let requested = warp::requested_output_size(u64::from(fw), u64::from(fh), &fitted, &plan.options);
+    refuse_unplanned(held_by_a_fit(&plan.source, requested), 1, "fit as the project opens")?;
     let lost = plan.source.lost.clone();
-    match plan.run(false)?.out {
+    #[cfg(test)]
+    made::note();
+    match plan.run_with_fit(fitted, false)?.out {
         WarpOut::Raster(out) => {
             let mut out = *out;
             out.lost = lost;
@@ -823,6 +914,11 @@ fn warp_plan(
         let raster = s.map().layer_by_name(layer).and_then(|l| l.raster.clone()).ok_or("keepSource: no such raster layer")?;
         plan.keep = true;
         // A first fit warps the layer's own pixels (the file's, as it was read); a later one reads the file again.
+        if raster.georef.is_some() {
+            plan.from_file = Some(Box::new(raster));
+        }
+    } else if let Some(raster) = raster_name(s.map(), p).ok().and_then(|n| s.map().layer_by_name(n)).and_then(|l| l.raster.clone()) {
+        // A new layer from a fitted scan is made from its file, not from the pixels of its fit.
         if raster.georef.is_some() {
             plan.from_file = Some(Box::new(raster));
         }
@@ -882,7 +978,7 @@ pub(super) fn georeference_ahead(s: &mut Session, p: &Value) -> Result<Option<su
             if !asked("points") && !asked("extent") {
                 return Ok(None);
             }
-            let source = raster(s, p)?;
+            let source = raster(s, p, "checking the source coordinate system for a saved georeferencing fit")?;
             let (placement, _) = placement_plan(s, p, &source)?;
             let p = p.clone();
             return Ok(Some(super::reads::ahead("Georeference", warp_key(&p), move || {
@@ -890,7 +986,7 @@ pub(super) fn georeference_ahead(s: &mut Session, p: &Value) -> Result<Option<su
                 PreparedPlacement { source, placement, done }
             })));
         }
-        let r = raster(s, p)?;
+        let r = raster(s, p, "warping the held grid and reporting overview loss")?;
         let (plan, ..) = warp_plan(s, p, &r)?;
         let source = plan.source.clone();
         Ok(Some(super::reads::ahead("Georeference", warp_key(p), move || {
@@ -912,12 +1008,32 @@ pub(super) fn georeference_ahead(s: &mut Session, p: &Value) -> Result<Option<su
     }
 }
 
-/// Its pixels are an earlier fit's and the points are in the file's: only keepSource fits it again, from the file.
+/// A new layer made from a fitted scan's file with the points given (Generate Result): a transform, a name that is
+/// text with something in it (a blank or other value names no layer, and would replace the scan), no path and no
+/// `keepSource`. One rule for the refusal and for the effect the policy declares.
+pub(crate) fn is_named_copy(p: &Value) -> bool {
+    let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
+    given("transform")
+        && ps(p, "name").is_some_and(|n| !n.trim().is_empty())
+        && !given("path")
+        && p.get("keepSource") != Some(&Value::Bool(true))
+}
+
+/// Its pixels are an earlier fit's and the points are in the file's: only keepSource fits it again, from the file,
+/// or a name with a transform makes a new layer from it (Generate Result).
 fn refuse_fitted(s: &Session, p: &Value, layer: &str) -> Result<(), String> {
     let fitted = s.map().layer_by_name(layer).and_then(|l| l.raster.as_ref()).is_some_and(|r| r.georef.is_some());
-    if fitted && p.get("keepSource") != Some(&Value::Bool(true)) {
+    // A new layer made from its file with the points given (Generate Result) leaves the scan as it is.
+    let copy = is_named_copy(p);
+    // Its file is read as a keepSource's is: a layer fitted in a hand-edited project with a web address or no file is not one.
+    if copy && fitted && !s.map().layer_by_name(layer).and_then(|l| l.raster.as_ref()).is_some_and(RasterLayer::is_keepable_scan) {
         return Err(format!(
-            "{layer} is fitted to its control points: Apply Control Points (keepSource with a transform) fits it again from its file"
+            "{layer} is fitted to its control points but is not a scan read from a file on this computer or held in the project: no new layer is made from it"
+        ));
+    }
+    if fitted && p.get("keepSource") != Some(&Value::Bool(true)) && !copy {
+        return Err(format!(
+            "{layer} is fitted to its control points: Apply Control Points (keepSource with a transform) fits it again from its file, and a name with a transform makes a new layer from it"
         ));
     }
     Ok(())
@@ -945,7 +1061,7 @@ fn warp_to_fit(s: &mut Session, p: &Value, layer: &str, r: &Arc<Raster>) -> CmdR
     s.crs_converted_elsewhere.extend(crs_converted);
     {
         let held = match &out {
-            WarpOut::Layer(rl) => rl.data.as_deref(),
+            WarpOut::Layer(rl) => rl.preview_ok("reporting the warp's overview loss").map(std::sync::Arc::as_ref),
             WarpOut::Raster(raster) => Some(raster.as_ref()),
         };
         if let Some(held) = held {
@@ -973,7 +1089,9 @@ fn warp_to_fit(s: &mut Session, p: &Value, layer: &str, r: &Arc<Raster>) -> CmdR
     // A kept scan holds only the warp's pixels (no GeoTIFF is made of them); its file and the fit stay.
     // A file written is the layer's source; without one the pixels are kept in the project.
     let rl = match (out, &path) {
-        (WarpOut::Raster(out), None) if keep => kept_source(s, layer, Arc::new(*out), p, info.get("sourceSize").cloned())?,
+        (WarpOut::Raster(out), None) if keep => {
+            kept_source(s, layer, Arc::new(*out), p, info.get("sourceSize").cloned(), info.get("sourceFileSize").cloned())?
+        }
         // The plan makes no layer for a kept scan.
         (WarpOut::Layer(_), None) if keep => return Err("the warp was made for a layer; ask again".into()),
         (WarpOut::Raster(out), Some(path)) => {
@@ -1007,7 +1125,7 @@ const EXTENT: &str = "extent is a polygon layer's name, [west, south, east, nort
 /// pixel whose centre falls in it (see `rustgis_analysis::warp::project`). A new layer.
 fn project_raster(s: &mut Session, p: &Value) -> CmdResult {
     super::exports::no_layer_file(s, p)?;
-    let r = raster(s, p)?;
+    let r = raster(s, p, "projecting the held grid and reporting overview loss")?;
     r.require_coordinates_coded()?;
     let method = match p.get("resampling") {
         None | Some(Value::Null) => warp::Method::Sample(warp::Resampling::Nearest),
@@ -1083,10 +1201,10 @@ fn report_resampled_classes(s: &mut Session, source: &Raster, out: &Raster, meth
 /// The largest whole number a raster's 32-bit float pixels hold exactly.
 const EXACT_WHOLE: f64 = 16_777_216.0;
 
-/// `raster.rasterize`: a polygon layer's selected (or all) features burned onto a grid given as
-/// `raster.project`'s is, each cell whose centre falls in a polygon taking its field's value, a
-/// text field's code or one `value` (see `rustgis_analysis::warp::rasterize`). A new layer, and
-/// for a text field a table of its codes.
+/// `raster.rasterize`: a polygon layer's selected (or all) features, less those its definition query
+/// hides, burned onto a grid given as `raster.project`'s is, each cell whose centre falls in a
+/// polygon taking its field's value, a text field's code or one `value` (see
+/// `rustgis_analysis::warp::rasterize`). A new layer, and for a text field a table of its codes.
 ///
 /// Made on another thread from the app, with progress and Cancel:
 /// its grid's sizing and the burn look at Cancel ([`rasterize_work`]).
@@ -1128,6 +1246,7 @@ pub(crate) fn rasterize_work(s: &Session, p: &Value) -> Result<super::workflows:
     let path = tif_path(p)?;
     let out_name = name(p, format!("{ln} raster"))?;
     let selection = l.selection.clone();
+    let query = l.definition_query.clone();
     // Burned from the system the layer holds its coordinates in (none of it converted when the
     // grid is in it too), by default onto a grid in it when it is a projected one: a geographic or
     // geocentric one (an ECEF layer) has no plane for a grid, so it takes the one the layer was read
@@ -1148,6 +1267,8 @@ pub(crate) fn rasterize_work(s: &Session, p: &Value) -> Result<super::workflows:
     let ds = ds.clone();
     let ln = ln.to_string();
     Ok(Box::new(move || {
+        // Kept apart from the other notes: its text is translated where it is shown.
+        let mut query_notice = None;
         let mut notes = notes;
         // What a run that fails had to say goes with its error.
         // Taken by the work, so the layer's rows are let go of once its polygons are collected
@@ -1155,11 +1276,23 @@ pub(crate) fn rasterize_work(s: &Session, p: &Value) -> Result<super::workflows:
         let mut ds = Some(ds);
         let made = (|| -> Result<super::workflows::Made, String> {
             let ds = ds.take().ok_or("the work ran twice")?;
-            // The features burned: the selection, else all, in the layer's order (a later one wins).
+            // The features burned: the selection, else all, less those the layer's definition query
+            // hides, in the layer's order (a later one wins).
             let mut rows: Vec<usize> = if selection.is_empty() { (0..ds.features.len()).collect() } else { selection };
             rows.sort_unstable();
             rows.dedup();
-            let (mut no_value, mut no_polygon) = (0, 0);
+            // Matched a row at a time in the loop below, which looks at Cancel, with the matcher the
+            // tools' [`rustgis_map::Layer::resolve_rows`] uses. A query that can't be read isn't applied,
+            // as on the map and in the tools, and is said.
+            let query = match rustgis_data::rows::Query::compile(query.as_deref(), &ds) {
+                Ok(query) => Some(query),
+                Err(e) => {
+                    query_notice = unreadable_query(&ln, e);
+                    None
+                }
+            };
+            let env = rustgis_data::query::Env::default();
+            let (mut no_value, mut no_polygon, mut hidden) = (0, 0, 0usize);
             let mut burns: Vec<(Vec<Vec<Vec<Coord>>>, rustgis_data::Value)> = Vec::new();
             for (k, row) in rows.into_iter().enumerate() {
                 // Each checked and copied: Cancel is looked at every few thousand.
@@ -1167,6 +1300,10 @@ pub(crate) fn rasterize_work(s: &Session, p: &Value) -> Result<super::workflows:
                     rustgis_data::progress::check().map_err(|e| e.to_string())?;
                 }
                 let Some(feature) = ds.features.row(row) else { continue };
+                if query.as_ref().is_some_and(|q| !q.matches(&ds, row, &env)) {
+                    hidden += 1;
+                    continue;
+                }
                 let parts = match feature.geometry() {
                     Some(Geometry::Polygon(polys)) => rasterops::validated_polygon_parts(polys).ok(),
                     _ => None,
@@ -1180,6 +1317,9 @@ pub(crate) fn rasterize_work(s: &Session, p: &Value) -> Result<super::workflows:
                     None => rustgis_data::Value::Float(value),
                 };
                 burns.push((parts, v));
+            }
+            if hidden > 0 && burns.is_empty() && no_polygon == 0 {
+                return Err(format!("{ln}: its definition query hides every feature the tool would read"));
             }
             // A text or date field's values become codes 1 to n, in sorted order: text by its text, dates
             // and date-times by instant (one moment at two offsets is one class, labelled as first seen).
@@ -1389,7 +1529,7 @@ pub(crate) fn rasterize_work(s: &Session, p: &Value) -> Result<super::workflows:
             };
             if whole_field
                 && distinct
-                && let Some(d) = rl.data.clone()
+                && let Some(d) = rl.preview_ok("styling rasterized classes").cloned()
             {
                 rl.style.renderer = rustgis_map::raster::unique_values(&d, 0, rustgis_map::Ramp::Harbour);
             }
@@ -1412,9 +1552,18 @@ pub(crate) fn rasterize_work(s: &Session, p: &Value) -> Result<super::workflows:
             let listed: Vec<Value> = classes.iter().take(256).enumerate().map(|(i, c)| json!({"code": i + 1, "value": c})).collect();
             let class_count = classes.len();
             let notes = std::mem::take(&mut notes);
+            let query_notice = query_notice.take();
             // Said with the error should its file not go in place.
-            let said: Vec<String> = notes.iter().map(|(n, _)| n.text.clone()).chain(written.texts().map(str::to_string)).collect();
+            let said: Vec<String> = query_notice
+                .iter()
+                .map(crate::notice_text::NoticeText::english)
+                .chain(notes.iter().map(|(n, _)| n.text.clone()))
+                .chain(written.texts().map(str::to_string))
+                .collect();
             let then: super::workflows::Then = Box::new(move |s: &mut Session, v: &mut Value| {
+                if let Some(notice) = query_notice {
+                    s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, notice);
+                }
                 say(s, notes);
                 for note in written {
                     s.say_written(note);
@@ -1438,6 +1587,9 @@ pub(crate) fn rasterize_work(s: &Session, p: &Value) -> Result<super::workflows:
                 None => made,
             })
         })();
+        if let Some(notice) = query_notice {
+            notes.push((rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::AssumedNoQuery, notice.english()), false));
+        }
         made.map_err(|e| with_notes(e, &notes))
     }))
 }
@@ -1495,7 +1647,7 @@ fn add_output(s: &mut Session, out: Raster, path: Option<String>, classes: bool,
         }
         None => layer_of(out)?,
     };
-    if classes && let Some(d) = rl.data.clone() {
+    if classes && let Some(d) = rl.preview_ok("styling rasterized classes").cloned() {
         rl.style.renderer = rustgis_map::raster::unique_values(&d, 0, rustgis_map::Ramp::Harbour);
     }
     s.check_continuation(&owner)?;
@@ -1511,6 +1663,13 @@ fn add_output(s: &mut Session, out: Raster, path: Option<String>, classes: bool,
         info["name"] = json!(name);
     }
     Ok(info)
+}
+
+/// What a run says of `layer`'s definition query when it can't be read, so isn't applied.
+fn unreadable_query(layer: &str, error: String) -> Option<crate::notice_text::NoticeText> {
+    use crate::notice_text::NoticeText;
+    let detail = NoticeText::format("{layer}: {error}", [("layer", layer.to_string().into()), ("error", error.into())]);
+    NoticeText::unreadable_queries(1, vec![detail])
 }
 
 /// The grid of `raster.project` and `raster.rasterize`: another raster's (`grid`), taken exactly,
@@ -1696,7 +1855,7 @@ fn grid_spec_noting(s: &Session, p: &Value, crs: Crs, notes: &mut Notes) -> Resu
                     "grid takes that raster's coordinate system, cells and extent: leave out crs, cellSize, origin and extent".into()
                 );
             }
-            let t = raster_named(s, template)?;
+            let t = raster_named(s, template, "using the template's displayed grid")?;
             t.require_coordinates_coded()?;
             if let Some((fw, fh)) = t.overview {
                 notes.push((
@@ -1873,6 +2032,69 @@ fn fit_answer(pts: &[Gcp], kind: Option<Kind>, leave_one_out: bool) -> CmdResult
     };
     let r = georef::assess(kind, pts, leave_one_out)?;
     fit_report(&r)
+}
+
+/// The fit a scan layer keeps ([`rustgis_map::RasterLayer::georef`]) made again, to place its file's pixels on the map and
+/// to take a place on the map back to them: the same placement the warp samples through.
+pub struct KeptFit {
+    placement: warp::Placement,
+    /// The width and height of the file's picture, which the points are in.
+    pub size: (u64, u64),
+}
+
+impl KeptFit {
+    /// Fits the saved points again (at most [`georef::MAX_POINTS`]): no wait worth a Cancel, but not for every frame.
+    pub fn of(saved: &Value) -> Result<KeptFit, String> {
+        let size = fit_file_size(saved).ok_or("the kept fit doesn't say the size of its picture: fit it again")?;
+        let kind = ps(saved, "transform").and_then(Kind::parse).ok_or("the kept fit has no transform")?;
+        let points_crs = crs_param_read(saved, "pointsCrs")?.0.unwrap_or(Crs::LonLat);
+        let crs = crs_param_read(saved, "crs")?.0.unwrap_or(points_crs);
+        let points = gcps(saved)?;
+        // A spline solves two dense systems: past this the fit is not made for a click or a frame.
+        if kind == Kind::Spline && points.iter().filter(|g| g.on).count() > georef::MAX_SPLINE_LEAVE_ONE_OUT {
+            return Err(format!(
+                "a spline of more than {} points is not taken back for a click: use another transformation",
+                georef::MAX_SPLINE_LEAVE_ONE_OUT
+            ));
+        }
+        let fit = georef::fit(kind, &points)?;
+        Ok(KeptFit { placement: warp::Placement::new(fit, points_crs, crs)?, size })
+    }
+
+    /// Where the warped image shows the file's pixel position (`col`, `row`), in longitude and latitude.
+    pub fn lonlat_of(&self, col: f64, row: f64) -> Option<Coord> {
+        self.placement.lonlat_of(col, row)
+    }
+
+    /// The file's pixel position under a place on the warped image, or why there is none (off the image). A longitude is
+    /// also tried a turn either side: a globe reports it within ±180° where the image lies past it.
+    pub fn file_of(&self, lon: f64, lat: f64) -> Result<(f64, f64), String> {
+        let mut found = false;
+        for at in [lon, lon + 360.0, lon - 360.0] {
+            let Some((column, row)) = self.placement.file_of(at, lat) else { continue };
+            found = true;
+            if (0.0..self.size.0 as f64).contains(&column) && (0.0..self.size.1 as f64).contains(&row) {
+                return Ok((column, row));
+            }
+        }
+        Err(if found { "that place is outside the image" } else { "that place can't be taken back to the file's pixels" }.into())
+    }
+}
+
+/// `raster.georefPixel`: the file's pixel under a place on a fitted scan. The scan shows the warp's pixels, so a click on
+/// it is taken back through the fit it was warped by: the layer's kept one. It runs on the window's thread, with no
+/// background path: the fit is made from at most [`georef::MAX_POINTS`] points (a spline from at most
+/// `MAX_SPLINE_LEAVE_ONE_OUT` switched on) and no pixels are read, so there is no wait worth a Cancel.
+fn georef_pixel(s: &mut Session, p: &Value) -> CmdResult {
+    let name = raster_name(s.map(), p)?;
+    let layer = s.map().layer_by_name(name).and_then(|l| l.raster.as_ref()).ok_or_else(|| format!("no raster layer '{name}'"))?;
+    let saved = layer.georef.as_ref().ok_or("this layer has no fit kept: fit it with keepSource first")?;
+    let (lon, lat) = match (f(p, "lon"), f(p, "lat")) {
+        (Some(lon), Some(lat)) => (lon, lat),
+        _ => return Err("lon and lat are required: numbers, in degrees".into()),
+    };
+    let (column, row) = KeptFit::of(saved)?.file_of(lon, lat)?;
+    Ok(json!({"column": column, "row": row}))
 }
 
 /// `raster.gcpRead`: the control points a file's text holds (see [`rustgis_data::gcp_file`]). Bounded by its 8 MB and
@@ -2359,7 +2581,7 @@ fn spectral(s: &mut Session, p: &Value) -> CmdResult {
 }
 
 fn spectral_with_source_reads(s: &mut Session, p: &Value, synchronous_source_reads: bool) -> CmdResult {
-    let r = raster(s, p)?;
+    let r = raster(s, p, "spectral sampling reads source cells or reports the overview")?;
     // A zone is read before points, and points before one point: what isn't read is said, once
     // what is read has been.
     let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
@@ -2805,6 +3027,8 @@ pub(crate) fn index_work(s: &Session, p: &Value) -> Result<super::workflows::Wor
 ///   - When omitted (`None` or `null`): For backward compatibility, clips to the selection if non-empty,
 ///     otherwise clips using all features.
 ///   - Non-boolean values are rejected with an explicit validation error.
+///   - Each of them less the features the layer's definition query hides; when it hides every one
+///     the tool would read, the run is refused.
 /// - **Per-Zone and Overlap Semantics**:
 ///   - Every polygon geometry (including multipart geometries) is already WGS 84 lon/lat.
 ///   - Polygon exterior rings and interior holes are strictly validated; invalid or failed holes reject
@@ -2839,58 +3063,77 @@ pub(crate) fn process_work(s: &Session, p: &Value) -> Result<super::workflows::W
                 .layer_by_name(pl)
                 .filter(|l| l.geometry_type() == GeometryType::Polygon)
                 .ok_or_else(|| format!("no polygon layer '{pl}'"))?;
-            let rows: Vec<usize> = match p.get("selectedOnly") {
-                Some(Value::Bool(true)) => {
-                    if l.selection.is_empty() {
-                        return Err(format!("{pl}: no features are selected"));
-                    }
-                    l.selection.clone()
-                }
-                Some(Value::Bool(false)) => (0..l.dataset.features.len()).collect(),
-                None | Some(Value::Null) => {
-                    // Backward-compatible default: if features are selected, clip to selection; otherwise clip all.
-                    if l.selection.is_empty() { (0..l.dataset.features.len()).collect() } else { l.selection.clone() }
-                }
+            let selection = match p.get("selectedOnly") {
+                Some(Value::Bool(true)) if l.selection.is_empty() => return Err(format!("{pl}: no features are selected")),
+                // Backward-compatible default: if features are selected, clip to selection; otherwise clip all.
+                Some(Value::Bool(true) | Value::Null) | None => l.selection.clone(),
+                Some(Value::Bool(false)) => Vec::new(),
                 Some(_) => {
                     return Err("parameter 'selectedOnly' must be a boolean (true or false)".into());
                 }
             };
-            if rows.is_empty() {
+            if l.dataset.features.is_empty() {
                 return Err(format!("{pl}: has no features to clip by"));
             }
-            let mut polygons: Vec<Vec<Vec<Coord>>> = Vec::new();
-            let mut failed_features = Vec::new();
-            // In the system the layer holds its coordinates in, converted onto the raster's grid
-            // (none of it when it is the raster's own).
-            let held = l.dataset.coord_crs();
-            for &row in &rows {
-                let Some(f) = l.dataset.features.row(row) else { continue };
-                match f.geometry() {
-                    Some(Geometry::Polygon(polys)) => match rasterops::validated_polygon_parts(polys) {
-                        Ok(transformed) => {
-                            polygons.extend(transformed);
+            // The layer's rows are shared, not copied: the work reads them on its own thread, where it
+            // looks at Cancel.
+            let (ds, query, pl) = (l.dataset.clone(), l.definition_query.clone(), pl.to_string());
+            Ok(Box::new(move || {
+                // Matched a row at a time, as the tools' [`rustgis_map::Layer::resolve_rows`] does. A query
+                // that can't be read isn't applied, as on the map and in the tools, and is said.
+                let (query, query_notice) = match rustgis_data::rows::Query::compile(query.as_deref(), &ds) {
+                    Ok(query) => (Some(query), None),
+                    Err(e) => (None, unreadable_query(&pl, e)),
+                };
+                let env = rustgis_data::query::Env::default();
+                let mut hidden = false;
+                let mut polygons: Vec<Vec<Vec<Coord>>> = Vec::new();
+                let mut failed_features = Vec::new();
+                // In the system the layer holds its coordinates in, converted onto the raster's grid
+                // (none of it when it is the raster's own).
+                let held = ds.coord_crs();
+                let rows: Vec<usize> = if selection.is_empty() { (0..ds.features.len()).collect() } else { selection };
+                for (k, row) in rows.into_iter().enumerate() {
+                    if k.is_multiple_of(4096) {
+                        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+                    }
+                    let Some(f) = ds.features.row(row) else { continue };
+                    if query.as_ref().is_some_and(|q| !q.matches(&ds, row, &env)) {
+                        hidden = true;
+                        continue;
+                    }
+                    match f.geometry() {
+                        Some(Geometry::Polygon(polys)) => match rasterops::validated_polygon_parts(polys) {
+                            Ok(transformed) => {
+                                polygons.extend(transformed);
+                            }
+                            Err(e) => {
+                                failed_features.push((f.id(), e));
+                            }
+                        },
+                        _ => {
+                            failed_features.push((
+                                f.id(),
+                                rasterops::PolygonTransformError::InvalidExterior("missing or non-polygon geometry".into()),
+                            ));
                         }
-                        Err(e) => {
-                            failed_features.push((f.id(), e));
-                        }
-                    },
-                    _ => {
-                        failed_features
-                            .push((f.id(), rasterops::PolygonTransformError::InvalidExterior("missing or non-polygon geometry".into())));
                     }
                 }
-            }
-            if polygons.is_empty() {
-                if let Some((first_id, first_err)) = failed_features.first() {
-                    return Err(format!("{pl}: has no valid polygon geometries (feature {first_id}: {first_err})"));
+                // Let go of once its polygons are collected, so an edit meanwhile doesn't copy them.
+                drop(ds);
+                if polygons.is_empty() {
+                    if let Some((first_id, first_err)) = failed_features.first() {
+                        return Err(format!("{pl}: has no valid polygon geometries (feature {first_id}: {first_err})"));
+                    }
+                    if hidden {
+                        return Err(format!("{pl}: its definition query hides every feature the tool would read"));
+                    }
+                    return Err(format!("{pl}: has no valid polygon geometries"));
                 }
-                return Err(format!("{pl}: has no valid polygon geometries"));
-            }
-            if !failed_features.is_empty() {
-                log::warn!("{pl}: {} feature(s) failed polygon validation during clipping", failed_features.len());
-            }
-            let (pl, skipped) = (pl.to_string(), failed_features.len());
-            Ok(Box::new(move || {
+                if !failed_features.is_empty() {
+                    log::warn!("{pl}: {} feature(s) failed polygon validation during clipping", failed_features.len());
+                }
+                let skipped = failed_features.len();
                 let r = r.read()?;
                 let mut failed_parts = Vec::new();
                 let (cols, rows, mask) = rasterops::polygon_mask_in(&r, held, &polygons, &mut failed_parts)
@@ -2917,10 +3160,14 @@ pub(crate) fn process_work(s: &Session, p: &Value) -> Result<super::workflows::W
                         ),
                     ));
                 }
-                let messages: Vec<&str> = notes.iter().map(|n| n.text.as_str()).collect();
+                let messages: Vec<String> =
+                    query_notice.iter().map(crate::notice_text::NoticeText::english).chain(notes.iter().map(|n| n.text.clone())).collect();
                 let extra = (!messages.is_empty()).then(|| json!({"messages": messages}));
-                let then: Option<super::workflows::Then> = (!notes.is_empty()).then(|| {
+                let then: Option<super::workflows::Then> = extra.is_some().then(|| {
                     Box::new(move |s: &mut Session, _: &mut Value| {
+                        if let Some(notice) = query_notice {
+                            s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, notice);
+                        }
                         for note in notes {
                             s.say(note);
                         }
@@ -3525,7 +3772,7 @@ fn mosaic_name(v: &Value) -> Result<&str, &'static str> {
 /// The raster layer a mosaic input names, with its cells in memory. An error means the input isn't
 /// one.
 fn mosaic_layer(input: &impl super::InputSource, v: &Value) -> Result<Arc<Raster>, String> {
-    raster_named(input, mosaic_name(v)?)
+    raster_named(input, mosaic_name(v)?, "the raster mosaic refuses preview inputs")
 }
 
 /// Whether [`raster_mosaic`] reads a mosaic input from a file: it isn't a [`mosaic_layer`] and it
@@ -4067,7 +4314,7 @@ fn pixel_window(r: &Raster, e: &Extent) -> Result<(std::ops::Range<u32>, std::op
 
 fn edit_pixels(s: &mut Session, p: &Value) -> CmdResult {
     let layer = raster_name(s.map(), p)?.to_string();
-    let r = raster(s, p)?;
+    let r = raster(s, p, "pixel editing refuses an overview")?;
     r.require_coordinates_coded()?;
     // A layer read in place holds an overview of its file: an edit made on it would replace the
     // layer with that overview, smaller and no longer said to be one (#4928).
@@ -4194,7 +4441,9 @@ fn measure(s: &mut Session, p: &Value) -> CmdResult {
     if s.map().projection == rustgis_map::Projection::Engineering {
         return Err("Mensuration works on the globe, where a local engineering drawing has no place: the Measure tool measures a drawing in its metres".into());
     }
-    let held = super::given_layer_name(s.map(), p, "layer")?.map(|n| raster_named(s, n)).transpose()?;
+    let held = super::given_layer_name(s.map(), p, "layer")?
+        .map(|n| raster_named(s, n, "measure reads source cells or reports the overview"))
+        .transpose()?;
     // A scan's heights would be read at the made-up place it is laid.
     if let Some(d) = &held {
         d.require_coordinates_coded()?;
@@ -4578,10 +4827,13 @@ fn named_mosaic_colour_loss(name: &str, message: crate::notice_text::NoticeText)
 /// lays them on one grid.
 pub(crate) fn mosaic_work(s: &Session, p: &Value) -> Result<super::workflows::Work, String> {
     let w = workspace_of(s, p)?.clone();
-    let imgs: Vec<Arc<Raster>> = w.images.iter().map(|i| raster_named(s, i)).collect::<Result<_, _>>()?;
+    let imgs: Vec<Arc<Raster>> =
+        w.images.iter().map(|i| raster_named(s, i, "mosaicking the held workspace images")).collect::<Result<_, _>>()?;
     for r in &imgs {
         r.require_coordinates_coded()?;
     }
+    let overview_loss =
+        super::raster::overview_inputs(w.images.iter().zip(&imgs).map(|(name, raster)| (name, name.as_str(), raster.as_ref())));
     let (crs, crs_note) = mosaic_crs(&w, &imgs)?;
     // The images' footprints and the finest image's pixel, in the system.
     let (e, finest, cell) = if crs == Crs::LonLat {
@@ -4719,8 +4971,11 @@ pub(crate) fn mosaic_work(s: &Session, p: &Value) -> Result<super::workflows::Wo
         out.sample_bits = imgs.first().and_then(|first| first.sample_bits).filter(|bits| imgs.iter().all(|r| r.sample_bits == Some(*bits)));
         // What the result says is said in the app too.
         let name = w.name.clone();
-        let then: Option<super::workflows::Then> = (!messages.is_empty() || colour_loss.is_some()).then(|| {
+        let then: Option<super::workflows::Then> = (!messages.is_empty() || colour_loss.is_some() || overview_loss.is_some()).then(|| {
             Box::new(move |s: &mut Session, _: &mut Value| {
+                if let Some(message) = overview_loss {
+                    s.notify_loss(LossCode::ApproximatedOverview, message);
+                }
                 if let Some(message) = colour_loss {
                     s.notify_loss(rustgis_data::loss::LossCode::DroppedValue, named_mosaic_colour_loss(&name, message));
                 }
@@ -4821,7 +5076,7 @@ fn mesh(s: &mut Session, p: &Value) -> CmdResult {
     if ps(p, "path").is_some_and(|path| !path.to_ascii_lowercase().ends_with(".obj")) {
         return Err("the mesh is written to an .obj file".into());
     }
-    let r = raster(s, p)?;
+    let r = raster(s, p, "building a mesh from the held elevation grid")?;
     // The mesh is laid out in metres on the ground, which a scan has none of.
     r.require_coordinates_coded()?;
     let step = uint(p, "step").unwrap_or(((r.width.max(r.height) / 300).max(1)) as u64).clamp(1, 1000) as i64;
@@ -4829,20 +5084,27 @@ fn mesh(s: &mut Session, p: &Value) -> CmdResult {
     if nc * nr > 1_000_000 {
         return Err("the mesh would be too large; use a larger step".into());
     }
+    let overview_loss = super::raster::overview_inputs([((), raster_name(s.map(), p)?, r.as_ref())]);
     match ps(p, "path") {
-        Some(_) if s.downloads_files() => super::exports::download_command(s, "imagery.mesh", p, |_, out| {
+        Some(_) if s.downloads_files() => super::exports::download_command(s, "imagery.mesh", p, |s, out| {
             let mut counts = (0, 0);
             let obj = out.file(|w| {
                 counts = write_surface(w, &r, step)?;
                 Ok(())
             })?;
             let answer = json!({"path": out.path, "vertices": counts.0, "faces": counts.1});
+            if let Some(message) = overview_loss {
+                s.notify_loss(LossCode::ApproximatedOverview, message);
+            }
             Ok(super::exports::Made::new(obj, answer))
         }),
         Some(path) => {
             let mut obj = Vec::new();
             let (v, faces) = write_surface(&mut obj, &r, step)?;
             rustgis_data::io::write_atomic(std::path::Path::new(path), &obj).map_err(|e| super::exports::io_error(&e, path))?;
+            if let Some(message) = overview_loss {
+                s.notify_loss(LossCode::ApproximatedOverview, message);
+            }
             s.retain_written_notices(written);
             Ok(json!({"path": path, "vertices": v, "faces": faces}))
         }
@@ -4850,6 +5112,9 @@ fn mesh(s: &mut Session, p: &Value) -> CmdResult {
             let mut obj = Vec::new();
             let (v, faces) = write_surface(&mut obj, &r, step)?;
             let text = String::from_utf8(obj).map_err(|e| e.to_string())?;
+            if let Some(message) = overview_loss {
+                s.notify_loss(LossCode::ApproximatedOverview, message);
+            }
             Ok(json!({"text": text, "vertices": v, "faces": faces}))
         }
     }
@@ -5203,4 +5468,137 @@ fn a_written_resample_overview_keeps_one_bit_style() {
     assert_eq!([0.0, 1.0].map(|v| c.color(&[v], None).unwrap()), [[0, 0, 0, 255], [255, 255, 255, 255]]);
     let reopened = raster::geotiff::read(std::io::Cursor::new(file.into_inner()), "reopened").unwrap();
     assert_eq!((reopened.data_type.as_str(), reopened.sample_bits), ("Float32", None));
+}
+
+#[cfg(test)]
+mod held_by_a_refit_tests {
+    use super::*;
+
+    fn raster(w: u32, h: u32) -> Raster {
+        Raster::new(
+            "r",
+            w,
+            h,
+            vec![vec![0.0; (w * h) as usize]; 3],
+            rustgis_data::raster::GeoTransform { origin_x: 0., origin_y: 0., pixel_width: 1., pixel_height: -1. },
+            rustgis_data::raster::Crs::LonLat,
+            None,
+            rustgis_data::raster::ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_refusal_for_memory_names_the_work_and_the_way_out() {
+        assert!(refuse_over(256 << 20, 256 << 20, "make a layer from its file").is_ok(), "what fits is not refused");
+        let e = refuse_over(300 << 20, 256 << 20, "make a layer from its file").unwrap_err();
+        assert!(e.contains("too large to make a layer from its file") && e.contains("300 MiB"), "{e}");
+        assert!(e.contains("close other layers or crop the file first"), "{e}");
+    }
+
+    #[test]
+    fn a_refit_counts_the_layers_own_pixels_on_the_warps_grid() {
+        // On the file's own grid: the file, the layer's pixels and the output, three of the same size.
+        assert_eq!(held_by_a_refit(10, 10, &raster(10, 10), None), 3 * 10 * 10 * 3 * 4);
+        // A rotated scan's warp is larger than its file: its pixels and the output are the larger size.
+        assert_eq!(held_by_a_refit(10, 10, &raster(20, 10), None), (100 + 200 + 200) * 3 * 4);
+        // Explicit finer cellSize: output is larger than both file and held grids.
+        assert_eq!(held_by_a_refit(10, 10, &raster(20, 10), Some((40, 20))), (100 + 200 + 800) * 3 * 4);
+        // Explicit coarser cellSize: output uses the smaller requested grid.
+        assert_eq!(held_by_a_refit(10, 10, &raster(20, 10), Some((5, 5))), (100 + 200 + 25) * 3 * 4);
+        // Huge requested grid saturates without overflowing.
+        assert_eq!(held_by_a_refit(10, 10, &raster(10, 10), Some((u64::MAX, u64::MAX))), u64::MAX);
+    }
+
+    #[test]
+    fn a_fit_counts_the_requested_output_grid_and_added_alpha() {
+        let flt = raster(10, 10);
+        assert_eq!(held_by_a_fit(&flt, None), 2 * 10 * 10 * 3 * 4);
+        assert_eq!(held_by_a_fit(&flt, Some((40, 20))), (100 + 800) * 3 * 4);
+        let rgb = Raster::new(
+            "rgb",
+            10,
+            10,
+            vec![vec![0.0; 100]; 3],
+            rustgis_data::raster::GeoTransform { origin_x: 0., origin_y: 0., pixel_width: 1., pixel_height: -1. },
+            rustgis_data::raster::Crs::LonLat,
+            None,
+            rustgis_data::raster::ColorHint::Rgb { alpha: false },
+            "UInt8",
+        )
+        .unwrap();
+        // Opaque RGB UInt8 gains an alpha band on warp (3 source bands, 4 output bands).
+        assert_eq!(held_by_a_fit(&rgb, Some((40, 20))), (100 * 3 + 800 * 4) * 4);
+    }
+}
+
+#[cfg(test)]
+mod kept_fit_tests {
+    use super::*;
+
+    /// A fit of `n` points on a grid, as a layer saves it.
+    fn saved(transform: &str, n: usize) -> Value {
+        let points: Vec<Value> = (0..n)
+            .map(|i| json!([(i % 20) as f64 * 2.0, (i / 20) as f64 * 3.0, 10.0 + (i % 20) as f64 * 0.1, 50.0 - (i / 20) as f64 * 0.1]))
+            .collect();
+        json!({"transform": transform, "points": points, "sourceSize": [40, 60], "sourceFileSize": [40, 60]})
+    }
+
+    #[test]
+    fn a_spline_of_many_points_is_not_made_again_for_a_click() {
+        assert!(KeptFit::of(&saved("spline", georef::MAX_SPLINE_LEAVE_ONE_OUT)).is_ok());
+        let e = KeptFit::of(&saved("spline", georef::MAX_SPLINE_LEAVE_ONE_OUT + 1)).err().unwrap_or_default();
+        assert!(e.contains("use another transformation"), "{e}");
+        // Another transformation takes as many points.
+        assert!(KeptFit::of(&saved("affine", georef::MAX_SPLINE_LEAVE_ONE_OUT + 1)).is_ok());
+    }
+
+    /// A scan across 180° is drawn past it (a partial grid is drawn only where it lies), so its image marks are too: the
+    /// kept fit gives them unwrapped, and a click on either side of the line comes back to the pixel it came from (#5625).
+    #[test]
+    fn a_scan_across_the_antimeridian_keeps_its_marks_where_it_is_drawn() {
+        // 100 × 50 pixels: column 0 at 170°, column 100 at 190°.
+        let points = json!([[0, 0, 170.0, 10.0], [100, 0, 190.0, 10.0], [0, 50, 170.0, 0.0], [100, 50, 190.0, 0.0]]);
+        let fit =
+            KeptFit::of(&json!({"transform": "affine", "points": points, "sourceSize": [100, 50], "sourceFileSize": [100, 50]})).unwrap();
+        for (col, row, lon) in [(10.0, 10.0, 172.0), (75.0, 25.0, 185.0)] {
+            let at = fit.lonlat_of(col, row).unwrap();
+            assert!((at.x - lon).abs() < 1e-6, "column {col} is drawn at {lon}°, not {}", at.x);
+            // A globe reports the click within ±180°: the way back finds the pixel from either copy.
+            for click in [at.x, if at.x > 180.0 { at.x - 360.0 } else { at.x }] {
+                let (c, r) = fit.file_of(click, at.y).unwrap();
+                assert!((c - col).abs() < 1e-6 && (r - row).abs() < 1e-6, "{click}: {c} {r}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_saved_fit_that_cant_be_made_says_why() {
+        let mut no_size = saved("affine", 6);
+        no_size["sourceSize"] = Value::Null;
+        no_size["sourceFileSize"] = Value::Null;
+        assert!(KeptFit::of(&no_size).err().unwrap_or_default().contains("size of its picture"));
+        assert!(KeptFit::of(&json!({"sourceSize": [4, 4]})).err().unwrap_or_default().contains("no transform"));
+    }
+
+    /// A scan turned by its EXIF orientation is drawn with its sides swapped, but its points and a click taken back are in the
+    /// file's pixels: the bounds are the file's, from `sourceFileSize`.
+    #[test]
+    fn a_turned_scans_click_is_bounded_by_the_files_sides() {
+        // A 60 × 40 file shown as 40 × 60: pixel (c, r) is at (c / 10, -r / 10).
+        let points = json!([[0, 0, 0.0, 0.0], [60, 0, 6.0, 0.0], [0, 40, 0.0, -4.0], [60, 40, 6.0, -4.0]]);
+        let mut turned = json!({"transform": "affine", "points": points, "sourceSize": [40, 60], "sourceFileSize": [60, 40]});
+        let fit = KeptFit::of(&turned).unwrap();
+        // Pixel (50, 10) is in the file, and (10, 50) is not.
+        let (c, r) = fit.file_of(5.0, -1.0).unwrap();
+        assert!((c - 50.0).abs() < 1e-6 && (r - 10.0).abs() < 1e-6, "{c} {r}");
+        assert!(fit.file_of(1.0, -5.0).err().unwrap_or_default().contains("outside the image"));
+        // A fit saved before the file's order was kept holds only the displayed size: a square picture is the same turned or
+        // not, any other can't say which way its sides go.
+        turned.as_object_mut().unwrap().remove("sourceFileSize");
+        assert!(KeptFit::of(&turned).err().unwrap_or_default().contains("size of its picture"));
+        turned["sourceSize"] = json!([60, 60]);
+        assert!(KeptFit::of(&turned).is_ok());
+    }
 }

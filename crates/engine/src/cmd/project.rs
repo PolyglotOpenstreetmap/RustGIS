@@ -828,7 +828,7 @@ fn drop_invalid_terrain_blocks(s: &mut Session) {
             rustgis_map::view::TerrainSource::Layer(n) => m
                 .layer_by_name(n)
                 .and_then(|l| l.raster.as_ref())
-                .and_then(|r| r.data.clone())
+                .and_then(|r| r.preview_ok("checking terrain bounds from the held grid").cloned())
                 .map(|r| (n.clone(), rustgis_render::terrain::raster_box(&r), rustgis_render::terrain::raster_footprint(&r))),
             _ => None,
         };
@@ -1547,7 +1547,7 @@ fn write_work(s: &Session, p: &Value, rename: bool) -> Result<super::exports::Wo
             answer,
             notes: Default::default(),
             diagnostics: Vec::new(),
-            refused_notes: Vec::new(),
+            refused_notes: Default::default(),
             written_path: Some(destination_text),
             download: None,
             then: Some(then),
@@ -1984,7 +1984,7 @@ pub fn layer_description_with_fields(layer: &rustgis_map::Layer, fields: Option<
     };
     // A local engineering drawing has no place on the globe (#1971): its box is in its own metres.
     if super::navigate::placed_system(layer) == Some(rustgis_data::raster::Crs::Engineering) {
-        let own = match layer.raster.as_ref().and_then(|r| r.data.as_ref()) {
+        let own = match layer.raster.as_ref().and_then(|r| r.preview_ok("reading a layer's coordinate metadata")) {
             Some(d) => d.extent(),
             None => layer.dataset.extent(),
         };
@@ -2041,7 +2041,7 @@ fn info_with_archive_metadata(s: &mut Session, p: &Value, archive_metadata: bool
             let extra = match &l.raster {
                 Some(rl) => json!({
                     "visible": l.visible, "renderer": rl.style.renderer.label(),
-                    "size": rl.data.as_ref().map(|d| json!([d.width, d.height, d.band_count()])),
+                    "size": rl.preview_ok("reporting the held grid size").map(|d| json!([d.width, d.height, d.band_count()])),
                     "missing": rl.data.is_none(),
                 }),
                 None => json!({
@@ -2062,7 +2062,7 @@ fn info_with_archive_metadata(s: &mut Session, p: &Value, archive_metadata: bool
                 o.extend(extra);
                 o.insert("group".into(), json!(m.group_of(l.id).map(|g| g.name.as_str())));
                 o.insert("transparency".into(), json!(percent(l.transparency)));
-                if let Some(tone) = l.tone {
+                if let Some(tone) = &l.tone {
                     o.insert("tone".into(), super::effects::tone_json(tone));
                 }
                 o.insert("source".into(), json!(source(l)));

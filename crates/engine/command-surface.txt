@@ -1,7 +1,7 @@
 analysis.interpolate layer field crs? cellSize? power? neighbors? name? ran?
 analysis.lineOfSight layer from to band? observerHeight? targetHeight? name?
 analysis.neighborhood lon lat radius layers? select?
-analysis.route layer from to costField? snapDistance? name?
+analysis.route layer from to costField? connect? levelField? snapDistance? name?
 analysis.simulate layer count? seed? field? rate? name?
 analysis.suitability criteria name? ran?
 analysis.viewshed layer lon lat band? height? radius? heights? name? ran?
@@ -90,7 +90,7 @@ edit.addField layer? table? name type
 edit.addPoint x y crs? layer? newLayer? name?
 edit.applyShapeConversion preview confirm
 edit.boxInfo layer? row
-edit.calculateField layer? table? field expression
+edit.calculateField layer? table? rows? field expression
 edit.calculateGeometry layer? field create overwrite property unit epsg? scope
 edit.circleInfo layer? row
 edit.convertField layer? table? field type format? pivotYear?
@@ -132,8 +132,10 @@ edit.undo
 edit.updateBox layer? row featureId? box
 edit.updateCircle layer? row featureId? circle
 edit.vertex layer? row action part? ring? index lon? lat? x? y?
-ee.add asset bands? min? max? palette? bbox? cellSize? name?
+ee.add asset? expression? bands? min? max? palette? bbox? cellSize? name?
 ee.cancelSignIn
+ee.composite collection start end area? method? maxCloud? maskClouds? index? bands? min? max? palette? bbox? cellSize? name?
+ee.renew name? index? id?
 ee.signIn project clientId? clientSecret? port? serviceAccountKey?
 ee.signOut
 ee.status
@@ -302,12 +304,12 @@ layer.swipe layer? position? off?
 layer.symbolBy layer? size? fill? stroke? strokeWidth? angle?
 layer.symbology layer? type field? expression? classes? maxClasses? method? breaks? ramp? min? max? minSize? maxSize?
 layer.template template name?
-layer.tone layer? index? saturation? brightness? contrast? reset?
+layer.tone layer? index? saturation? brightness? contrast? mask? reset?
 layer.transparency layer? value
 layer.visibility layer? visible?
 layer.zoomTo layer?
 layout.activate name layout
-layout.addElement layout? kind frame? of? text? size? color? bold? italic? align? letterSpacing? rotation? anchor? wrap? halo? haloColor? haloWidth? valign? lineSpacing? case? font? fallback? title? subtitle? allClasses? hideOther? showNoData? exclude? layerOrder? columnBreaks? oneRow? columns? textSize? xTitle? yTitle? xClasses? yClasses? shares? classLabels? hiddenClasses? headings? patches? patchWidth? patchHeight? patchShape? wrapWidth? titleBold? titleColor? layerNameBold? layerNameColor? labelBold? labelColor? titleSizeFactor? layerNameSizeFactor? labelSizeFactor? sizes? showCounts? showLayerNames? orientation? ticks? tickSide? reverse? fill? width? radius? clip? dash? dir? head? angle? length? image? svg? path? layer? field? label? group? statistic? order? bars? other? stack? values? decimals? barColor? classes? labelAlign? mirror? max? hideLabels? barOutline? form? percent? field2? endColors? endNames? rows? fields? header? sort? descending? selectedOnly? inFrameOnly? step? stepY? type? crs? short? mgrs? labels? style? tickLength? format? hemisphere? edges? labelOrientation? labelSize? off? index? name? direction? at? section? band? side? gap? thickness? unit? lineColor? lineWidth? min? guides? outline? units? divisions? subdivisions? divisionsBeforeZero? labelPosition? unitLabel? unitLabelPosition? divisionValue? fit? x? y? w? h? background? shadow?
+layout.addElement layout? kind frame? of? text? size? color? bold? italic? align? letterSpacing? rotation? anchor? wrap? halo? haloColor? haloWidth? valign? lineSpacing? case? font? fallback? title? subtitle? allClasses? hideOther? showNoData? exclude? layerOrder? columnBreaks? oneRow? columns? textSize? xTitle? yTitle? xClasses? yClasses? shares? classLabels? hiddenClasses? classDetails? headings? patches? patchWidth? patchHeight? patchShape? wrapWidth? titleBold? titleColor? layerNameBold? layerNameColor? labelBold? labelColor? titleSizeFactor? layerNameSizeFactor? labelSizeFactor? sizes? showCounts? showLayerNames? orientation? ticks? tickSide? reverse? fill? width? radius? clip? dash? dir? head? angle? length? image? svg? path? layer? field? label? group? statistic? order? bars? other? stack? values? decimals? barColor? classes? labelAlign? mirror? max? hideLabels? barOutline? form? percent? field2? endColors? endNames? rows? fields? header? sort? descending? selectedOnly? inFrameOnly? step? stepY? type? crs? short? mgrs? labels? style? tickLength? format? hemisphere? edges? labelOrientation? labelSize? off? index? name? direction? at? section? band? side? gap? thickness? unit? lineColor? lineWidth? min? guides? outline? units? divisions? subdivisions? divisionsBeforeZero? labelPosition? unitLabel? unitLabelPosition? divisionValue? fit? x? y? w? h? background? shadow?
 layout.addFrame layout? shape? points? map? mapGraticule? x? y? w? h?
 layout.arrange layout? element to
 layout.arrangement favourite? save? arrangement? remove?
@@ -329,7 +331,7 @@ layout.save layout? path
 layout.series layout? layer nameField? frame? margin? off?
 layout.seriesPage layout? page
 layout.seriesRefresh layout?
-layout.update layout? element x? y? w? h? name? visible? locked? text? size? color? bold? italic? align? letterSpacing? rotation? anchor? wrap? halo? haloColor? haloWidth? valign? lineSpacing? case? font? fallback? title? subtitle? allClasses? hideOther? showNoData? exclude? layerOrder? columnBreaks? labels? classLabels? hiddenClasses? headings? patches? oneRow? columns? textSize? showLayerNames? patchWidth? patchHeight? patchShape? wrapWidth? titleBold? titleColor? layerNameBold? layerNameColor? labelBold? labelColor? titleSizeFactor? layerNameSizeFactor? labelSizeFactor? sizes? showCounts? orientation? ticks? tickSide? reverse? xTitle? yTitle? xClasses? yClasses? shares? style? fill? outline? radius? clip? width? dash? dir? head? angle? length? units? divisions? subdivisions? divisionsBeforeZero? labelPosition? unitLabel? unitLabelPosition? divisionValue? fit? map? scale? center? bearing? pitch? grid? extentIndicator? extentNumbers? mapGraticule? shape? points? border? section? layer? field? label? group? statistic? order? bars? other? stack? values? decimals? barColor? classes? labelAlign? mirror? max? band? side? gap? thickness? unit? lineColor? lineWidth? min? guides? barOutline? hideLabels? form? percent? field2? endColors? endNames? rows? fields? header? sort? descending? selectedOnly? inFrameOnly? image? svg? path? background? shadow?
+layout.update layout? element x? y? w? h? name? visible? locked? text? size? color? bold? italic? align? letterSpacing? rotation? anchor? wrap? halo? haloColor? haloWidth? valign? lineSpacing? case? font? fallback? title? subtitle? allClasses? hideOther? showNoData? exclude? layerOrder? columnBreaks? labels? classLabels? hiddenClasses? classDetails? headings? patches? oneRow? columns? textSize? showLayerNames? patchWidth? patchHeight? patchShape? wrapWidth? titleBold? titleColor? layerNameBold? layerNameColor? labelBold? labelColor? titleSizeFactor? layerNameSizeFactor? labelSizeFactor? sizes? showCounts? orientation? ticks? tickSide? reverse? xTitle? yTitle? xClasses? yClasses? shares? style? fill? outline? radius? clip? width? dash? dir? head? angle? length? units? divisions? subdivisions? divisionsBeforeZero? labelPosition? unitLabel? unitLabelPosition? divisionValue? fit? map? scale? center? bearing? pitch? grid? extentIndicator? extentNumbers? mapGraticule? shape? points? border? section? layer? field? label? group? statistic? order? bars? other? stack? values? decimals? barColor? classes? labelAlign? mirror? max? band? side? gap? thickness? unit? lineColor? lineWidth? min? guides? barOutline? hideLabels? form? percent? field2? endColors? endNames? rows? fields? header? sort? descending? selectedOnly? inFrameOnly? image? svg? path? background? shadow?
 lidar.grid input grid? cellSize? radius
 locator.find locator? text limit? zoom?
 map.activate name
@@ -499,11 +501,12 @@ raster.dra layer? on?
 raster.editPixels layer polygon value? band?
 raster.elevationFromTiles bbox? zoom? tiles? encoding? crs? cellSize? name? ran?
 raster.enhance layer? brightness? contrast? gamma?
-raster.function layer function units? method? band? expression? resampling? ranges? value? keep? nir? red? azimuth? altitude? zFactor? target? name? ran?
+raster.function layer function units? method? computeEdges? band? expression? resampling? ranges? value? keep? nir? red? azimuth? altitude? zFactor? target? name? ran?
 raster.functionChain layer steps name? ran?
 raster.gcpFit points transform? compare? leaveOneOut?
 raster.gcpRead text format? offset? limit?
 raster.gcpWrite points crs format transform? target? offset? limit?
+raster.georefPixel layer lon lat
 raster.georeference layer points? extent? transform? pointsCrs? crs? resampling? cellSize? name? path? keepSource?
 raster.imageGrid layer?
 raster.index layer index red? green? blue? nir? swir? name? ran?

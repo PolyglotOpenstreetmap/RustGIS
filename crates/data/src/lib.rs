@@ -59,6 +59,7 @@ pub mod png;
 pub mod process;
 mod process_setting;
 pub use process_setting::SettingWrite;
+mod geometry_z;
 pub mod progress;
 pub mod provenance;
 #[cfg(not(target_arch = "wasm32"))]
@@ -69,6 +70,7 @@ mod row_access;
 pub mod rows;
 pub mod s3_address;
 pub mod secrets;
+mod shape;
 pub mod sheets;
 mod sidecar;
 pub mod source;
@@ -89,8 +91,10 @@ pub mod zip_range;
 
 pub use date::{Date, DateTime};
 pub use geometry::{AMBIGUOUS_WHY, Geometry, GeometryType, Measure, VertexId, ambiguous_area_message, pole_loop_count, pole_loop_message};
-pub use row_access::{RowRef, RowsIter, SavedValues, Values};
+pub use geometry_z::{CoordZ, GeometryZ, Inserted};
+pub use row_access::{PerVertex, RowRef, RowsIter, SavedValues, Values};
 pub use rustgis_geom::{Coord, Extent};
+pub use shape::{Shape, Zm, ZmDrops, ZmError};
 pub use value::{Field, FieldType, Value, ValueRef};
 
 use serde::{Deserialize, Serialize};
@@ -166,10 +170,7 @@ impl DataError {
 
     /// Add caller context and keep the typed code at the front of an adopted string API.
     pub fn with_context(&self, context: impl std::fmt::Display) -> String {
-        match self.code() {
-            Some(code) => code.message(format!("{context}: {self}")),
-            None => error::uncoded_with_context(&self.to_string(), context),
-        }
+        error::Fail::from(self).in_context(context).to_string()
     }
 
     /// A coordinate conversion's error ([`Dataset::in_lonlat`], [`Dataset::hold_in`], …, which
@@ -217,40 +218,82 @@ impl From<std::io::Error> for DataError {
     }
 }
 
-/// Replaces `secret` in `message` with asterisks; the text itself when it holds none.
-fn without_secret(message: String, secret: &str) -> String {
-    if message.contains(secret) { message.replace(secret, "********") } else { message }
+/// Replaces every occurrence of any non-empty secret in `secrets` against the original `message`,
+/// merging overlapping spans so a shorter secret cannot expose a longer secret's remaining tail.
+fn without_secrets(message: String, secrets: &[&str]) -> String {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for &secret in secrets {
+        if secret.is_empty() {
+            continue;
+        }
+        for (start, _) in message.char_indices() {
+            if message.get(start..).is_some_and(|rest| rest.starts_with(secret)) {
+                spans.push((start, start + secret.len()));
+            }
+        }
+    }
+    if spans.is_empty() {
+        return message;
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    let mut out = String::with_capacity(message.len());
+    let mut cursor = 0;
+    for (start, end) in merged {
+        if let Some(prefix) = message.get(cursor..start) {
+            out.push_str(prefix);
+        }
+        out.push_str("********");
+        cursor = end;
+    }
+    if let Some(tail) = message.get(cursor..) {
+        out.push_str(tail);
+    }
+    out
 }
 
-/// Whether an I/O error's message holds `secret`. Only one carrying text from elsewhere (a
-/// driver's, a server's) can: the system's own errors are fixed text and are not even formatted,
-/// so the common case allocates nothing.
-fn io_mentions(e: &std::io::Error, secret: &str) -> bool {
-    e.get_ref().is_some() && e.to_string().contains(secret)
+/// Whether an I/O error's message holds any secret in `secrets`. Only one carrying text from
+/// elsewhere (a driver's, a server's) can: the system's own errors are fixed text and are not even
+/// formatted, so the common case allocates nothing.
+fn io_mentions(e: &std::io::Error, secrets: &[&str]) -> bool {
+    if e.get_ref().is_none() {
+        return false;
+    }
+    let text = e.to_string();
+    secrets.iter().any(|secret| !secret.is_empty() && text.contains(secret))
 }
 
-fn redact_io(e: std::io::Error, secret: &str) -> std::io::Error {
-    if !io_mentions(&e, secret) {
+fn redact_io(e: std::io::Error, secrets: &[&str]) -> std::io::Error {
+    if !io_mentions(&e, secrets) {
         return e;
     }
     let kind = e.kind();
     // io_mentions found a custom error; keep its kind defensively if that invariant changes.
     let Some(inner) = e.into_inner() else { return std::io::Error::from(kind) };
     let inner = match inner.downcast::<error::IoContext>() {
-        Ok(context) => return std::io::Error::new(kind, context.redact(secret)),
+        Ok(context) => return std::io::Error::new(kind, context.redact(secrets)),
         Err(inner) => inner,
     };
     let inner = match inner.downcast::<error::MissingProgram>() {
         Ok(missing) => {
             let source = missing.0;
-            let source = std::io::Error::new(source.kind(), without_secret(source.to_string(), secret));
+            let source = std::io::Error::new(source.kind(), without_secrets(source.to_string(), secrets));
             return std::io::Error::new(kind, error::MissingProgram(source));
         }
         Err(inner) => inner,
     };
     match inner.downcast::<error::ProgramLaunchDenied>() {
-        Ok(launch) => std::io::Error::new(kind, launch.redact(secret)),
-        Err(inner) => std::io::Error::new(kind, without_secret(inner.to_string(), secret)),
+        Ok(launch) => std::io::Error::new(kind, launch.redact(secrets)),
+        Err(inner) => std::io::Error::new(kind, without_secrets(inner.to_string(), secrets)),
     }
 }
 
@@ -264,15 +307,24 @@ impl DataError {
         if secret.is_empty() {
             return self;
         }
+        self.redact_secrets(&[secret])
+    }
+
+    /// As [`DataError::redact_secret`], masking every secret in `secrets` against the original
+    /// message so overlapping secrets (such as a shared prefix) cannot leave a tail visible.
+    pub fn redact_secrets(self, secrets: &[&str]) -> Self {
+        if !secrets.iter().any(|s| !s.is_empty()) {
+            return self;
+        }
         match self {
-            DataError::Format(m) => DataError::Format(without_secret(m, secret)),
-            DataError::Login(m) => DataError::Login(without_secret(m, secret)),
-            DataError::MissingGeoreferencing(m) => DataError::MissingGeoreferencing(without_secret(m, secret)),
-            DataError::Unsupported(m) => DataError::Unsupported(without_secret(m, secret)),
-            DataError::NoReader(m) => DataError::NoReader(without_secret(m, secret)),
-            DataError::NoChunks(m) => DataError::NoChunks(without_secret(m, secret)),
-            DataError::Network(cause, m) => DataError::Network(cause, without_secret(m, secret)),
-            DataError::Io(e) => DataError::Io(redact_io(e, secret)),
+            DataError::Format(m) => DataError::Format(without_secrets(m, secrets)),
+            DataError::Login(m) => DataError::Login(without_secrets(m, secrets)),
+            DataError::MissingGeoreferencing(m) => DataError::MissingGeoreferencing(without_secrets(m, secrets)),
+            DataError::Unsupported(m) => DataError::Unsupported(without_secrets(m, secrets)),
+            DataError::NoReader(m) => DataError::NoReader(without_secrets(m, secrets)),
+            DataError::NoChunks(m) => DataError::NoChunks(without_secrets(m, secrets)),
+            DataError::Network(cause, m) => DataError::Network(cause, without_secrets(m, secrets)),
+            DataError::Io(e) => DataError::Io(redact_io(e, secrets)),
             DataError::Cancelled => DataError::Cancelled,
         }
     }
@@ -282,6 +334,8 @@ impl DataError {
 mod engineering_tests;
 #[cfg(test)]
 mod unplaced_out_tests;
+#[cfg(test)]
+mod zm_out_tests;
 
 #[cfg(test)]
 mod ring_side_tests {
@@ -317,6 +371,45 @@ mod ring_side_tests {
         square.polygon_on_left = true;
         let extent = square.extent();
         assert!(export_notes([(&square, extent)], "out.gpkg", raster::Crs::LonLat).is_empty());
+    }
+
+    /// Cancel stops the scan for rings around a pole, and the export still says what it had counted, or
+    /// that there may be some, which is no loss: some ask for the note after their file is written.
+    #[test]
+    fn a_cancelled_scan_for_the_side_says_what_it_knows() {
+        struct Cancelled;
+        impl progress::Probe for Cancelled {
+            fn cancelled(&self) -> bool {
+                true
+            }
+            fn begin(&self, _: u64) {}
+            fn advance(&self, _: u64) {}
+        }
+        // Enough small rings that the scan looks at Cancel.
+        let layer = |ring: [(f64, f64); 5]| {
+            let ring = ring.map(|(x, y)| Coord::new(x, y)).to_vec();
+            let mut ds = Dataset::new("areas", GeometryType::Polygon, vec![]);
+            for _ in 0..2000 {
+                ds.push(Some(Geometry::Polygon(vec![vec![ring.clone()]])), vec![]);
+            }
+            ds.polygon_on_left = true;
+            ds
+        };
+        let westward = layer([(0.0, 80.0), (-90.0, 80.0), (180.0, 80.0), (90.0, 80.0), (0.0, 80.0)]);
+        // Its smaller side is on its left: nothing changes.
+        let eastward = layer([(0.0, 80.0), (90.0, 80.0), (180.0, 80.0), (-90.0, 80.0), (0.0, 80.0)]);
+        let square = layer([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)]);
+        let note = |ds: &Dataset| ring_side_note(std::iter::once(ds), "out.gpkg").map(|n| (n.loss, n.text));
+        let (loss, text) = note(&westward).unwrap();
+        assert!(loss == Some(loss::LossCode::DroppedRingSide) && text.contains(": 2000 ring(s)"), "{text}");
+        assert!(note(&eastward).is_none() && note(&square).is_none());
+        let _probe = progress::install(Some(std::sync::Arc::new(Cancelled)));
+        let (loss, text) = note(&westward).unwrap();
+        assert!(loss == Some(loss::LossCode::DroppedRingSide) && text.contains(": at least "), "{text}");
+        for clean in [&eastward, &square] {
+            let (loss, text) = note(clean).unwrap();
+            assert!(loss.is_none() && text.contains("cancelled) may read back"), "{text}");
+        }
     }
 }
 
@@ -477,9 +570,10 @@ mod secret_redaction_tests {
     }
 }
 
-/// One row: an optional geometry and one value per field.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+/// One row: an optional geometry and one value per field. Saved as its id, geometry and values,
+/// with the heights and the measures of the geometry's vertices beside them when it has them
+/// (`row_access`'s `Saved`).
+#[derive(Clone, Debug, PartialEq)]
 pub struct Feature {
     #[cfg_attr(feature = "count-row-uses", deprecated(note = "read rows through `Features::row`/`rows` (`RowRef`); see cargo xtask rows"))]
     pub id: u64,
@@ -487,6 +581,11 @@ pub struct Feature {
     pub geometry: Option<Geometry>,
     #[cfg_attr(feature = "count-row-uses", deprecated(note = "read rows through `Features::row`/`rows` (`RowRef`); see cargo xtask rows"))]
     pub attrs: Vec<Value>,
+    /// The heights and measures of `geometry`'s vertices, when the row has them (#726): carried
+    /// with the row wherever it goes as a feature, and kept only with a geometry of as many
+    /// vertices ([`Shape`]). Code that changes `geometry` leaves its vertices in their order, or
+    /// takes these off.
+    pub(crate) zm: Option<Box<Zm>>,
 }
 
 mod rows_copy {
@@ -613,7 +712,7 @@ pub enum RowNumbers {
 }
 
 use columns::measured;
-pub use columns::{ColumnSnapshot, Table};
+pub use columns::{ColumnSnapshot, CopyStop, Table};
 
 /// One piece of a layer's storage that copies of it share (a part of a column, or of the ids or
 /// geometry), without keeping it: what Undo's memory budget counts once however many snapshots
@@ -652,7 +751,7 @@ impl Piece {
         if let Some(ids) = held.downcast_ref::<Vec<u64>>() {
             return measured(ids, &block);
         }
-        if let Some(geoms) = held.downcast_ref::<Vec<Option<Geometry>>>() {
+        if let Some(geoms) = held.downcast_ref::<Vec<Option<Shape>>>() {
             return measured(geoms, &block);
         }
         0
@@ -735,17 +834,29 @@ impl Features {
         (t, copy)
     }
 
+    /// A new geometry identity, and the extent to be measured again. The identity is replaced only
+    /// when something could tell: a cache's key or a copy holds it.
+    fn shapes_changed(&mut self) {
+        if std::sync::Arc::get_mut(&mut self.shapes).is_none() {
+            self.shapes = std::sync::Arc::new(());
+        }
+        self.lonlat_extent = Default::default();
+    }
+
+    /// After a row of id `id` is appended (by [`Features::push_row`] or [`Features::try_push_row`]):
+    /// its shape is new, and the largest id may be its.
+    fn appended(&mut self, id: u64) {
+        self.shapes_changed();
+        self.max_id = self.max_id.map(|m| m.max(id));
+    }
+
     fn table_for_append(&mut self) -> (&mut Table, impl FnMut(usize) + use<>) {
         self.table_for_change(true)
     }
 
     fn table_for_change(&mut self, shapes: bool) -> (&mut Table, impl FnMut(usize) + use<>) {
-        // Replaced only when something could tell: a cache's key or a copy holds it.
         if shapes {
-            if std::sync::Arc::get_mut(&mut self.shapes).is_none() {
-                self.shapes = std::sync::Arc::new(());
-            }
-            self.lonlat_extent = Default::default();
+            self.shapes_changed();
         }
         let t = std::sync::Arc::make_mut(&mut self.table);
         t.changing();
@@ -759,15 +870,15 @@ impl Features {
         let max = self.max_id.unwrap_or_else(|| self.highest_row_id()).max(self.id_floor);
         let id = max.saturating_add(1);
         let (t, mut copy) = self.table_for_append();
-        t.push(Feature { id, geometry, attrs }, &mut copy);
+        t.push(Feature::new(id, geometry, attrs), &mut copy);
         self.max_id = Some(id);
     }
 
     /// Appends a row with the id one past the last row's, keeping the largest id if it is known.
-    fn push_after_last(&mut self, geometry: Option<Geometry>, attrs: Vec<Value>) {
+    fn push_after_last(&mut self, shape: Option<Shape>, attrs: Vec<Value>) {
         let id = self.row(self.len().wrapping_sub(1)).map_or(1, |r| r.id().saturating_add(1));
         let (t, mut copy) = self.table_for_append();
-        t.push(Feature { id, geometry, attrs }, &mut copy);
+        t.push(Feature::with_shape(id, shape, attrs), &mut copy);
         self.max_id = self.max_id.map(|m| m.max(id));
     }
 
@@ -1284,6 +1395,12 @@ impl Dataset {
         }
         self.features.rows().filter(|r| r.geometry().is_some_and(|g| !g.is_finite())).count()
     }
+
+    /// Whether a saved project holds heights or measures of its features' vertices
+    /// ([`Feature`]'s `z` and `m`). Not for a window onto a source, whose rows aren't saved.
+    pub fn saves_zm(&self) -> bool {
+        !self.windowed && self.features.any_zm()
+    }
 }
 
 impl Serialize for Dataset {
@@ -1399,9 +1516,104 @@ pub fn zm_export_note<'a>(layers: impl IntoIterator<Item = &'a Dataset>, target:
     let names: Vec<&str> = layers.into_iter().filter(|ds| ds.zm_dropped).map(|ds| ds.name.as_str()).collect();
     let text = match names.as_slice() {
         [] => return None,
-        [one] => format!("{target}: its geometry has no Z or M values, which were dropped when {one} was read"),
-        _ => format!("{target}: its geometry has no Z or M values for {}, which were dropped when they were read", layer_list(&names)),
+        [one] => format!("{target}: its geometry lacks the Z or M values that were dropped when {one} was read"),
+        _ => format!("{target}: its geometry lacks the Z or M values of {} that were dropped when they were read", layer_list(&names)),
     };
+    Some(loss::Note::loss(loss::LossCode::DroppedZm, text))
+}
+
+/// Which of the heights (Z) and measures (M) of its vertices a written feature holds beside its
+/// places in x and y. A writer that doesn't say holds neither, so what it leaves out is told
+/// ([`zm_left_out_note`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ZmHeld {
+    #[default]
+    Neither,
+    /// GeoJSON's: a position's third number is a height, and nothing in it is a measure
+    /// (RFC 7946 §3.1.1).
+    Heights,
+    /// Both, so nothing is left out; or what is left out is counted elsewhere.
+    Both,
+}
+
+impl ZmHeld {
+    /// What a file of the extension or text format `format` holds as RustGIS writes it.
+    pub fn of(format: &str) -> ZmHeld {
+        match format.to_ascii_lowercase().as_str() {
+            "geojson" | "json" => ZmHeld::Heights,
+            _ => ZmHeld::Neither,
+        }
+    }
+
+    /// How many of `rows` have a height or measure that writing them leaves out, a missing one
+    /// (NaN) not counted.
+    pub fn left_out<'a>(self, rows: impl IntoIterator<Item = RowRef<'a>>) -> usize {
+        rows.into_iter().filter(|row| row.zm().is_some_and(|zm| self.leaves_out(zm))).count()
+    }
+
+    /// Whether writing `zm` leaves out some of it: a value, not the lack of one (NaN).
+    pub(crate) fn leaves_out(self, zm: &Zm) -> bool {
+        let any = |values: Option<&[f64]>| values.is_some_and(|v| v.iter().any(|v| !v.is_nan()));
+        match self {
+            ZmHeld::Neither => any(zm.z()) || any(zm.m()),
+            ZmHeld::Heights => any(zm.m()),
+            ZmHeld::Both => false,
+        }
+    }
+
+    /// How many of `rows` are written with a height at some of their vertices and none at others,
+    /// which GeoJSON gives as positions of three numbers and of two.
+    pub(crate) fn heights_in_part<'a>(self, rows: impl IntoIterator<Item = RowRef<'a>>) -> usize {
+        if self != ZmHeld::Heights {
+            return 0;
+        }
+        let in_part = |z: &[f64]| z.iter().any(|v| v.is_nan()) && z.iter().any(|v| !v.is_nan());
+        rows.into_iter().filter(|row| row.zm().and_then(Zm::z).is_some_and(in_part)).count()
+    }
+}
+
+/// What writing `n` features of `whose` to GeoJSON `target` with a height at some of their vertices
+/// only says ([`ZmHeld::heights_in_part`]): the file is right, so it is no loss, but a program that
+/// gives a geometry one number of dimensions (GDAL) reads a height of 0 where there is none.
+pub(crate) fn heights_in_part_of(whose: &str, n: usize, target: &str) -> Option<loss::Note> {
+    (n > 0).then(|| {
+        loss::Note::plain(format!(
+            "{target}: {n} feature(s) of {whose} have heights at some of their vertices only: the others are written without one, which some programs, such as GDAL, read as 0"
+        ))
+    })
+}
+
+/// What writing `layers` to `target`, which holds `held` of their features' heights and measures,
+/// leaves out of it: one notice counting the features that lose some and naming their layers, or
+/// `None` when none does.
+pub fn zm_left_out_note<'a>(layers: impl IntoIterator<Item = &'a Dataset>, target: &str, held: ZmHeld) -> Option<loss::Note> {
+    let (mut names, mut n) = (Vec::new(), 0usize);
+    for ds in layers {
+        let lost = held.left_out(ds.features.rows());
+        if lost > 0 {
+            names.push(ds.name.as_str());
+            n = n.saturating_add(lost);
+        }
+    }
+    let whose = match names.as_slice() {
+        [] => return None,
+        [one] => (*one).to_string(),
+        many => layer_list(many),
+    };
+    zm_left_out_of(&whose, n, target, held)
+}
+
+/// [`zm_left_out_note`] for `n` features of `whose`, counted ([`ZmHeld::left_out`]) as they
+/// were written.
+pub fn zm_left_out_of(whose: &str, n: usize, target: &str, held: ZmHeld) -> Option<loss::Note> {
+    if n == 0 {
+        return None;
+    }
+    let (what, holds) = match held {
+        ZmHeld::Heights => ("M values (measures)", "x, y and heights only"),
+        ZmHeld::Neither | ZmHeld::Both => ("Z or M values (heights or measures)", "x and y only"),
+    };
+    let text = format!("{target}: {n} feature(s) of {whose} have {what}, which are left out: it holds {holds}");
     Some(loss::Note::loss(loss::LossCode::DroppedZm, text))
 }
 
@@ -1426,8 +1638,10 @@ pub fn unplaced_note(target: &str, layer: &str, n: usize) -> Option<loss::Note> 
 
 /// What an export of `layers` written in `crs` says its geometry lacks, one notice per kind. Each
 /// layer comes with its whole extent in longitude/latitude (for a layer read in place, its
-/// source's). `target` names what was written. The notices:
-/// - Z or M values dropped on import ([`zm_export_note`]).
+/// source's). `target` names what was written, which holds its features in x and y alone
+/// ([`export_notes_holding`] for one that holds more). The notices:
+/// - Z or M values dropped on import ([`zm_export_note`]), and those left out now
+///   ([`zm_left_out_note`]); and heights written for some of a feature's vertices only.
 /// - Positions only approximate, because their system had no shift to WGS 84
 ///   ([`raster::Crs::lacks_datum_shift`]). Nothing is said when they are written back in it.
 /// - Another body's longitude/latitude written as the Earth's, or its system written without the
@@ -1441,9 +1655,21 @@ pub fn export_notes<'a>(
     target: &str,
     crs: raster::Crs,
 ) -> loss::Notes {
+    export_notes_holding(layers, target, crs, ZmHeld::Neither)
+}
+
+/// [`export_notes`] for what holds `held` of its features' heights and measures.
+pub fn export_notes_holding<'a>(
+    layers: impl IntoIterator<Item = (&'a Dataset, rustgis_geom::Extent)>,
+    target: &str,
+    crs: raster::Crs,
+    held: ZmHeld,
+) -> loss::Notes {
     use loss::{LossCode, Note};
     let layers: Vec<_> = layers.into_iter().collect();
     let mut notes: loss::Notes = zm_export_note(layers.iter().map(|(ds, _)| *ds), target).into_iter().collect();
+    notes.extend(zm_left_out_note(layers.iter().map(|(ds, _)| *ds), target, held));
+    notes.extend(layers.iter().filter_map(|(ds, _)| heights_in_part_of(&ds.name, held.heights_in_part(ds.features.rows()), target)));
     let approximate: Vec<&Dataset> =
         layers.iter().map(|(ds, _)| *ds).filter(|ds| ds.crs.is_some_and(|c| c != crs && c.lacks_datum_shift())).collect();
     match approximate.as_slice() {
@@ -1537,30 +1763,54 @@ pub fn export_notes<'a>(
 
 /// What an export says of layers whose source says their polygons lie on the left of their rings
 /// ([`Dataset::polygon_on_left`]), which no file RustGIS writes keeps: their rings that loop around
-/// a pole, read back as their smaller side. `None` where no such ring is written.
+/// a pole, read back as their smaller side. `None` where that changes no ring written. A scan
+/// stopped by Cancel says what it had counted, or, without a loss code, that there may be some: some
+/// exports ask for this once their file is written, and finish all the same.
 fn ring_side_note<'a>(layers: impl Iterator<Item = &'a Dataset>, target: &str) -> Option<loss::Note> {
-    let (mut rings, mut names) = (0usize, Vec::new());
-    for ds in layers.filter(|ds| ds.polygon_on_left && ds.geometry_type == GeometryType::Polygon) {
-        let looping = (0..ds.features.len())
-            .filter_map(|i| ds.features.geometry(i))
-            .map(|g| match g {
-                Geometry::Polygon(polys) => polys.iter().flatten().filter(|r| rustgis_geom::ring_pole_turns(r) != 0).count(),
-                _ => 0,
-            })
-            .sum::<usize>();
-        if looping > 0 {
-            rings += looping;
+    // Vertices between looks at Cancel; a ring counts as 4096 more, so small rings add up too.
+    const PACE: usize = 1 << 22;
+    let flagged: Vec<&Dataset> = layers.filter(|ds| ds.polygon_on_left && ds.geometry_type == GeometryType::Polygon).collect();
+    let (mut rings, mut names, mut work, mut cancelled) = (0usize, Vec::new(), 0usize, false);
+    for ds in &flagged {
+        let mut changing = 0usize;
+        'scan: for i in 0..ds.features.len() {
+            let Some(Geometry::Polygon(polys)) = ds.features.geometry(i) else { continue };
+            for (n, ring) in polys.iter().flat_map(|rings| rings.iter().enumerate()) {
+                work = work.saturating_add(ring.len()).saturating_add(PACE / 1024);
+                if work >= PACE {
+                    work = 0;
+                    if progress::check().is_err() {
+                        cancelled = true;
+                        break 'scan;
+                    }
+                }
+                changing += usize::from(rustgis_geom::loop_changes_side(ring, n > 0));
+            }
+        }
+        if changing > 0 {
+            rings += changing;
             names.push(ds.name.as_str());
         }
+        if cancelled {
+            break;
+        }
     }
-    (rings > 0).then(|| {
-        loss::Note::loss(
-            loss::LossCode::DroppedRingSide,
-            format!(
-                "{target}: the source of {} says its polygons lie on the left of their rings, which the file doesn't keep: {rings} ring(s) going around a pole will read back as their smaller side",
-                names.join(", ")
-            ),
+    let said = |names: &[&str], what: &str| {
+        format!(
+            "{target}: the source of {} says its polygons lie on the left of their rings, which the file doesn't keep: {what} read back as their smaller side",
+            names.join(", ")
         )
+    };
+    if rings > 0 {
+        let least = if cancelled { "at least " } else { "" };
+        return Some(loss::Note::loss(
+            loss::LossCode::DroppedRingSide,
+            said(&names, &format!("{least}{rings} ring(s) going around a pole will")),
+        ));
+    }
+    cancelled.then(|| {
+        let all: Vec<&str> = flagged.iter().map(|ds| ds.name.as_str()).collect();
+        loss::Note::plain(said(&all, "any rings going around a pole (not all checked: cancelled) may"))
     })
 }
 
@@ -1575,7 +1825,7 @@ fn ring_side_note<'a>(layers: impl Iterator<Item = &'a Dataset>, target: &str) -
 /// that notice says only that the extent reaches beyond. A streamed layer written a chunk at a
 /// time comes with no features, and its export counts them as it writes them
 /// ([`export::Exported::beyond_web_mercator`], said by [`web_mercator_moved_note`]). The count is
-/// one pass over the coordinates, without a Cancel point, as the other notices' passes are.
+/// one pass over the coordinates, without a Cancel point.
 fn web_mercator_note(layers: &[(&Dataset, rustgis_geom::Extent)], target: &str) -> Option<loss::Note> {
     use rustgis_geom::MAX_LAT;
     let shapefile = std::path::Path::new(target)
@@ -1707,8 +1957,13 @@ pub fn find_field(fields: &[Field], name: &str) -> std::result::Result<Option<us
     }
 }
 
-/// The rows a thread of [`ReadPlaces::of`] takes at a time.
+/// The rows a thread of [`ReadPlaces::of`] takes at a time, at most.
 const PLACES_PIECE: usize = 512;
+/// The rows a thread of [`ReadPlaces::of`] takes at a time, at least.
+const PLACES_PIECE_LEAST: usize = 16;
+/// The places from which [`ReadPlaces::of`] counts on several threads: some tens of milliseconds
+/// of converting.
+const PLACES_PARALLEL: usize = 1 << 16;
 
 /// The box in longitude/latitude of every place of `features` that `to` converts, as
 /// [`Dataset::lonlat_extent_of`] finds it, on `threads` threads, this one among them: each takes
@@ -1780,23 +2035,25 @@ fn rows_lonlat_extent<E: Send>(
 /// Places a reader keeps in the source's system, counted across a whole read.
 #[derive(Default)]
 pub(crate) struct ReadPlaces {
-    placed: usize,
-    unplaced: usize,
-    beyond: usize,
+    pub(crate) placed: usize,
+    pub(crate) unplaced: usize,
+    pub(crate) beyond: usize,
     /// The box in longitude/latitude of every place that converted, those of features with a
     /// place that doesn't included, as [`Dataset::lonlat_extent`] finds it.
-    all: Extent,
+    pub(crate) all: Extent,
 }
 
 impl ReadPlaces {
-    pub(crate) fn count(&mut self, g: &Geometry, to: &raster::Reprojection) {
+    /// The box in longitude/latitude of `g`'s places that `to` converts, and whether all of them
+    /// do (a missing coordinate, NaN or infinite, isn't counted against it).
+    fn place(g: &Geometry, to: &raster::Reprojection) -> (Extent, bool) {
         let (mut ok, mut e) = (true, Extent::EMPTY);
         g.for_each_coord(|c| match to.point(c) {
             Some(l) => e.expand(l),
             None if !c.is_finite() => {}
             None => ok = false,
         });
-        self.record(e, ok);
+        (e, ok)
     }
 
     /// Counts a feature whose converted places have the box `e`, `ok` when all of them converted.
@@ -1810,44 +2067,98 @@ impl ReadPlaces {
         }
     }
 
-    /// Every feature of `features` counted by `to`, on [`io::conversion_threads`] threads, this
-    /// one among them: each takes the next [`PLACES_PIECE`] rows until none are left, looking at
+    /// Every feature of `features` counted by `to`, on [`ReadPlaces::threads`] threads, this
+    /// one among them: each takes the next piece of rows until none are left, looking at
     /// Cancel before each piece, and once more after they all finish. The counts and box don't
     /// depend on which thread counted which row. A thread the OS refuses leaves its share to the
     /// others; one that panics passes its panic on.
     pub(crate) fn of(features: &Features, to: &raster::Reprojection) -> std::result::Result<Self, String> {
-        Self::on(features, to, io::conversion_threads(features.len()))
+        Self::by(features, |g| Self::place(g, to)).map_err(|e| e.to_string())
     }
 
-    /// [`ReadPlaces::of`] on `threads` threads.
-    fn on(features: &Features, to: &raster::Reprojection, threads: usize) -> std::result::Result<Self, String> {
+    /// [`ReadPlaces::of`], each feature's geometry placed by `place`: the box in
+    /// longitude/latitude of its places that convert, and whether all of them do. For a reader
+    /// that converts with a transformer of its own ([`io::places_lonlat`]).
+    pub(crate) fn by(features: &Features, place: impl Fn(&Geometry) -> (Extent, bool) + Sync) -> Result<Self> {
+        Self::on(features, Self::threads(features), place)
+    }
+
+    /// The threads [`ReadPlaces::of`] counts `features` on: one in the browser and for a layer of
+    /// fewer than [`PLACES_PARALLEL`] places, which takes about as long as starting a thread; else
+    /// [`threads::max`], no more than one for each piece of rows.
+    fn threads(features: &Features) -> usize {
+        if cfg!(target_arch = "wasm32") || threads::max() <= 1 {
+            return 1;
+        }
+        let mut places = 0usize;
+        for g in features.rows().filter_map(RowRef::geometry) {
+            places = places.saturating_add(g.coord_count());
+            if places >= PLACES_PARALLEL {
+                return threads::for_items(features.len().div_ceil(PLACES_PIECE_LEAST));
+            }
+        }
+        1
+    }
+
+    /// [`ReadPlaces::by`] on `threads` threads. Each piece is an eighth of a thread's share of
+    /// the rows, from [`PLACES_PIECE_LEAST`] up to [`PLACES_PIECE`], so a layer of few large
+    /// shapes is still shared out evenly.
+    fn on(features: &Features, threads: usize, place: impl Fn(&Geometry) -> (Extent, bool) + Sync) -> Result<Self> {
         let n = features.len();
+        let count = |places: &mut ReadPlaces, g: &Geometry| {
+            let (e, ok) = place(g);
+            places.record(e, ok);
+        };
         if threads <= 1 || cfg!(target_arch = "wasm32") {
             let mut places = ReadPlaces::default();
             for (i, g) in features.rows().filter_map(RowRef::geometry).enumerate() {
-                stop_when_asked(i)?;
-                places.count(g, to);
+                if i.is_multiple_of(256) {
+                    progress::check()?;
+                }
+                count(&mut places, g);
             }
+            // A Cancel since the last look, as the threads look once more after they finish.
+            progress::check()?;
             return Ok(places);
         }
+        // The rows up to the first with a place converted go first, in order on this thread, so
+        // the conversion meets first the place one thread meets first: its advisory missing-grid
+        // check looks only at the first place it converts, as `io::Placing::meet_first_place`
+        // says, and the notice would otherwise depend on which thread got there first.
+        let mut first = ReadPlaces::default();
+        let mut start = 0;
+        while start < n {
+            if start.is_multiple_of(256) {
+                progress::check()?;
+            }
+            start += 1;
+            if let Some(g) = features.geometry(start - 1) {
+                let (e, ok) = place(g);
+                first.record(e, ok);
+                if !e.is_empty() {
+                    break;
+                }
+            }
+        }
+        let piece = (n / threads.saturating_mul(8)).clamp(PLACES_PIECE_LEAST, PLACES_PIECE);
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
-        let next = AtomicUsize::new(0);
+        let next = AtomicUsize::new(start);
         let stopped = AtomicBool::new(false);
         let probe = progress::current();
-        let work = || -> std::result::Result<ReadPlaces, String> {
+        let work = || -> Result<ReadPlaces> {
             let _probe = progress::install(probe.clone());
             let mut places = ReadPlaces::default();
             while !stopped.load(Relaxed) {
-                let start = next.fetch_add(PLACES_PIECE, Relaxed);
+                let start = next.fetch_add(piece, Relaxed);
                 if start >= n {
                     break;
                 }
                 if let Err(e) = progress::check() {
                     stopped.store(true, Relaxed);
-                    return Err(e.to_string());
+                    return Err(e);
                 }
-                for g in (start..start.saturating_add(PLACES_PIECE).min(n)).filter_map(|i| features.geometry(i)) {
-                    places.count(g, to);
+                for g in (start..start.saturating_add(piece).min(n)).filter_map(|i| features.geometry(i)) {
+                    count(&mut places, g);
                 }
             }
             Ok(places)
@@ -1864,8 +2175,8 @@ impl ReadPlaces {
             counted
         });
         // A Cancel that came after the last piece was taken, which no thread may have seen.
-        progress::check().map_err(|e| e.to_string())?;
-        counted.into_iter().try_fold(ReadPlaces::default(), |mut all, r| {
+        progress::check()?;
+        counted.into_iter().try_fold(first, |mut all, r| {
             all.add(r?);
             Ok(all)
         })
@@ -2252,7 +2563,7 @@ impl Dataset {
                     // nothing was worked out from a geometry it wasn't given.
                     None => {
                         if let Some(stored) = unplaced.get(&f.id) {
-                            f.geometry = stored.geometry().cloned();
+                            f.set_shape(stored.shape());
                             restored.push((i, *stored));
                         }
                     }
@@ -2312,7 +2623,7 @@ impl Dataset {
                             Some(Self::edit_from_lonlat_by(&write, g, &held).map_err(|e| format!("{}: feature {}: {e}", self.name, f.id))?);
                     }
                 } else if let Some(o) = own.get(&f.id) {
-                    f.geometry = o.geometry().cloned();
+                    f.set_shape(o.shape());
                 }
             }
             Ok::<(), String>(())
@@ -2330,9 +2641,28 @@ impl Dataset {
     /// Pushes a feature with the id one past the last feature's, padding/truncating attributes:
     /// for readers filling a new dataset. The ids are unique only while the rows are in id order;
     /// [`Dataset::push`] gives unique ids in any order, until an id reaches `u64::MAX`.
-    pub fn push_next(&mut self, geometry: Option<Geometry>, mut attrs: Vec<Value>) {
+    pub fn push_next(&mut self, geometry: Option<Geometry>, attrs: Vec<Value>) {
+        self.push_next_shape(geometry.map(Shape::flat), attrs);
+    }
+
+    /// [`Dataset::push_next`] of a geometry with the heights and measures of its vertices, when
+    /// `shape` has them.
+    pub fn push_next_shape(&mut self, shape: Option<Shape>, mut attrs: Vec<Value>) {
         attrs.resize(self.fields.len(), Value::Null);
-        self.features.push_after_last(geometry, attrs);
+        self.features.push_after_last(shape, attrs);
+    }
+
+    /// [`Dataset::push_next_shape`], its memory asked for first.
+    pub fn try_push_next_shape(
+        &mut self,
+        shape: Option<Shape>,
+        mut attrs: Vec<Value>,
+    ) -> std::result::Result<(), std::collections::TryReserveError> {
+        attrs.try_reserve_exact(self.fields.len().saturating_sub(attrs.len()))?;
+        attrs.resize(self.fields.len(), Value::Null);
+        let last = self.features.row(self.features.len().wrapping_sub(1));
+        let id = last.map_or(1, |r| r.id().saturating_add(1));
+        self.features.try_push_shape(id, shape, attrs)
     }
 
     /// Adds a field (if missing) and returns its index.
@@ -2601,14 +2931,40 @@ mod tests {
         }
         (ds.held_in, ds.crs) = (utm, Some(utm));
         let to = ds.lonlat_conversion().map(raster::Reprojection::unnoted).unwrap();
-        let threaded = ReadPlaces::on(&ds.features, &to, 4).unwrap();
+        let threaded = ReadPlaces::on(&ds.features, 4, |g| ReadPlaces::place(g, &to)).unwrap();
         let mut alone = ReadPlaces::default();
         for g in ds.features.rows().filter_map(RowRef::geometry) {
-            alone.count(g, &to);
+            let (e, ok) = ReadPlaces::place(g, &to);
+            alone.record(e, ok);
         }
         assert_eq!((threaded.placed, threaded.unplaced, threaded.beyond), (alone.placed, alone.unplaced, alone.beyond));
         assert_eq!((threaded.placed, threaded.unplaced), (19_793, 207));
         assert_eq!(threaded.all, alone.all);
+    }
+
+    /// A read's pass on several threads places first the first row with a place that converts,
+    /// before any other thread starts: a transformer's missing-grid notice looks only at the
+    /// first place it converts, so which place that is mustn't depend on the threads.
+    #[test]
+    fn a_threaded_read_places_its_first_placed_row_first() {
+        let mut ds = Dataset::new("points", GeometryType::Point, vec![]);
+        for i in 0..20_000u32 {
+            ds.push(Some(Geometry::Point(Coord::new(f64::from(i), 0.0))), vec![]);
+        }
+        // Rows before 300 have no place; the first placed, row 300, is the one to meet first.
+        let first = std::sync::Mutex::new(None);
+        let counted = ReadPlaces::on(&ds.features, 4, |g| {
+            let mut x = 0.0;
+            g.for_each_coord(|c| x = c.x);
+            if x < 300.0 {
+                return (Extent::EMPTY, false);
+            }
+            first.lock().unwrap().get_or_insert(x);
+            (Extent::new(x, 0.0, x, 0.0), true)
+        })
+        .unwrap();
+        assert_eq!(*first.lock().unwrap(), Some(300.0));
+        assert_eq!((counted.placed, counted.unplaced), (19_700, 300));
     }
 
     /// The box in longitude/latitude a pass over every place finds now, keeping nothing.
@@ -2728,7 +3084,7 @@ mod tests {
         let copy = ds.clone();
         assert_eq!(copy.lonlat_extent(), kept);
 
-        ds.features.set_geometry(1, Some(Geometry::Point(Coord::new(500_000.0, 5_000_000.0))));
+        ds.features.set_geometry(1, Some(Geometry::Point(Coord::new(500_000.0, 5_000_000.0))), &mut crate::ZmDrops::default());
         assert_eq!(ds.features.kept_lonlat_extent(utm), None, "a change to a geometry drops it");
         assert_eq!(ds.lonlat_extent(), fresh_lonlat_extent(&ds));
         assert_ne!(ds.lonlat_extent(), kept);
@@ -3067,6 +3423,38 @@ mod tests {
         assert!(matches!(ds.results_from_lonlat(result), Err(e) if e == DataError::Cancelled.to_string()));
     }
 
+    /// A row put back as stored comes back whole: with the heights of its vertices, and not with
+    /// those the results or the merge carry for it (#726).
+    #[test]
+    fn rows_put_back_as_stored_keep_their_heights() {
+        let tall = |g: &Geometry, z: f64| Shape::with_zm(g.clone(), Zm::new(Some(vec![z]), None).unwrap()).ok();
+        // A row the results were worked out without, as its place has no longitude/latitude.
+        let mut ds = Dataset::new("held", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        ds.held_in = raster::Crs::Epsg(4269);
+        let nowhere = Geometry::Point(Coord::new(1000.0, 1000.0));
+        ds.push(Some(nowhere.clone()), vec![Value::Text("stored".into())]);
+        ds.features.set_shape(0, tall(&nowhere, 7.0), &mut crate::ZmDrops::default());
+        let mut result = Dataset::new("result", GeometryType::Point, ds.fields.clone());
+        result.push(None, vec![Value::Null]);
+        let restored = ds.results_from_lonlat(result).unwrap();
+        assert_eq!(restored.features.row(0).unwrap().shape(), tall(&nowhere, 7.0));
+        // A row a merge left as it was, whatever the merged copy holds for it.
+        let mut ds = Dataset::new("held", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        ds.push(Some(Geometry::Point(Coord::new(11.1, 48.7))), vec![Value::Text("stored".into())]);
+        ds.hold_in(raster::Crs::Epsg(32632)).unwrap();
+        let stored = ds.features.row(0).unwrap().geometry().cloned().unwrap();
+        ds.features.set_shape(0, tall(&stored, 7.0), &mut crate::ZmDrops::default());
+        let lonlat = ds.in_lonlat().unwrap().into_owned();
+        let there = lonlat.features.row(0).unwrap().geometry().cloned().unwrap();
+        assert_eq!(lonlat.features.row(0).unwrap().shape(), tall(&there, 7.0));
+        for carried in [Some(Shape::flat(there.clone())), tall(&there, 9.0)] {
+            let mut merged = lonlat.clone();
+            merged.features.set_shape(0, carried, &mut crate::ZmDrops::default());
+            let back = ds.merged_from_lonlat(merged, &std::collections::HashSet::new()).unwrap();
+            assert_eq!(back.features.row(0).unwrap().shape(), tall(&stored, 7.0));
+        }
+    }
+
     /// A merge in longitude/latitude written back to a held dataset: what it left as it was stays
     /// as stored, a changed feature keeps the places it didn't move, and only a moved or new place
     /// is converted.
@@ -3317,7 +3705,7 @@ mod tests {
         assert_eq!(ids, vec![500, 2, 3, 101, 501]);
         // Rows built elsewhere start without one; a clone keeps it with the rows it shares.
         let mut from: Dataset = Dataset::new("u", GeometryType::Point, vec![]);
-        from.features = vec![Feature { id: 7, geometry: None, attrs: vec![] }].into();
+        from.features = vec![Feature::new(7, None, vec![])].into();
         assert_eq!(from.features.max_id, None);
         from.push(None, vec![]);
         let mut copy = from.clone();

@@ -5,7 +5,7 @@ use rustgis_data::time::{self, Unit};
 use rustgis_map::time::{TimeBinding, TimeSlider, field_span, time_fields};
 use serde_json::{Value, json};
 
-use super::{b, f, need_feature_layer, ps, uint};
+use super::{b, f, field_param, need_feature_layer, ps, uint};
 use crate::{CmdResult, CommandSpec as C, Session};
 
 /// The window presets: steps before and after the current one, and whether it is cumulative.
@@ -156,7 +156,7 @@ fn unit(p: &Value) -> Result<Option<Unit>, String> {
 fn bind(s: &mut Session, p: &Value) -> CmdResult {
     let id = s.layer_id(p)?;
     let l = s.map().layer(id).ok_or("no such layer")?;
-    let field = match ps(p, "field").map(str::trim).filter(|x| !x.is_empty()) {
+    let field = match field_param(p, "field")?.map(str::trim).filter(|x| !x.is_empty()) {
         Some(fname) => {
             l.dataset.field_index(fname).ok_or_else(|| format!("no field '{fname}'"))?;
             fname.to_string()
@@ -423,7 +423,8 @@ pub(super) fn animate(_: usize, _: Option<u32>, _: impl FnMut(usize) -> Result<V
 
 /// Renders the map `n` times at `(width, height, dpi)`, after `go` set the session up for each
 /// frame (a time step): the animation [`animate`] writes. What the frames said of their cast
-/// shadows is said once, about `what`, not once a frame.
+/// shadows is said once, about `what`, not once a frame. With Lock on and no lock held, the first
+/// frame's labels hold for the rest, and the map is left without one: the user saw none of them.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn frames(
     s: &mut Session,
@@ -433,18 +434,20 @@ pub(super) fn frames(
     gif: Option<u32>,
     mut go: impl FnMut(&mut Session, usize),
 ) -> Result<Vec<u8>, String> {
-    super::share::saying_shadows(s, what, |s| {
-        animate(n, gif, |i| {
-            go(s, i);
-            // Natively the frame (through rustgis_render::render_complete) fetches the tiles it
-            // lacks and waits for them before it draws: dated tile layers have this step's
-            // address by now, so each frame shows its own date's imagery.
-            let png = super::share::map_png_unsaid(s, Some(w), Some(h), Some(dpi))?;
-            // What this frame's file left out, said while its header is surely in (a cleared
-            // tile cache could drop it before the export ends): the slider moves on before the
-            // command's own landing check.
-            s.notice_landed_rasters();
-            Ok(png)
+    super::share::keeping_label_lock(s, |s| {
+        super::share::saying_shadows(s, what, |s| {
+            animate(n, gif, |i| {
+                go(s, i);
+                // Natively the frame (through rustgis_render::render_complete) fetches the tiles it
+                // lacks and waits for them before it draws: dated tile layers have this step's
+                // address by now, so each frame shows its own date's imagery.
+                let png = super::share::map_png_unsaid(s, Some(w), Some(h), Some(dpi))?;
+                // What this frame's file left out, said while its header is surely in (a cleared
+                // tile cache could drop it before the export ends): the slider moves on before the
+                // command's own landing check.
+                s.notice_landed_rasters();
+                Ok(png)
+            })
         })
     })
 }

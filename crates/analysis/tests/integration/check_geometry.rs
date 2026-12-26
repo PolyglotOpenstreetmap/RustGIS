@@ -257,13 +257,9 @@ fn attributes_crs_ids_and_names_are_kept() {
     l.ds.crs = Some(rustgis_data::raster::Crs::Epsg(2180));
     l.ds.crs_incomplete = true;
     l.ds.zm_dropped = true;
-    l.ds.features.push_row(Feature {
-        id: 41,
-        geometry: Some(poly(&[SQUARE])),
-        attrs: vec![Value::Text("ok".into()), Value::Float(1.5), Value::Int(1)],
-    });
+    l.ds.features.push_row(Feature::new(41, Some(poly(&[SQUARE])), vec![Value::Text("ok".into()), Value::Float(1.5), Value::Int(1)]));
     // A short row: its missing value is null.
-    l.ds.features.push_row(Feature { id: 42, geometry: Some(poly(&[BOWTIE])), attrs: vec![Value::Text("bad".into()), Value::Float(2.5)] });
+    l.ds.features.push_row(Feature::new(42, Some(poly(&[BOWTIE])), vec![Value::Text("bad".into()), Value::Float(2.5)]));
     let named = |output: Option<&str>| {
         let mut p = json!({"input": "input"});
         if let Some(o) = output {
@@ -494,7 +490,7 @@ fn long_lists_of_problems_are_cut_with_a_count() {
 #[test]
 fn extra_attribute_values_are_reported() {
     let mut l = layer(GeometryType::Polygon);
-    l.ds.features.push_row(Feature { id: 1, geometry: Some(poly(&[BOWTIE])), attrs: vec![Value::Text("a".into()), Value::Int(9)] });
+    l.ds.features.push_row(Feature::new(1, Some(poly(&[BOWTIE])), vec![Value::Text("a".into()), Value::Int(9)]));
     let r = run(&l);
     let ds = dataset(&r);
     assert_eq!(ds.features[0].attrs.len(), 3);
@@ -587,4 +583,22 @@ fn csv_wkt_and_shapefile_read_by_the_real_readers() {
     let out = dataset(&r);
     let rows: Vec<(String, String)> = (0..out.features.len()).map(|i| (text(out, i, "name"), text(out, i, "problem"))).collect();
     assert_eq!(rows, [pair("bowtie", "self_intersection"), pair("hole outside", "hole_outside_shell")]);
+}
+
+/// The heights of a feature written without its geometry are said to be dropped, and those of one
+/// kept aren't.
+#[test]
+fn heights_of_a_geometry_left_out_are_said() {
+    use rustgis_data::loss::LossCode;
+    let mut l = layer(GeometryType::Point);
+    let tall = |l: &mut Layer, x: f64| {
+        let zm = rustgis_data::Zm::new(Some(vec![5.0]), None).unwrap();
+        l.ds.push_next_shape(rustgis_data::Shape::with_zm(Geometry::Point(Coord::new(x, 0.0)), zm).ok(), vec![Value::Text("p".into())]);
+    };
+    let dropped = |r: &ToolResult| r.losses.iter().filter(|l| l.code == LossCode::DroppedZm).map(|l| l.text.clone()).collect::<Vec<_>>();
+    tall(&mut l, 1.0);
+    assert!(dropped(&run(&l)).is_empty());
+    tall(&mut l, f64::NAN);
+    let r = run(&l);
+    assert!(matches!(&dropped(&r)[..], [text] if text.contains("1 feature(s)") && text.contains("left out")), "{:?}", r.losses);
 }

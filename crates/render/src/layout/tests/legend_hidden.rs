@@ -16,7 +16,7 @@ fn rows_of(map: &Map, hidden: &HiddenClasses) -> Vec<String> {
     let rows = legend_rows(map, None, &LegendOptions { hidden_classes: hidden, ..opts(true) });
     rows.iter()
         .map(|r| match r {
-            LegendRow::Head(name) => format!("head {name}"),
+            LegendRow::Head(name, ..) => format!("head {name}"),
             LegendRow::Class(_, e, _) => e.label.clone(),
             _ => "other".into(),
         })
@@ -69,6 +69,7 @@ fn a_hidden_class_is_not_measured() {
             class_labels: &NO_CLASS_LABELS,
             hidden_classes: hidden,
             headings: &[],
+            class_details: None,
             patches: &rustgis_map::layout::LegendPatches::NONE,
             show_counts: false,
             sizes: Default::default(),

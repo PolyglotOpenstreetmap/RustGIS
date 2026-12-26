@@ -50,7 +50,8 @@ Select a layer in Layers and open **Style › Symbology** (or the Symbology pane
   (`layer.symbology={"type": "unique", "expression": "…"}`).
 - **Graduated Colors**: 1 to 12 classes of a numeric field by natural breaks (Jenks), equal
   interval, quantile, geometric interval, standard deviation, arithmetic progression or head/tail
-  breaks (the Method list is in alphabetical order). For those methods, and for Manual with no
+  breaks (the Method list is in alphabetical order). A new field keeps the method and the number of
+  classes, except after Manual, whose bounds belong to the old field. For those methods, and for Manual with no
   bounds to keep, a class count that isn't a whole number from 1 to 12 is refused. Quantile sorts
   the values and places each
   class's upper bound at an **observed value**, without interpolation between values. It aims for
@@ -164,7 +165,8 @@ a number is drawn at the symbol's size.
 A marker can also be an **image**: a PNG, JPEG or SVG file picked with **Image…** at the end of
 **Shape** (choose it again for another image), or given by command as base64 (at most
 2 MiB of base64 text, an image of about 1.5 MiB). A PNG or JPEG may have at most 2048 × 2048
-pixels (by area: a 4096 × 1024 strip is taken). Other formats, such as GIF, aren't taken: a file
+pixels (by area: a 4096 × 1024 strip is taken). A JPEG is drawn upright, as its EXIF orientation
+says. Other formats, such as GIF, aren't taken: a file
 in another format, one too large, or one that doesn't decode is said in a notice, with why, and
 leaves the marker as it was. An SVG is drawn once into an image of its proportions, 256 pixels on
 its longer side, or as many as it says up to 700, and kept as a PNG is. Its shapes, gradients,
@@ -1644,6 +1646,16 @@ their symbols have colours of their own.
 `layer.tone` sets it (`saturation`, `brightness`, `contrast`, each -100 to 100; `"reset": true`
 takes it off), on a raster by `"layer"` and on a tile layer by its name in `"layer"` or its
 `"index"`: `{"layer": "OpenStreetMap", "saturation": -100, "brightness": 25}`.
+Its `"mask"` applies the tone only inside the shapes of a polygon layer, or with `"inside": false`
+only outside them, so one layer can show the study area in natural colour and everything round it
+greyed and lightened: `{"layer": "OpenStreetMap", "saturation": -100, "brightness": 25, "mask":
+{"layer": "Study area", "inside": false, "feather": 3}}`. `"feather"` is how many millimetres on the
+page (0 to 50) the edge fades over, outward from the shapes; a tilted view fades it over the same
+ground near and far. The polygon layer may be hidden. Moving a slider keeps the mask, unless it
+puts all three at 0, which takes the tone off, mask and all. `"mask": null` applies the tone to the
+whole layer again, and removing the polygon layer takes the mask off and says so. **Raster to
+PMTiles** and **Hosted Imagery** refuse a raster with a mask, its tone's or its own, as web tiles
+have no page to measure the edge on; a web map page draws a raster without masks, and says so.
 
 **Masking** can also show a layer only where a raster's values are in a range, such as a rock
 texture on slopes above 25° or a shading on the plains below 300 m. Pick the **Raster** (a slope

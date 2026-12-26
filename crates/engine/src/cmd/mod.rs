@@ -273,6 +273,25 @@ pub(crate) fn saved_target(layer: &str, table: &str) -> String {
     if layer == table { layer.to_string() } else { format!("{layer}: {table}") }
 }
 
+/// The rows of `changes` with heights or measures, which Save Edits leaves out: it writes places in
+/// x and y, to a table that holds no more (one that does is refused).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn unsaved_zm(changes: &rustgis_map::source::RowChanges) -> usize {
+    let written = changes.updates.iter().map(|(f, _)| f).chain(&changes.inserts);
+    rustgis_data::ZmHeld::Neither.left_out(written.map(|f| f.as_row()))
+}
+
+/// What a save to `target`'s table says of the `n` features whose heights and measures it left out.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn saved_zm_note(n: usize, target: &str) -> Option<rustgis_data::loss::Note> {
+    (n > 0).then(|| {
+        rustgis_data::loss::Note::loss(
+            rustgis_data::loss::LossCode::DroppedZm,
+            format!("{target}: {n} feature(s) had Z or M values (heights or measures), which weren't saved and stay in the project's layer: the table holds x and y only"),
+        )
+    })
+}
+
 /// An opaque colour under `k`: absent `None`, null `Some(None)`, `"#RRGGBB"` `Some(Some(colour))`;
 /// anything else, a translucent `#RRGGBBAA` included, refused. Six hex digits exactly: `from_hex`
 /// alone would take a sign in a pair ("#+F0000").
@@ -293,6 +312,15 @@ pub(crate) fn opaque_color(p: &Value, k: &str) -> Result<Option<Option<rustgis_m
 
 pub(crate) fn ps<'a>(p: &'a Value, k: &str) -> Option<&'a str> {
     p.get(k).and_then(Value::as_str)
+}
+
+/// An optional field name: absent or null is none, text is its name, and another type is refused.
+pub(crate) fn field_param<'a>(p: &'a Value, k: &str) -> Result<Option<&'a str>, String> {
+    match p.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(name)) => Ok(Some(name)),
+        Some(other) => Err(ErrorCode::InvalidParameter.message(format!("{k} must be text, not {other}"))),
+    }
 }
 
 pub(crate) fn f(p: &Value, k: &str) -> Option<f64> {
@@ -488,6 +516,15 @@ pub fn asks_anonymous(p: &Value) -> bool {
     read_flag(p, "anonymous")
 }
 
+/// How [`b`] reads a true/false parameter without recording an unread-value notice: `None` for
+/// null, [`bool_value`] first, then any other text as `false`, and any other value as `None`.
+pub(crate) fn bool_param_value(v: &Value) -> Option<bool> {
+    if v.is_null() {
+        return None;
+    }
+    bool_value(v).or_else(|| v.is_string().then_some(false))
+}
+
 /// A true/false parameter, as [`bool_value`] reads it. Other text (such as `"auto"`) is read as
 /// false, as before; another number, a list or an object is `None` (left as it was), as before;
 /// either way the command's notice names it (#1600). A missing or null parameter is `None`.
@@ -521,7 +558,7 @@ pub(crate) fn b(p: &Value, k: &str) -> Option<bool> {
             }
         });
     }
-    read.or_else(|| v.is_string().then_some(false))
+    bool_param_value(v)
 }
 
 /// Reads the true/false parameter `k` of `p` now, on the command's thread (where an unreadable
@@ -918,6 +955,19 @@ impl Inputs {
         let mut inputs = Self::layers(std::iter::empty());
         inputs.unresolved = true;
         inputs
+    }
+    /// Lists the files an export of `maps` to `p`'s `path` reads and writes, when they can all be
+    /// listed ([`whole::drawn_file_places`]), or keeps why not.
+    pub fn list_export<'a>(&mut self, maps: impl IntoIterator<Item = &'a rustgis_map::Map>, p: &serde_json::Value) {
+        match whole::drawn_file_places(maps) {
+            Ok(places) => {
+                self.file_places = places.zip(ps(p, "path")).map(|(mut places, path)| {
+                    places.push(path.into());
+                    places
+                });
+            }
+            Err(unlisted) => self.unlisted = unlisted,
+        }
     }
     /// Combines operation-owned dependency selections without widening to unrelated namespaces.
     pub fn extend(&mut self, other: Self) {

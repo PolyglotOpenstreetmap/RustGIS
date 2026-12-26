@@ -67,7 +67,7 @@ pub fn layout_png(s: &mut Session, li: usize, dpi: f64, region: Option<[f64; 4]>
         Some(r) => rustgis_render::layout::render_region(layout, maps, dpi, info, r),
         None => rustgis_render::layout::render(layout, maps, dpi, info),
     })?;
-    img.encode_png().map_err(|e| e.to_string())
+    rustgis_render::png::within(&img, &rustgis_data::capped::Limit::none())
 }
 
 /// Draws layout `li`'s current page with `draw`, which draws it at `dpi` (or its part in
@@ -309,6 +309,9 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
     let colorbars = rustgis_render::layout::colorbars_said(&saved, &s.project.maps);
     // Each table cut on a page, as its first such page cut it.
     let mut cut = BTreeMap::<u32, rustgis_render::layout::TableCut>::new();
+    // The pages whose frame stayed where it was, and those fitted by their feature's box, said
+    // once each with their counts and the pages.
+    let mut fits = SeriesFits::default();
     let render_pages = || -> Result<(Vec<rustgis_render::pdf::Page>, Option<Vec<u8>>), String> {
         let mut out = Vec::new();
         let mut png = None;
@@ -319,7 +322,8 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
         }
         for page in &pages {
             if stepping {
-                series_page(s, &json!({"layout": li, "page": page}))?;
+                let fit = series_step(s, &json!({"layout": li, "page": page}))?.1;
+                fits.add(*page, fit);
             }
             let layout = s.project.layouts.get(li).ok_or("no layout")?;
             let info = rustgis_render::layout::PageInfo {
@@ -433,6 +437,7 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
         *cur = saved.clone();
     }
     let (pages, png) = result?;
+    say_series_fits(s, &fits);
     if let Some(note) = rustgis_render::layout::clipped_text_notice(&saved, &clipped.into_iter().collect::<Vec<_>>()) {
         s.warn(note);
     }

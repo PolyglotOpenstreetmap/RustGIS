@@ -364,7 +364,7 @@ impl DrawnRasterMask {
             id: layer.id,
             instance: layer.instance_id(),
             replacement: layer.replacement_revision(),
-            data: raster.data.as_ref().map(std::sync::Arc::downgrade),
+            data: raster.preview_ok("tracking the displayed allocation").map(std::sync::Arc::downgrade),
             resampling: raster.style.resampling,
             rotation: raster.style.rotation,
             mask: raster.style.mask.clone(),
@@ -738,6 +738,7 @@ pub fn commands() -> Vec<C> {
         .params(r#"{"search"?: text in the family name} → {"fonts": [the installed font families, by name], "indexing"?: true (still being indexed: none listed yet)}"#),
         C::new("labels.convert", "Convert To Annotation", "Labeling › Map Labeling", convert).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(crate::OnACopy::UnlessItTouchesFiles)
+            .scoped_read(crate::ScopedRead::Native)
             .read_ahead("Convert To Annotation", true, prepare_convert)
             .inputs(super::whole::read_inputs)
         .when(need_feature_layer)

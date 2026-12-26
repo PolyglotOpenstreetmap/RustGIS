@@ -37,7 +37,7 @@ fn scan_file_points_place_the_stored_pixels() {
                 args["resampling"] = json!(method);
             }
             s.run("raster.georeference", &args).unwrap();
-            let r = s.map().layers.last().unwrap().raster.as_ref().unwrap().data.as_ref().unwrap();
+            let r = s.map().layers.last().unwrap().raster.as_ref().unwrap().preview_ok("test fixture").unwrap();
             assert_eq!((r.width, r.height), stored.dimensions(), "EXIF {tag}, {resampling:?}");
             assert!((r.transform.origin_x - 10.).abs() < 1e-9 && (r.transform.origin_y - 2.).abs() < 1e-9);
             for (c, band) in r.bands.iter().take(3).enumerate() {
@@ -102,14 +102,14 @@ fn scan_file_points_survive_pixel_edits_and_reopening() {
     let mut s = portrait(6);
     s.run("raster.georeference", &json!({"layer":"portrait","extent":[10,0,12,4]})).unwrap();
     let args = json!({"layer":"portrait","points":[[0,0,10,2],[40,20,14,0]]});
-    let before = crate::cmd::imagery::raster(&s, &args).unwrap();
+    let before = crate::cmd::imagery::raster(&s, &args, "test fixture").unwrap();
     s.run("raster.editPixels", &json!({"layer":"portrait","polygon":[[10,4],[10.2,4],[10.2,3.8],[10,3.8]],"value":199})).unwrap();
-    let edited = crate::cmd::imagery::raster(&s, &args).unwrap();
+    let edited = crate::cmd::imagery::raster(&s, &args, "test fixture").unwrap();
     assert_eq!(edited.file_grid(), before.file_grid());
     s.run("project.save", &json!({"path":project})).unwrap();
     let mut again = Session::new(Project::default());
     again.run("project.open", &json!({"path":project})).unwrap();
-    let reopened = crate::cmd::imagery::raster(&again, &args).unwrap();
+    let reopened = crate::cmd::imagery::raster(&again, &args, "test fixture").unwrap();
     assert_eq!(reopened.file_grid(), before.file_grid());
     let landed = again.run("raster.georeference", &args).unwrap();
     let placed = out_raster(&again, &landed);
@@ -139,13 +139,14 @@ fn scan_linked_placement_refuses_a_changed_exif_tag() {
 fn scan_file_points_survive_placing_by_extent_and_reopening() {
     let dir = Dir::new("scan-placed");
     let project = dir.0.join("placed.rgis");
-    let layer = |s: &Session| crate::cmd::imagery::raster(s, &json!({"layer":"portrait"})).unwrap();
+    let layer = |s: &Session| crate::cmd::imagery::raster(s, &json!({"layer":"portrait"}), "test fixture").unwrap();
     for (tag, step) in [(6, 1), (2, 1), (6, 2), (1, 2)] {
         let mut s = portrait(tag);
         if step > 1 {
             let r = layer(&s);
             let reduced = (*r).clone().read_at_step(step, (r.width * step, r.height * step));
-            s.map_mut().layers.last_mut().unwrap().raster.as_mut().unwrap().data = Some(std::sync::Arc::new(reduced));
+            s.map_mut().layers.last_mut().unwrap().raster.as_mut().unwrap().data =
+                Some(rustgis_data::raster::LayerPixels::new(std::sync::Arc::new(reduced)));
         }
         let original = layer(&s);
         s.run("raster.georeference", &json!({"layer":"portrait","extent":[10,0,12,4]})).unwrap();
@@ -275,11 +276,11 @@ fn scan_file_shift_refuses_a_reload_at_the_same_path() {
         let job = read_ahead(&mut s, "raster.georeference", &args).unwrap();
         std::fs::write(&path, jpeg_scan_size(tag, 20, 10)).unwrap();
         s.run("layer.reloadData", &json!({"layer":id})).unwrap();
-        let r = crate::cmd::imagery::raster(&s, &args).unwrap();
+        let r = crate::cmd::imagery::raster(&s, &args, "test fixture").unwrap();
         assert_eq!(r.file_grid().size(), (20, 10));
         let read = job.run(&Control::new()).unwrap();
         assert!(read_land(&mut s, read).unwrap_err().contains("layer changed"));
-        assert!(std::sync::Arc::ptr_eq(&r, &crate::cmd::imagery::raster(&s, &args).unwrap()));
+        assert!(std::sync::Arc::ptr_eq(&r, &crate::cmd::imagery::raster(&s, &args, "test fixture").unwrap()));
     }
 }
 
@@ -304,8 +305,8 @@ fn jpeg_placement_reopens_in_the_order_used_to_lay_out_the_scan() {
         again.run("project.open", &json!({"path":project})).unwrap();
         assert_eq!(again.map().layers.len(), 2);
         for (before, after) in s.map().layers.iter().zip(&again.map().layers) {
-            let a = before.raster.as_ref().unwrap().data.as_ref().unwrap();
-            let b = after.raster.as_ref().unwrap().data.as_ref().unwrap();
+            let a = before.raster.as_ref().unwrap().preview_ok("test fixture").unwrap();
+            let b = after.raster.as_ref().unwrap().preview_ok("test fixture").unwrap();
             assert_eq!((b.width, b.height), if tag == 6 { (20, 40) } else { (40, 20) });
             assert_eq!(a.transform, b.transform);
             assert_eq!(a.bands[0].data, b.bands[0].data);
@@ -323,7 +324,7 @@ fn jpeg_placement_reopens_in_the_order_used_to_lay_out_the_scan() {
         old.run("project.open", &json!({"path":project})).unwrap();
         assert_eq!(old.map().layers.len(), 2);
         for layer in &old.map().layers {
-            let scan = layer.raster.as_ref().unwrap().data.as_ref().unwrap();
+            let scan = layer.raster.as_ref().unwrap().preview_ok("test fixture").unwrap();
             assert_eq!((scan.width, scan.height), stored.dimensions(), "EXIF {tag}");
             assert_eq!((scan.transform.pixel_width, scan.transform.pixel_height), (0.05, -0.05));
             assert!(scan.bands[0].data.iter().copied().eq(stored.pixels().map(|p| f32::from(p[0]))));
@@ -385,7 +386,7 @@ fn a_jpeg_without_a_gps_position_opens_as_a_scan_and_one_with_a_position_stays_a
     assert_eq!(said(&s, mark), 0, "a clean scan says nothing: {:?}", s.notices_since(mark));
     let layer = s.map().layers.last().unwrap();
     let raster = layer.raster.as_ref().expect("a scan is a raster layer");
-    assert!(raster.data.as_ref().is_some_and(|d| !d.georeferenced), "marked not georeferenced");
+    assert!(raster.preview_ok("test fixture").is_some_and(|d| !d.georeferenced), "marked not georeferenced");
     assert!(s.map().layer_by_name("Photos").is_none());
 
     s.run("layer.addData", &json!({"path": b.display().to_string()})).unwrap();
@@ -513,7 +514,7 @@ fn a_jpeg_without_a_position_and_with_a_world_file_keeps_its_route() {
     let mut s = Session::new(Project::default());
     s.run("layer.addData", &json!({"path": file})).unwrap();
     let raster = s.map().layers.last().and_then(|l| l.raster.as_ref()).expect("a raster");
-    assert!(raster.data.as_ref().is_some_and(|d| d.georeferenced), "placed by its world file");
+    assert!(raster.preview_ok("test fixture").is_some_and(|d| d.georeferenced), "placed by its world file");
 }
 
 /// #4857: a JPEG with no position read ahead as a scan lands as one, as the desktop runs a local file, even if the file is
@@ -562,4 +563,62 @@ fn several_jpegs_added_together_each_take_their_own_route() {
     );
     let counted = s.notices_since(mark).iter().filter(|n| n.text.contains("left out")).count();
     assert_eq!(counted, 0, "{:?}", s.notices_since(mark));
+}
+
+/// #5498: a refit of an EXIF quarter-turned scan keeps `sourceSize` in display order (20 × 40)
+/// while `warp::warp` footprints file order (40 × 20). The pre-admission check must use file order
+/// so a sheared refit is refused before reading the file instead of underestimating the output.
+#[test]
+fn exif_quarter_turned_scan_refit_uses_file_order_for_memory_budget() {
+    let dir = Dir::new("scan-exif-refit-budget");
+    let path = dir.0.join("portrait.jpg");
+    std::fs::write(&path, jpeg_scan(6)).unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "as": "scan"})).unwrap();
+
+    // First fit on the EXIF tag-6 JPEG (stored 40 × 20, displayed 20 × 40).
+    let fit_points =
+        json!([[0, 0, 500_000, 4_000_000], [40, 0, 500_400, 4_000_000], [0, 20, 500_000, 3_999_800], [40, 20, 500_400, 3_999_800]]);
+    s.run(
+        "raster.georeference",
+        &json!({
+            "layer": "portrait",
+            "transform": "affine",
+            "pointsCrs": 32613,
+            "points": fit_points,
+            "resampling": "nearest",
+            "cellSize": 10.0,
+            "keepSource": true,
+        }),
+    )
+    .unwrap();
+
+    // Remove the file so any path that underestimates and proceeds fails with a file error.
+    std::fs::remove_file(&path).unwrap();
+
+    // Sheared affine (u, v) -> (500000 + u, 4000000 - (10*u + v)):
+    // file-order 40 × 20 covers 40 × 420 (area 16_800), while wrong display-order 20 × 40 covers
+    // 20 × 240 (area 4_800) — a 3.5× difference. Pick cellSize so file-order output is ~2× the
+    // planned budget (refused) while display-order output is ~0.57× (would try to read the file).
+    let budget = rustgis_data::memory::planned(256 << 20, usize::MAX, 1) as f64;
+    let cell = (12.0 * (40.0 * 420.0) / (2.0 * budget)).sqrt();
+    let shear_points: Vec<Value> = [(0.0, 0.0), (40.0, 0.0), (0.0, 20.0), (40.0, 20.0), (20.0, 10.0)]
+        .iter()
+        .map(|&(u, v)| json!([u, v, 500_000.0 + u, 4_000_000.0 - (10.0 * u + v)]))
+        .collect();
+    let err = s
+        .run(
+            "raster.georeference",
+            &json!({
+                "layer": "portrait",
+                "transform": "affine",
+                "pointsCrs": 32613,
+                "points": shear_points,
+                "resampling": "nearest",
+                "cellSize": cell,
+                "keepSource": true,
+            }),
+        )
+        .unwrap_err();
+    assert!(err.contains("too large to fit again"), "{err}");
 }

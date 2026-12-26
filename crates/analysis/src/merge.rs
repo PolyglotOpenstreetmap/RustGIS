@@ -1,6 +1,7 @@
 //! Append vector layers without changing their geometry or losing attribute types.
+use crate::heights::Taken;
 use crate::{Inputs, Output, ToolResult};
-use rustgis_data::{Coord, Dataset, Field, Geometry, GeometryType, Value};
+use rustgis_data::{Coord, Dataset, Field, Geometry, GeometryType, Shape, Value, Zm};
 use serde_json::Value as Json;
 use std::collections::TryReserveError;
 
@@ -23,10 +24,10 @@ pub(crate) fn run(inputs: &dyn Inputs, params: &Json) -> Result<ToolResult, Stri
     out.crs_incomplete = layers.iter().any(|ds| ds.crs_incomplete);
     // Polygons on the left of their rings where every input's source says so (#1354).
     out.polygon_on_left = layers.iter().all(|ds| ds.polygon_on_left);
-    let side_loss = if out.polygon_on_left { None } else { ring_side_loss(&names, &layers, inputs) };
+    let mut pace = crate::control::Pace::default();
+    let side_loss = if out.polygon_on_left { None } else { ring_side_loss(&names, &layers, inputs, &mut pace)? };
     let mut original_fields: Vec<Field> = Vec::new();
     let mut mappings = Vec::new();
-    let mut pace = crate::control::Pace::default();
     for ds in &layers {
         let mut mapping = Vec::new();
         if attributes {
@@ -60,6 +61,28 @@ pub(crate) fn run(inputs: &dyn Inputs, params: &Json) -> Result<ToolResult, Stri
         n.checked_add(count).ok_or("Merge has too many features")
     })?;
     let no_memory = |e: TryReserveError| format!("Merge: not enough memory for {n} features: {e}");
+    // The merged layer has heights only where every layer it is made of has them, and likewise
+    // measures (#726): a layer without a geometry to give takes nothing from the others.
+    let (mut z, mut m) = (true, true);
+    for (i, ds) in layers.iter().enumerate() {
+        let selection = selected(i);
+        let all = 0..if selection.is_empty() { ds.features.len() } else { 0 };
+        let (mut shaped, mut has_z, mut has_m) = (false, false, false);
+        for row in selection.iter().copied().chain(all).filter_map(|row| ds.features.row(row)) {
+            if pace.stop(1) {
+                return Err(crate::control::Cancelled.into());
+            }
+            shaped |= row.geometry().is_some();
+            has_z |= row.zm().and_then(Zm::z).is_some();
+            has_m |= row.zm().and_then(Zm::m).is_some();
+            if has_z && has_m {
+                break;
+            }
+        }
+        z &= has_z || !shaped;
+        m &= has_m || !shaped;
+    }
+    let mut zm_dropped = 0usize;
     crate::control::begin(n);
     crate::control::check()?;
     // No row has been written yet, so initialize the width from the mapped schema.
@@ -88,13 +111,23 @@ pub(crate) fn run(inputs: &dyn Inputs, params: &Json) -> Result<ToolResult, Stri
                 Err(CloneGeometryError::Cancelled) => return Err(crate::control::Cancelled.into()),
                 Err(CloneGeometryError::Reserve(e)) => return Err(no_memory(e)),
             };
-            out.push_next(geometry, attrs);
+            let shape = match (geometry, feature.zm()) {
+                (Some(geometry), Some(zm)) => {
+                    let (has_z, has_m) = (zm.z().is_some(), zm.m().is_some());
+                    zm_dropped += usize::from((has_z && !z) || (has_m && !m));
+                    let mut taken = Taken::new(has_z && z, has_m && m);
+                    taken.take(Some(zm), 0..zm.vertices(), false, "Merge")?;
+                    Some(taken.shape(geometry, "Merge")?)
+                }
+                (geometry, _) => geometry.map(Shape::flat),
+            };
+            out.push_next_shape(shape, attrs);
             crate::control::advance(1);
         }
     }
     Ok(ToolResult {
         findings: None,
-        losses: side_loss.into_iter().collect(),
+        losses: side_loss.into_iter().chain(crate::heights::dropped("Merge", zm_dropped, "not every layer merged has them")).collect(),
         output: Output::Layer(out),
         messages: vec![format!("Merge: {n} features from {} layers", layers.len())],
     })
@@ -102,35 +135,40 @@ pub(crate) fn run(inputs: &dyn Inputs, params: &Json) -> Result<ToolResult, Stri
 
 /// What Merge says when some of its inputs' sources say their polygons lie on the left of their
 /// rings and others don't: the merged layer can't say so, and reads those inputs' rings that loop
-/// around a pole as their smaller side. `None` where no such ring is merged.
-fn ring_side_loss(names: &[&str], layers: &[&Dataset], inputs: &dyn Inputs) -> Option<rustgis_data::loss::LossMessage> {
+/// around a pole as their smaller side. `None` where that changes no ring merged.
+fn ring_side_loss(
+    names: &[&str],
+    layers: &[&Dataset],
+    inputs: &dyn Inputs,
+    pace: &mut crate::control::Pace,
+) -> Result<Option<rustgis_data::loss::LossMessage>, String> {
     let (mut rings, mut left) = (0usize, Vec::new());
     for (name, ds) in names.iter().zip(layers).filter(|(_, ds)| ds.polygon_on_left) {
         // The rows Merge copies: the selected ones, or all where none is.
         let selection = inputs.selection(name);
         let all = 0..if selection.is_empty() { ds.features.len() } else { 0 };
-        let looping: usize = selection
-            .iter()
-            .copied()
-            .chain(all)
-            .filter_map(|i| ds.features.geometry(i))
-            .map(|g| match g {
-                Geometry::Polygon(polys) => polys.iter().flatten().filter(|r| rustgis_geom::ring_pole_turns(r) != 0).count(),
-                _ => 0,
-            })
-            .sum();
-        if looping > 0 {
-            rings += looping;
+        let mut changing = 0usize;
+        for i in selection.iter().copied().chain(all) {
+            let Some(Geometry::Polygon(polys)) = ds.features.geometry(i) else { continue };
+            for (n, ring) in polys.iter().flat_map(|rings| rings.iter().enumerate()) {
+                if pace.stop(ring.len().saturating_add(crate::control::PACE_WORK / 1024)) {
+                    return Err(crate::control::Cancelled.into());
+                }
+                changing += usize::from(rustgis_geom::loop_changes_side(ring, n > 0));
+            }
+        }
+        if changing > 0 {
+            rings += changing;
             left.push(*name);
         }
     }
-    (rings > 0).then(|| rustgis_data::loss::LossMessage {
+    Ok((rings > 0).then(|| rustgis_data::loss::LossMessage {
         code: rustgis_data::loss::LossCode::DroppedRingSide,
         text: format!(
             "Merge: the sources of {} say their polygons lie on the left of their rings and the other inputs' don't, so the merged layer reads their {rings} ring(s) going around a pole as their smaller side",
             left.join(", ")
         ),
-    })
+    }))
 }
 
 enum CloneGeometryError {
@@ -188,39 +226,6 @@ fn clone_geometry_paced(g: &Geometry, pace: &mut crate::control::Pace) -> Result
     })
 }
 
-/// Fallible geometry copies, so a large merge or geometry check can return an allocation error.
-/// Unchecked within one feature; callers check Cancel between features or use
-/// [`clone_geometry_paced`] when copying huge geometries directly.
-pub(crate) fn clone_geometry(g: &Geometry) -> Result<Geometry, TryReserveError> {
-    fn coords(source: &[Coord]) -> Result<Vec<Coord>, TryReserveError> {
-        let mut out = Vec::new();
-        out.try_reserve_exact(source.len())?;
-        out.extend_from_slice(source);
-        Ok(out)
-    }
-    fn parts(source: &[Vec<Coord>]) -> Result<Vec<Vec<Coord>>, TryReserveError> {
-        let mut out = Vec::new();
-        out.try_reserve_exact(source.len())?;
-        for part in source {
-            out.push(coords(part)?);
-        }
-        Ok(out)
-    }
-    Ok(match g {
-        Geometry::Point(c) => Geometry::Point(*c),
-        Geometry::MultiPoint(points) => Geometry::MultiPoint(coords(points)?),
-        Geometry::Line(lines) => Geometry::Line(parts(lines)?),
-        Geometry::Polygon(polygons) => {
-            let mut out = Vec::new();
-            out.try_reserve_exact(polygons.len())?;
-            for polygon in polygons {
-                out.push(parts(polygon)?);
-            }
-            Geometry::Polygon(out)
-        }
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,6 +255,31 @@ mod tests {
             ds.push_next(Some(Geometry::Point(Coord::new(i as f64, 0.0))), vec![Value::Int(i as i64)]);
         }
         ds
+    }
+
+    #[test]
+    fn the_scan_for_the_side_on_the_left_looks_at_cancel() {
+        // Enough small rings around a pole that the scan looks at Cancel.
+        let mut ring: Vec<Coord> = [0.0, -90.0, 180.0, 90.0].iter().map(|x| Coord::new(*x, 80.0)).collect();
+        ring.push(Coord::new(0.0, 80.0));
+        let mut ds = Dataset::new("caps", GeometryType::Polygon, vec![]);
+        for _ in 0..2000 {
+            ds.push(Some(Geometry::Polygon(vec![vec![ring.clone()]])), vec![]);
+        }
+        ds.polygon_on_left = true;
+        let inputs = MergeInputs::default();
+        let scan = || ring_side_loss(&["caps"], &[&ds], &inputs, &mut crate::control::Pace::default());
+        assert!(scan().unwrap().is_some_and(|l| l.text.contains("2000 ring(s)")));
+        // The same ring eastward has its smaller side on its left, so the merge changes nothing.
+        let mut eastward = Dataset::new("caps", GeometryType::Polygon, vec![]);
+        eastward.polygon_on_left = true;
+        eastward.push(Some(Geometry::Polygon(vec![vec![ring.iter().rev().copied().collect()]])), vec![]);
+        let unchanged = ring_side_loss(&["caps"], &[&eastward], &inputs, &mut crate::control::Pace::default());
+        assert!(unchanged.unwrap().is_none());
+        let control = Control::new();
+        control.cancel();
+        let _installed = crate::control::install(Some(control));
+        assert_eq!(scan().unwrap_err(), crate::control::CANCELLED);
     }
 
     #[test]
