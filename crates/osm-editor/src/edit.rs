@@ -154,6 +154,36 @@ impl Editor {
         Ok(self.commit(changes.into_iter().map(|o| (o.id(), Some(o))).collect()))
     }
 
+    /// Runs several edits as one undo step. When one fails, those before it are taken back and
+    /// the history is as it was.
+    pub fn together<T>(&mut self, edits: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+        let start = self.undo.len();
+        let redo = std::mem::take(&mut self.redo);
+        let result = edits(self);
+        // An undo among the edits would have reached into the steps before.
+        let steps = self.undo.split_off(start.min(self.undo.len()));
+        if result.is_err() {
+            for mut batch in steps.into_iter().rev() {
+                self.exchange(&mut batch);
+            }
+            self.redo = redo;
+            return result;
+        }
+        // The first value an object had is the one to go back to.
+        let mut first: BTreeMap<ObjectId, Option<Object>> = BTreeMap::new();
+        for (id, old) in steps.into_iter().flatten() {
+            first.entry(id).or_insert(old);
+        }
+        first.retain(|id, old| old.as_ref() != self.document.snapshot.get(*id));
+        if first.is_empty() {
+            self.redo = redo;
+        } else {
+            self.undo.push(first.into_iter().collect());
+            self.redo.clear();
+        }
+        result
+    }
+
     fn commit(&mut self, mut batch: Batch) -> usize {
         let count = batch.len();
         if count > 0 {
@@ -222,6 +252,55 @@ mod tests {
     use super::*;
     use rustgis_data::Geometry;
     use rustgis_data::osm::xml::{read, write};
+
+    #[test]
+    fn edits_together_are_one_step_or_none() -> Result<(), String> {
+        let doc = read(
+            br#"<osm version="0.6"><node id="1" lat="1" lon="2"/><node id="2" lat="1" lon="3"/><way id="1"><nd ref="1"/><nd ref="2"/></way></osm>"#,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        let mut e = Editor::new(doc)?;
+        let text = |e: &Editor| write(e.document()).map_err(|e| e.to_string());
+        let way = ObjectId::Way(1);
+        let tag = |v: &str| Edit::Tag(way, "name".into(), Some(v.into()));
+        e.apply([tag("a")])?;
+        e.apply([tag("b")])?;
+        e.undo();
+        let before = text(&e)?;
+        let member = Member { target: way, role: None };
+        let relate =
+            |target| Operation::Relate { tags: vec![("type".into(), "route".into())], members: vec![Member { target, role: None }] };
+        // The second fails: nothing changed, and what was undone can still be redone.
+        let failed = e.together(|e| {
+            e.apply([tag("c")])?;
+            e.geometry(relate(ObjectId::Way(9)))
+        });
+        assert!(failed.is_err() && text(&e)? == before && e.changes().len() == 1);
+        assert!(e.redo() && e.undo());
+        // Nothing changed in the end: no step either.
+        e.together(|e| e.apply([tag("c")]).and_then(|_| e.apply([tag("a")])))?;
+        assert!(e.redo() && e.undo());
+
+        let id = e.together(|e| {
+            e.apply([tag("c")])?;
+            let id = e.geometry(relate(way))?;
+            let ObjectId::Relation(relation) = id else { return Err("relation".into()) };
+            e.apply([Edit::InsertMember { relation, at: 1, member: member.clone() }, tag("d")])?;
+            Ok(id)
+        })?;
+        assert_eq!(id, ObjectId::Relation(-1));
+        assert_eq!(e.document().snapshot.parents(way).count(), 2);
+        let after = text(&e)?;
+        assert_eq!(&read(&after).map_err(|e| e.to_string())?, e.document());
+        assert!(e.undo());
+        assert_eq!(text(&e)?, before);
+        assert!(e.redo());
+        assert_eq!(text(&e)?, after);
+        // Undone, and only the first tag left.
+        assert!(e.undo() && e.undo() && !e.undo());
+        assert_eq!(e.changes().len(), 0);
+        Ok(())
+    }
 
     #[test]
     fn move_shared_node_and_insert_reference() -> Result<(), String> {

@@ -20,6 +20,14 @@ struct SplitSource {
     cuts: Vec<usize>,
 }
 
+/// Whether a relation is an ordinary route, whose members are a path.
+fn is_route(o: &Object) -> bool {
+    let mut types = o.tags.iter().filter(|(k, _)| k == "type");
+    matches!(types.next(), Some((_, v)) if v == "route") && types.next().is_none()
+}
+
+/// The route occurrences of a way. A split (`cuts`) leaves other relations to [`follow`]; any other
+/// edit is refused by them.
 fn visits(data: &Snapshot, way: i64, cuts: &[usize]) -> Result<Vec<Visit>, String> {
     let Element::Way { nodes, .. } = &live(data, ObjectId::Way(way))?.element else { return Err("Expected way".into()) };
     let mut cuts = cuts.to_vec();
@@ -34,8 +42,10 @@ fn visits(data: &Snapshot, way: i64, cuts: &[usize]) -> Result<Vec<Visit>, Strin
         let ObjectId::Relation(relation) = p.parent else { return Err("Unexpected parent".into()) };
         let obj = live(data, p.parent)?;
         if checked != Some(relation) {
-            let mut types = obj.tags.iter().filter(|(k, _)| k == "type");
-            if !matches!(types.next(),Some((_,v)) if v=="route") || types.next().is_some() {
+            if !is_route(obj) {
+                if !split.cuts.is_empty() {
+                    continue;
+                }
                 return Err(format!("Relation {relation} requires a separate editing policy. No changes applied."));
             }
             checked = Some(relation);
@@ -53,6 +63,75 @@ fn visits(data: &Snapshot, way: i64, cuts: &[usize]) -> Result<Vec<Visit>, Strin
         out.push(Visit { relation, index: p.position, role, backward, split: split.clone() });
     }
     Ok(out)
+}
+
+/// The relations other than routes that a split way is in, changed to have its parts.
+///
+/// - A turn restriction keeps the part at its via, as `from` or `to`. A split via way has all its parts.
+/// - An area, a street or another collection has all parts in the place of the way.
+/// - Anything else is refused: what its members mean isn't known.
+fn follow(data: &Snapshot, way: i64, parts: &[Vec<NodeId>], ids: &[i64]) -> Result<Vec<Object>, String> {
+    let target = ObjectId::Way(way);
+    let relations: std::collections::BTreeSet<ObjectId> =
+        data.parents(target).map(|p| p.parent).filter(|p| super::active(data, *p)).collect();
+    let mut changed = vec![];
+    for parent in relations {
+        let mut obj = live(data, parent)?.clone();
+        if is_route(&obj) {
+            continue;
+        }
+        let refused =
+            || format!("Relation {} requires a separate editing policy. No changes applied.", rustgis_data::osm::xml::identity(parent).1);
+        let mut types = obj.tags.iter().filter(|(k, _)| k == "type");
+        let ty = types.next().map(|(_, v)| v.as_str()).unwrap_or_default();
+        if types.next().is_some() {
+            return Err(refused());
+        }
+        let turn = ty == "restriction" || ty.starts_with("restriction:");
+        const COLLECTIONS: &[&str] =
+            &["multipolygon", "boundary", "street", "associatedStreet", "site", "network", "collection", "waterway", "public_transport"];
+        if !turn && !COLLECTIONS.contains(&ty) {
+            return Err(refused());
+        }
+        let Element::Relation { members, .. } = &mut obj.element else { return Err("Expected relation".into()) };
+        // The nodes a vehicle turns at.
+        let mut via = std::collections::BTreeSet::new();
+        for m in members.iter().filter(|m| turn && m.role.as_deref() == Some("via") && m.target != target) {
+            match m.target {
+                ObjectId::Node(n) => {
+                    via.insert(n);
+                }
+                ObjectId::Way(_) => match data.get(m.target).map(|o| &o.element) {
+                    Some(Element::Way { nodes, .. }) => via.extend(nodes.first().into_iter().chain(nodes.last()).copied()),
+                    _ => return Err(refused()),
+                },
+                ObjectId::Relation(_) => return Err(refused()),
+            }
+        }
+        let mut expanded = Vec::with_capacity(members.len() + ids.len());
+        for m in members.drain(..) {
+            if m.target != target {
+                expanded.push(m);
+                continue;
+            }
+            let end = turn && matches!(m.role.as_deref(), Some("from" | "to"));
+            if turn && !end && m.role.as_deref() != Some("via") {
+                return Err(refused());
+            }
+            if end {
+                let mut at =
+                    parts.iter().zip(ids).filter(|(nodes, _)| [nodes.first(), nodes.last()].iter().flatten().any(|n| via.contains(n)));
+                // Which part turns there has to be plain.
+                let (Some((_, id)), None) = (at.next(), at.next()) else { return Err(refused()) };
+                expanded.push(rustgis_data::osm::model::Member { target: ObjectId::Way(*id), ..m });
+            } else {
+                expanded.extend(ids.iter().map(|id| rustgis_data::osm::model::Member { target: ObjectId::Way(*id), ..m.clone() }));
+            }
+        }
+        *members = expanded;
+        changed.push(obj);
+    }
+    Ok(changed)
 }
 
 pub(super) fn parts(data: &Snapshot, way: i64, cuts: &[usize]) -> Result<(Object, Vec<Vec<NodeId>>), String> {
@@ -103,12 +182,25 @@ impl Editor {
     }
     pub fn cuts_preview(&self, way: i64, at: &[usize]) -> Result<Vec<Visit>, String> {
         let data = &self.document().snapshot;
-        parts(data, way, at)?;
+        let (_, parts) = parts(data, way, at)?;
+        // Refused now rather than after the choices.
+        follow(data, way, &parts, &vec![way; parts.len()])?;
         visits(data, way, at)
     }
 }
 
-pub(super) fn stage(data: &Snapshot, way: i64, cuts: &[usize], ids: &[i64], choices: &[Visit], batch: &mut Batch) -> Result<(), String> {
+pub(super) fn stage(
+    data: &Snapshot,
+    way: i64,
+    cuts: &[usize],
+    parts: &[Vec<NodeId>],
+    ids: &[i64],
+    choices: &[Visit],
+    batch: &mut Batch,
+) -> Result<(), String> {
+    for relation in follow(data, way, parts, ids)? {
+        put(batch, relation);
+    }
     let expected = visits(data, way, cuts)?;
     if expected.first().map(|v| &v.split) != choices.first().map(|v| &v.split) {
         return Err("Way or cuts changed. Review the split again.".into());
@@ -275,6 +367,44 @@ mod tests {
         assert!(!e.undo());
         Ok(())
     }
+    #[test]
+    fn a_split_keeps_restrictions_and_collections_right() -> Result<(), String> {
+        // Way -2 runs from -1 over -2 to -4 in the example, whatever its other nodes.
+        let e = example("")?;
+        let Element::Way { nodes, .. } = live(&e.document().snapshot, ObjectId::Way(-2))?.element.clone() else { return Err("way".into()) };
+        let (NodeId(first), NodeId(last)) = (nodes[0], nodes[nodes.len() - 1]);
+        let members = |e: &Editor, id| match &live(&e.document().snapshot, ObjectId::Relation(id))?.element {
+            Element::Relation { members, .. } => Ok::<_, String>(members.iter().map(|m| m.target).collect::<Vec<_>>()),
+            _ => Err("relation".into()),
+        };
+        let old = ObjectId::Way(-2);
+        for (via, role, second) in [(first, "from", false), (last, "to", true)] {
+            let mut e = example(&format!(
+                r#"<relation id="3"><member type="way" ref="-2" role="{role}"/><member type="node" ref="{via}" role="via"/><tag k="type" v="restriction"/></relation>
+                <relation id="4"><member type="way" ref="-2" role="outer"/><tag k="type" v="multipolygon"/></relation>"#
+            ))?;
+            let before = write(e.document()).map_err(|e| e.to_string())?;
+            let mut visits = e.split_preview(-2, 1)?;
+            visits.iter_mut().for_each(|v| v.backward = v.backward.or(Some(false)));
+            let new = e.geometry(Operation::RouteSplit { way: -2, at: 1, visits })?;
+            assert_eq!(members(&e, 3)?, [if second { new } else { old }, ObjectId::Node(NodeId(via))]);
+            assert_eq!(members(&e, 4)?, [old, new]);
+            assert!(e.undo());
+            assert_eq!(write(e.document()).map_err(|e| e.to_string())?, before);
+        }
+        // A via that is neither end, and a relation of an unknown kind.
+        for refused in [
+            format!(
+                r#"<relation id="3"><member type="way" ref="-2" role="to"/><member type="node" ref="{}" role="via"/><tag k="type" v="restriction"/></relation>"#,
+                nodes[1].0
+            ),
+            r#"<relation id="3"><member type="way" ref="-2" role=""/><tag k="type" v="enforcement"/></relation>"#.into(),
+        ] {
+            assert!(example(&refused)?.split_preview(-2, 1).is_err(), "{refused}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn split_then_combine_restores_each_visit_in_both_selection_orders() -> Result<(), String> {
         for prepend in [false, true] {
