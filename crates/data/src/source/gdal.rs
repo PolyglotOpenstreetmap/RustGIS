@@ -83,6 +83,19 @@ fn one_json_document(src: &Path) -> bool {
     serde_json::from_reader::<_, serde::de::IgnoredAny>(std::io::BufReader::new(file.take(MOST))).is_ok()
 }
 
+/// Refuses what GDAL read with the GeoJSON driver allowed for a sequence of one, when the file has
+/// changed since it had the size and time in `before`, taken before the driver was chosen: a
+/// document added meanwhile would be left out without a word.
+fn still_one_document(src: &Path, drivers: &[&str], before: (u64, u128)) -> Result<()> {
+    if drivers == ["GeoJSONSeq", "GeoJSON"] && stamp(src)? != before {
+        return Err(DataError::Format(format!(
+            "{}: the file changed while it was read; add it again once nothing is writing to it",
+            src.display()
+        )));
+    }
+    Ok(())
+}
+
 /// A GDAL program that may open its input with `drivers` only.
 pub(crate) fn command(program: PathBuf, drivers: &[&str]) -> Command {
     let mut c = Command::new(program);
@@ -723,6 +736,7 @@ fn convert_one_in(dir: &Path, src: &Path, layer: &str, request: ConversionReques
         let msg = if msg.is_empty() { format!("ogr2ogr failed ({})", res.status) } else { msg.join(" ") };
         return Err(DataError::Format(format!("GDAL: {msg}")));
     }
+    still_one_document(&full, drivers, (len, modified))?;
     // Whether it holds anything: a feature read, not the header's count (which FlatGeobuf may leave
     // out, as 0). A filter matching nothing leaves no file at all.
     let any = crate::provenance::without(|| {
@@ -852,7 +866,8 @@ fn is_integer_overflow(line: &str) -> bool {
     }
     let value = line.split_once("Value '").and_then(|(_, rest)| rest.split_once("' of field "));
     value.is_some_and(|(value, rest)| {
-        let digits = value.trim().trim_start_matches(['+', '-']);
+        let value = value.trim();
+        let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
         rest.contains(" parsed incompletely to integer ") && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
     })
 }
@@ -1251,6 +1266,24 @@ mod tests {
         assert_eq!(drivers(&dir.path().join("absent.geojsons")).unwrap(), ["GeoJSONSeq"]);
     }
 
+    /// A document added after the driver was chosen would be left out without a word.
+    #[test]
+    fn a_sequence_of_one_that_grows_while_it_is_read_is_refused() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.geojsonl");
+        let one = r#"{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,2]}}"#;
+        std::fs::write(&path, format!("{one}\n")).unwrap();
+        let before = stamp(&path).unwrap();
+        let chosen = drivers(&path).unwrap();
+        still_one_document(&path, chosen, before).unwrap();
+        writeln!(std::fs::File::options().append(true).open(&path).unwrap(), "{one}").unwrap();
+        let error = still_one_document(&path, chosen, before).unwrap_err().to_string();
+        assert!(error.contains("changed while it was read"), "{error}");
+        // The sequence driver reads every line there is, so it needs no such check.
+        still_one_document(&path, drivers(&path).unwrap(), before).unwrap();
+    }
+
     /// A feature read from a file with a broken line is an error or a notice, never a quiet success.
     #[test]
     fn one_feature_is_read_and_a_broken_second_line_is_not_silent_when_gdal_is_installed() {
@@ -1282,6 +1315,11 @@ mod tests {
             ("Warning 1: Integer overflow occurred when trying to set 32bit field.", true),
             ("Warning 1: Value '2147483648' of field points.rank parsed incompletely to integer 2147483647.", true),
             ("Warning 1: Value '-99999999999999999999' of field a.b parsed incompletely to integer -2147483648.", true),
+            ("Warning 1: Value '+2147483648' of field a.b parsed incompletely to integer 2147483647.", true),
+            ("Warning 1: Value '--12' of field a.b parsed incompletely to integer 0.", false),
+            ("Warning 1: Value '++12' of field a.b parsed incompletely to integer 0.", false),
+            ("Warning 1: Value '+-12' of field a.b parsed incompletely to integer 0.", false),
+            ("Warning 1: Value '-' of field a.b parsed incompletely to integer 0.", false),
             ("Warning 1: Value '12 rue' of field a.b parsed incompletely to integer 12.", false),
             ("Warning 1: Value '1.5' of field a.b parsed incompletely to integer 1.", false),
             ("Warning 1: Value '' of field a.b parsed incompletely to integer 0.", false),
