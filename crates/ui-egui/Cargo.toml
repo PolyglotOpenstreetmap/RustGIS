@@ -34,6 +34,7 @@ image = { workspace = true, features = ["gif", "jpeg", "webp"] }
 rfd = { workspace = true }
 rustgis-horizontal-imagery = { workspace = true, features = ["egui"] }
 rustgis-osm-editor.workspace = true
+rustgis-transit.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # Help › Check for Updates checks a downloaded installer against the release's SHA256SUMS.

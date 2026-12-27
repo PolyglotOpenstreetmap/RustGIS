@@ -193,6 +193,7 @@ Layered crates, each depending only on the ones below it:
 | L2 | `rustgis-map`, `rustgis-analysis` | layers, symbology, labeling, camera, basemaps; geoprocessing (on `geo`) |
 | L2 | `rustgis-tiles`, `rustgis-keychain` | web map tiles: XYZ/TMS/WMS, Mapbox Vector Tiles, PMTiles and MBTiles archives, MapLibre styles, the tile cache; the system's secret store |
 | L2 | `rustgis-osm-editor` | OSM edit history, working copies and API operations |
+| L3 | `rustgis-transit` | public transport routes in OSM: checks and corrections |
 | L3 | `rustgis-render` | tiny-skia renderer, label placement, PNG export, fonts |
 | L3 | `rustgis-plugins` | sandboxed WebAssembly plugins and the plugin registry |
 | L3 | `rustgis-geolibre` | the GeoLibre tool suite as geoprocessing tools |

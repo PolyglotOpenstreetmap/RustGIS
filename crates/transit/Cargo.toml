@@ -1,0 +1,13 @@
+[package]
+name = "rustgis-transit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Public transport routes in OpenStreetMap: checks and corrections"
+
+[lints]
+workspace = true
+
+[dependencies]
+rustgis-data.workspace = true
+rustgis-osm-editor.workspace = true

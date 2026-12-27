@@ -1,5 +1,5 @@
 //! Evidence local to one consecutive pair of route members.
-use super::super::model::{Action, NodeId, Object, Position};
+use super::super::model::{Action, Object};
 use super::*;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -18,53 +18,6 @@ pub(super) fn unique<'a>(o: &'a Object, key: &str) -> Option<&'a str> {
     let mut values = o.tags.iter().filter(|(k, _)| k == key);
     let value = values.next()?.1.trim();
     (!value.is_empty() && values.next().is_none()).then_some(value)
-}
-
-fn point(data: &Snapshot, id: NodeId) -> Option<Position> {
-    match live(data, ObjectId::Node(id))?.element {
-        Element::Node { position: Some(p), .. } if p.lat_e7.unsigned_abs() <= 900_000_000 && p.lon_e7.unsigned_abs() <= 1_800_000_000 => {
-            Some(p)
-        }
-        _ => None,
-    }
-}
-
-fn nearby(data: &Snapshot, origin: Position, platform: &Element) -> bool {
-    let scale = 6_371_008.8 * 1e-7_f64.to_radians();
-    let east = scale * (origin.lat_e7 as f64 * 1e-7).to_radians().cos();
-    let offset = |n| {
-        point(data, n).map(|p| {
-            let dx = (p.lon_e7 - origin.lon_e7 + 1_800_000_000).rem_euclid(3_600_000_000) - 1_800_000_000;
-            (dx as f64 * east, (p.lat_e7 - origin.lat_e7) as f64 * scale)
-        })
-    };
-    let vertices = match platform {
-        Element::Node { id, .. } => std::slice::from_ref(id),
-        Element::Way { nodes, .. } => nodes.as_slice(),
-        _ => return false,
-    };
-    let mut previous: Option<(f64, f64)> = None;
-    for &n in vertices {
-        let Some((x, y)) = offset(n) else {
-            previous = None;
-            continue;
-        };
-        if x.hypot(y) <= 30. {
-            return true;
-        }
-        if let Some((a, b)) = previous {
-            let (dx, dy) = (x - a, y - b);
-            let length = dx * dx + dy * dy;
-            if length > 0. && dx.abs() <= 1_800_000_000.0 * east {
-                let t = (-(a * dx + b * dy) / length).clamp(0., 1.);
-                if (a + t * dx).hypot(b + t * dy) <= 30. {
-                    return true;
-                }
-            }
-        }
-        previous = Some((x, y));
-    }
-    false
 }
 
 pub(super) fn reason(data: &Snapshot, stop: Source<'_>, platform: Source<'_>) -> Option<Pairing> {
@@ -91,7 +44,13 @@ pub(super) fn reason(data: &Snapshot, stop: Source<'_>, platform: Source<'_>) ->
         return Some(Pairing::Name);
     }
     let ObjectId::Node(node) = a else { return None };
-    nearby(data, point(data, node)?, &platform.element).then_some(Pairing::Nearby)
+    let vertices = match &platform.element {
+        Element::Node { id, .. } => std::slice::from_ref(id),
+        Element::Way { nodes, .. } => nodes.as_slice(),
+        Element::Relation { .. } => return None,
+    };
+    let (metres, _) = near::nearest(data, &[vec![near::point(data, node)?]], vertices)?;
+    (metres <= 30.).then_some(Pairing::Nearby)
 }
 
 #[cfg(test)]

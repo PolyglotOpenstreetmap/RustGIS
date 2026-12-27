@@ -79,6 +79,7 @@ measures.
 | L1 | `data` | features and attributes, file formats, database providers (PostGIS and MySQL through pure-Rust clients, desktop only; GeoPackage in the browser through a pure-Rust `sqlite` reader), queries, rasters; GDAL and DuckDB through their programs |
 | L2 | `map`, `analysis`, `tiles`, `keychain` | layers and symbology; geoprocessing tools; web map tiles; the system's secret store |
 | L2 | `osm-editor` | OSM edit history, working copies and API operations |
+| L3 | `transit` | public transport routes in OSM: checks and corrections |
 | L3 | `render`, `plugins`, `geolibre` | map rendering and export; WebAssembly plugins; the GeoLibre tool suite (its program natively, its WASI runner in the browser) |
 | L4 | `engine` | `Session`, undo, the command registry, the sample project |
 | L5 | `assistant` | the AI Assistant (sans I/O); file, network and plugin commands wait for approval |

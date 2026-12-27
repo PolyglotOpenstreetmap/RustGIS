@@ -11,7 +11,9 @@ pub(super) struct Selection {
     pub reveal: bool,
     pub insert_role: String,
     /// The rows edits apply to, from zero.
-    rows: BTreeSet<usize>,
+    pub(super) rows: BTreeSet<usize>,
+    /// The route in two columns, until the next edit.
+    pub(super) beside: Option<(i64, Option<rustgis_transit::beside::Beside>)>,
     /// Where the member ways touch, until the next edit.
     joins: Option<(i64, Vec<Join>)>,
     /// The relation to add the selected object to.
@@ -29,7 +31,7 @@ fn is_route(data: &Snapshot, id: ObjectId) -> bool {
 }
 
 /// The line down the member list: whole where the ways touch, broken where they don't.
-fn paint_join(ui: &mut egui::Ui, join: Join, height: f32) {
+pub(super) fn paint_join(ui: &mut egui::Ui, join: Join, height: f32) {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(10., height), egui::Sense::hover());
     let x = rect.center().x;
     let (top, middle) = (rect.top() - 2., rect.center().y);
@@ -60,11 +62,12 @@ impl Selection {
     pub(super) fn edited(&mut self) {
         self.loaded = None;
         self.joins = None;
+        self.beside = None;
     }
 
     /// Plain clicks choose one row, Ctrl adds or drops one, Shift takes the rows between. Shift
     /// with no row to start from, as after Append, is a plain click.
-    fn choose(&mut self, row: usize, slot: &mut usize, modifiers: egui::Modifiers) {
+    pub(super) fn choose(&mut self, row: usize, slot: &mut usize, modifiers: egui::Modifiers) {
         if modifiers.shift && !self.rows.is_empty() {
             let from = slot.saturating_sub(1);
             self.rows = (from.min(row)..=from.max(row)).collect();
@@ -86,7 +89,7 @@ impl Selection {
     }
 
     /// The rows follow a slot chosen elsewhere: on the map, in the stop list or by number.
-    fn follow(&mut self, slot: usize, count: usize) {
+    pub(super) fn follow(&mut self, slot: usize, count: usize) {
         let row = slot.saturating_sub(1);
         self.rows.retain(|r| *r < count);
         if row < count && !self.rows.contains(&row) {
@@ -208,7 +211,12 @@ impl Panel {
     fn members(&mut self, ui: &mut egui::Ui, data: &Snapshot, relation: i64, members: &[Member], asked: &mut Asked) {
         let before = self.slot;
         let docked = self.layout.item(layout::Which::Relation).is_none_or(|i| i.place == layout::Place::Dock);
-        self.relation.list(ui, data, relation, members, &mut self.slot, docked);
+        let columns = self.columns_tab(ui, data, relation);
+        if columns {
+            asked.edits = self.columns(ui, data, relation, members, docked);
+        } else {
+            self.relation.list(ui, data, relation, members, &mut self.slot, docked);
+        }
         if before != self.slot || self.relation.loaded != Some(self.slot) {
             self.role = members.get(self.slot.saturating_sub(1)).and_then(|m| m.role.clone()).unwrap_or_default();
             self.relation.loaded = Some(self.slot);
@@ -224,7 +232,9 @@ impl Panel {
                     asked.open = Some((current.target, 1));
                 }
                 for (up, title) in [(true, tl!("Move up")), (false, tl!("Move down"))] {
-                    let shifted = members::shift(relation, &rows, members.len(), up);
+                    // A way doesn't go among the stops, where it can't be seen.
+                    let stays = !columns || self.relation.beside.as_ref().and_then(|b| b.1.as_ref()).is_none_or(|b| b.can_move(&rows, up));
+                    let shifted = members::shift(relation, &rows, members.len(), up).filter(|_| stays);
                     if ui.add_enabled(shifted.is_some(), egui::Button::new(title)).clicked()
                         && let Some((edits, moved)) = shifted
                     {
