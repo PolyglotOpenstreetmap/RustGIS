@@ -127,9 +127,9 @@ fn a_legend_picture_takes_no_halo() {
     let mut picture = Pixmap::new(40, 30).unwrap();
     picture.fill(tiny_skia::Color::from_rgba8(0, 0, 0, 255));
     let rows = vec![
-        LegendRow::Head("Over".into()),
-        LegendRow::Picture(std::sync::Arc::new(rustgis_tiles::cache::Payload::Image(picture))),
-        LegendRow::Head("Under".into()),
+        LegendRow::Head("Over".into(), None),
+        LegendRow::Picture(std::sync::Arc::new(rustgis_tiles::cache::Payload::Image(picture)), "Over"),
+        LegendRow::Head("Under".into(), None),
     ];
     let draw = |halo: TextHalo| {
         let opts = LegendOptions { halo, ..opts(true) };
@@ -139,8 +139,9 @@ fn a_legend_picture_takes_no_halo() {
         let sizes = RowSizes::of(&rows, &sides, opts.size, opts.look());
         crate::canvas::with_canvas(&mut pm, |c| {
             let r = Rect::from_xywh(0.0, 0.0, 200.0, 100.0).unwrap();
-            legend_column(c, r, Measured::new(&rows, &sides, &sizes), (false, 0.0), &map, &opts, GREEN, 1.0, Pass::Halos);
-            legend_column(c, r, Measured::new(&rows, &sides, &sizes), (false, 0.0), &map, &opts, GREEN, 1.0, Pass::Ink);
+            let (m, mut none) = (Measured::new(&rows, &sides, &sizes), Default::default());
+            legend_column(c, r, m, (false, 0.0), &map, &opts, GREEN, 1.0, (Pass::Halos, &mut none));
+            legend_column(c, r, m, (false, 0.0), &map, &opts, GREEN, 1.0, (Pass::Ink, &mut none));
         });
         pm
     };

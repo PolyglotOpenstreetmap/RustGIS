@@ -30,6 +30,78 @@ fn a_page_inside_the_budget_gives_no_notice() {
     }
 }
 
+/// The larger desktop budget keeps the useful large-paper resolutions from #5431 without an
+/// `approximated.resolution` notice.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn large_paper_keeps_the_requested_resolution_within_the_desktop_budget() {
+    for (name, width, height, dpi, pixels) in [("A1", 594.0, 841.0, 300.0, (7_015, 9_933)), ("A0", 841.0, 1189.0, 250.0, (8_277, 11_702))] {
+        let layout = Layout::new(name, width, height);
+        let (pixel_width, pixel_height, _) = page_geometry(&layout, dpi);
+        assert_eq!((pixel_width, pixel_height), pixels, "{name} at {dpi} dpi");
+        assert_eq!(page_scale_notice(&layout, dpi, "PNG"), None, "{name} at {dpi} dpi");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a0_at_300_dpi_is_still_lowered_to_the_desktop_budget() {
+    let layout = Layout::new("A0", 841.0, 1189.0);
+    let requested_pixels = 841.0 * asked(300.0) * 1189.0 * asked(300.0);
+    assert!((139_000_000.0..141_000_000.0).contains(&requested_pixels), "{requested_pixels}");
+
+    let (width, height, _) = page_geometry(&layout, 300.0);
+    assert!(f64::from(width) * f64::from(height) <= MAX_PIXELS, "{width} × {height}");
+    let notice = page_scale_notice(&layout, 300.0, "PNG").unwrap();
+    assert!(notice.contains("not the 300 dpi asked") && notice.contains("100 million pixels in all"), "{notice}");
+}
+
+#[test]
+fn a_page_allocation_failure_is_an_error() {
+    let layout = Layout::new("Page", 20.0, 20.0);
+    let (width, height, _) = page_geometry(&layout, 96.0);
+    crate::canvas::FAIL_SIDE.set(Some((width, height)));
+    let raster = render(&layout, &mut [], 96.0, &PageInfo::default());
+    let vector = render_drawing(&layout, &mut [], 96.0, &PageInfo::default());
+    crate::canvas::FAIL_SIDE.set(None);
+    assert_eq!(raster.err().as_deref(), Some("the page is too large to draw"));
+    assert_eq!(vector.err().as_deref(), Some("the page is too large to draw"));
+}
+
+#[test]
+fn a_map_frame_allocation_failure_is_a_page_error() {
+    let mut map = Map::new("Map");
+    let mut layout = Layout::new("Page", 40.0, 40.0);
+    let frame = serde_json::from_value(serde_json::json!({"MapFrame": {
+        "map": "Map", "center": {"x": 0, "y": 0}, "scale": 1_000_000
+    }}))
+    .unwrap();
+    layout.add("Frame", (10.0, 10.0, 20.0, 20.0), frame);
+    let side = (20.0 * PT_PER_MM).round() as u32;
+    crate::canvas::FAIL_SIDE.set(Some((side, side)));
+    let raster = render(&layout, std::slice::from_mut(&mut map), 96.0, &PageInfo::default());
+    let vector = render_drawing(&layout, std::slice::from_mut(&mut map), 96.0, &PageInfo::default());
+    crate::canvas::FAIL_SIDE.set(None);
+    assert_eq!(raster.err().as_deref(), Some("the page is too large to draw"));
+    assert_eq!(vector.err().as_deref(), Some("the page is too large to draw"));
+}
+
+#[test]
+fn a_map_frame_allocation_failure_says_it_is_too_large() {
+    let mut map = Map::new("Map");
+    let camera = rustgis_map::Camera {
+        center: rustgis_geom::lonlat_to_merc(rustgis_geom::Coord::new(0.0, 0.0)),
+        res: 100.0,
+        bearing: 0.0,
+        pitch: 0.0,
+    };
+    crate::canvas::FAIL_SIDE.set(Some((64, 64)));
+    let failed = frame_map(&mut map, camera, 64.0, 64.0, 1.0);
+    crate::canvas::FAIL_SIDE.set(None);
+    assert_eq!(failed.err().as_deref(), Some("the map frame is too large to draw"));
+    assert!(frame_map(&mut map, camera, 64.0, 64.0, 1.0).is_ok());
+}
+
 #[test]
 fn a_page_past_the_side_limit_says_the_dpi_it_is_drawn_at() {
     let layout = Layout::new("Strip", 5000.0, 20.0);

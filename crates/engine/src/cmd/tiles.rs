@@ -126,6 +126,16 @@ pub(crate) fn list_without_archive_metadata(s: &Session, redact: bool) -> (Value
     (list_inner(s, redact, false), skipped)
 }
 
+/// Fetch status wraps the reason in tile counts. Return only fixed recovery text,
+/// never the surrounding diagnostic, which can contain private image details.
+fn scoped_ee_error(message: &str) -> &'static str {
+    use rustgis_render::rustgis_tiles::ee_maps::{EXPIRED, MAP_GONE, NOT_SIGNED_IN, REFUSED, SIGN_IN_CHANGED, TILE_REFUSED};
+    [TILE_REFUSED, MAP_GONE, EXPIRED, NOT_SIGNED_IN, REFUSED, SIGN_IN_CHANGED]
+        .into_iter()
+        .find(|advice| message.contains(advice))
+        .unwrap_or("Earth Engine tile request failed")
+}
+
 fn list_inner(s: &Session, redact: bool, archive_metadata: bool) -> Value {
     let picked = s.selected_tile();
     let shown = |address: &str| {
@@ -183,12 +193,25 @@ fn list_inner(s: &Session, redact: bool, archive_metadata: bool) -> Value {
                 if !t.hidden_layers.is_empty() {
                     o["hiddenLayers"] = json!(t.hidden_layers);
                 }
+                // What it shows of Earth Engine, which `ee.renew` asks for again (#5550).
+                if let Some(source) = &t.earth_engine {
+                    let whole = !redact && s.policy_user();
+                    o["earthEngine"] = super::ee::listed(source, whole);
+                    // Provider diagnostics can repeat asset IDs or coordinates from the recipe.
+                    if !whole {
+                        for key in ["error", "fetchError"] {
+                            if let Some(message) = o.get(key).and_then(Value::as_str) {
+                                o[key] = json!(scoped_ee_error(message));
+                            }
+                        }
+                    }
+                }
                 // The polygon layer it shows only inside of (#2530).
                 if let Some(mask) = &t.mask {
                     o["mask"] = json!(mask);
                 }
                 // Its colours changed (`layer.tone`, #5200).
-                if let Some(tone) = t.tone {
+                if let Some(tone) = &t.tone {
                     o["tone"] = super::effects::tone_json(tone);
                 }
                 // Picked in the Layers pane (`map.selectTiles`).
@@ -653,27 +676,29 @@ fn dated_start(s: &mut Session, p: &Value) -> Result<f64, String> {
 /// The most passes made waiting for a style to load (each waits for the fetches under way).
 const STYLE_WAITS: usize = 8;
 
+/// The tile layer whose own view the map waits to move to ([`follow_style_view`]), when it still
+/// does: the map hasn't moved, and the layer is still there.
+///
+/// Framing depends on the source and advertised bounds, not its display settings or name.
+/// Same-URL layers with the same bounds have the same framing; a distinct overlay cannot
+/// replace the requested bounds, and opacity/visibility/order edits do not lose the request.
+pub(super) fn awaited_view(input: &impl super::InputSource) -> Option<&TileLayer> {
+    let context = input.input_context();
+    let (pending, camera, on) = context.session.style_view.as_ref()?;
+    let map = context.map();
+    if map.instance_id() != *on || map.camera != *camera {
+        return None;
+    }
+    map.tiles.iter().find(|t| t.kind == pending.kind && t.url == pending.url && t.bounds == pending.bounds && t.id == pending.id)
+}
+
 /// Moves the map to the view in the root properties of the style added with `"view": true`
 /// once it has loaded, and frames an archive on its bounds, unless the map has moved since,
 /// waiting up to `wait` for it (natively; the browser loads between frames). True when the map
 /// moved.
 pub(crate) fn follow_style_view(s: &mut Session, wait: web_time::Duration) -> bool {
-    let Some((pending, camera, map)) = s.style_view.as_ref() else { return false };
-    if s.map().instance_id() != *map || s.map().camera != *camera {
-        // Moved (panned, a bookmark) while the style loaded: the map stays where it was put.
-        s.style_view = None;
-        return false;
-    }
-    // Framing depends on the source and advertised bounds, not its display settings or name.
-    // Same-URL layers with the same bounds have the same framing; a distinct overlay cannot
-    // replace the requested bounds, and opacity/visibility/order edits do not lose the request.
-    let Some(t) = s
-        .map()
-        .tiles
-        .iter()
-        .find(|t| t.kind == pending.kind && t.url == pending.url && t.bounds == pending.bounds && t.id == pending.id)
-        .cloned()
-    else {
+    // Moved (panned, a bookmark) while the style loaded, the map stays where it was put.
+    let Some(t) = awaited_view(s).cloned() else {
         s.style_view = None;
         return false;
     };
@@ -1050,7 +1075,7 @@ pub(crate) fn cog_tiles_to_rasters(m: &mut rustgis_map::Map, mut say: impl FnMut
             l.transparency = (1.0 - t.opacity.clamp(0.0, 1.0)) * 100.0;
             l.blend = t.blend;
             // One that changes nothing isn't kept; one out of range is, and is said as a raster's is.
-            l.tone = t.tone.filter(rustgis_map::effects::Tone::shows);
+            l.tone = t.tone.clone().filter(rustgis_map::effects::Tone::shows);
             // Read again through the saved connection it came from, as the tile layer was; one an
             // anonymous plugin command added takes no saved login, as before.
             l.connection = t.connection.clone();

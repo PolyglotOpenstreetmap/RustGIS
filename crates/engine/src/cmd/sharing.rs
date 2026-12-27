@@ -430,6 +430,16 @@ fn share_bytes_inner(
             let mut renames = rustgis_data::io::FieldRenames::default();
             let html = out.file(|w| write_web_map(w, &m, &m.name, &mut unplaced, &mut limited, feature_limit, &mut renames))?;
             unplaced.say(s, "The web map");
+            // Each raster is a picture drawn without the layers that mask it, or its tone (#5200).
+            let masked = |l: &&Layer| {
+                let by = super::effects::raster_masked_by(&m, l).is_some() || !m.masks_named(l.mask_names()).is_empty();
+                by && l.visible && l.is_raster()
+            };
+            let names: Vec<&str> = m.layers.iter().filter(masked).map(|l| l.name.as_str()).collect();
+            if !names.is_empty() {
+                let text = format!("{}: drawn or toned whole in the web map, which takes no masks", names.join(", "));
+                s.notify_loss(LossCode::DroppedMask, text.into());
+            }
             if let Some(note) = renames.geojson_note("The web map") {
                 s.say(note);
             }
@@ -923,7 +933,7 @@ fn share_work(
     Ok(Box::new(move || {
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
         let mut copy = Session::new(project);
-        copy.notices.clear();
+        copy.forget_said();
         copy.undo_memory.memory = None;
         copy.active_layer = active_layer;
         copy.view_size = view;
@@ -959,14 +969,14 @@ fn share_work(
         let byte_len = bytes.len();
         let file = rustgis_data::io::stage_atomic(Path::new(&path), &bytes).map_err(|e| super::exports::io_error(&e, &path))?;
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
-        let (errors, other): (Vec<_>, Vec<_>) = copy.notices.drain(..).partition(|n| n.error);
+        let (errors, other): (Vec<_>, Vec<_>) = copy.take_said(path.clone().into()).into_iter().partition(|n| n.error);
         let diagnostics = errors.into_iter().map(|n| (n.severity, n.text)).collect();
         // Compute post-write export and label-class notices from the exported snapshot (`copy`)
         // so map/layer edits made while the background export runs cannot skew what is reported.
         note_label_classes(&mut copy, kind, &p);
         note_export(&mut copy, kind, &p, &path);
         let post_notes: Vec<_> = copy
-            .notices
+            .take_said(path.clone().into())
             .into_iter()
             .map(|n| (n.severity, rustgis_data::loss::Note { loss: n.loss(), text: n.text, tally: None }))
             .collect();
@@ -1056,7 +1066,7 @@ fn share_work(
             written_path: None,
             download: None,
             diagnostics,
-            refused_notes: Vec::new(),
+            refused_notes: Default::default(),
             owner: None,
             crs_used: Vec::new(),
             crs_converted: Vec::new(),
@@ -1346,7 +1356,7 @@ fn upload_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
             written_path: None,
             download: None,
             diagnostics: Vec::new(),
-            refused_notes: Vec::new(),
+            refused_notes: Default::default(),
             owner: None,
             crs_used: Vec::new(),
             crs_converted: Vec::new(),
@@ -1726,16 +1736,30 @@ pub(crate) fn note_export(s: &mut Session, kind: &str, p: &Value, target: &str) 
             .layer_id(p)
             .ok()
             .and_then(|id| s.map().layer(id))
-            .map(|l| rustgis_data::export_notes([(&l.dataset, l.extent())], target, rustgis_data::raster::Crs::LonLat))
+            .map(|l| {
+                rustgis_data::export_notes_holding(
+                    [(&l.dataset, l.extent())],
+                    target,
+                    rustgis_data::raster::Crs::LonLat,
+                    rustgis_data::ZmHeld::Heights,
+                )
+            })
             .unwrap_or_default(),
         "webMap" | "geodataService" => map_of(s, p)
             .ok()
             .map(|m| {
                 let shared = |l: &&Layer| if kind == "webMap" { l.visible } else { !l.is_raster() && !l.graphics };
-                rustgis_data::export_notes(
-                    m.layers.iter().filter(shared).map(|l| (&l.dataset, l.extent())),
+                // The collections of a service are GeoJSON, with their heights; a web map draws its
+                // features in x and y, and holds no more of them.
+                let held = if kind == "webMap" { rustgis_data::ZmHeld::Neither } else { rustgis_data::ZmHeld::Heights };
+                // A service holds the project's tables too.
+                let tables = if kind == "geodataService" { s.project.tables.as_slice() } else { &[] };
+                let layers = m.layers.iter().filter(shared).map(|l| (&l.dataset, l.extent()));
+                rustgis_data::export_notes_holding(
+                    layers.chain(tables.iter().map(|t| (&t.dataset, t.dataset.lonlat_extent()))),
                     target,
                     rustgis_data::raster::Crs::LonLat,
+                    held,
                 )
             })
             .unwrap_or_default(),

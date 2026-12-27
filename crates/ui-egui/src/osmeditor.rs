@@ -97,7 +97,11 @@ enum Done {
     Stops(stops::Report),
     Lines(Vec<transit::Row>),
     /// What a check found, and whether its rules were the mapper's own.
-    Validated(rustgis_osm_editor::mapcss::Report, Option<Arc<rustgis_osm_editor::mapcss::Sheet>>),
+    Validated(rustgis_osm_editor::mapcss::Report, Option<Arc<rustgis_osm_editor::mapcss::Sheet>>, rustgis_transit::check::Report),
+    /// Some routes checked again.
+    Routes(std::collections::BTreeSet<i64>, rustgis_transit::check::Report),
+    /// Ways for the stops of a route that have none.
+    Ways(rustgis_transit::beside::Added),
     Authorized(rustgis_osm_editor::api::Account),
     Uploaded(rustgis_osm_editor::api::Receipt),
     Incoming(xml::Document),
@@ -203,6 +207,8 @@ pub(super) struct Panel {
     target: String,
     role: String,
     relation: relation::Selection,
+    /// Members are shown as "Ways and Stops", for the next route too.
+    beside: bool,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -238,6 +244,7 @@ impl Panel {
             bar: std::mem::take(&mut self.bar),
             profile: self.profile,
             snap: self.snap,
+            beside: self.beside,
             view: self.view.closed(),
             ..Default::default()
         }
@@ -391,9 +398,19 @@ impl Panel {
                         self.lines_read(rows);
                     }
                 }
-                Ok(Ok(Done::Validated(report, sheet))) => {
+                Ok(Ok(Done::Routes(routes, report))) => {
                     if !job.cancel.load(Ordering::Relaxed) {
-                        self.validated(report, sheet);
+                        self.validation.routes_checked(&routes, report);
+                    }
+                }
+                Ok(Ok(Done::Ways(added))) => {
+                    if !job.cancel.load(Ordering::Relaxed) {
+                        self.ways_found(&added);
+                    }
+                }
+                Ok(Ok(Done::Validated(report, sheet, routes))) => {
+                    if !job.cancel.load(Ordering::Relaxed) {
+                        self.validated(report, sheet, routes);
                     }
                 }
                 Ok(Ok(Done::Authorized(account))) => {
@@ -915,6 +932,7 @@ fn node_position(data: &Snapshot, id: NodeId) -> Option<Position> {
 mod areapicker;
 mod bar;
 mod basic;
+mod beside;
 mod canvas;
 mod catalog;
 mod changes;
@@ -1409,7 +1427,7 @@ mod tests {
         assert!(h.state().osm_editor.active() && !h.state().osm_editor.message.contains("Close the current"));
 
         // From the start screen: the file dialog's answer is the file opened.
-        h.state_mut().osm_editor = Panel::default();
+        *h.state_mut().osm_editor = Panel::default();
         h.state_mut().run("ui.osmEdit", Value::Null).unwrap();
         assert!(!h.state().osm_editor.visible, "a cancelled dialog opens nothing");
         crate::dialogs::PICKED.with(|p| *p.borrow_mut() = Some(source));

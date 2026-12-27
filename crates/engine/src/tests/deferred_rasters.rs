@@ -157,12 +157,12 @@ fn a_window_shows_the_project_before_its_rasters_land() {
     let rl = raster(&s);
     assert!(rl.data.is_none() && rl.is_reading() && rl.loading() && rl.overview_reading());
     assert!(rl.overview_progress().is_some(), "the status row offers Cancel");
-    let pending = crate::cmd::raster::pixels_of(Some(rl), "dem", String::new).unwrap_err();
+    let pending = crate::cmd::raster::pixels_of(Some(rl), "dem", "test fixture", String::new).unwrap_err();
     assert!(pending.contains(crate::cmd::raster::OVERVIEW_PENDING), "{pending}");
     release.send(()).unwrap();
     frames_until_landed(&mut s);
     let rl = raster(&s);
-    let d = rl.data.as_ref().unwrap();
+    let d = rl.preview_ok("test fixture").unwrap();
     assert_eq!((d.width, d.height), (6, 5));
     assert!(rl.error.is_none() && rl.overview_progress().is_none() && !rl.loading());
     // Kept drawn from the frame cache once it has landed, as a raster read on the window is.
@@ -312,7 +312,7 @@ fn a_project_opened_again_while_its_rasters_are_read_takes_only_its_own() {
     // without waiting to be let go: nothing is held then.
     let _ = first.send(());
     frames_until_landed(&mut s);
-    let d = raster(&s).data.as_ref().unwrap_or_else(|| panic!("{:?}", raster(&s).error));
+    let d = raster(&s).preview_ok("test fixture").unwrap_or_else(|| panic!("{:?}", raster(&s).error));
     assert_eq!((d.width, d.height), (4, 3), "the replacing project's raster is its own");
     assert_eq!(s.map().layers.len(), 1);
     assert!(failures(&s).is_empty(), "{:?}", failures(&s));
@@ -372,7 +372,7 @@ fn a_raster_the_project_holds_lands_after_the_project_shows() {
     let path = saved_project_holding(&dir);
     let mut cli = Session::new(Project::default());
     cli.run("project.open", &json!({"path": path})).unwrap();
-    let waited = raster(&cli).data.clone().unwrap();
+    let waited = raster(&cli).preview_ok("test fixture").cloned().unwrap();
     let mut s = window();
     let release = open_held(&mut s, &path);
     let rl = raster(&s);
@@ -382,7 +382,7 @@ fn a_raster_the_project_holds_lands_after_the_project_shows() {
     frames_until_landed(&mut s);
     let rl = raster(&s);
     assert!(rl.error.is_none() && rl.embedded.is_some(), "{:?}", rl.error);
-    assert!(same_pixels(rl.data.as_ref().unwrap(), &waited), "the pixels differ from the command line's");
+    assert!(same_pixels(rl.preview_ok("test fixture").unwrap(), &waited), "the pixels differ from the command line's");
     assert_eq!(rl.style, raster(&cli).style, "the style differs from the command line's");
     assert!(!s.can_undo() && !s.dirty(), "the landing was an edit");
     assert!(failures(&s).is_empty(), "{:?}", failures(&s));
@@ -396,7 +396,7 @@ fn a_raster_the_project_holds_lands_after_the_project_shows() {
     assert!(raster(&s).is_reading());
     release.send(()).unwrap();
     frames_until_landed(&mut s);
-    assert!(same_pixels(raster(&s).data.as_ref().unwrap(), &waited));
+    assert!(same_pixels(raster(&s).preview_ok("test fixture").unwrap(), &waited));
 }
 
 /// A raster the project holds whose decoding is cancelled has no file for Reload Data: it says to
@@ -500,9 +500,15 @@ fn a_script_open_counts_rasters_missing_in_both_phases_once() {
 
 /// What `project.open`'s session log entry says of the project's raster: its input for `dem.tif`.
 fn logged_dem(s: &Session) -> Vec<rustgis_data::provenance::Fingerprint> {
+    // The project's one raster is `dem.tif`.
+    logged(s, "dem.tif")
+}
+
+/// What `project.open`'s session log entry says of the file named `name`.
+fn logged(s: &Session, name: &str) -> Vec<rustgis_data::provenance::Fingerprint> {
     let open = s.log.entries().filter(|e| e.command == "project.open").last().unwrap();
-    // The log may shorten the folder (`Session::redacted`): the project's one raster is `dem.tif`.
-    open.inputs.iter().filter(|i| i.path.ends_with("dem.tif")).cloned().collect()
+    // The log may shorten the folder (`Session::redacted`).
+    open.inputs.iter().filter(|i| i.path.ends_with(name)).cloned().collect()
 }
 
 /// The session log's entry for an open whose rasters are read after the project shows names each
@@ -851,7 +857,7 @@ fn a_tiled_file_is_read_in_place_after_its_project_shows() {
         let rl = raster(&s);
         assert!(rl.tiled && rl.reads_in_place(), "no longer read in place");
         assert!(
-            same_pixels(rl.data.as_ref().unwrap(), raster(&cli).data.as_ref().unwrap()),
+            same_pixels(rl.preview_ok("test fixture").unwrap(), raster(&cli).preview_ok("test fixture").unwrap()),
             "its overview differs from the command line's"
         );
         assert!(!s.can_undo() && !s.dirty());
@@ -899,7 +905,7 @@ fn a_tiled_file_whose_in_place_read_fails_is_read_whole_after_its_project_shows(
         frames_until_landed(&mut s);
         let rl = raster(&s);
         assert!(rl.data.is_some() && !rl.tiled, "the tiled file wasn't read whole after its project showed: {:?}", rl.error);
-        let d = rl.data.as_ref().unwrap();
+        let d = rl.preview_ok("test fixture").unwrap();
         assert_eq!((d.width, d.height), (1024, 1024), "not the whole file");
         assert!(failures(&s).is_empty(), "{:?}", failures(&s));
         return;
@@ -954,6 +960,106 @@ fn a_cancelled_tiled_read_is_not_read_again_by_a_layer_file_added_later() {
         return;
     }
     panic!("the in-place reader was never asked for the tiled file as its project opened");
+}
+
+/// A window that opened the project of one tiled file in `dir`, its raster read held until the
+/// sender is used. Its in-place read is answered by an error when `fails`, else by the reader
+/// `Session::new` installs, which any other file's goes to too. Tried again should another test's
+/// session have put that one back before it was asked, as above.
+fn window_with_a_tiled_file(dir: &Dir, path: &std::path::Path, fails: bool) -> (Session, Sender<()>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let own = dir.0.to_string_lossy().into_owned();
+    for _ in 0..100 {
+        let mut s = window();
+        let asked = Arc::new(AtomicBool::new(false));
+        let (seen, own) = (asked.clone(), own.clone());
+        rustgis_map::raster::set_in_place_reader(move |address, done| {
+            if address.contains(&own) {
+                seen.store(true, Ordering::Relaxed);
+                if fails {
+                    return done(Err("the in-place reader failed".to_string()));
+                }
+            }
+            crate::render::rustgis_tiles::cog::raster::overview(address, done);
+        });
+        let release = open_held(&mut s, path);
+        if asked.load(Ordering::Relaxed) {
+            return (s, release);
+        }
+        let _ = release.send(());
+    }
+    panic!("the in-place reader was never asked for the tiled file as its project opened");
+}
+
+/// A project of the one tiled file `checks.tif`, with a PAM sidecar, saved in `dir`.
+fn saved_tiled_project(dir: &Dir) -> std::path::PathBuf {
+    let tif = super::tiled_files::checkerboard(&dir.0);
+    std::fs::write(dir.0.join("checks.tif.aux.xml"), "<PAMDataset></PAMDataset>").unwrap();
+    let path = dir.0.join("project.rgis");
+    let mut saver = Session::new(Project::default());
+    saver.run("layer.addData", &json!({"path": tif})).unwrap();
+    saver.run("project.save", &json!({"path": path})).unwrap();
+    path
+}
+
+/// A large tiled GeoTIFF read in place after its project shows is in the open's log entry like any
+/// other raster: marked while it is read, then listed with its sidecar, as a waiting open lists it
+/// (#5265).
+#[test]
+fn the_session_log_lists_a_tiled_file_read_in_place_after_the_open() {
+    let dir = dir("log-tiled");
+    // Admitted by the app's probe: past this thread's limit for a file held whole.
+    let _held = super::tiled_files::HeldWhole::at(1_000_000);
+    let path = saved_tiled_project(&dir);
+    let (mut s, release) = window_with_a_tiled_file(&dir, &path, false);
+    let held = logged(&s, "checks.tif");
+    let marks: Vec<_> = held.iter().map(|i| i.incomplete.as_deref()).collect();
+    assert_eq!(marks, [Some("read after the project showed: not listed")], "{held:?}");
+    release.send(()).unwrap();
+    frames_until_landed(&mut s);
+    assert!(raster(&s).tiled, "{:?}", raster(&s).error);
+    let landed = logged(&s, "checks.tif");
+    assert!(landed.len() == 1 && landed[0].incomplete.is_none() && landed[0].size.is_some(), "{landed:?}");
+    assert_eq!(logged(&s, "checks.tif.aux.xml").len(), 1);
+    let mut waiting = Session::new(Project::default());
+    waiting.run("project.open", &json!({"path": path})).unwrap();
+    assert!(raster(&waiting).tiled, "{:?}", raster(&waiting).error);
+    let inputs = |s: &Session| s.log.entries().filter(|e| e.command == "project.open").last().unwrap().inputs.clone();
+    assert_eq!(inputs(&s), inputs(&waiting));
+}
+
+/// One whose in-place read fails is listed once the whole read that follows lands (#5265).
+#[test]
+fn the_session_log_lists_a_tiled_file_read_whole_after_its_in_place_read_fails() {
+    let dir = dir("log-tiled-fallback");
+    let _held = super::tiled_files::HeldWhole::at(1_000_000);
+    let path = saved_tiled_project(&dir);
+    let (mut s, release) = window_with_a_tiled_file(&dir, &path, true);
+    let held = logged(&s, "checks.tif");
+    let marks: Vec<_> = held.iter().map(|i| i.incomplete.as_deref()).collect();
+    assert_eq!(marks, [Some("read after the project showed: not listed")], "{held:?}");
+    release.send(()).unwrap();
+    frames_until_landed(&mut s);
+    assert!(!raster(&s).tiled && raster(&s).data.is_some(), "{:?}", raster(&s).error);
+    let landed = logged(&s, "checks.tif");
+    assert!(landed.len() == 1 && landed[0].incomplete.is_none() && landed[0].size.is_some(), "{landed:?}");
+}
+
+/// One whose whole read is cancelled keeps the mark, with why (#5265).
+#[test]
+fn the_session_log_says_why_a_tiled_file_read_after_the_open_was_cancelled() {
+    let dir = dir("log-tiled-cancel");
+    let _held = super::tiled_files::HeldWhole::at(1_000_000);
+    let path = saved_tiled_project(&dir);
+    let (mut s, release) = window_with_a_tiled_file(&dir, &path, true);
+    raster(&s).cancel_overview();
+    release.send(()).unwrap();
+    frames_until_landed(&mut s);
+    let named = logged(&s, "checks.tif");
+    assert_eq!(named.len(), 1, "{named:?}");
+    let mark = named[0].incomplete.as_deref().unwrap_or_default();
+    assert!(mark.starts_with("read after the project showed: not listed (") && mark.contains("cancelled"), "{mark}");
+    assert!(named[0].size.is_none(), "{named:?}");
 }
 
 /// A project whose saved terrain block stands on `terrain.tif`, a DEM written again over Alaska

@@ -15,6 +15,9 @@ use crate::raster::Crs;
 use crate::raster::crs::CustomCrs;
 use crate::{DataError, Dataset, Field, FieldType, Geometry, GeometryType, ReadReport, Result, Value};
 
+mod charset;
+pub use charset::read_bytes;
+
 /// The most coordinates one object may hold.
 const MAX_COORDS: usize = 10_000_000;
 
@@ -176,41 +179,6 @@ fn ellipse(x1: f64, y1: f64, x2: f64, y2: f64) -> Geometry {
 
 const OBJECTS: &[&str] =
     &["POINT", "LINE", "PLINE", "REGION", "RECT", "ROUNDRECT", "ELLIPSE", "ARC", "TEXT", "NONE", "MULTIPOINT", "COLLECTION"];
-
-/// The text of a MIF or MID file in the character set the MIF's header names: Latin-1 files
-/// (`WindowsLatin1`, `ISO8859_1`, `Neutral`) are read as Windows-1252, as MapInfo writes them;
-/// UTF-8 as it is.
-fn decode(bytes: &[u8], charset: &str) -> String {
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        return s.to_string();
-    }
-    if matches!(charset.to_ascii_lowercase().as_str(), "windowslatin1" | "iso8859_1" | "neutral" | "") {
-        // Windows-1252's characters for 0x80–0x9F; the rest of the byte range is Latin-1.
-        const HIGH: [char; 32] = [
-            '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}', '\u{90}', '‘', '’', '“', '”',
-            '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
-        ];
-        return bytes
-            .iter()
-            .map(|&b| if (0x80..0xa0).contains(&b) { HIGH.get(usize::from(b - 0x80)).copied().unwrap_or('?') } else { char::from(b) })
-            .collect();
-    }
-    String::from_utf8_lossy(bytes).into_owned()
-}
-
-/// The character set a MIF's header names (`Charset "WindowsLatin1"`), if any.
-fn charset(mif: &[u8]) -> String {
-    let head = String::from_utf8_lossy(mif.get(..mif.len().min(4096)).unwrap_or(mif));
-    let lower = head.to_ascii_lowercase();
-    lower.find("charset").and_then(|i| head.get(i + 7..)).and_then(|rest| rest.split('"').nth(1)).map(str::to_string).unwrap_or_default()
-}
-
-/// Reads a MIF file's bytes and its MID's, decoded in the MIF's character set.
-pub fn read_bytes(mif: &[u8], mid: Option<&[u8]>, name: &str) -> Result<(Dataset, ReadReport)> {
-    let cs = charset(mif);
-    let mid = mid.map(|m| decode(m, &cs));
-    read(&decode(mif, &cs), mid.as_deref(), name)
-}
 
 /// Reads a MIF file and its MID rows (none when the `.mid` is missing).
 pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadReport)> {
@@ -459,21 +427,10 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
     if let (Some(_), Some(c)) = (&t, crs) {
         ds.held_in = c;
     }
-    let (mut lost, mut placed, mut beyond, mut null_text) = (0usize, 0usize, 0usize, Vec::new());
-    let (mut all, generation) = (rustgis_geom::Extent::EMPTY, crate::raster::crs::grid_generation());
+    let mut null_text = Vec::new();
+    let generation = crate::raster::crs::grid_generation();
     for (k, g) in geoms.into_iter().enumerate() {
         crate::progress::check()?;
-        // Kept as the file holds it; counted when it has no place in longitude/latitude.
-        if let (Some(t), Some(g)) = (&t, &g) {
-            let (e, ok) = crate::io::places_lonlat(g, t);
-            all = all.union(&e);
-            if ok {
-                placed += 1;
-                beyond += usize::from(e.beyond_lonlat());
-            } else {
-                lost += 1;
-            }
-        }
         let row = rows.get(k);
         let attrs = ds
             .fields
@@ -489,10 +446,13 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
             .collect();
         ds.push_next(g, attrs);
     }
-    if let (Some(_), Some(c)) = (&t, crs) {
-        ds.features.keep_lonlat_extent(c, generation, all);
-        report.messages.extend(crate::io::kept_unplaced_note("objects", lost, placed == 0, c));
-        report.messages.extend(crate::io::beyond_lonlat_note("objects", beyond, c));
+    // Kept as the file holds them; counted when they have no place in longitude/latitude, with
+    // the layer's box there, on threads once there are many.
+    if let (Some(t), Some(c)) = (&t, crs) {
+        let counted = crate::ReadPlaces::by(&ds.features, |g| crate::io::places_lonlat(g, t))?;
+        ds.features.keep_lonlat_extent(c, generation, counted.all);
+        report.messages.extend(crate::io::kept_unplaced_note("objects", counted.unplaced, counted.placed == 0, c));
+        report.messages.extend(crate::io::beyond_lonlat_note("objects", counted.beyond, c));
     }
     report.messages.extend(crate::source::null_text_note(&ds.fields, &null_text));
     ds.geometry_type = crate::io::dominant_type(&ds);

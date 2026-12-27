@@ -10,7 +10,7 @@ mod transform;
 use super::{Action, Batch, Editor, Element, NodeId, Object, ObjectId, Position};
 pub use direction::{Reversal, TagChange};
 pub use route::Visit;
-use rustgis_data::osm::model::{Metadata, Snapshot};
+use rustgis_data::osm::model::{Member, Metadata, Snapshot};
 pub use snap::EdgeSnap;
 use std::collections::{BTreeMap, BTreeSet};
 pub use transform::{Transform, transform};
@@ -25,21 +25,65 @@ pub enum Vertex {
 pub enum Operation {
     Point(Position),
     SnapPoint(EdgeSnap),
-    Connect { node: NodeId, original: Position, edge: EdgeSnap },
-    ResolveMerge { source: NodeId, keep: NodeId, choices: BTreeMap<String, String> },
+    Connect {
+        node: NodeId,
+        original: Position,
+        edge: EdgeSnap,
+    },
+    ResolveMerge {
+        source: NodeId,
+        keep: NodeId,
+        choices: BTreeMap<String, String>,
+    },
     Draw(Vec<Vertex>),
     Area(Vec<Vertex>),
-    Extend { way: i64, start: bool, points: Vec<Vertex> },
-    Insert { way: i64, at: usize, point: Vertex },
-    Remove { way: i64, at: usize },
+    Extend {
+        way: i64,
+        start: bool,
+        points: Vec<Vertex>,
+    },
+    Insert {
+        way: i64,
+        at: usize,
+        point: Vertex,
+    },
+    Remove {
+        way: i64,
+        at: usize,
+    },
     Delete(ObjectId),
-    Disconnect { way: i64, at: usize },
-    Merge { source: NodeId, keep: NodeId },
-    Split { way: i64, at: usize },
-    Cuts { way: i64, at: Vec<usize>, visits: Vec<Visit> },
-    RouteSplit { way: i64, at: usize, visits: Vec<Visit> },
-    Join { way: i64, other: i64 },
+    Disconnect {
+        way: i64,
+        at: usize,
+    },
+    Merge {
+        source: NodeId,
+        keep: NodeId,
+    },
+    Split {
+        way: i64,
+        at: usize,
+    },
+    Cuts {
+        way: i64,
+        at: Vec<usize>,
+        visits: Vec<Visit>,
+    },
+    RouteSplit {
+        way: i64,
+        at: usize,
+        visits: Vec<Visit>,
+    },
+    Join {
+        way: i64,
+        other: i64,
+    },
     Reverse(i64),
+    /// A new relation. Its members have to be loaded.
+    Relate {
+        tags: Vec<(String, String)>,
+        members: Vec<Member>,
+    },
 }
 
 fn live(data: &Snapshot, id: ObjectId) -> Result<&Object, String> {
@@ -178,6 +222,29 @@ impl Editor {
                 ObjectId::Node(n)
             }
             Operation::Point(p) => ObjectId::Node(add(p)?),
+            Operation::Relate { tags, members } => {
+                if members.len() > 32000 {
+                    return Err("A relation holds at most 32000 members".into());
+                }
+                for m in &members {
+                    live(data, m.target)?;
+                }
+                let texts = tags.iter().flat_map(|(k, v)| [k, v]).chain(members.iter().filter_map(|m| m.role.as_ref()));
+                if !texts.into_iter().all(|t| rustgis_data::osm::tags::valid_text(t))
+                    || tags.iter().any(|(k, _)| k.is_empty())
+                    || tags.iter().map(|(k, _)| k).collect::<BTreeSet<_>>().len() != tags.len()
+                {
+                    return Err("The tags or roles can't be written as OSM XML".into());
+                }
+                let mut id = -1;
+                while data.get(ObjectId::Relation(id)).is_some() || data.parents(ObjectId::Relation(id)).next().is_some() {
+                    id -= 1;
+                }
+                let mut relation = created(Element::Relation { id, members });
+                relation.tags = tags;
+                put(&mut batch, relation);
+                ObjectId::Relation(id)
+            }
             Operation::Delete(id) => {
                 if matches!(id, ObjectId::Relation(_)) || data.parents(id).any(|p| active(data, p.parent)) {
                     return Err("Remove loaded references before deleting a node or way".into());
@@ -403,7 +470,7 @@ impl Editor {
                 };
                 let (mut original, parts) = route::parts(data, way, &cuts)?;
                 let mut ids = vec![way];
-                for (i, nodes) in parts.into_iter().enumerate() {
+                for (i, nodes) in parts.iter().cloned().enumerate() {
                     if i == 0 {
                         original.element = Element::Way { id: way, nodes };
                     } else {
@@ -414,7 +481,7 @@ impl Editor {
                         put(&mut batch, part);
                     }
                 }
-                route::stage(data, way, &cuts, &ids, &visits, &mut batch)?;
+                route::stage(data, way, &cuts, &parts, &ids, &visits, &mut batch)?;
                 put(&mut batch, original);
                 ObjectId::Way(*ids.last().ok_or("Missing split part")?)
             }

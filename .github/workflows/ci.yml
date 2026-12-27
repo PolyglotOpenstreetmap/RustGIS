@@ -190,10 +190,10 @@ jobs:
                   if ! grep -zqE '^(Cargo\.lock|(.*/)?Cargo\.toml|deny\.toml|about\.toml|xtask/src/(main|notices)\.rs|(.*/)?THIRD-PARTY-LICENSES\.txt|\.github/scripts/[^/]+\.py|\.github/workflows/ci\.yml|crates/map/src/color/(scientific|matplotlib)\.rs|crates/tiles/src/(symbols|style)\.rs|crates/data/src/(raster/crs|esripbf)\.rs)$|^third-party/' "$changed_file" && ! grep -ziqE '(^|/)\.cargo(/|$)' "$changed_file"; then
                     licenses=false
                   fi
-                  # Project schema derives live in geom, data, engine project/schema files, and
-                  # group_file.rs (LAYER_GROUP in CAPABILITIES), plus any diff touching `schemars`
-                  # or `feature = "schema"`. Always runs on push to main and ci:full.
-                  if ! grep -zqE '^(crates/geom/src/lib\.rs|crates/data/src/(lib|date|geometry|value|raster/crs)\.rs|crates/engine/src/(lib|project|project_capabilities|schema)\.rs|crates/engine/src/project/|crates/engine/src/cmd/group_file\.rs|crates/engine/examples/project_schema\.rs|crates/(geom|data|engine)/Cargo\.toml|schema/|Cargo\.(toml|lock)$|rust-toolchain|xtask/src/main\.rs$|\.github/workflows/ci\.yml$)' "$changed_file" \
+                  # Project schema derives live in geom, data (crs_block.rs too), engine project/schema
+                  # files, and group_file.rs (LAYER_GROUP in CAPABILITIES), plus any diff touching
+                  # `schemars` or `feature = "schema"`. Always runs on push to main and ci:full.
+                  if ! grep -zqE '^(crates/geom/src/lib\.rs|crates/data/src/(lib|crs_block|date|geometry|geometry_limit|row_access|value|raster/crs)\.rs|crates/engine/src/(lib|project|project_capabilities|schema)\.rs|crates/engine/src/project/|crates/engine/src/cmd/group_file\.rs|crates/engine/examples/project_schema\.rs|crates/(geom|data|engine)/Cargo\.toml|schema/|Cargo\.(toml|lock)$|rust-toolchain|xtask/src/main\.rs$|\.github/workflows/ci\.yml$)' "$changed_file" \
                     && [ -z "$(git diff -G 'feature = "schema"|schemars' --name-only "$fork_point" HEAD -- crates/ 2>/dev/null)" ]; then
                     schema=false
                   fi
@@ -203,9 +203,11 @@ jobs:
                   if ! grep -zqE '^(apps/rustgis-web/|Cargo\.lock$|rust-toolchain|xtask/src/main\.rs$|\.github/workflows/ci\.yml$)' "$changed_file"; then
                     wasm_browser=false
                   fi
-                  # GDAL/DuckDB second pass runs on PRs touching GDAL/DuckDB/external/reload paths,
+                  # GDAL/DuckDB second pass runs on PRs touching GDAL/DuckDB/external/reload paths, the
+                  # vector and raster writers (GDAL and DuckDB read their files: export/other_programs.rs,
+                  # raster/read_by_gdal.rs, publish/other_programs.rs),
                   # engine tests, or any diff touching `test_runs(`, plus every push to main and nightly.
-                  if ! grep -zqE '^(crates/data/src/(source/(gdal|duckdb|external)|raster/gdal|filegdb)|crates/engine/src/(cmd/|project|sources|tests)|crates/engine/tests/|Cargo\.lock$|rust-toolchain|\.github/(scripts/(gdal-duckdb|install-gdal-duckdb)|workflows/(ci|test-rust)\.yml))' "$changed_file" \
+                  if ! grep -zqE '^(crates/data/src/(source/(gdal|duckdb|external|fgb|geojson|gpkg|parquet|shp)|raster/|dbf|filegdb|export|publish|formats|interop|io[./]|sqlite|xml|wkb|zip\.|date|value)|crates/engine/src/(cmd/|project|sources|tests)|crates/engine/tests/|Cargo\.lock$|rust-toolchain|\.github/(scripts/(gdal-duckdb|install-gdal-duckdb)|workflows/(ci|test-rust)\.yml))' "$changed_file" \
                     && [ -z "$(git diff -G 'test_runs[[:space:]]*\(' --name-only "$fork_point" HEAD -- crates/data crates/engine 2>/dev/null)" ]; then
                     programs=false
                   fi
@@ -478,6 +480,8 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          # PostGIS restores the same dependencies with matching RUSTFLAGS and debug level.
+          shared-key: schema
           # Only main saves the cache (see test-rust.yml).
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # The committed schema matches the types the project is saved from, and the fixture projects
@@ -522,6 +526,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          # The schema example builds engine's dev-dependencies without the apps' extra
+          # features. Let Cargo rebuild any differences for the standalone integration test.
+          shared-key: schema
           save-if: false
       - name: Run live PostGIS integration tests
         env:

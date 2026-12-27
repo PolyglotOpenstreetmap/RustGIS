@@ -612,6 +612,9 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     if kind != "legend" && gives(p, "hiddenClasses") {
         return Err(ONLY_LEGEND_HIDDEN_CLASSES.into());
     }
+    if kind != "legend" && gives(p, "classDetails") {
+        return Err(ONLY_LEGEND_CLASS_DETAILS.into());
+    }
     if kind != "legend" && gives(p, "headings") {
         return Err(ONLY_LEGEND_HEADINGS.into());
     }
@@ -771,6 +774,11 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                 None => HiddenClasses::default(),
             };
             let headings = LegendHeadings::new(legend_headings(s, (l, frame), &[], p)?.unwrap_or_default());
+            let class_details = match legend_class_details(s, (l, frame), p)? {
+                Some(given) => with_class_details(&ClassDetails::default(), given)?,
+                None => ClassDetails::default(),
+            };
+            titles_beside_labels(p, &class_labels, &class_details)?;
             let patches = match legend_patches(s, (l, frame), &LegendPatches::NONE, p)? {
                 Some(given) => with_patches(&LegendPatches::default(), given)?,
                 None => LegendPatches::default(),
@@ -814,6 +822,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                     class_labels,
                     hidden_classes,
                     headings,
+                    class_details,
                     patches,
                     show_counts,
                     subtitle,
@@ -1177,7 +1186,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             e.set_rotation(turn);
         }
     }
-    if l.element(id).is_some_and(|e| tells_legend_fit(&e.kind, p)) {
+    if tells_legend_fit(s, i, id, p, true) {
         say_legend_fit(s, i, id);
     }
     if kind == "legend" {
@@ -1666,6 +1675,7 @@ const ADD_LEGEND_KEYS: &[&str] = &[
     "classLabels",
     "hiddenClasses",
     "headings",
+    "classDetails",
     "patches",
     "textSize",
     "fit",

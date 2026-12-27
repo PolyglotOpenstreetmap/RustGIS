@@ -338,8 +338,8 @@ fn lock() -> std::sync::MutexGuard<'static, Cache> {
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static CLEARS: AtomicU64 = AtomicU64::new(0);
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
-/// The [`mbtiles::epoch`](crate::mbtiles::epoch) of the latest [`sign_out`]: an answer to a read
-/// asked for before it is not kept ([`land`]).
+/// The [`mbtiles::epoch`](crate::mbtiles::epoch) of the latest [`sign_out`] (a sign-in calls it
+/// too): an answer to a read asked for before it is not kept ([`land`]).
 static SIGNED_OUT: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum per-resource archive epochs kept before reclaiming the oldest half into `floor`.
@@ -1648,18 +1648,25 @@ pub fn clear() {
     notify();
 }
 
-/// Forgets everything, as [`clear`], at the sign-out of a login the downloads use without a
-/// binding of their own (Earthdata, ArcGIS, Copernicus). A read under way with it that answers
-/// after this is not kept either, as [`login_gone`] does for a service login.
+/// Forgets everything, as [`clear`], when a login the downloads use without a binding of their
+/// own (Earthdata, ArcGIS, Copernicus, Earth Engine, S3) or an S3 endpoint ends, or a sign-in may replace it. A read
+/// under way that answers after this is not kept either, as [`login_gone`] does for a service
+/// login.
 pub fn sign_out() {
     // Before the clear: an answer that lands between the two is dropped, one before goes with it.
     SIGNED_OUT.fetch_max(crate::mbtiles::next_epoch(), Ordering::SeqCst);
     clear();
 }
 
+/// A sign-out recorded and its clear not yet run: what a read landing between the two sees.
+#[cfg(test)]
+pub(crate) fn record_sign_out() {
+    SIGNED_OUT.fetch_max(crate::mbtiles::next_epoch(), Ordering::SeqCst);
+}
+
 /// Whether a read asked for at `asked_at` (an [`mbtiles::epoch`](crate::mbtiles::epoch)) began
 /// before the latest [`sign_out`].
-fn signed_out_since(asked_at: u64) -> bool {
+pub(crate) fn signed_out_since(asked_at: u64) -> bool {
     asked_at < SIGNED_OUT.load(Ordering::SeqCst)
 }
 
@@ -4636,6 +4643,20 @@ mod native {
         resp.headers().get("retry-after").and_then(|v| v.to_str().ok())
     }
 
+    /// Whether `text` repeats one of `secrets`, or any active login's, also in the ways a server may
+    /// spell a value: with its `%XX` escapes (any case of hex digit) and its JSON string escapes read,
+    /// in either order.
+    fn spells_a_secret(text: &str, secrets: &[String]) -> bool {
+        let echoed = |t: &str| crate::logins::scrub(t) != t || secrets.iter().any(|s| repeats(t, s));
+        let decoded = rustgis_data::address::percent_decode(text);
+        let unescaped = json_unescaped(text);
+        echoed(text)
+            || echoed(&decoded)
+            || echoed(&unescaped)
+            || echoed(&json_unescaped(&decoded))
+            || echoed(&rustgis_data::address::percent_decode(&unescaped))
+    }
+
     /// An answer with an error status (#509): its kept headers and the start of its body. One that
     /// repeats a secret the request carried (`secrets`, or any active login's) is dropped whole, not
     /// masked: a server that echoes a credential may echo it in a form no pattern matches. The body
@@ -4659,16 +4680,11 @@ mod native {
         let read = Wanted(resp.body_mut().as_reader().take(crate::failure::MAX_BODY), None).read_to_end(&mut body);
         let whole = read.is_ok() && super::check_current().is_ok();
         let text = String::from_utf8_lossy(&body);
-        let echoed = |t: &str| crate::logins::scrub(t) != t || secrets.iter().any(|s| repeats(t, s));
         let answered = Failure::answered("", status, &headers, &body).sent_as(USER_AGENT);
-        // Each text is also read the ways a server may spell a value: with its `%XX` escapes (any case of hex
-        // digit) and its JSON string escapes read. The excerpt and its text are checked as they would be
-        // shown too: a page's character references (`&amp;`) are decoded for it, its markup flattened and its
-        // spaces collapsed, and the shown text, which drops `( )`, is read again.
-        let spelled = |t: &str| {
-            let decoded = rustgis_data::address::percent_decode(t);
-            echoed(t) || echoed(&decoded) || echoed(&json_unescaped(t)) || echoed(&json_unescaped(&decoded))
-        };
+        // The excerpt and its text are checked as they would be shown too: a page's character references
+        // (`&amp;`) are decoded for it, its markup flattened and its spaces collapsed, and the shown text,
+        // which drops `( )`, is read again.
+        let spelled = |t: &str| spells_a_secret(t, secrets);
         // A kept header as the diagnostics write it, `name: value`, so a secret that is that whole line counts too.
         let kept = crate::failure::KEPT_HEADERS.iter().filter_map(|k| answered.header(k).map(|v| format!("{k}: {v}")));
         if spelled(&text)
@@ -4871,7 +4887,8 @@ mod native {
     /// - An ArcGIS sign-in's token goes to the portal and the servers it covers, asked for at each
     ///   hop like Earthdata's, unless the connection's own ArcGIS token applies ([`implicit_arcgis`]).
     /// - An Earth Engine sign-in's token goes to the tiles of its project's maps only, asked for at
-    ///   each hop and renewed first like Copernicus's, its refusal status-only too.
+    ///   each hop and renewed first like Copernicus's; its refusal gives Earth Engine's message, or
+    ///   the status alone when that repeats a secret in any spelling.
     pub(super) fn sign_ins(bare: bool, login: Option<&crate::logins::Applied>, at: &str) -> Vec<(&'static str, String, bool)> {
         let mut out = Vec::new();
         if bare {
@@ -5127,6 +5144,19 @@ mod native {
                 // An Earth Engine map's tile refused, or its map gone (not a routine missing tile).
                 if !bare && let Some(message) = crate::ee_maps::tile_refused(&at, status) {
                     return Err(Failure::without_answer("", message.to_string(), Reason::Status(status)));
+                }
+                // Another refusal of one: a computation that failed is found out here, as its map is
+                // made before anything is computed (#5550), so Earth Engine's message is kept.
+                if !bare && status >= 400 && crate::ee_maps::map_tile_project(&at).is_some() {
+                    use std::io::Read;
+                    let mut body = Vec::new();
+                    // Cut short, it isn't JSON: the status alone is said.
+                    let _ = Wanted(resp.body_mut().as_reader().take(crate::failure::MAX_BODY), None).read_to_end(&mut body);
+                    let text = String::from_utf8_lossy(&body);
+                    let repeats = spells_a_secret(&text, &secrets) || spells_a_secret(&text.replace('\\', ""), &secrets);
+                    let message = crate::ee_maps::refusal(status, if repeats { &[][..] } else { &body[..] });
+                    let message = crate::failure::with_retry_after(message, status, retry_after_header(&resp));
+                    return Err(Failure::without_answer("", message, Reason::Status(status)));
                 }
                 // A store that serves ranges but not the last bytes by their count (GitHub's release
                 // files, on Azure storage, answer `bytes=-n` with 501): the file's length from a
@@ -6261,7 +6291,9 @@ mod tests {
 
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let e = download_blocking(&format!("http://{closed}/parcels-4972.fgb")).unwrap_err();
-        let words = e.strip_prefix("[error.network-unreachable] ").unwrap_or_default();
+        let failure = rustgis_data::error::Fail::from_legacy(e.as_str());
+        assert_eq!(failure.code(), Some(ErrorCode::NetworkUnreachable), "{e}");
+        let words = failure.body();
         assert!(!words.is_empty() && ErrorCode::from_message(words).is_none(), "{e}");
         assert_eq!(kinds(), [NetworkKind::Connection]);
 
@@ -6301,7 +6333,9 @@ mod tests {
         use rustgis_data::error::ErrorCode;
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let e = post_json_named_blocking_with_origin(&format!("http://{closed}/search"), "{}").unwrap_err();
-        let words = e.strip_prefix("[error.network-unreachable] ").unwrap_or_default();
+        let failure = rustgis_data::error::Fail::from_legacy(e.as_str());
+        assert_eq!(failure.code(), Some(ErrorCode::NetworkUnreachable), "{e}");
+        let words = failure.body();
         assert!(!words.is_empty() && ErrorCode::from_message(words).is_none(), "{e}");
         let e = post_named_blocking(&format!("http://{closed}/apply"), Body::Json("{}"), std::time::Duration::from_secs(5)).unwrap_err();
         assert!(e.starts_with("[error.network-unreachable] "), "{e}");
@@ -9328,6 +9362,62 @@ Connection: close
         wait(timeout);
         server.join().unwrap();
         assert!(matches!(get(&url, Want::Json), State::Ready(p) if matches!(p.as_ref(), Payload::Json(v) if v["read"] == 1)));
+        clear();
+    }
+
+    /// Starting, replacing or ending a signing S3 login forgets what was read before it (#5701).
+    /// So does an anonymous one with its own endpoint, which says where an address is read from;
+    /// one without reads what no connection reads.
+    #[test]
+    fn what_an_ended_s3_login_read_is_forgotten() {
+        use crate::s3::{Connection, Credentials};
+        let _turn = turn();
+        let login = |name: &str, key: Option<&str>| Connection {
+            name: name.into(),
+            endpoint: None,
+            region: String::new(),
+            buckets: vec!["ended-login".into()],
+            credentials: key.map(|key| Credentials { access_key_id: key.into(), secret_access_key: "secret".into(), session_token: None }),
+        };
+        let url = "s3://ended-login/read.json";
+        let read = || store_from(url, Entry::Ready(Arc::new(Payload::Json(serde_json::json!({}))), 2, None), crate::address::Reach::Local);
+        let (name, binding) = ("ended-login", "00000000000057a1");
+
+        read();
+        crate::s3::connect(login(name, Some("FIRSTKEY"))).unwrap();
+        assert!(peek(url).is_none(), "read before the first login");
+        read();
+        crate::s3::connect(login(name, Some("FIRSTKEY"))).unwrap();
+        assert!(peek(url).is_some(), "the same login again changes nothing");
+        crate::s3::connect(login(name, Some("OTHERKEY"))).unwrap();
+        assert!(peek(url).is_none(), "other keys");
+        read();
+        assert!(crate::s3::disconnect(name));
+        assert!(peek(url).is_none(), "disconnected");
+
+        read();
+        crate::s3::connect_saved(login(name, Some("FIRSTKEY")), binding, "c1").unwrap();
+        assert!(peek(url).is_none(), "read before a saved login");
+        read();
+        crate::s3::connect_saved(login(name, Some("OTHERKEY")), binding, "c1").unwrap();
+        assert!(peek(url).is_none(), "a saved login with other keys");
+        read();
+        crate::s3::connect_saved(login("ended-login-renamed", Some("OTHERKEY")), binding, "c1").unwrap();
+        assert!(peek(url).is_none(), "a saved login under another name");
+        assert!(crate::s3::disconnect("ended-login-renamed"));
+
+        read();
+        crate::s3::connect(login(name, None)).unwrap();
+        assert!(peek(url).is_some(), "an anonymous connection starting");
+        assert!(crate::s3::disconnect(name));
+        assert!(peek(url).is_some(), "an anonymous connection ending");
+
+        let elsewhere = Connection { endpoint: Some("http://127.0.0.1:9".into()), ..login(name, None) };
+        crate::s3::connect(elsewhere).unwrap();
+        assert!(peek(url).is_none(), "an anonymous endpoint starting");
+        read();
+        assert!(crate::s3::disconnect(name));
+        assert!(peek(url).is_none(), "an anonymous endpoint ending");
         clear();
     }
 

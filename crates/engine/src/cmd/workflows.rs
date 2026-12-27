@@ -5,15 +5,15 @@
 use std::collections::HashMap;
 
 use rustgis_analysis::{network, rasterops};
-use rustgis_data::error::ErrorCode;
+use rustgis_data::error::{ErrorCode, Fail};
 #[cfg(not(target_arch = "wasm32"))]
 use rustgis_data::raster::pam;
 use rustgis_data::raster::{Crs, Raster};
-use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Attr};
+use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Attr, ValueRef};
 use rustgis_geom::{Coord, Extent};
 use serde_json::{Value, json};
 
-use super::{b, f, ps};
+use super::{b, f, field_param, ps};
 use crate::project::{Model, ModelStep};
 use crate::{CmdResult, CommandSpec as C, OffTheWindow, OnACopy, Session};
 
@@ -87,11 +87,11 @@ pub fn commands() -> Vec<C> {
         C::new("raster.function", "Raster Functions", "Analyze › Raster", raster_function).inputs(function_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .raster("Raster Functions", function_work)
             .params(
-            r#"{"layer": raster name|id, "function": "slope"|"aspect"|"hillshade"|"ndvi"|"bandMath"|"remap"|"threshold"|"resample", "units"?: "degrees"|"percent" (slope only; default degrees; percent is 100 × tan(angle in radians)), "method"?: "planar"|"ground" (slope, aspect, hillshade; default planar; ground scales each row's cell size by the Mercator ground scale at its row centre on Mercator DEMs), "band"?: 1-based, "expression"?: "(b4-b3)/(b4+b3)" (bandMath's own raster calculator, not the field expression language: bands, functions, comparisons, con/setnull/isnull/nodata, 'layer', 'layer'.b2), "resampling"?: "nearest"|"bilinear"|"cubic"|"average"|"mode" (bandMath: how other layers on a different grid or coordinate system are resampled onto layer's grid; default nearest for integer rasters, bilinear otherwise), "ranges"?: [[lo, hi, value]] (lo inclusive, hi exclusive; [21, 22, 1] maps integer class 21 to 1), "value"?: number, "keep"?: bool (remap: keep unmatched cells), "nir"?, "red"?: band numbers (ndvi; default 4 and 3), "azimuth"?, "altitude"?, "zFactor"?, "target"?: raster (resample onto its grid), "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#,
+            r#"{"layer": raster name|id, "function": "slope"|"aspect"|"hillshade"|"ndvi"|"bandMath"|"remap"|"threshold"|"resample", "units"?: "degrees"|"percent" (slope only; default degrees; percent is 100 × tan(angle in radians)), "method"?: "planar"|"ground" (slope, aspect, hillshade; default planar; ground scales each row's cell size by the Mercator ground scale at its row centre on Mercator DEMs), "computeEdges"?: bool (slope, aspect, hillshade; default true: a cell beside no-data takes the centre height for each missing neighbour and one on the raster's edge the clamped edge's, and a notice counts them; false leaves such cells without a value, as gdaldem does by default), "band"?: 1-based, "expression"?: "(b4-b3)/(b4+b3)" (bandMath's own raster calculator, not the field expression language: bands, functions, comparisons, con/setnull/isnull/nodata, 'layer', 'layer'.b2), "resampling"?: "nearest"|"bilinear"|"cubic"|"average"|"mode" (bandMath: how other layers on a different grid or coordinate system are resampled onto layer's grid; default nearest for integer rasters, bilinear otherwise), "ranges"?: [[lo, hi, value]] (lo inclusive, hi exclusive; [21, 22, 1] maps integer class 21 to 1), "value"?: number, "keep"?: bool (remap: keep unmatched cells), "nir"?, "red"?: band numbers (ndvi; default 4 and 3), "azimuth"?, "altitude"?, "zFactor"?, "target"?: raster (resample onto its grid), "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#,
         ),
         C::new("raster.functionChain", "Function Editor", "Analyze › Raster", function_chain).inputs(chain_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .raster("Function Editor", function_chain_work)
-            .params(r#"{"layer": raster name|id, "steps": [{"function", "id"?: step output name (unique in chain), "input"?: earlier step id|raster name|id (default: previous step's output, or layer for step 1), … (as raster.function; slope units: "degrees" (default) or "percent"; terrain method: "planar" (default) or "ground"; bandMath quoted names resolve to earlier step ids before raster layers)}], "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#),
+            .params(r#"{"layer": raster name|id, "steps": [{"function", "id"?: step output name (unique in chain), "input"?: earlier step id|raster name|id (default: previous step's output, or layer for step 1), … (as raster.function; slope units: "degrees" (default) or "percent"; terrain method: "planar" (default) or "ground"; "computeEdges": false leaves cells beside no-data or the raster's edge empty; bandMath quoted names resolve to earlier step ids before raster layers)}], "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#),
         C::new("analysis.suitability", "Suitability Modeler", "Analyze › Workflows", suitability).inputs(suitability_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .raster("Suitability Modeler", suitability_work)
             .params(
@@ -116,15 +116,20 @@ pub fn commands() -> Vec<C> {
             .roles(&[])
             .effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
+            .scoped_read(crate::ScopedRead::Native)
             .read_ahead("Network Analysis", true, |s, p, _| route_ahead(s, p).map(Into::into))
             .params(
-                r#"{"layer": line network, "from": [lon, lat], "to": [lon, lat], "costField"?: field, "snapDistance"?: metres, "name"?: output}"#,
+                r#"{"layer": line network, "from": [lon, lat], "to": [lon, lat], "costField"?: field, "connect"?: "Any vertex" (default) | "Line ends" (lines join only where both end), "levelField"?: field (each line's level, 0 when empty: lines at different levels join only where both end), "snapDistance"?: metres, "name"?: output}"#,
             ),
         C::new("analysis.neighborhood", "Neighborhood Explorer", "Analyze › Workflows", neighborhood).roles(&[]).effects(crate::policy::Effects::NONE)
             .view()
             .params(r#"{"lon", "lat", "radius": metres, "layers"?: [names], "select"?: bool}"#),
-        C::new("analysis.simulate", "Simulation", "Analyze › Workflows", simulate).roles(&[]).effects(crate::policy::Effects::NONE).params(
-            r#"{"layer": polygons, "count"?: points per polygon, "seed"?: number, "field"?: numeric field (count per polygon from it, scaled by "rate"), "rate"?: number, "name"?: output}"#,
+        C::new("analysis.simulate", "Simulation", "Analyze › Workflows", simulate).roles(&[]).effects(crate::policy::Effects::NONE)
+            .on_a_copy(OnACopy::UnlessItTouchesFiles)
+            .scoped_read(crate::ScopedRead::Native)
+            .read_ahead("Simulation", true, |s, p, _| simulate_ahead(s, p).map(Into::into))
+            .params(
+            r#"{"layer": polygons, "count"?: points per polygon (default 100: above 100000 is capped at 100000, with a notice), "seed"?: number, "field"?: numeric field (count per polygon from it, scaled by "rate", also at most 100000), "rate"?: number, "name"?: output}"#,
         ),
         C::new("data.profile", "Data Engineering", "Analyze › Workflows", |s, p| {
             // All resident rows: completeness profiling is independent of map filters/selection.
@@ -135,17 +140,19 @@ pub fn commands() -> Vec<C> {
                 .map(|f| json!({"field": f.name, "type": f.ty, "count": f.count, "nulls": f.nulls, "distinct": f.distinct, "truncated": f.truncated, "min": f.min, "max": f.max, "mean": f.mean, "top": f.top}))
                 .collect();
             let answer = json!({"layer": ds.name, "features": ds.features.len(), "fields": rows});
+            say_profile_left_out(s, id, profile_left_out(feature_ds(s, p)?));
             // The features profiled are the part of a layer read in place that was read for the view.
             super::select::say_streamed_checked(s, id, super::select::Checked::Analysis);
             Ok(answer)
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .view()
-        .params(r#"{"layer"?}"#),
+        .params(r#"{"layer"?} → a notice when a numeric field's min, max and mean leave out values that aren't finite numbers: NaN, infinity, or text that isn't a number"#),
         C::new("data.explore", "Exploratory Analysis", "Analyze › Workflows", explore).roles(&[]).effects(crate::policy::Effects::NONE)
             .view()
-            .params(r#"{"layer"?, "fields"?: [numeric fields], "bins"?: number} → only the features the layer's definition query keeps, reporting rows, definitionQuery and hiddenByQuery (and a notice when rows are left out)"#),
+            .params(r#"{"layer"?, "fields"?: [numeric fields], "bins"?: number} → only the features the layer's definition query keeps, reporting rows, definitionQuery and hiddenByQuery (and a notice when rows are left out, or values that aren't finite numbers: NaN, infinity, or text that isn't a number)"#),
         C::new("data.similar", "Embeddings", "Analyze › Workflows", super::similar::run).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
+            .scoped_read(crate::ScopedRead::Native)
             .read_ahead("Find Similar", true, |s, p, _| Ok(super::similar::ahead(s, p).into()))
             .params(r#"{"layer"?, "row"?: number (zero-based whole number; selected feature when omitted or null), "fields"?: [numeric fields], "count"?: number (whole number 1 to 1000; default 10), "select"?: bool}"#),
         C::new("data.convert", "Data Interop", "Analyze › Workflows", convert).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
@@ -153,6 +160,39 @@ pub fn commands() -> Vec<C> {
             .view()
             .params(r#"{"layer"?, "format": "geojson"|"csv"|"kml"|"gpx"|"wkt", "path"?: file (the text is returned without one), "nameField"?: field}"#),
     ]
+}
+
+/// A value a numeric field's statistics leave out, by the rule of `table.statistics`' `skipped`:
+/// NaN, infinity or text that isn't a number. Blank text is empty, as null is.
+fn left_out(v: ValueRef<'_>) -> bool {
+    v.as_f64().is_none() && !v.is_null() && !super::table_stats::is_empty_text(v)
+}
+
+/// The numeric fields whose `min`, `max` and `mean` in `data.profile` leave values out, with how
+/// many each does. Other fields are profiled as they are, so nothing of theirs is lost.
+fn profile_left_out(ds: &Dataset) -> Vec<(String, usize)> {
+    let numeric = ds.fields.iter().enumerate().filter(|(_, f)| f.ty.is_numeric());
+    numeric
+        .map(|(fi, f)| (f.name.clone(), (0..ds.features.len()).filter(|r| left_out(ds.value(*r, fi))).count()))
+        .filter(|(_, n)| *n > 0)
+        .collect()
+}
+
+fn say_profile_left_out(s: &mut Session, id: u32, affected: Vec<(String, usize)>) {
+    if affected.is_empty() {
+        return;
+    }
+    let Some(layer) = s.map().layer(id).map(|l| l.name.clone()) else { return };
+    use crate::notice_text::NoticeText;
+    let count = affected.iter().map(|(_, n)| n).sum::<usize>().to_string();
+    let names = NoticeText::list_capped(affected.iter().map(|(name, _)| format!("'{name}'").into()).collect());
+    s.notify_loss(
+        rustgis_data::loss::LossCode::DroppedValue,
+        NoticeText::format(
+            "{layer}: {count} value(s) in {fields} that aren't finite numbers (NaN, infinity or other text) left out of the min, max and mean",
+            [("layer", layer.into()), ("count", count.into()), ("fields", names)],
+        ),
+    );
 }
 
 fn feature_ds<'a>(s: &'a Session, p: &Value) -> Result<&'a Dataset, String> {
@@ -190,7 +230,8 @@ pub(crate) struct Input {
 impl Input {
     fn from_layer(l: &rustgis_map::Layer, missing: impl Fn() -> String) -> Result<Input, String> {
         let rl = l.raster.as_ref().ok_or_else(&missing)?;
-        let held = super::raster::pixels_of(Some(rl), &l.name, missing)?;
+        let held =
+            super::raster::pixels_of(Some(rl), &l.name, "planning the source read and keeping the displayed grid as a fallback", missing)?;
         let file = rl.path.clone().filter(|_| rl.tiled);
         Ok(Input { held, layer: l.id, layer_name: l.name.clone(), file, open_guard: rl.open_guard.clone() })
     }
@@ -928,7 +969,7 @@ fn installed(mut layer: rustgis_map::RasterLayer, dest: &std::path::Path) -> rus
     if layer.path.as_deref().map(std::path::Path::new) == Some(dest)
         && let (Some(revision), Some(data)) = (rustgis_data::raster::FileRevision::of(dest), layer.data.as_mut())
     {
-        std::sync::Arc::make_mut(data).set_embedded_source_revision(revision);
+        data.update("recording the installed file's revision", |raster| raster.set_embedded_source_revision(revision));
     }
     layer
 }
@@ -2019,23 +2060,108 @@ fn ahead_on_copy_with_sql(
     })
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    /// Memory budget override for queued SQL step preparation under test so small fixtures can
+    /// exercise the cap without allocating tens of megabytes (#5201).
+    pub(crate) static SQL_PREPARE_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+/// Runs `f` with the queued SQL preparation memory budget set to `limit` bytes on this thread;
+/// restores the previous setting on return or unwind (#5201).
+pub(crate) fn with_sql_prepare_budget<T>(limit: usize, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SQL_PREPARE_BUDGET.with(|cell| cell.set(self.0));
+        }
+    }
+    let previous = SQL_PREPARE_BUDGET.with(|cell| cell.replace(Some(limit)));
+    let _restore = Restore(previous);
+    f()
+}
+
+/// Memory budget for materialized non-streamed `layer.addSql` datasets held simultaneously while
+/// preparing queued script or task SQL steps off the window thread (#5201).
+///
+/// The check runs before each step without pre-estimating query output size, so the first step is
+/// never capped and the step that crosses the budget is still kept in full: admitted materialized
+/// data can reach the budget plus one step. Once the budget is reached, steps that explicitly pass
+/// `"stream": false` are refused before running, while `"stream": true` and automatic-streaming
+/// (omitted `"stream"`) steps still run; if one materializes anyway (for example, a small default
+/// result or a local Engineering CRS source), its materialized data is dropped, its fresh output
+/// files are removed, and that step is refused.
+///
+/// Uses a 64 MiB floor (enough for typical small multi-query scripts even under memory pressure)
+/// and a 1 GiB ceiling (bounding queued worker retention on large machines so a script of many
+/// non-streamed queries cannot exhaust RAM before landing).
+#[cfg(not(target_arch = "wasm32"))]
+fn sql_prepare_budget() -> usize {
+    #[cfg(test)]
+    if let Some(limit) = SQL_PREPARE_BUDGET.with(std::cell::Cell::get) {
+        return limit;
+    }
+    rustgis_data::memory::planned(64 << 20, 1 << 30, 1)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 /// Runs prepared `layer.addSql` steps sequentially on a worker thread inside a worker-local
 /// password scope, checking Cancel between steps, stopping after the first failing query, and
-/// advancing progress when multiple queries are queued (#4846).
+/// advancing progress when multiple queries are queued (#4846, #5201).
+///
+/// Before each step, once already-prepared materialized datasets reach [`sql_prepare_budget`] (so
+/// the first step and the step that crosses the budget are still kept in full, up to the budget
+/// plus one step), explicit `"stream": false` steps are refused with `MemoryBudgetExceeded`. Steps
+/// with `"stream": true` or automatic streaming (omitted `"stream"`) still run and land if they
+/// stream; if one materializes anyway (for example, a small default result or an Engineering CRS
+/// source), its materialized data is dropped, its fresh output files are removed, and that step is
+/// refused.
 pub(crate) fn prepare_sql_steps(
     specs: Vec<(usize, super::layer::SqlSpec)>,
+) -> std::collections::VecDeque<(usize, super::layer::PreparedSql)> {
+    prepare_sql_steps_with(specs, super::layer::run_sql_spec)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn prepare_sql_steps_with(
+    specs: Vec<(usize, super::layer::SqlSpec)>,
+    mut run_spec: impl FnMut(super::layer::SqlSpec) -> super::layer::PreparedSql,
 ) -> std::collections::VecDeque<(usize, super::layer::PreparedSql)> {
     rustgis_data::source::duckdb::with_local_passwords(|| {
         let total = if specs.len() > 1 { specs.len() } else { 0 };
         rustgis_data::progress::begin(total);
+        let budget = sql_prepare_budget();
+        let budget_error = |bytes: usize| {
+            rustgis_data::error::ErrorCode::MemoryBudgetExceeded.message(format!(
+                "queued SQL queries have already materialized {} MiB, at or past the {} MiB preparation limit (the query that crosses it is still kept); use \"stream\": true or filter the query first",
+                super::exports::mib(bytes),
+                super::exports::mib(budget),
+            ))
+        };
+        let mut held_bytes = 0usize;
         let mut done = std::collections::VecDeque::with_capacity(specs.len());
         for (idx, spec) in specs {
             if rustgis_data::progress::check().is_err() {
                 break;
             }
-            let prepared = super::layer::run_sql_spec(spec);
+            let budget_reached = held_bytes > 0 && held_bytes >= budget;
+            if budget_reached && spec.declines_stream() {
+                done.push_back((idx, super::layer::PreparedSql::refused(spec, budget_error(held_bytes))));
+                break;
+            }
+            let refusal_spec = budget_reached.then(|| spec.for_refusal());
+            let prepared = run_spec(spec);
             let failed = prepared.is_err();
+            let added = prepared.materialized_bytes();
+            held_bytes = held_bytes.saturating_add(added);
+            if let Some(refusal_spec) = refusal_spec
+                && added > 0
+            {
+                prepared.discard();
+                done.push_back((idx, super::layer::PreparedSql::refused(refusal_spec, budget_error(held_bytes))));
+                break;
+            }
             done.push_back((idx, prepared));
             if failed {
                 break;
@@ -2335,7 +2461,7 @@ fn run_step_list(s: &mut Session, model: &Model, ignored: &mut Vec<String>) -> C
 fn wire(v: &mut Value, outputs: &[String], step: usize, depth: usize) -> Result<(), String> {
     match v {
         Value::String(t) => {
-            if let Some(n) = t.strip_prefix('%').and_then(|n| n.parse::<usize>().ok()) {
+            if let Some(n) = crate::model::step_reference(t) {
                 let out = outputs.get(n.wrapping_sub(1)).filter(|o| !o.is_empty());
                 *v = json!(out.ok_or_else(|| format!("step {} uses %{n}, but step {n} made no output layer", step + 1))?);
             }
@@ -2482,8 +2608,9 @@ pub fn script_commands(script: &str) -> Result<Vec<(usize, String, Value)>, Stri
 /// uses it, does name its line and is marked like any other stop.
 pub fn script_error_at(script: &str, error: &str) -> Option<(usize, Option<usize>)> {
     // Coded primary summaries keep the script wrapper at the start of technical context.
-    let error = if ErrorCode::from_message(error).is_some() {
-        let body = error.split_once("] ")?.1;
+    let failure = Fail::from_legacy(error);
+    let error = if failure.code().is_some() {
+        let body = failure.body();
         if body.starts_with("line ") { body } else { body.split_once("\n\n")?.1 }
     } else {
         error
@@ -2551,9 +2678,10 @@ fn apply_function(
     };
     if let Some(terrain) = terrain {
         let method = terrain_method(p)?;
+        let compute_edges = b(p, "computeEdges").unwrap_or(true);
         let (core, at_most) = core.unwrap_or(([0, 0, r.width as usize, r.height as usize], false));
         let zf = if function == "aspect" { 1.0 } else { zf };
-        let (pixels, mut edges, overflow) = rasterops::terrain_reported(r, band, zf, ground, Some(core), method, terrain)?;
+        let (pixels, mut edges, overflow) = rasterops::terrain_reported(r, band, zf, ground, Some(core), method, terrain, compute_edges)?;
         if overflow > 0 && ground.is_none() {
             return Err(format!("{overflow} {}", rasterops::PERCENT_OVERFLOW));
         }
@@ -3203,10 +3331,11 @@ fn function_work(s: &Session, p: &Value) -> Result<Work, String> {
     let name = out_name(p, format!("{}_{}", src.layer_name, ps(p, "function").unwrap_or("")))?;
     let defaults = s.raster_defaults.clone();
     let mut p = p.clone();
-    // Read here, on the command's thread, where an unreadable value is said (#1600); only a remap
-    // or threshold reads it.
-    if matches!(ps(&p, "function"), Some("remap" | "threshold")) {
-        super::settle_bool(&mut p, "keep");
+    // Read here, on the command's thread, where an unreadable value is said (#1600).
+    match ps(&p, "function") {
+        Some("remap" | "threshold") => super::settle_bool(&mut p, "keep"),
+        Some("slope" | "aspect" | "hillshade") => super::settle_bool(&mut p, "computeEdges"),
+        _ => {}
     }
     // A file too large to read whole at its full size: a block at a time, with the cells around
     // each that a function over a cell's neighbours reads (#2865). Multi-raster bandMath reads
@@ -3710,8 +3839,12 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
         return Err("give 1 to 20 steps".into());
     }
     // Read here, on the command's thread, where an unreadable value is said (#1600).
-    for st in steps.iter_mut().filter(|st| matches!(ps(st, "function"), Some("remap" | "threshold"))) {
-        super::settle_bool(st, "keep");
+    for st in &mut steps {
+        match ps(st, "function") {
+            Some("remap" | "threshold") => super::settle_bool(st, "keep"),
+            Some("slope" | "aspect" | "hillshade") => super::settle_bool(st, "computeEdges"),
+            _ => {}
+        }
     }
     let legacy_chain = is_legacy_chain(&steps);
     let func = |st: &Value| st.get("function").and_then(Value::as_str).unwrap_or("?").to_string();
@@ -4375,16 +4508,18 @@ fn interpolate(s: &mut Session, p: &Value) -> CmdResult {
 
 /// What an IDW surface reads of the session, and the work that makes it.
 fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
-    let ds = feature_ds(s, p)?;
+    let id = s.layer_id(p)?;
+    let layer = s.map().layer(id).ok_or("no such layer")?;
+    if layer.is_raster() {
+        return Err("this works on feature layers".into());
+    }
+    let ds = &layer.dataset;
     let field = ps(p, "field").ok_or("field is required")?;
     // Read once, not kept by name: the field named exactly, else the only one so named ignoring
     // case (an ambiguous name is refused).
     let fi =
         super::edit::field_in(&ds.fields, field)?.ok_or_else(|| ErrorCode::FieldNotFound.message(format!("no field named '{field}'")))?;
     let name = out_name(p, format!("{}_{field}_idw", ds.name))?;
-    // Features without a place or a number are left out, and said (by kind, with a count).
-    let (mut no_point, mut no_value) = (0usize, 0usize);
-    let mut pts: Vec<(Coord, f64)> = Vec::with_capacity(ds.features.len());
     // The run's system: the layer's own projected one it holds its coordinates in, as the
     // interpolation tools take it (`rustgis_analysis::works_in`), its places taken as they are; else
     // longitude/latitude, each place given there (one that can't be has no place). There a point
@@ -4392,27 +4527,7 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
     // centroid) is the one it has in longitude/latitude. A shape with a place that can't be
     // converted gives its label point in its own system, converted, as long as that converts.
     let work = Some(ds.coord_crs()).filter(|c| rustgis_analysis::works_in(*c)).unwrap_or(Crs::LonLat);
-    let to = if work == Crs::LonLat { Some(ds.lonlat_conversion()?) } else { None };
-    let place = |g: &Geometry| match (&to, g) {
-        (None, g) => g.label_point(),
-        (Some(to), Geometry::Point(c)) => to.point(*c),
-        (Some(to), g) => match Dataset::converted_to_lonlat(to, g) {
-            Some(g) => g.label_point(),
-            None => g.label_point().and_then(|c| to.point(c)),
-        },
-    };
-    for (r, ft) in ds.features.rows().enumerate() {
-        let Some(c) = ft.geometry().and_then(place).filter(|c| c.is_finite()) else {
-            no_point += 1;
-            continue;
-        };
-        let Some(v) = ds.value(r, fi).as_f64().filter(|v| v.is_finite()) else {
-            no_value += 1;
-            continue;
-        };
-        pts.push((c, v));
-    }
-    let (layer_name, field_name) = (ds.name.clone(), field.to_string());
+    let (layer_name, field_name) = (layer.name.clone(), field.to_string());
     // The system: the one given, else the environment's, else the projected one the layer holds its
     // coordinates in, else the one it was read in, else degrees.
     let env = &s.project.gp_env;
@@ -4475,8 +4590,71 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
         }
         None => (12, None),
     };
+    // Share the layer's row storage with the worker so definition-query filtering and point
+    // collection run off the UI thread with Cancel checks (#5693).
+    let dataset = ds.clone();
+    let retained = s.undo_memory.readers().retain(dataset.features.pieces().collect());
+    let selection = layer.selection.clone();
+    let definition_query = layer.definition_query.clone();
     Ok(Box::new(move || {
-        // Off the window's thread: the points, and the grid they set, in the system.
+        // Off the window's thread: filter rows, collect points, and make the grid in the system.
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        let to = if work == Crs::LonLat { Some(dataset.lonlat_conversion()?) } else { None };
+        let place = |g: &Geometry| match (&to, g) {
+            (None, g) => g.label_point(),
+            (Some(to), Geometry::Point(c)) => to.point(*c),
+            (Some(to), g) => match Dataset::converted_to_lonlat(to, g) {
+                Some(g) => g.label_point(),
+                None => g.label_point().and_then(|c| to.point(c)),
+            },
+        };
+        // The rows the tools read: the selection, else every row, cut by the definition query (#5693).
+        let (query, query_error) = match rustgis_data::rows::Query::compile(definition_query.as_deref(), &dataset) {
+            Ok(query) if query.is_filtered() => (Some(query), None),
+            Ok(_) => (None, None),
+            Err(error) => (None, Some(error)),
+        };
+        let query_notice = query_error.and_then(|error| {
+            use crate::notice_text::NoticeText;
+            let detail = NoticeText::format("{layer}: {error}", [("layer", layer_name.clone().into()), ("error", error.into())]);
+            NoticeText::unreadable_queries(1, vec![detail])
+        });
+        // Features without a place or a number are left out, and said (by kind, with a count).
+        let (mut no_point, mut no_value) = (0usize, 0usize);
+        let total = dataset.features.len();
+        let mut pts: Vec<(Coord, f64)> = Vec::new();
+        let mut kept_any = false;
+        let query_env = rustgis_data::query::Env::default();
+        let candidates: Box<dyn Iterator<Item = usize>> =
+            if selection.is_empty() { Box::new(0..total) } else { Box::new(selection.into_iter()) };
+        for (i, r) in candidates.enumerate() {
+            if i.is_multiple_of(4096) {
+                rustgis_data::progress::check().map_err(|e| e.to_string())?;
+            }
+            if let Some(q) = &query
+                && r < total
+                && !q.matches(&dataset, r, &query_env)
+            {
+                continue;
+            }
+            kept_any = true;
+            let Some(ft) = dataset.features.row(r) else {
+                continue;
+            };
+            let Some(c) = ft.geometry().and_then(place).filter(|c| c.is_finite()) else {
+                no_point += 1;
+                continue;
+            };
+            let Some(v) = dataset.value(r, fi).as_f64().filter(|v| v.is_finite()) else {
+                no_value += 1;
+                continue;
+            };
+            pts.push((c, v));
+        }
+        drop((dataset, retained));
+        if query.is_some() && !kept_any && total > 0 {
+            return Err(format!("{layer_name}: its definition query hides every feature the tool would read"));
+        }
         let (pts, beyond_note) = rustgis_analysis::points_from(work, crs, pts)?;
         let e = match env_extent {
             Some(e) if crs == Crs::LonLat => e,
@@ -4525,7 +4703,8 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
         let mut r = rasterops::idw(&pts, &e, cell, power, neighbors, &name, crs).map_err(left_out)?;
         r.lost.extend(cut.map(|n| rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedCells, n)));
         let m = made(r, None)?;
-        if no_point == 0
+        if query_notice.is_none()
+            && no_point == 0
             && no_value == 0
             && beyond_note.is_none()
             && crs_note.is_none()
@@ -4536,6 +4715,9 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
             return Ok(m);
         }
         let then: Then = Box::new(move |s: &mut Session, v: &mut Value| {
+            if let Some(notice) = query_notice {
+                s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, notice);
+            }
             let mut why = Vec::new();
             if no_point > 0 {
                 why.push(format!("{no_point} with no geometry or no usable point"));
@@ -4608,6 +4790,7 @@ struct RouteInput {
     data: Dataset,
     definition_query: Option<String>,
     cost_field: Option<usize>,
+    joins: network::Joins,
     from: Coord,
     to: Coord,
     snap_m: f64,
@@ -4627,9 +4810,11 @@ impl RouteInput {
             return Err("routes run over a line layer".into());
         }
         let name = out_name(p, format!("Route on {}", l.name))?;
-        let cost = ps(p, "costField")
+        let cost_name = field_param(p, "costField")?;
+        let cost = cost_name
             .map(|n| l.dataset.field_index(n).ok_or_else(|| ErrorCode::FieldNotFound.message(format!("no field named '{n}'"))))
             .transpose()?;
+        let joins = network::Joins::read(&l.dataset, p)?;
         let from = point(p, "from")?;
         let to = point(p, "to")?;
         let snap_m = f(p, "snapDistance").unwrap_or(1000.0).clamp(0.0, 1e6);
@@ -4645,6 +4830,7 @@ impl RouteInput {
             data: l.dataset.clone(),
             definition_query: l.definition_query.clone(),
             cost_field: cost,
+            joins,
             from,
             to,
             snap_m,
@@ -4680,6 +4866,7 @@ impl RouteInput {
             && self.output_crs == now.output_crs
             && self.definition_query == now.definition_query
             && self.cost_field == now.cost_field
+            && self.joins == now.joins
             && self.from.x.to_bits() == now.from.x.to_bits()
             && self.from.y.to_bits() == now.from.y.to_bits()
             && self.to.x.to_bits() == now.to.x.to_bits()
@@ -4698,6 +4885,7 @@ struct RouteOutcome {
     segments: usize,
     skipped_segments: usize,
     overflowing: usize,
+    join_notes: Vec<String>,
     query_notice: Option<crate::notice_text::NoticeText>,
 }
 
@@ -4754,7 +4942,7 @@ fn route_here(input: &RouteInput) -> Result<RouteOutcome, String> {
     // layer's rows, so routes over a held network reuse it as they do over one in
     // longitude/latitude. A line with a place that can't be given there is left out of it, its
     // segments counted with those with invalid coordinates, rather than the route refused.
-    let r = network::shortest_route_held(&input.data, &rows, input.from, input.to, input.cost_field, input.snap_m)?;
+    let r = network::shortest_route_held(&input.data, &rows, input.from, input.to, input.cost_field, input.joins, input.snap_m)?;
     let system = (input.data.coord_crs(), input.data.crs);
     let mut dataset = Dataset::new(
         input.out_name.clone(),
@@ -4771,6 +4959,7 @@ fn route_here(input: &RouteInput) -> Result<RouteOutcome, String> {
         segments: r.rows.len(),
         skipped_segments: r.skipped_segments,
         overflowing: r.overflowing,
+        join_notes: input.joins.notes(&input.data, r.crossings, r.unlevelled),
         query_notice,
     })
 }
@@ -4882,6 +5071,9 @@ fn route(s: &mut Session, p: &Value) -> CmdResult {
             false,
         );
     }
+    for note in outcome.join_notes {
+        s.notify(format!("Network Analysis: {note}"), false);
+    }
     Ok(json!({"layer": nid, "lengthKm": outcome.length_m / 1000.0, "cost": outcome.cost, "segments": outcome.segments}))
 }
 
@@ -4961,132 +5153,459 @@ fn neighborhood(s: &mut Session, p: &Value) -> CmdResult {
     Ok(json!({"radiusKm": radius / 1000.0, "layers": out}))
 }
 
-/// Generate points in resident polygons kept by the selection and definition query. An
-/// unreadable saved query leaves those polygons unfiltered and is reported once.
-fn simulate(s: &mut Session, p: &Value) -> CmdResult {
-    let id = s.layer_id(p)?;
-    let l = s.map().layer(id).ok_or("no such layer")?;
-    if l.geometry_type() != GeometryType::Polygon {
-        return Err("points are simulated inside polygons".into());
+/// The most points a polygon gets: a `count` above it is held to it, as is a field's.
+const MOST_EACH: f64 = 100_000.0;
+
+/// What [`simulate`] makes its points from, captured so that they can be made off the session. The
+/// layer shares its rows with the map's, and carries the selection and query that keep some.
+#[derive(Clone)]
+struct SimulateInput {
+    opened: u64,
+    map: u64,
+    layer: rustgis_map::Layer,
+    out_name: String,
+    /// The field each polygon's number of points is read from, and the rate it is multiplied by;
+    /// `count` points in each when none.
+    field: Option<(usize, f64)>,
+    count: f64,
+    seed: u64,
+    project_crs: Option<Crs>,
+    _retained: crate::undo_memory::ReadRows,
+}
+
+impl SimulateInput {
+    fn resolve(s: &Session, p: &Value) -> Result<Self, String> {
+        let l = s.map().layer(s.layer_id(p)?).ok_or("no such layer")?;
+        if l.geometry_type() != GeometryType::Polygon {
+            return Err("points are simulated inside polygons".into());
+        }
+        let field = field_param(p, "field")?
+            .map(|n| l.dataset.field_index(n).ok_or_else(|| ErrorCode::FieldNotFound.message(format!("no field named '{n}'"))))
+            .transpose()?
+            .map(|i| (i, f(p, "rate").unwrap_or(1.0).max(0.0)));
+        Ok(Self {
+            opened: s.opened,
+            map: s.map().instance_id(),
+            out_name: out_name(p, format!("{}_simulated", l.name))?,
+            field,
+            count: f(p, "count").unwrap_or(100.0),
+            seed: f(p, "seed").map_or(42, |v| v.max(0.0) as u64),
+            project_crs: s.project.coordinate_system,
+            _retained: s.undo_memory.readers().retain(l.dataset.features.pieces().collect()),
+            layer: l.clone(),
+        })
     }
-    let name = out_name(p, format!("{}_simulated", l.name))?;
-    let resolved = l.resolve_rows(&l.dataset, rustgis_map::rows::Policy::SelectionAndQuery, None)?;
-    let query_notice = resolved.query_error.and_then(|error| {
+
+    fn system(&self) -> (Crs, Option<Crs>) {
+        (self.layer.dataset.coord_crs(), self.layer.dataset.crs)
+    }
+
+    /// Whether points made from this are still the ones asked for: the same project, map and layer,
+    /// with the same name, rows, fields, selection, query and systems. The parameters aren't
+    /// compared, as an answer only lands on the request it was made for; nor are the datum grids, as
+    /// points already made keep their places when one comes, as a layer's do ([`simulate_here`]).
+    fn same(&self, now: &Self, s: &Session) -> bool {
+        let (a, b) = (&self.layer, &now.layer);
+        #[cfg(not(target_arch = "wasm32"))]
+        let (same_map, same_layer) = (
+            super::gp::replayed_map_matches(s, self.map, now.map),
+            super::gp::replayed_layer_matches(s, self.map, a.id, a.instance_id(), b.id, b.instance_id()),
+        );
+        #[cfg(target_arch = "wasm32")]
+        let (same_map, same_layer) = {
+            let _ = s;
+            (self.map == now.map, false)
+        };
+        self.opened == now.opened
+            && same_map
+            && (same_layer || (a.id, a.instance_id()) == (b.id, b.instance_id()))
+            && a.name == b.name
+            && self.out_name == now.out_name
+            // The same values are the same rows too: a script's copy and this map each convert an
+            // update made in longitude/latitude to the layer's own system. Only rows that aren't
+            // shared are compared, up to the first that differs: a small part of the time that
+            // conversion took here.
+            && a.dataset.features == b.dataset.features
+            && a.dataset.fields == b.dataset.fields
+            && a.definition_query == b.definition_query
+            && a.selection == b.selection
+            && self.system() == now.system()
+            && made_in_by(self.project_crs, self.system()) == made_in_by(now.project_crs, now.system())
+    }
+}
+
+/// The points [`simulate`] adds, with what it says of the polygons that got none or fewer.
+#[derive(Clone)]
+struct Simulated {
+    points: Dataset,
+    hold_note: Option<String>,
+    query_notice: Option<crate::notice_text::NoticeText>,
+    /// Polygons with a place that can't be given in longitude/latitude.
+    unplaced: usize,
+    /// Polygons [`network::random_points`] skips for an empty, zero-area or non-finite extent.
+    unusable: usize,
+    /// Rows that points were asked for in and that hold no polygon.
+    no_polygon: usize,
+    /// Polygons whose field asks for more than [`MOST_EACH`].
+    over_limit: usize,
+    /// Polygons whose random tries ran out, with the points made and tried for in them.
+    tried_out: (usize, u64, u64),
+}
+
+#[derive(Clone)]
+struct SimulateAhead {
+    input: SimulateInput,
+    done: Result<Simulated, String>,
+    /// The systems a missing datum grid placed the polygons through, for the landing to say.
+    converted: Vec<(String, String)>,
+    /// The `(layer id, instance)` the points were added as on a script's copy, bound to the layer
+    /// its replay adds so that later lines find it.
+    #[cfg(not(target_arch = "wasm32"))]
+    created_layer: Option<(u32, u64)>,
+}
+
+impl SimulateAhead {
+    fn make(input: SimulateInput) -> Self {
+        let done = rustgis_data::raster::crs::on_worker(|| simulate_here(&input));
+        Self {
+            input,
+            done,
+            converted: rustgis_data::raster::crs::take_approximated(),
+            #[cfg(not(target_arch = "wasm32"))]
+            created_layer: None,
+        }
+    }
+}
+
+/// Makes the points off the session, with progress and Cancel.
+fn simulate_here(input: &SimulateInput) -> Result<Simulated, String> {
+    let l = &input.layer;
+    let mut rows = if l.selection.is_empty() { (0..l.dataset.features.len()).collect() } else { l.selection.clone() };
+    let mut query_error = None;
+    match rustgis_data::rows::Query::compile(l.definition_query.as_deref(), &l.dataset) {
+        Ok(query) if query.is_filtered() => {
+            let env = rustgis_data::query::Env::default();
+            let mut kept = Vec::new();
+            for (i, r) in rows.into_iter().enumerate() {
+                if i & 4095 == 0 {
+                    rustgis_data::progress::check().map_err(|e| e.to_string())?;
+                }
+                // A row the layer doesn't have is kept, to be said among those without a polygon.
+                if r >= l.dataset.features.len() || query.matches(&l.dataset, r, &env) {
+                    kept.push(r);
+                }
+            }
+            rows = kept;
+        }
+        other => query_error = other.err(),
+    }
+    let query_notice = query_error.and_then(|error| {
         use crate::notice_text::NoticeText;
         let detail = NoticeText::format("{layer}: {error}", [("layer", l.name.clone().into()), ("error", error.into())]);
         NoticeText::unreadable_queries(1, vec![detail])
     });
-    let rows: Vec<usize> = match resolved.rows {
-        rustgis_map::rows::Rows::All => (0..l.dataset.features.len()).collect(),
-        rustgis_map::rows::Rows::Subset(rows) => rows,
-    };
     // Placed in the polygons' own coordinates when their layer holds them in a projected system,
     // spread evenly there (#2032 C2e-5), as the analysis tools work in it
     // ([`rustgis_analysis::works_in`]); else in longitude/latitude, then held in the layer's
     // system, as the polygons are.
-    let system = (l.dataset.coord_crs(), l.dataset.crs);
+    let system = input.system();
     let own = rustgis_analysis::works_in(system.0);
+    // Either conversion below may wait for a datum grid: both wait here, so that only a grid that
+    // comes from elsewhere is a change between them.
+    if !own {
+        let _ = system.0.to(Crs::LonLat);
+        let _ = Crs::LonLat.to(made_in_by(input.project_crs, system).0);
+    }
+    let grids = rustgis_data::raster::crs::grid_generation();
     // A polygon with a place that can't be given in longitude/latitude gets no points, and is
     // said, rather than the run refused.
     let polygons = if own { std::borrow::Cow::Borrowed(&l.dataset) } else { l.dataset.in_lonlat_leaving_out()?.0 };
-    let unplaced = rows
-        .iter()
-        .filter(|&&r| {
-            l.dataset.features.row(r).is_some_and(|f| f.geometry().is_some())
-                && polygons.features.row(r).is_some_and(|f| f.geometry().is_none())
-        })
-        .count();
-    // Polygons `random_points` skips for an empty, zero-area or non-finite extent, counted to be
-    // said; the scan looks at Cancel as it goes.
-    let mut unusable = 0usize;
+    // Polygons left out for their place, and those `random_points` skips for an empty, zero-area or
+    // non-finite extent, counted to be said; the scan looks at Cancel as it goes.
+    let (mut unplaced, mut unusable) = (0usize, 0usize);
     for (i, &r) in rows.iter().enumerate() {
         if i & 1023 == 0 {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
         }
-        let skipped = polygons
-            .features
-            .row(r)
-            .and_then(|f| f.geometry())
-            .is_some_and(|g| matches!(g, Geometry::Polygon(_)) && !network::usable_polygon_extent(g.extent()));
-        unusable += usize::from(skipped);
+        match polygons.features.geometry(r) {
+            Some(g) => unusable += usize::from(matches!(g, Geometry::Polygon(_)) && !network::usable_polygon_extent(g.extent())),
+            None => unplaced += usize::from(l.dataset.features.geometry(r).is_some()),
+        }
     }
-    let source = l.name.clone();
-    let seed = f(p, "seed").map_or(42, |v| v.max(0.0) as u64);
-    let pts: Vec<(usize, Coord)> = match ps(p, "field") {
-        Some(fname) => {
+    // Whether `random_points` makes points in row `r`: only in a polygon with an extent it can use.
+    let takes_points = |r: usize| {
+        polygons.features.geometry(r).is_some_and(|g| matches!(g, Geometry::Polygon(_)) && network::usable_polygon_extent(g.extent()))
+    };
+    // Rows that points were asked for in and that hold no polygon, and polygons whose random tries
+    // ran out, with the points made and tried for in them.
+    let (mut no_polygon, mut over_limit, mut tried_out) = (0usize, 0usize, (0usize, 0u64, 0u64));
+    let mut tally = |r: usize, wanted: usize, made: usize| {
+        if made >= wanted {
+            return;
+        }
+        match polygons.features.geometry(r) {
+            Some(Geometry::Polygon(_)) if takes_points(r) => {
+                tried_out = (tried_out.0 + 1, tried_out.1 + made as u64, tried_out.2 + wanted as u64);
+            }
+            // A polygon with an extent that can't be used is counted above.
+            Some(Geometry::Polygon(_)) => {}
+            // A point or line, which a layer of polygons can hold.
+            Some(_) => no_polygon += 1,
+            // No geometry of its own: a polygon left out for its place is counted above.
+            None => no_polygon += usize::from(l.dataset.features.geometry(r).is_none()),
+        }
+    };
+    let pts: Vec<(usize, Coord)> = match input.field {
+        Some((fi, rate)) => {
             // A count per polygon from a field (e.g. population × rate).
-            let fi = l.dataset.field_index(fname).ok_or_else(|| ErrorCode::FieldNotFound.message(format!("no field named '{fname}'")))?;
-            let rate = f(p, "rate").unwrap_or(1.0).max(0.0);
+            let asked = |r: usize| (l.dataset.value(r, fi).as_f64().unwrap_or(0.0) * rate).round();
             let mut out = Vec::new();
-            for r in &rows {
-                let n = (l.dataset.value(*r, fi).as_f64().unwrap_or(0.0) * rate).round().clamp(0.0, 100_000.0) as usize;
-                out.extend(network::random_points(&polygons, &[*r], n, seed.wrapping_add(*r as u64)));
-                if out.len() > 1_000_000 {
-                    return Err("that would make more than a million points; lower the rate".into());
+            rustgis_data::progress::begin(rows.len());
+            for rows in rows.chunks(65_536) {
+                let wanted: Vec<_> = rows.iter().map(|&r| (r, asked(r).clamp(0.0, MOST_EACH) as usize)).collect();
+                let made = network::random_points_each(&polygons, &wanted, network::MAX_POINTS - out.len(), input.seed)
+                    .map_err(String::from)?
+                    .ok_or("that would make more than a million points; lower the rate")?;
+                for ((r, n), made) in wanted.into_iter().zip(made) {
+                    // Held to the limit only where points are made: a row left without any is said as that.
+                    over_limit += usize::from(asked(r) > MOST_EACH && !made.is_empty());
+                    tally(r, n, made.len());
+                    out.extend(made);
                 }
             }
             out
         }
         None => {
-            let per = f(p, "count").unwrap_or(100.0).clamp(1.0, 100_000.0) as usize;
+            let per = input.count.clamp(1.0, MOST_EACH) as usize;
             if rows.len().saturating_mul(per) > 1_000_000 {
                 return Err("that would make more than a million points; lower the count".into());
             }
-            network::random_points(&polygons, &rows, per, seed)
+            let out = network::random_points(&polygons, &rows, per, input.seed);
+            // The points come polygon by polygon, in the order of `rows`, which names each row once
+            // (all of them, or a selection as `Layer::normalize_selection` leaves it). A cancel stops
+            // `random_points` with the points made so far, so the count looks at Cancel before its
+            // first row and as it goes.
+            let mut left = out.iter().peekable();
+            for (i, &r) in rows.iter().enumerate() {
+                if i & 1023 == 0 {
+                    rustgis_data::progress::check().map_err(|e| e.to_string())?;
+                }
+                let made = std::iter::from_fn(|| left.next_if(|pt| pt.0 == r)).take(per).count();
+                tally(r, per, made);
+            }
+            out
         }
     };
-    let mut ds = Dataset::new(name, GeometryType::Point, vec![Field::new("polygon", FieldType::Integer)]);
-    for (r, c) in &pts {
-        ds.push(Some(Geometry::Point(*c)), vec![Attr::Int(*r as i64)]);
+    let mut ds = Dataset::new(input.out_name.clone(), GeometryType::Point, vec![Field::new("polygon", FieldType::Integer)]);
+    for (i, (r, c)) in pts.into_iter().enumerate() {
+        if i & 4095 == 0 {
+            rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        }
+        ds.push(Some(Geometry::Point(c)), vec![Attr::Int(r as i64)]);
     }
-    let n = ds.features.len();
     // A cancel stops the sampling with the points made so far: none of them is added.
     rustgis_data::progress::check().map_err(|e| e.to_string())?;
-    if own {
+    let hold_note = if own {
         (ds.held_in, ds.crs) = system;
+        None
     } else {
-        hold_as(s, &mut ds, system)?;
+        // Polygons in longitude/latitude or Web Mercator took no grid on their way: only the points do.
+        let took_none = matches!(system.0, Crs::LonLat | Crs::WebMercator);
+        let grids = if took_none { rustgis_data::raster::crs::grid_generation() } else { grids };
+        let note = hold_as_in(input.project_crs, &mut ds, system)?;
+        // Some places went without the grid and others with it: the points could lie beside their polygons.
+        if grids != rustgis_data::raster::crs::grid_generation() {
+            return Err("a datum grid arrived while the points were simulated: ask again".into());
+        }
+        note
+    };
+    Ok(Simulated { points: ds, hold_note, query_notice, unplaced, unusable, no_polygon, over_limit, tried_out })
+}
+
+/// Prepares the points on a thread of its own on the desktop, with progress and Cancel. A request
+/// that can't run fails here, before the thread starts.
+fn simulate_ahead(s: &Session, p: &Value) -> Result<Option<super::reads::ReadWork>, String> {
+    let input = SimulateInput::resolve(s, p)?;
+    Ok(Some(super::reads::ahead("Simulation", "analysis.simulate".into(), move || {
+        // A thread of its own: nothing it converted before is this run's.
+        let _ = rustgis_data::raster::crs::take_approximated();
+        SimulateAhead::make(input)
+    })))
+}
+
+/// Generate points in resident polygons kept by the selection and definition query: of a layer
+/// read in place, those read for the view, which is said (#4940) unless a selection names the
+/// polygons, as it is of ones the layer holds. An unreadable saved query leaves those polygons
+/// unfiltered and is reported once.
+///
+/// The pane, MCP, the Assistant and scripts make the points on a background thread
+/// ([`simulate_ahead`]) and add them here. Called any other way, it makes them inline on the caller's
+/// thread: the command line and Python have no window, the browser no thread, and a task, a notebook
+/// or a plugin runs its commands in order, where the next may depend on this one (#5670).
+fn simulate(s: &mut Session, p: &Value) -> CmdResult {
+    let input = SimulateInput::resolve(s, p)?;
+    let id = input.layer.id;
+    let ahead = super::reads::take::<SimulateAhead>(s, "analysis.simulate");
+    #[cfg(not(target_arch = "wasm32"))]
+    let ahead = match ahead {
+        Some(ahead) => Some(ahead),
+        None => super::gp::take_read::<SimulateAhead>(s, "analysis.simulate", p)?,
+    };
+    let ahead = match ahead {
+        Some(ahead) if ahead.input.same(&input, s) => ahead,
+        Some(_) => {
+            return Err("another project or map was opened, or the project's coordinate system or the layer (its name, rows, fields, selection, query or coordinate system) changed, while the points were simulated: ask again".into());
+        }
+        None => SimulateAhead::make(input),
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let (created_layer, record) =
+        (ahead.created_layer, matches!(s.tools_ahead, Some(super::gp::Ahead::Recording(_))).then(|| ahead.clone()));
+    let SimulateAhead { input, done, converted, .. } = ahead;
+    s.crs_converted_elsewhere.extend(converted);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let (Some(failed), Err(_)) = (&record, &done) {
+        super::gp::record_read(s, "analysis.simulate", p, failed.clone());
     }
-    if let Some(notice) = query_notice {
+    let made = done?;
+    let ds = made.points;
+    let source = input.layer.name.clone();
+    if let Some(note) = made.hold_note {
+        s.notify(note, false);
+    }
+    if let Some(notice) = made.query_notice {
         s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, notice);
     }
-    // One notice for the polygons left without points, whichever the reason (the two are apart:
-    // an unplaced polygon has no geometry left to measure).
-    let dropped = unplaced + unusable;
+    // One notice for the rows left without points, whichever the reason. No row is counted twice:
+    // an unplaced polygon has no geometry left to measure, and only a polygon has its extent
+    // counted. The rows are called polygons unless one of them holds none.
+    let Simulated { unplaced, unusable, no_polygon, over_limit, .. } = made;
+    let dropped = unplaced + unusable + no_polygon;
     if dropped > 0 {
-        let why = match (unplaced > 0, unusable > 0) {
-            (true, false) => "have a place that can't be given in longitude/latitude".to_string(),
-            (false, true) => "have an empty, zero-area or non-finite extent".to_string(),
-            _ => format!(
-                "can't be used ({unplaced} with a place that can't be given in longitude/latitude, {unusable} with an empty, zero-area or non-finite extent)"
-            ),
+        use crate::notice_text::NoticeText;
+        let reasons = [
+            (unplaced, "a place that can't be given in longitude/latitude"),
+            (unusable, "an empty, zero-area or non-finite extent"),
+            (no_polygon, "no geometry, or a point or line rather than a polygon"),
+        ];
+        let found: Vec<_> = reasons.into_iter().filter(|(n, _)| *n > 0).collect();
+        let why = match found.as_slice() {
+            [(_, only)] => NoticeText::format("have {only}", [("only", NoticeText::term(only))]),
+            several => {
+                let each = NoticeText::list(several.iter().map(|(n, reason)| {
+                    NoticeText::format("{n} with {reason}", [("n", n.to_string().into()), ("reason", NoticeText::term(reason))])
+                }));
+                NoticeText::format("can't be used ({each})", [("each", each)])
+            }
         };
-        s.say(rustgis_data::loss::Note::loss(
+        let template = if no_polygon > 0 {
+            "{name}: {dropped} feature(s) of {source} {why}, so no points are simulated in them"
+        } else {
+            "{name}: {dropped} polygon(s) of {source} {why}, so no points are simulated in them"
+        };
+        s.notify_loss(
             rustgis_data::loss::LossCode::DroppedFeature,
-            format!("{}: {dropped} polygon(s) of {source} {why}, so no points are simulated in them", ds.name),
-        ));
+            NoticeText::format(
+                template,
+                [
+                    ("name", ds.name.clone().into()),
+                    ("dropped", dropped.to_string().into()),
+                    ("source", source.clone().into()),
+                    ("why", why),
+                ],
+            ),
+        );
     }
+    // The polygons looked at are the part of a layer read in place that was read for the view, worded
+    // as Exploratory Analysis words it; nothing for a selection.
+    if input.layer.selection.is_empty() {
+        let has_query = rustgis_data::rows::Query::compile(input.layer.definition_query.as_deref(), &input.layer.dataset)
+            .is_ok_and(|query| query.is_filtered());
+        let what = if has_query { super::select::Checked::FilteredAnalysis } else { super::select::Checked::Analysis };
+        super::select::say_streamed_checked(s, id, what);
+    }
+    // A capped `count` is a parameter held to its range, not a loss (#4849).
+    let asked = input.count;
+    if input.field.is_none() && asked > MOST_EACH {
+        s.notify_text(
+            crate::notice_text::NoticeText::format(
+                "Simulation: count {asked} is above the most points a polygon takes ({max}): using {max}",
+                [("asked", asked.to_string().into()), ("max", MOST_EACH.to_string().into())],
+            ),
+            false,
+        );
+    }
+    // One `DroppedOverLimit` notice per run, carrying both causes when a field exceeds the cap and
+    // random tries also run out.
+    let (short, placed, wanted) = made.tried_out;
+    match (over_limit > 0, short > 0) {
+        (true, true) => {
+            s.notify_loss(
+                rustgis_data::loss::LossCode::DroppedOverLimit,
+                crate::notice_text::NoticeText::format(
+                    "{name}: {over} polygon(s) of {source} have a count from the field above the most points a polygon takes ({max}) (each gets at most {max}), and the random tries ran out for {short} polygon(s), with {made} of {wanted} points made: polygons that fill little of their extent use them up fastest",
+                    [
+                        ("name", ds.name.clone().into()),
+                        ("over", over_limit.to_string().into()),
+                        ("source", source.into()),
+                        ("max", MOST_EACH.to_string().into()),
+                        ("short", short.to_string().into()),
+                        ("made", placed.to_string().into()),
+                        ("wanted", wanted.to_string().into()),
+                    ],
+                ),
+            );
+        }
+        (true, false) => {
+            s.notify_loss(
+                rustgis_data::loss::LossCode::DroppedOverLimit,
+                crate::notice_text::NoticeText::format(
+                    "{name}: {n} polygon(s) of {source} have a count from the field above the most points a polygon takes ({max}): each gets at most {max}",
+                    [
+                        ("name", ds.name.clone().into()),
+                        ("n", over_limit.to_string().into()),
+                        ("source", source.into()),
+                        ("max", MOST_EACH.to_string().into()),
+                    ],
+                ),
+            );
+        }
+        (false, true) => {
+            s.notify_loss(
+                rustgis_data::loss::LossCode::DroppedOverLimit,
+                crate::notice_text::NoticeText::format(
+                    "{name}: the random tries ran out for {n} polygon(s) of {source}, with {made} of {wanted} points made: polygons that fill little of their extent use them up fastest",
+                    [
+                        ("name", ds.name.clone().into()),
+                        ("n", short.to_string().into()),
+                        ("source", source.into()),
+                        ("made", placed.to_string().into()),
+                        ("wanted", wanted.to_string().into()),
+                    ],
+                ),
+            );
+        }
+        (false, false) => {}
+    }
+    let n = ds.features.len();
     let nid = super::layer::add_dataset(s, ds);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(instance) = s.map().layer(nid).map(rustgis_map::Layer::instance_id) {
+        if let Some((worker, worker_instance)) = created_layer {
+            super::gp::bind_replayed_layer(s, input.map, worker, worker_instance, nid, instance);
+        }
+        if let Some(record) = record {
+            let made = SimulateAhead { created_layer: Some((nid, instance)), ..record };
+            super::gp::record_read_with_layers(s, "analysis.simulate", p, made, vec![(input.map, nid, instance)]);
+        }
+    }
     Ok(json!({"layer": nid, "points": n}))
 }
 
 /// Holds `ds`, a layer made in longitude/latitude from another, as that layer is
 /// ([`Dataset::hold_as`]; `system` is its [`Dataset::coord_crs`] and [`Dataset::crs`]), or in the
-/// project's system ([`made_in_by`]), and says so when it can't be: it stays in longitude/latitude
-/// then, as it was made. A cancel stops the command, which adds nothing.
-pub(crate) fn hold_as(
-    s: &mut Session,
-    ds: &mut Dataset,
-    system: (rustgis_data::raster::Crs, Option<rustgis_data::raster::Crs>),
-) -> Result<(), String> {
-    if let Some(note) = hold_as_in(s.project.coordinate_system, ds, system)? {
-        s.notify(note, false);
-    }
-    Ok(())
-}
-
-/// [`hold_as`] for work made off the session, given the project's system: what it says, for the
-/// caller to say, when `ds` stays in longitude/latitude.
+/// `project`'s system ([`made_in_by`]): what to say when it can't be, as it stays in
+/// longitude/latitude then, as it was made. A cancel stops the work, which adds nothing.
 pub(crate) fn hold_as_in(
     project: Option<rustgis_data::raster::Crs>,
     ds: &mut Dataset,
@@ -5169,13 +5688,19 @@ fn explore_rows(s: &mut Session, p: &Value) -> Result<(u32, bool, Value), String
     let kept = if has_query { l.query_rows(ds) } else { None };
     let mut hidden = 0usize;
     let mut cols: Vec<Vec<Option<f64>>> = fields.iter().map(|_| Vec::new()).collect();
+    let mut skipped = vec![0usize; fields.len()];
     for r in 0..total_rows {
         if !kept.as_deref().is_none_or(|k| k.get(r).copied().unwrap_or(false)) {
             hidden += 1;
             continue;
         }
-        for (fi, col) in fields.iter().zip(&mut cols) {
-            col.push(ds.value(r, *fi).as_f64().filter(|v| v.is_finite()));
+        for ((fi, col), skipped) in fields.iter().zip(&mut cols).zip(&mut skipped) {
+            let v = ds.value(r, *fi);
+            let x = v.as_f64().filter(|v| v.is_finite());
+            if left_out(v) {
+                *skipped += 1;
+            }
+            col.push(x);
         }
     }
     let kept_rows = total_rows.saturating_sub(hidden);
@@ -5209,6 +5734,24 @@ fn explore_rows(s: &mut Session, p: &Value) -> Result<(u32, bool, Value), String
     };
     let matrix: Vec<Vec<Option<f64>>> = cols.iter().map(|a| cols.iter().map(|b| corr(a, b)).collect()).collect();
     let layer_name = l.name.clone();
+    // A field asked for twice is counted once.
+    let counted = fields.iter().zip(field_names.iter().zip(&skipped)).enumerate();
+    let affected: Vec<(&String, usize)> = counted
+        .filter(|(i, (f, (_, n)))| **n > 0 && !fields.iter().take(*i).any(|earlier| earlier == *f))
+        .map(|(_, (_, (name, n)))| (name, *n))
+        .collect();
+    if !affected.is_empty() {
+        use crate::notice_text::NoticeText;
+        let count = affected.iter().map(|(_, n)| n).sum::<usize>().to_string();
+        let names = NoticeText::list_capped(affected.iter().map(|(name, _)| format!("'{name}'").into()).collect());
+        s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedValue,
+            NoticeText::format(
+                "{layer}: {count} value(s) in {fields} that aren't finite numbers (NaN, infinity or other text) left out of the exploration",
+                [("layer", layer_name.clone().into()), ("count", count.into()), ("fields", names)],
+            ),
+        );
+    }
     if let Some(error) = query_error {
         use crate::notice_text::NoticeText;
         let detail = NoticeText::format("{layer}: {error}", [("layer", layer_name.clone().into()), ("error", error.into())]);
@@ -5293,6 +5836,8 @@ pub(crate) fn convert_work(s: &Session, p: &Value) -> Result<super::exports::Wor
     let layer = s.map().layer(id).ok_or("no such layer")?.clone();
     let path = ps(p, "path").ok_or("path is required")?.to_string();
     conversion_format(p)?;
+    // Refused before the work starts: a chunked conversion never reaches `converted`.
+    let _name_field = field_param(p, "nameField")?;
     let params = p.clone();
     let (constructions, map) = (s.constructions.clone(), s.map().instance_id());
     let download = s.download_room()?;
@@ -5314,8 +5859,12 @@ pub(crate) fn convert_work(s: &Session, p: &Value) -> Result<super::exports::Wor
                 query,
             )
             .map_err(|e| e.to_string())?;
-            let mut notes: rustgis_data::loss::Notes =
-                rustgis_data::export_notes([(&ds, layer.extent())], &path, rustgis_data::raster::Crs::LonLat);
+            let mut notes: rustgis_data::loss::Notes = rustgis_data::export_notes_holding(
+                [(&ds, layer.extent())],
+                &path,
+                rustgis_data::raster::Crs::LonLat,
+                rustgis_data::ZmHeld::of(format),
+            );
             if format == "csv" {
                 notes.extend(result.csv.notes(&ds.fields, &path));
                 notes.extend(result.csv.coordinates_note(&ds.fields, &path));
@@ -5378,8 +5927,8 @@ pub(crate) fn convert_work(s: &Session, p: &Value) -> Result<super::exports::Wor
         let query_note = super::share::query_export_note(&target, &layer.name, &query_report);
         let refused_notes = super::share::null_numbers_note(&target, null_numbers)
             .iter()
-            .map(crate::notice_text::NoticeText::english)
-            .chain(query_note.iter().map(super::share::QueryExportNote::english))
+            .map(|text| rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedValue, text.english()))
+            .chain(query_note.iter().map(super::share::QueryExportNote::note))
             .collect();
         let then = (null_numbers > 0 || query_note.is_some()).then(|| {
             Box::new(move |s: &mut Session, _: &mut Value| {
@@ -5417,8 +5966,9 @@ fn conversion_format(p: &Value) -> Result<&str, String> {
 /// Serializes a complete dataset and collects its loss notices for delivery after success. For a
 /// `download`, the text is stopped as soon as it passes that room.
 fn converted(ds: &Dataset, p: &Value, download: Option<super::exports::Room>) -> Result<(Vec<u8>, rustgis_data::loss::Notes), String> {
-    let name_field =
-        ps(p, "nameField").and_then(|n| ds.field_index(n)).or_else(|| ds.fields.iter().position(|f| f.name.eq_ignore_ascii_case("name")));
+    let name_field = field_param(p, "nameField")?
+        .and_then(|n| ds.field_index(n))
+        .or_else(|| ds.fields.iter().position(|f| f.name.eq_ignore_ascii_case("name")));
     let format = conversion_format(p)?;
     // Every format here is longitude/latitude, whatever system the layer holds its coordinates
     // in: each feature is converted as it is written, with no converted copy of the layer. One
@@ -5432,7 +5982,8 @@ fn converted(ds: &Dataset, p: &Value, download: Option<super::exports::Room>) ->
     };
     let target = ps(p, "path").unwrap_or(&ds.name);
     let lonlat = ds.lonlat_extent_checked().map_err(|e| e.to_string())?;
-    let mut notes = rustgis_data::export_notes([(ds, lonlat)], target, rustgis_data::raster::Crs::LonLat);
+    let mut notes =
+        rustgis_data::export_notes_holding([(ds, lonlat)], target, rustgis_data::raster::Crs::LonLat, rustgis_data::ZmHeld::of(format));
     notes.extend(rustgis_data::unplaced_note(target, &ds.name, made.unplaced));
     // CSV holds a point a row, GPX a name for each feature and no areas; reading text back, CSV reads blanks as null and KML and GPX trim it.
     notes.extend(rustgis_data::io::export_losses_notes_in_lonlat(ds, format, name_field, target).map_err(|e| e.to_string())?);
@@ -5525,8 +6076,11 @@ fn chain_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inp
     };
     let primary = super::imagery::raster_name(map, p)?;
     push_named(&mut out, primary);
-    let primary_held_name =
-        map.layer_by_name(primary).and_then(|l| l.raster.as_ref()).and_then(|rl| rl.data.as_ref()).map(|r| r.name.as_str());
+    let primary_held_name = map
+        .layer_by_name(primary)
+        .and_then(|l| l.raster.as_ref())
+        .and_then(|rl| rl.preview_ok("finding the name of the source raster"))
+        .map(|r| r.name.as_str());
     let steps = p.get("steps").and_then(Value::as_array).ok_or("steps is required")?;
     if steps.is_empty() || steps.len() > 20 {
         return Err("give 1 to 20 steps".into());
@@ -5628,6 +6182,51 @@ fn suitability_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<supe
 mod tests {
     use super::{ChainMemStep, Crs, GridMeta, chain_peak_samples, metres_apart, mode_scratch_samples_for_workers};
     use rustgis_data::raster::GeoTransform;
+
+    #[test]
+    fn simulate_field_parameter_type_is_checked() {
+        use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Attr};
+        use rustgis_geom::Coord;
+        use serde_json::{Value, json};
+
+        let mut s = crate::Session::new(crate::Project::default());
+        let mut areas = Dataset::new("Areas", GeometryType::Polygon, vec![Field::new("n", FieldType::Integer)]);
+        areas.push(
+            Some(Geometry::Polygon(vec![vec![vec![
+                Coord::new(0.0, 0.0),
+                Coord::new(1.0, 0.0),
+                Coord::new(1.0, 1.0),
+                Coord::new(0.0, 1.0),
+                Coord::new(0.0, 0.0),
+            ]]])),
+            vec![Attr::Int(2)],
+        );
+        crate::cmd::layer::add_dataset(&mut s, areas);
+        for bad in [json!(5), json!(true)] {
+            assert_eq!(
+                s.run("analysis.simulate", &json!({"layer": "Areas", "field": bad})).unwrap_err(),
+                format!("[error.invalid-parameter] field must be text, not {bad}")
+            );
+        }
+        assert!(s.run("analysis.simulate", &json!({"layer": "Areas", "field": Value::Null, "count": 1})).is_ok());
+    }
+
+    #[test]
+    fn convert_name_field_parameter_type_is_checked() {
+        use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Attr};
+        use rustgis_geom::Coord;
+        use serde_json::{Value, json};
+
+        let mut ds = Dataset::new("Places", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![Attr::Text("A".into())]);
+        for bad in [json!(5), json!(true)] {
+            assert_eq!(
+                super::converted(&ds, &json!({"format": "geojson", "nameField": bad}), None).unwrap_err(),
+                format!("[error.invalid-parameter] nameField must be text, not {bad}")
+            );
+        }
+        assert!(super::converted(&ds, &json!({"format": "geojson", "nameField": Value::Null}), None).is_ok());
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]

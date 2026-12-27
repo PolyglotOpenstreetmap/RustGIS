@@ -17,7 +17,7 @@ pub(crate) struct Mark {
     pub number: usize,
     /// The row is switched on: a row left out is drawn dimmed and has no line.
     pub on: bool,
-    /// The image point, in longitude and latitude, where the scan is drawn now.
+    /// The image point, in longitude and latitude: where the scan is drawn now, or on a fitted scan where its kept fit puts it.
     pub image: Option<Coord>,
     /// The map point, in longitude and latitude.
     pub map: Option<Coord>,
@@ -45,8 +45,7 @@ pub(crate) fn marks(rows: &Rows, crs: Crs, image_at: impl Fn(f64, f64) -> Option
             let at = x.zip(y);
             let place = at.and_then(|(x, y)| lonlat(Coord::new(x, y)));
             let map = place.map(wrapped);
-            let fitted = residuals
-                .filter(|_| *on)
+            let placed = residuals
                 .and_then(|r| r.get(i))
                 .and_then(|r| r["map"].as_array())
                 .and_then(|a| Some((a.first()?.as_f64()?, a.get(1)?.as_f64()?)))
@@ -59,6 +58,7 @@ pub(crate) fn marks(rows: &Rows, crs: Crs, image_at: impl Fn(f64, f64) -> Option
                     let dl = if crs == Crs::LonLat { end.x - start.x } else { crate::mapmenu::wrap_lon(end.x - start.x) };
                     Coord::new(wrapped(start).x + dl, end.y)
                 });
+            let fitted = placed.filter(|_| *on);
             Mark { number: i + 1, on: *on, image, map, fitted }
         })
         .collect()

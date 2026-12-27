@@ -97,6 +97,7 @@ pub const CAPABILITIES: &[&str] = &[
     "field-origin",
     "slope-percent",
     "terrain-method",
+    "terrain-edges",
     "shaded-relief-light",
     "table-export-order",
     "tabulate-intersection-unit",
@@ -163,12 +164,14 @@ pub const CAPABILITIES: &[&str] = &[
     NATIVE_COORDINATES,
     CRS_BLOCK,
     POLYGON_ON_LEFT,
+    FEATURE_HEIGHTS,
     ENGINEERING_CRS,
     "layout-text-size",
     "layout-legend-fit",
     "layout-legend-class-labels",
     "layout-legend-hidden-classes",
     "layout-legend-headings",
+    "layout-legend-class-titles",
     "layout-legend-patches",
     "layout-legend-counts",
     "layout-legend-subtitle",
@@ -214,6 +217,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layer-shadow",
     "layer-glow",
     "layer-tone",
+    "layer-tone-mask",
     "layer-credit",
     ATTENTION_EXCLUSIONS,
     "unique-keep-order",
@@ -222,6 +226,8 @@ pub const CAPABILITIES: &[&str] = &[
     LINE_ARROWS,
     "tile-resampling",
     "tile-mask",
+    "earth-engine-source",
+    "earth-engine-composite",
     "layout-page-color",
     "layout-day-first-date",
     "layout-publication-language",
@@ -296,6 +302,10 @@ pub(crate) const CRS_BLOCK: &str = "crs-block";
 /// (`Dataset::polygon_on_left`, #1354): an older reader would read a ring looping around a pole as
 /// its smaller side, and save the project again without saying which side is inside.
 pub(crate) const POLYGON_ON_LEFT: &str = "polygon-on-left";
+/// A feature saved with the heights or the measures of its vertices (`z` and `m` beside its
+/// geometry, #726), in a layer, a table or a layer's archive of edits: an older reader would
+/// open it in x and y alone, say nothing, and save the project again without them.
+pub(crate) const FEATURE_HEIGHTS: &str = "feature-heights";
 /// A local engineering system (`Crs::Engineering`, `Projection::Engineering`, #1971): an older
 /// reader can't read it.
 pub(crate) const ENGINEERING_CRS: &str = "engineering-crs";
@@ -360,11 +370,13 @@ pub(crate) const SIZE_BY_CAPABILITY: &str = "classified-point-size";
 pub(crate) const LINE_WIDTH_BY_CAPABILITY: &str = "line-width-by-field";
 /// The most entries a document's `requires` may list: past it the document is refused without
 /// the rest being read.
-pub(crate) const MAX_REQUIRES: usize = 256;
+pub(crate) const MAX_REQUIRES: usize = 512;
 /// The longest capability name kept whole, in bytes: a longer one can't be a known capability
 /// (none is longer, held below), so only its start is kept, marked `…`, for the refusal to show.
 const MAX_CAPABILITY_BYTES: usize = 128;
 const _: () = {
+    // A save can list every capability when it cannot finish walking the project.
+    assert!(CAPABILITIES.len() <= MAX_REQUIRES, "raise MAX_REQUIRES and regenerate the project schema before adding more capabilities");
     let mut i = 0;
     while i < CAPABILITIES.len() {
         assert!(CAPABILITIES[i].len() <= MAX_CAPABILITY_BYTES, "a known capability's name is at most MAX_CAPABILITY_BYTES");
@@ -692,6 +704,10 @@ pub struct Project {
     /// `read_notices` and never saved.
     #[serde(skip)]
     pub(crate) styles_unread: usize,
+    /// Legends a read found with a class's code or text ([`CLASS_TEXTS_UNDRAWN`]), consumed by
+    /// the session with `read_notices` and never saved.
+    #[serde(skip)]
+    pub(crate) class_texts_undrawn: usize,
     /// Raster layers a read couldn't read, said with the read's notices ([`Project::take_read_notices`])
     /// unless the open takes them first to count them with its own reads; never saved.
     #[serde(skip)]
@@ -1178,7 +1194,8 @@ pub struct OfflineArea {
 /// A feature a sync or a Bring Back of an offline area changed in one place and found changed in
 /// the other too, with the version that lost (#2468).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(try_from = "SavedConflict")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(!try_from))]
 pub struct AreaConflict {
     /// When it was found, in seconds since 1970, as [`OfflineArea::synced`].
     pub at: f64,
@@ -1201,6 +1218,58 @@ pub struct AreaConflict {
     pub shape: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub geometry: Option<rustgis_data::Geometry>,
+    /// The height (Z) of each vertex of [`AreaConflict::geometry`], as a feature's `z`: absent when
+    /// it has none. A project that has one requires `feature-heights`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<Vec<Option<f64>>>"))]
+    pub z: Option<rustgis_data::PerVertex<'static>>,
+    /// The measure (M) of each vertex, as `z` gives the heights.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<Vec<Option<f64>>>"))]
+    pub m: Option<rustgis_data::PerVertex<'static>>,
+}
+
+impl AreaConflict {
+    /// The shape that lost, with the heights and measures of its vertices.
+    pub fn lost_shape(&self) -> Result<Option<rustgis_data::Shape>, String> {
+        rustgis_data::PerVertex::shape(self.geometry.clone(), self.z.clone(), self.m.clone())
+    }
+}
+
+/// An [`AreaConflict`] as read, before its heights are known to be its shape's.
+#[derive(Deserialize)]
+struct SavedConflict {
+    at: f64,
+    #[serde(default)]
+    package: String,
+    layer: u32,
+    layer_name: String,
+    feature: u64,
+    kind: ConflictKind,
+    #[serde(default)]
+    values: Vec<(String, rustgis_data::Value)>,
+    #[serde(default)]
+    shape: bool,
+    #[serde(default)]
+    geometry: Option<rustgis_data::Geometry>,
+    #[serde(default)]
+    z: Option<rustgis_data::PerVertex<'static>>,
+    #[serde(default)]
+    m: Option<rustgis_data::PerVertex<'static>>,
+}
+
+impl TryFrom<SavedConflict> for AreaConflict {
+    type Error = String;
+
+    /// Refuses heights or measures that aren't one for each vertex of the shape, as a feature's are.
+    fn try_from(saved: SavedConflict) -> Result<AreaConflict, String> {
+        let SavedConflict { at, package, layer, layer_name, feature, kind, values, shape, geometry, z, m } = saved;
+        let conflict = AreaConflict { at, package, layer, layer_name, feature, kind, values, shape, geometry, z, m };
+        if conflict.z.is_some() || conflict.m.is_some() {
+            conflict.lost_shape().map_err(|e| format!("a conflict kept for feature {feature}: {e}"))?;
+        }
+        Ok(conflict)
+    }
 }
 
 /// What happened to a feature changed in both places, and so which version an
@@ -1759,6 +1828,7 @@ impl Project {
             removed_shared_keys: Vec::new(),
             read_notices: Vec::new(),
             styles_unread: 0,
+            class_texts_undrawn: 0,
             unread_rasters: Tally::default(),
             halos_unread: Vec::new(),
             turns_dropped: Vec::new(),
@@ -2075,6 +2145,8 @@ impl Project {
         for l in &mut self.layouts {
             let r = l.clamp();
             self.styles_unread = self.styles_unread.saturating_add(r.styles_unread);
+            let class_texts = l.elements.iter().filter(|e| e.kind.legend_has_class_texts()).count();
+            self.class_texts_undrawn = self.class_texts_undrawn.saturating_add(class_texts);
             if r.halos_unread > 0 {
                 self.halos_unread.push((l.name.clone(), r.halos_unread));
             }
@@ -2774,6 +2846,10 @@ impl Project {
         let snapshots = p.offline_areas.iter().filter(|_| map_limit.is_none() && !styles_only).map(|a| &a.data);
         let shadows = label_losses::effect_notices(p.maps.iter().chain(snapshots).flat_map(|m| &m.layers));
         p.read_notices.extend(shadows.into_iter().map(|(code, text)| (ReadPart::Maps, ReadNotice::loss(code, text))));
+        let snapshots = p.offline_areas.iter().filter(|_| map_limit.is_none() && !styles_only).map(|a| &a.data);
+        if let Some((code, text)) = label_losses::unmasked_tones(p.maps.iter().chain(snapshots)) {
+            p.read_notices.push((ReadPart::Maps, ReadNotice::loss(code, text)));
+        }
         // The snapshots' too as the project opens; not when only its maps or styles are imported.
         let snapshots = p.offline_areas.iter_mut().filter(|_| map_limit.is_none() && !styles_only).map(|a| &mut a.data);
         if let Some(text) = shared_files_lost(p.maps.iter_mut().chain(snapshots)) {
@@ -3528,7 +3604,12 @@ fn read_file_and_handle(
 ) -> Result<(Vec<u8>, std::fs::File, std::fs::Metadata), String> {
     use std::io::Read;
     let (file, meta) = open_checked(path, max)?;
+    // Sized from its length, so reading it doesn't double the buffer past it.
     let mut bytes = Vec::new();
+    let cap = usize::try_from(meta.len().min(max)).unwrap_or(0);
+    bytes
+        .try_reserve_exact(cap)
+        .map_err(|e| rustgis_data::DataError::from(std::io::Error::new(std::io::ErrorKind::OutOfMemory, e)).with_context(path.display()))?;
     read((&file).take(max.saturating_add(1)), &mut bytes, meta.len())
         .map_err(|e| rustgis_data::DataError::from(e).with_context(path.display()))?;
     if bytes.len() as u64 > max {
@@ -4230,6 +4311,10 @@ pub(crate) fn shared_files_lost<'a>(maps: impl Iterator<Item = &'a mut Map>) -> 
 pub(crate) const STYLES_UNREAD: &str =
     "{n} legend(s) whose title, layer-name or label weight, colour or size couldn't be read were left unset";
 
+/// The loss said for legends a read found with a class's code or text (#5196), counted.
+pub(crate) const CLASS_TEXTS_UNDRAWN: &str =
+    "{n} legend(s) give classes a code or a text (classDetails), which are kept but not drawn: a legend draws their titles alone";
+
 /// The loss said for layout elements whose halo a read couldn't take in full (#3722): how many,
 /// and in which of `layouts`, each given with its count. `None` when there are none.
 pub(crate) fn halos_unread_notice(layouts: &[(String, usize)]) -> Option<NoticeText> {
@@ -4367,6 +4452,7 @@ impl Durable for Project {
             removed_shared_keys: _,
             read_notices: _,
             styles_unread: _,
+            class_texts_undrawn: _,
             unread_rasters: _,
             halos_unread: _,
             turns_dropped: _,

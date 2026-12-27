@@ -129,6 +129,36 @@ impl OffTheWindow {
     }
 }
 
+/// Who is selecting a background read for a scoped command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackgroundCaller {
+    /// Selects asynchronous source reads and selects additional read workers on native targets.
+    Assistant,
+    /// Selects the reads offered by the relay, including every valid Identify request.
+    Mcp,
+}
+
+/// How a declaration opts into scoped read preparation. Commands are closed to it by default.
+#[derive(Clone, Copy)]
+pub(crate) enum ScopedRead {
+    /// Scoped preparation is unavailable.
+    None,
+    /// MCP selects this read on any target. The Assistant selects it on native targets.
+    Native,
+    /// MCP selects Identify. The Assistant also requires an in-place raster and a non-deferred call.
+    Identify,
+    /// Both callers select spectral reads from rasters read in place.
+    Spectral,
+    /// Both callers select elevation reads from a raster surface read in place.
+    Surface,
+    /// MCP selects a required reread. The Assistant also requires a native target.
+    RasterUnits,
+    /// Both callers select a required ambiguous-area scan on native targets.
+    AmbiguousAreas,
+    /// Both callers select package listing on native targets.
+    Package,
+}
+
 /// Whether a script can run a command on a copy and replay the line on the live session.
 /// The copy can run a line whose results replay takes, or one that changes only state compared by
 /// value, such as a selection or definition query. Layer edits make their own rows on each run.
@@ -181,6 +211,7 @@ pub struct CommandSpec {
     /// whole when it fails, since a plugin may handle the error and go on.
     pub(crate) atomic: bool,
     pub(crate) off_the_window: OffTheWindow,
+    pub(crate) scoped_read: ScopedRead,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) on_a_copy: OnACopy,
 }
@@ -226,16 +257,34 @@ impl CommandSpec {
             transition: None,
             atomic: false,
             off_the_window: OffTheWindow::None,
+            scoped_read: ScopedRead::None,
             #[cfg(not(target_arch = "wasm32"))]
             on_a_copy: OnACopy::No,
         }
     }
+    /// Whether this command declares a desktop background path for any of its inputs.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub const fn declares_background_work(&self) -> bool {
+        !matches!(self.off_the_window, OffTheWindow::None)
+    }
+
     /// A table write prepared on a worker, with its progress label and a handler that runs
     /// on a session containing only the input table.
     pub(crate) const fn table_edit(mut self, name: &'static str, handler: cmd::edit::TableHandler) -> Self {
         self.off_the_window = OffTheWindow::TableEdit { name, handler, read: self.off_the_window.read() };
         self
     }
+    /// Whether this command opted into scoped read preparation.
+    pub(crate) const fn declares_scoped_read(&self) -> bool {
+        !matches!(self.scoped_read, ScopedRead::None)
+    }
+
+    /// Opts into scoped read preparation with the command's worker-selection rule.
+    pub(crate) const fn scoped_read(mut self, rule: ScopedRead) -> Self {
+        self.scoped_read = rule;
+        self
+    }
+
     /// Declares the preparation, label and worker-start fallback for a read before the command.
     pub(crate) const fn read_ahead(mut self, name: &'static str, refuses_without_thread: bool, ahead: cmd::reads::Ahead) -> Self {
         #[cfg(target_arch = "wasm32")]
@@ -544,6 +593,12 @@ pub(crate) fn ignored_keys(name: &str, unknown: Vec<&str>, known: &[&str]) -> Op
     }
     let reads = if known.is_empty() { "no parameters".to_string() } else { known.join(", ") };
     Some(format!("{name} ignores {} (it reads {reads})", rustgis_analysis::quoted_keys(unknown)))
+}
+
+/// The warning for unread command parameters, shared by direct calls and saved task steps.
+fn command_ignored_params(spec: &CommandSpec, params: &Value) -> Option<String> {
+    let (unknown, known) = unread_command_keys(spec, params)?;
+    ignored_keys(spec.id, unknown, &known)
 }
 
 /// The keys of `params` that command `spec` doesn't read, with the keys it declares, or None
@@ -1465,6 +1520,9 @@ pub struct Session {
     pub keep_tool: bool,
     /// Copied features (Edit › Clipboard).
     pub clipboard: Option<cmd::clipboard::Clipboard>,
+    /// A mark of the text the last Copy gave, and whether its polygons lie on the left of their rings,
+    /// which the text doesn't say.
+    copied_text: Option<(u64, bool)>,
     /// Copied layers (Layers › Copy, #491).
     pub layer_clipboard: Option<cmd::layer_copy::LayerClip>,
     /// A layer's copied symbology (Layers › Copy Symbology, #4060).
@@ -2141,6 +2199,7 @@ impl Session {
             table_layer: None,
             table_standalone: None,
             clipboard: None,
+            copied_text: None,
             layer_clipboard: None,
             symbology_clipboard: None,
             keep_tool: false,
@@ -3022,9 +3081,7 @@ impl Session {
         if asked && self.policy_model_written() {
             return self.unread_refusal(spec.id, params).map_or(Ok(()), Err);
         }
-        if let Some((unknown, known)) = unread_command_keys(spec, params)
-            && let Some(said) = ignored_keys(spec.id, unknown, &known)
-        {
+        if let Some(said) = command_ignored_params(spec, params) {
             self.warn(said);
         }
         Ok(())
@@ -3176,7 +3233,8 @@ impl Session {
     }
 
     /// Resolves only existing edit contracts, never an Inputs dependency as a write target.
-    /// Selection-wide commands retain their existing active-layer preflight.
+    /// Selection-wide commands retain their existing active-layer preflight, except Delete, which is
+    /// judged by the layers it deletes from.
     fn edit_preflight_target(
         &self,
         spec: &CommandSpec,
@@ -3190,6 +3248,10 @@ impl Session {
         }
         if spec.id == "edit.addPoint" {
             return cmd::edit::point_target(self, params);
+        }
+        if spec.id == "edit.delete" {
+            // Every layer's selected features go: one read in place among them refuses it.
+            return Ok(self.map().layers.iter().find(|l| !l.selection.is_empty() && l.is_streamed()).map(|l| l.id));
         }
         if spec.mutates && edits_features(spec.id) {
             let p = if spec.id == "edit.applyShapeConversion" { params.get("preview").unwrap_or(params) } else { params };
@@ -3292,7 +3354,8 @@ impl Session {
     /// A command run by another (a script's, a task's step) isn't checked: its history belongs to
     /// the command running it, which may still roll back. A table edit the desktop runs in the
     /// background is checked when its work starts ([`cmd::reads::ReadAhead::refresh_table_input`]).
-    /// An edit of several layers is measured by the one it names, and memory outside the project
+    /// An edit of several layers is measured by the one it names (except Delete, which sums every
+    /// selected layer), and memory outside the project
     /// (results, caches, the clipboard) is left to the quarter [`rustgis_data::memory::usable`]
     /// keeps free.
     pub(crate) fn room_for_edit(
@@ -3312,7 +3375,55 @@ impl Session {
         {
             return Ok(None);
         }
-        let edit_layer = layer_id.and_then(|id| self.project.map().layer(id)).filter(|l| !l.is_streamed());
+        let (name, full_copy, why, prepared_column_bytes) = if id == "edit.delete" && table.is_none() {
+            let mut full_copy: u64 = 0;
+            let mut count = 0usize;
+            let mut name = String::new();
+            for l in &self.project.map().layers {
+                if l.selection.is_empty() || l.is_streamed() {
+                    continue;
+                }
+                full_copy = full_copy.saturating_add(self.undo_memory.rows_bytes(&l.dataset.features));
+                if count == 0 {
+                    name = l.name.clone();
+                }
+                count += 1;
+            }
+            if count == 0 {
+                return Ok(None);
+            }
+            if count > 1 {
+                (format!("{count} layers"), full_copy, "the edit copies their rows", 0)
+            } else {
+                (name, full_copy, "the edit copies its rows", 0)
+            }
+        } else {
+            let edit_layer = layer_id.and_then(|id| self.project.map().layer(id)).filter(|l| !l.is_streamed());
+            let target = match table {
+                Some(t) => self.project.table(t).map(|t| (t.dataset.name.clone(), t.dataset.features.clone(), false)),
+                None => edit_layer.map(|l| (l.name.clone(), l.dataset.features.clone(), l.edit_versions().is_some())),
+            };
+            let Some((name, features, versioned)) = target else { return Ok(None) };
+            let keys = if versioned && matches!(id, "edit.addField" | "edit.deleteField") {
+                source_id_set_bytes(features.len()) as u64
+            } else {
+                0
+            };
+            let (edit_bytes, why) = match id {
+                "edit.addField" if keys > 0 => {
+                    (features.column_edit_bytes(true) as u64, "the edit allocates a column, table indexes and source row keys")
+                }
+                "edit.addField" => (features.column_edit_bytes(true) as u64, "the edit allocates a new column and table indexes"),
+                "edit.deleteField" if keys > 0 => {
+                    (features.column_edit_bytes(false) as u64, "the edit allocates table indexes and source row keys")
+                }
+                "edit.deleteField" => (features.column_edit_bytes(false) as u64, "the edit copies the table indexes"),
+                _ => (self.undo_memory.rows_bytes(&features), "the edit copies its rows"),
+            };
+            let full_copy = edit_bytes.saturating_add(keys);
+            let prepared_column_bytes = if keys > 0 && id == "edit.addField" { edit_bytes } else { 0 };
+            (name, full_copy, why, prepared_column_bytes)
+        };
         let calculation = |budget: &mut undo_memory::Budget, below| {
             // The Undo snapshot clones design data even for layers the calculation does not edit.
             if cmd::reads::is_layer_calculation(id, params)
@@ -3323,32 +3434,14 @@ impl Session {
                     .chain(self.project.offline_areas.iter().map(|area| &area.data))
                     .all(|map| map.layers.iter().all(|layer| layer.design.is_empty()))
             {
-                edit_layer.map_or(Ok(None), |layer| cmd::edit::layer_calculation_bytes(layer, params, budget, below))
+                layer_id
+                    .and_then(|id| self.project.map().layer(id))
+                    .filter(|l| !l.is_streamed())
+                    .map_or(Ok(None), |layer| cmd::edit::layer_calculation_bytes(layer, params, budget, below))
             } else {
                 Ok(None)
             }
         };
-        let target = match table {
-            Some(t) => self.project.table(t).map(|t| (t.dataset.name.clone(), t.dataset.features.clone(), false)),
-            None => edit_layer.map(|l| (l.name.clone(), l.dataset.features.clone(), l.edit_versions().is_some())),
-        };
-        let Some((name, features, versioned)) = target else { return Ok(None) };
-        let keys =
-            if versioned && matches!(id, "edit.addField" | "edit.deleteField") { source_id_set_bytes(features.len()) as u64 } else { 0 };
-        let (edit_bytes, why) = match id {
-            "edit.addField" if keys > 0 => {
-                (features.column_edit_bytes(true) as u64, "the edit allocates a column, table indexes and source row keys")
-            }
-            "edit.addField" => (features.column_edit_bytes(true) as u64, "the edit allocates a new column and table indexes"),
-            "edit.deleteField" if keys > 0 => {
-                (features.column_edit_bytes(false) as u64, "the edit allocates table indexes and source row keys")
-            }
-            "edit.deleteField" => (features.column_edit_bytes(false) as u64, "the edit copies the table indexes"),
-            _ => (self.undo_memory.rows_bytes(&features), "the edit copies its rows"),
-        };
-        let full_copy = edit_bytes.saturating_add(keys);
-        let prepared_column_bytes = if keys > 0 && id == "edit.addField" { edit_bytes } else { 0 };
-        drop(features);
         // Reads kept for tools only save reading their files again: they go before any history,
         // and before the edit is refused.
         let kept = self.kept_read.bytes();
@@ -3366,21 +3459,59 @@ impl Session {
             })),
             Err(undo_memory::RoomError::Estimate(err)) => Err(err.to_string()),
             Err(undo_memory::RoomError::NoRoom { held, usable, free }) => {
-                let size = undo_memory::size_said(full_copy);
-                match free {
-                    Some(free) => Err(format!(
-                        "{label}: not enough memory to edit {name}: {why} (about {size}), and the computer has only about {} free now, with about {} kept for drawing and the window, as other programs (and memory RustGIS freed but keeps for reuse) use the rest. Close other programs, or remove layers or tables you no longer need, then try again.",
-                        undo_memory::size_said(free),
-                        undo_memory::size_said(self.undo_memory.memory.map_or(0, rustgis_data::memory::margin)),
-                    )),
-                    None => Err(format!(
-                        "{label}: not enough memory to edit {name}: {why} (about {size}), and the open layers and tables already hold about {} of the {} RustGIS plans to use on this computer. Remove layers or tables you no longer need, then try again.",
-                        undo_memory::size_said(held),
-                        undo_memory::size_said(usable),
-                    )),
-                }
+                Err(self.no_room_message(label, &name, why, full_copy, held, usable, free))
             }
         }
+    }
+
+    fn no_room_message(&self, label: &str, name: &str, why: &str, full_copy: u64, held: u64, usable: u64, free: Option<u64>) -> String {
+        let size = undo_memory::size_said(full_copy);
+        match free {
+            Some(free) => format!(
+                "{label}: not enough memory to edit {name}: {why} (about {size}), and the computer has only about {} free now, with about {} kept for drawing and the window, as other programs (and memory RustGIS freed but keeps for reuse) use the rest. Close other programs, or remove layers or tables you no longer need, then try again.",
+                undo_memory::size_said(free),
+                undo_memory::size_said(self.undo_memory.memory.map_or(0, rustgis_data::memory::margin)),
+            ),
+            None => format!(
+                "{label}: not enough memory to edit {name}: {why} (about {size}), and the open layers and tables already hold about {} of the {} RustGIS plans to use on this computer. Remove layers or tables you no longer need, then try again.",
+                undo_memory::size_said(held),
+                undo_memory::size_said(usable),
+            ),
+        }
+    }
+
+    /// Checks whether `edit.delete` can run on `layer` alone (editing setting, streamed status,
+    /// and memory budget) without mutating selections, Undo/Redo history, or the journal.
+    pub fn check_layer_delete(&mut self, layer: u32) -> Result<(), String> {
+        if let Some(why) = self.extensions.blocks("edit.delete") {
+            return Err(why);
+        }
+        self.reclaim_rooms();
+        let Some(l) = self.map().layer(layer) else {
+            return Err("Delete: layer not found".into());
+        };
+        if let Some(why) = cmd::design::layer_delete_disabled(self, l) {
+            return Err(rustgis_data::error::ErrorCode::EditingDisabled.message(format!("Delete: {why}")));
+        }
+        if l.is_streamed() {
+            return Err(streamed_refusal("Delete", &l.name));
+        }
+        if self.depth == 0 && self.undo_memory.memory.is_some() {
+            let name = l.name.clone();
+            let features = l.dataset.features.clone();
+            let full_copy = self.undo_memory.rows_bytes(&features);
+            drop(features);
+            let kept = self.kept_read.bytes();
+            if kept > 0 && !self.undo_memory.fits_as_is(&self.project, &self.undo, &self.redo, full_copy, kept, self.state) {
+                self.kept_read.clear();
+            }
+            if let Err(undo_memory::RoomError::NoRoom { held, usable, free }) =
+                self.undo_memory.can_fit(&self.project, &self.undo, &self.redo, full_copy, self.state)
+            {
+                return Err(self.no_room_message("Delete", &name, "the edit copies its rows", full_copy, held, usable, free));
+            }
+        }
+        Ok(())
     }
 
     /// After an edit that had room made for it: steps it never needed freed (it failed, or wrote
@@ -4153,15 +4284,10 @@ impl Session {
                 {
                     address_errors.push(&error, layer.name.clone());
                 }
-                // Values in date fields that weren't dates, once for a layer read in place.
+                // Values that couldn't be read as their field's type, once for a layer read in place.
                 let (unread, rounded) = layer.source.as_mut().map(|source| source.take_unread_dates()).unwrap_or_default();
-                if let Some(note) = unread {
-                    dates.push(note.map_text(|note| {
-                        format!(
-                            "{}: some values in its date fields aren't dates and show as empty (Load All Features counts them all); so far, {note}",
-                            layer.name
-                        )
-                    }));
+                if let Some((note, lead)) = unread {
+                    dates.push(note.map_text(|note| format!("{}: {lead} (Load All Features counts them all); so far, {note}", layer.name)));
                 }
                 if let Some(note) = rounded {
                     dates.push(note.map_text(|note| {
@@ -5166,8 +5292,15 @@ impl Session {
         }
     }
 
-    /// [`Session::say_styles_unread`], [`Session::say_halos_unread`] and
-    /// [`Session::say_turns_dropped`] of the project just read.
+    /// Says, once, the legends just read that give a class a code or a text (#5196), which are kept
+    /// and not drawn.
+    pub(crate) fn say_class_texts_undrawn(&mut self, legends: usize) {
+        let count = u32::try_from(legends).unwrap_or(u32::MAX);
+        self.notify_counted(Some(rustgis_data::loss::LossCode::DroppedLegendDetail), crate::project::CLASS_TEXTS_UNDRAWN, count);
+    }
+
+    /// [`Session::say_styles_unread`], [`Session::say_halos_unread`],
+    /// [`Session::say_turns_dropped`] and [`Session::say_class_texts_undrawn`] of the project just read.
     pub(crate) fn say_unread_styles(&mut self) {
         let legends = std::mem::take(&mut self.project.styles_unread);
         self.say_styles_unread(legends);
@@ -5175,6 +5308,8 @@ impl Session {
         self.say_halos_unread(&layouts);
         let layouts = std::mem::take(&mut self.project.turns_dropped);
         self.say_turns_dropped(&layouts);
+        let legends = std::mem::take(&mut self.project.class_texts_undrawn);
+        self.say_class_texts_undrawn(legends);
     }
 
     /// Counts a notice that remains true after rollback. Only static templates with `{n}` enter
@@ -5394,6 +5529,76 @@ impl Session {
                 (lost > 0).then_some((code, lost))
             })
             .collect()
+    }
+
+    /// What this copy of a session said, for the session its work lands in: call it wherever a
+    /// worker hands back its notices, never `notices` itself, which holds only the last 200.
+    /// `what` names the work in the counts of [`Session::said_since`]. The copy starts afresh, so
+    /// a second call gives only what it says after this one, and a [`Session::notice_mark`] taken
+    /// before is no longer valid. A count is one notice where it lands, so
+    /// [`Session::losses_given`] there grows by one for it, not by the number it names.
+    pub(crate) fn take_said(&mut self, what: notice_text::NoticeText) -> Vec<Notice> {
+        let said = self.said_since(0, &[], what);
+        self.forget_said();
+        said
+    }
+
+    /// Forgets what this copy of a session has said so far, counts included.
+    pub(crate) fn forget_said(&mut self) {
+        self.notices.clear();
+        self.notices_given = 0;
+        self.losses_given.clear();
+    }
+
+    /// The notices kept since `mark`, then a count for each loss code whose notices the queue let
+    /// go ([`Session::losses_not_kept`]), said as that loss, and one for the other notices it let
+    /// go. Last, so the session they land in, which keeps as many, doesn't let the counts go first.
+    pub(crate) fn said_since(
+        &self,
+        mark: u64,
+        given_before: &[(rustgis_data::loss::LossCode, u64)],
+        what: notice_text::NoticeText,
+    ) -> Vec<Notice> {
+        use notice_text::NoticeText;
+        let count = |text: NoticeText, loss| {
+            let text = text.redacted();
+            Notice {
+                text: Self::redacted(&text.english()).into_string(),
+                error: false,
+                localized: Some(text),
+                severity: rustgis_data::diagnostics::Severity::Warning,
+                written: false,
+                loss,
+                reliefs: Vec::new(),
+                record: None,
+                command: None,
+                failed: None,
+            }
+        };
+        let mut said = self.notices_since(mark).to_vec();
+        let mut others = self.notices_given().saturating_sub(mark).saturating_sub(said.len() as u64);
+        for (code, lost) in self.losses_not_kept(mark, given_before) {
+            others = others.saturating_sub(lost);
+            let spec = code.spec();
+            let text = NoticeText::format(
+                "{what}: {count} earlier notice(s) of a loss aren't shown ({code}): {meaning}",
+                [
+                    ("what", what.clone()),
+                    ("count", lost.to_string().into()),
+                    ("code", spec.id.to_string().into()),
+                    ("meaning", NoticeText::term(spec.meaning)),
+                ],
+            );
+            said.push(count(text, Some(code)));
+        }
+        if others > 0 {
+            let text = NoticeText::format(
+                "{what}: {count} earlier notice(s) aren't shown",
+                [("what", what), ("count", others.to_string().into())],
+            );
+            said.push(count(text, None));
+        }
+        said
     }
 
     /// The notices given since `mark` was taken (those still kept): what a command said beside its
@@ -5616,7 +5821,8 @@ impl Session {
         if files.as_ref().is_none_or(|f| f.identity == self.file_identity) && self.keep_shared_remote(&cur) {
             self.mark_unsaved();
         }
-        let kept = self.keep_read_rows(&mut cur);
+        let mut kept = self.keep_read_rows(&mut cur);
+        kept.extend(self.keep_drawn_geometry(&cur));
         let allocations = undo_memory::SnapshotMemory::of(&cur);
         self.redo.push((
             cur,
@@ -5665,7 +5871,8 @@ impl Session {
         if files.as_ref().is_none_or(|f| f.identity == self.file_identity) && self.keep_shared_remote(&cur) {
             self.mark_unsaved();
         }
-        let kept = self.keep_read_rows(&mut cur);
+        let mut kept = self.keep_read_rows(&mut cur);
+        kept.extend(self.keep_drawn_geometry(&cur));
         let allocations = undo_memory::SnapshotMemory::of(&cur);
         self.undo.push((
             cur,
@@ -5867,6 +6074,30 @@ impl Session {
             l.touch_geometry();
         }
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// After undo or redo swaps the project: the layers that have the geometry they had before the
+    /// swap, the same shapes in the same rows at the same revision in the same coordinate system,
+    /// as when the step changed values alone. Their geometry isn't marked changed, so what drawing
+    /// made of it (projected and simplified copies, boxes) is kept, the newer copies `before`'s
+    /// layer holds taken; what drawing makes of values is keyed by the rows, which the swap
+    /// changed. Rasters and layers read in place ([`Self::keep_read_rows`]) aren't among them.
+    /// Returns their instance ids.
+    fn keep_drawn_geometry(&mut self, before: &Project) -> Vec<u64> {
+        let mut kept = Vec::new();
+        for l in self.project.maps.iter_mut().flat_map(|m| m.layers.iter_mut()).filter(|l| l.raster.is_none() && !l.is_streamed()) {
+            let id = l.instance_id();
+            if let Some(old) = before.maps.iter().flat_map(|m| &m.layers).find(|o| o.instance_id() == id)
+                && old.raster.is_none()
+                && old.geometry_rev == l.geometry_rev
+                && old.dataset.coord_crs() == l.dataset.coord_crs()
+                && old.dataset.features.shares_geometry(&l.dataset.features)
+            {
+                l.adopt_cache(old);
+                kept.push(id);
+            }
+        }
+        kept
     }
 
     /// After undo or redo swaps the project: a layer read in place whose source reads as it did

@@ -101,7 +101,7 @@ pub(crate) fn without_token(p: &Value) -> Result<Option<Value>, String> {
     owned["url"] = json!(arcgis_auth::adopt_url_token(url)?);
     // What was cached unauthorized (refused tiles) is asked for again with the new token.
     if arcgis_auth::authorization(url) != before {
-        crate::render::rustgis_tiles::cache::clear();
+        crate::render::rustgis_tiles::cache::sign_out();
     }
     Ok(Some(owned))
 }
@@ -1305,7 +1305,7 @@ fn discovery_read(read: impl FnOnce(&mut Session) -> Result<Discovery, String>) 
         losses = std::mem::take(&mut s.loss_notices);
         Ok(Value::Null)
     });
-    (guard.and(result), copy.notices, losses)
+    (guard.and(result), copy.take_said(crate::notice_text::NoticeText::term("Discover Service")), losses)
 }
 
 /// Binds the initiating login before bounded discovery runs on the worker. Supplied documents
@@ -1430,7 +1430,12 @@ pub(crate) fn adding_ahead(s: &mut Session, p: &Value) -> Result<Option<super::r
             losses = std::mem::take(&mut tmp.loss_notices);
             Ok(Value::Null)
         });
-        PreparedAdd { discovery: guard.and(discovery), features, notices: copy.notices, losses }
+        PreparedAdd {
+            discovery: guard.and(discovery),
+            features,
+            notices: copy.take_said(crate::notice_text::NoticeText::term("Add Service Layer")),
+            losses,
+        }
     })))
 }
 
@@ -2331,10 +2336,11 @@ pub fn records_again(s: &Session, p: &Value, body: &[u8]) -> Option<(Value, Stri
 /// The error of a search refused with its area's coordinate system named (`first`) and failed
 /// again without (`second`): the first, with what the second says besides.
 pub fn refused_again(first: &str, second: &str) -> String {
-    use rustgis_data::error::ErrorCode;
+    use rustgis_data::error::Fail;
     // The second answer's code (a network timeout, #4972) leads the whole, unless the first has one.
-    let code = ErrorCode::from_message(second).filter(|_| ErrorCode::from_message(first).is_none());
-    let second = code.and_then(|code| second.strip_prefix(&code.message(""))).unwrap_or(second);
+    let failure = Fail::from_legacy(second);
+    let code = failure.code().filter(|_| Fail::from_legacy(first).code().is_none());
+    let second = if code.is_some() { failure.body() } else { second };
     let shared = first.match_indices(": ").filter_map(|(i, _)| first.get(..i + 2)).filter(|label| second.starts_with(label)).last();
     let said = match second.strip_prefix(shared.unwrap_or("")) {
         Some(rest) if first != second => format!("{first} (asked again without the area's coordinate system: {rest})"),

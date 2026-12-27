@@ -816,6 +816,24 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             _ => None,
         }
     };
+    // And its classes' details (#5196), a class's in place of its own.
+    let new_class_details = {
+        let l = s.project.layouts.get(li).ok_or("no layout")?;
+        match l.element(id).map(|e| &e.kind) {
+            Some(ElementKind::Legend { frame, class_labels, class_details, .. }) => {
+                let new = match legend_class_details(s, (l, *frame), p)? {
+                    Some(given) => Some(with_class_details(class_details, given)?),
+                    None => None,
+                };
+                if new.is_some() || new_class_labels.is_some() {
+                    titles_beside_labels(p, new_class_labels.as_ref().unwrap_or(class_labels), new.as_ref().unwrap_or(class_details))?;
+                }
+                new
+            }
+            _ if p.get("classDetails").is_some_and(|v| !v.is_null()) => return Err(ONLY_LEGEND_CLASS_DETAILS.into()),
+            _ => None,
+        }
+    };
     // And its own patches (#3735), each layer's in place of its own, a class's class by class.
     let new_patches = {
         let l = s.project.layouts.get(li).ok_or("no layout")?;
@@ -1155,6 +1173,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             class_labels,
             hidden_classes,
             headings,
+            class_details,
             patches,
             show_counts,
             subtitle,
@@ -1205,6 +1224,9 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             }
             if let Some(list) = new_headings {
                 headings.list = list;
+            }
+            if let Some(given) = new_class_details {
+                *class_details = given;
             }
             if let Some(given) = new_patches {
                 *patches = given;
@@ -1404,7 +1426,6 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     // can't key.
     let excluding =
         matches!(&e.kind, ElementKind::Legend { .. }) && (p.get("exclude").is_some_and(|v| !v.is_null()) || b(p, "allClasses").is_some());
-    let fit = tells_legend_fit(&e.kind, p);
     // A legend with headings says what they name that it doesn't show (#5196) when what it lists
     // changes; a move or a change of its look builds no rows.
     let headed = matches!(&e.kind, ElementKind::Legend { headings, .. } if !headings.is_empty())
@@ -1436,7 +1457,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     for said in [fields_dropped, sort_dropped].into_iter().flatten() {
         s.notify(said, false);
     }
-    if fit {
+    if tells_legend_fit(s, li, id, p, false) {
         say_legend_fit(s, li, id);
     } else if headed {
         say_legend_headings(s, li, id);

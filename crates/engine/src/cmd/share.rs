@@ -8,8 +8,8 @@ pub(super) use table::table_work;
 use std::path::Path;
 
 use rustgis_data::capped::Limit;
-use rustgis_data::io::{DeclarationChanges, GpkgMode, GpkgTable, GpkgWritten, PathWritten};
-use rustgis_data::loss::Note;
+use rustgis_data::io::{DeclarationChanges, GpkgDropped, GpkgMode, GpkgTable, GpkgWritten, PathWritten};
+use rustgis_data::loss::{LossCode, Note, Notes};
 use rustgis_data::raster::Crs;
 use rustgis_data::source::parquet::ParquetLayout;
 use rustgis_render::View;
@@ -23,8 +23,11 @@ use crate::{CommandSpec as C, Session, notice_text::NoticeText};
 fn map_inputs(s: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     let map = s.map();
     let mut inputs = super::tiles::render_inputs(map);
-    if map.tiles.is_empty() && map.view.terrain.is_none() && !map.layers.iter().any(|l| l.is_streamed() || l.is_raster()) {
-        inputs.file_places = ps(p, "path").map(|path| vec![path.into()]);
+    // A style or an archive added with its own view is read for it before the map is drawn, shown or
+    // not ([`super::tiles::follow_style_view`]). While that one is hidden, the list of what the map
+    // draws would miss it, so nothing is listed and the export asks.
+    if super::tiles::awaited_view(s).is_none_or(|t| t.draws() && t.opacity > 0.0) {
+        inputs.list_export([map], p);
     }
     Ok(inputs)
 }
@@ -241,8 +244,27 @@ fn report_declaration_change(s: &mut Session, note: Option<NoticeText>) {
     }
 }
 
-/// File-only GeoPackage diagnostics, available even if delivery cannot refresh live layers.
-fn table_write_notes(path: &str, gpkg: &GpkgTable, default: &str, table: &GpkgWritten) -> Vec<NoticeText> {
+/// What a replaced table took with it, counted by kind ("2 indexes, 1 trigger"); none when the new
+/// table has all the old one had.
+fn dropped_with_table(dropped: &GpkgDropped) -> Option<NoticeText> {
+    let GpkgDropped { indexes, triggers, descriptions, metadata_links, extensions } = *dropped;
+    let kinds: Vec<NoticeText> = [
+        (indexes, "{count} index", "{count} indexes"),
+        (triggers, "{count} trigger", "{count} triggers"),
+        (descriptions, "{count} title or description record", "{count} title and description records"),
+        (metadata_links, "{count} metadata link", "{count} metadata links"),
+        (extensions, "{count} extension record", "{count} extension records"),
+    ]
+    .into_iter()
+    .filter(|(n, ..)| *n > 0)
+    .map(|(n, one, many)| NoticeText::format(if n == 1 { one } else { many }, [("count", n.to_string().into())]))
+    .collect();
+    (!kinds.is_empty()).then(|| NoticeText::list(kinds))
+}
+
+/// File-only GeoPackage diagnostics, available even if delivery cannot refresh live layers, each
+/// with its code when it says a loss.
+fn table_write_notes(path: &str, gpkg: &GpkgTable, default: &str, table: &GpkgWritten) -> Vec<(NoticeText, Option<LossCode>)> {
     let mut notes = Vec::new();
     // A new file's table is said only when it isn't the name asked for, or by default the
     // layer's (a reserved name is prefixed, control characters and edge spaces dropped); one
@@ -260,21 +282,26 @@ fn table_write_notes(path: &str, gpkg: &GpkgTable, default: &str, table: &GpkgWr
                 table.table
             )
         };
-        notes.push(note.into());
+        notes.push((note.into(), None));
     }
     if gpkg.mode != GpkgMode::NewFile {
-        let note = if table.replaced {
-            format!(
-                "{path}: replaced its table {}, dropping the old table's indexes, triggers, column descriptions, metadata links and extension records",
-                table.table
-            )
+        let note = if !table.replaced {
+            let args = [("path", path.to_string().into()), ("table", table.table.clone().into())];
+            (NoticeText::format("{path}: added the table {table}", args), None)
+        } else if let Some(dropped) = dropped_with_table(&table.dropped) {
+            let note = NoticeText::format(
+                "{path}: replaced its table {table}, dropping the old table's {dropped}",
+                [("path", path.to_string().into()), ("table", table.table.clone().into()), ("dropped", dropped)],
+            );
+            (note, Some(LossCode::DroppedTableDetail))
         } else {
-            format!("{path}: added the table {}", table.table)
+            let args = [("path", path.to_string().into()), ("table", table.table.clone().into())];
+            (NoticeText::format("{path}: replaced its table {table}", args), None)
         };
-        notes.push(note.into());
+        notes.push(note);
         if !table.dependents.is_empty() {
             let n = table.dependents.len();
-            notes.push(
+            notes.push((
                 format!(
                     "{path}: {n} view{} or trigger{} naming {} may no longer work if a column it uses is gone: {}",
                     if n == 1 { "" } else { "s" },
@@ -283,24 +310,36 @@ fn table_write_notes(path: &str, gpkg: &GpkgTable, default: &str, table: &GpkgWr
                     table.dependents.join(", ")
                 )
                 .into(),
-            );
+                None,
+            ));
         }
     }
-    notes.extend(declaration_change_note(path, Some(&table.table), &table.declaration_changes));
+    notes.extend(declaration_change_note(path, Some(&table.table), &table.declaration_changes).map(|note| (note, None)));
     notes
+}
+
+/// [`table_write_notes`] in English, with their codes, for an export refused after it wrote.
+fn table_refused_notes(path: &str, gpkg: &GpkgTable, default: &str, table: &GpkgWritten) -> impl Iterator<Item = Note> + use<> {
+    table_write_notes(path, gpkg, default, table).into_iter().map(|(text, loss)| match loss {
+        Some(code) => Note::loss(code, text.english()),
+        None => Note::plain(text.english()),
+    })
 }
 
 /// Reports the committed table and refreshes live sources that read a table it replaced.
 fn report_table(s: &mut Session, path: &str, gpkg: &GpkgTable, default: &str, table: Option<GpkgWritten>, out: &mut Value) {
     let Some(table) = table else { return };
     let mark = s.notice_mark();
-    for note in table_write_notes(path, gpkg, default, &table) {
-        s.notify_text(note, false);
+    for (note, loss) in table_write_notes(path, gpkg, default, &table) {
+        match loss {
+            Some(code) => s.notify_loss(code, note),
+            None => s.notify_text(note, false),
+        }
     }
     s.retain_written_notices(mark);
     if gpkg.mode != GpkgMode::NewFile {
         let (reread, failed) =
-            if table.replaced { super::gpkg::reset_sources(s, Path::new(path), &table.table, true) } else { (0, Vec::new()) };
+            if table.replaced { super::gpkg::reset_sources(s, Path::new(path), &table.table, None) } else { (0, Vec::new()) };
         if reread > 0 {
             let layers = if reread == 1 { "layer reads" } else { "layers read" };
             s.notify(format!("{path}: {reread} {layers} {} in place, now the new table", table.table), false);
@@ -359,10 +398,26 @@ pub fn map_png_fitted(s: &mut Session, dpi: f64) -> Result<Vec<u8>, String> {
 }
 
 /// Renders the active map at the current view (or a requested size) to PNG bytes. Layers drawn
-/// without their cast shadows are said ([`saying_shadows`]).
+/// without their cast shadows are said ([`saying_shadows`]). A picture at a size of its own (a
+/// snapshot, a thumbnail) draws with the label lock the map has and takes none: it would hold the
+/// map's labels at places the user never saw (#5115).
 pub fn map_png(s: &mut Session, width: Option<f64>, height: Option<f64>, dpi: Option<f64>) -> Result<Vec<u8>, String> {
     let view_size = s.view_size;
-    saying_shadows(s, "The map image", |s| png_of(s.map_mut(), view_size, width, height, dpi, &Limit::none()))
+    // (A size that isn't a number asks for none, as in `export_view`.)
+    let sized = [width, height].iter().flatten().any(|v| v.is_finite());
+    let draw = |s: &mut Session| saying_shadows(s, "The map image", |s| png_of(s.map_mut(), view_size, width, height, dpi, &Limit::none()));
+    if sized { keeping_label_lock(s, draw) } else { draw(s) }
+}
+
+/// Runs `draw`, which draws the live map at a size of its own, and leaves the map's label lock as it
+/// was, taken or not, whether it drew or failed (#5115).
+pub(super) fn keeping_label_lock<T>(s: &mut Session, draw: impl FnOnce(&mut Session) -> T) -> T {
+    let (lock, anchors) = (s.map().label_lock.clone(), s.map().label_lock_line_anchors.clone());
+    let drawn = draw(s);
+    let map = s.map_mut();
+    map.label_lock = lock;
+    map.label_lock_line_anchors = anchors;
+    drawn
 }
 
 /// [`map_png`] for a caller that draws several frames inside one [`saying_shadows`], which says
@@ -392,12 +447,8 @@ pub(crate) fn saying_shadows<T>(s: &mut Session, what: &str, draw: impl FnOnce(&
 /// file exported there, by a script or while a style's view loads), that some were still being
 /// worked out. What was drawn is written all the same.
 pub(crate) fn shadow_warnings(what: &str, said: rustgis_render::ShadowsSaid) -> Vec<Note> {
-    let to_come = said.to_come_text();
-    let mut out: Vec<_> = said.notices.into_iter().map(|note| note.prefixed(what)).collect();
-    if let Some(text) = to_come {
-        out.push(format!("{what}: {text}").into());
-    }
-    out
+    let to_come = said.to_come_note();
+    said.notices.into_iter().chain(to_come).map(|note| note.prefixed(what)).collect()
 }
 
 /// Renders `map` at its camera in a view of `(vw, vh)` points (or a requested size) to PNG bytes,
@@ -1183,7 +1234,8 @@ pub(crate) fn write_layer(
         meta
     });
     let notes_ds = streamed_meta.as_ref().unwrap_or(ds);
-    let mut notes: rustgis_data::loss::Notes = rustgis_data::export_notes([(notes_ds, extent)], path, crs);
+    let mut notes: rustgis_data::loss::Notes =
+        rustgis_data::export_notes_holding([(notes_ds, extent)], path, crs, rustgis_data::ZmHeld::of(&ext));
     coalesce_read_zm(&mut notes, path, notes_ds, &unreadable);
     if stream_zm_noted && let Some(generic) = rustgis_data::zm_export_note([notes_ds], path) {
         notes.retain(|note| *note != generic);
@@ -1246,16 +1298,15 @@ pub(crate) fn write_layer(
     let written_path = Some(path.to_string());
     let path = shown.to_string();
     let default = ds.name.clone();
-    let mut refused_notes =
-        table.iter().flat_map(|t| table_write_notes(&path, &gpkg, &default, t)).map(|note| note.english()).collect::<Vec<_>>();
+    let mut refused_notes = table.iter().flat_map(|t| table_refused_notes(&path, &gpkg, &default, t)).collect::<Notes>();
     let declaration_note = declaration_change_note(&path, None, &declaration_changes);
     refused_notes.extend(declaration_note.iter().map(NoticeText::english));
     if let Some(note) = null_numbers_note(&path, null_numbers) {
-        refused_notes.push(note.english());
+        refused_notes.push(Note::loss(LossCode::DroppedValue, note.english()));
     }
     let query_note = query_export_note(&path, &l.name, &query_report);
     if let Some(note) = &query_note {
-        refused_notes.push(note.english());
+        refused_notes.push(note.note());
     }
     let then: Option<super::exports::Then> = if table.is_some() || null_numbers > 0 || query_note.is_some() || declaration_note.is_some() {
         Some(Box::new(move |s: &mut Session, out: &mut Value| {
@@ -1295,8 +1346,8 @@ pub(crate) struct QueryExportNote {
 }
 
 impl QueryExportNote {
-    pub(crate) fn english(&self) -> String {
-        self.text.english()
+    pub(crate) fn note(&self) -> rustgis_data::loss::Note {
+        rustgis_data::loss::Note { loss: self.loss, text: self.text.english(), tally: None }
     }
 }
 

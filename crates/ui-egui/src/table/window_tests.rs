@@ -10,6 +10,7 @@ use egui_kittest::kittest::Queryable;
 use rustgis_engine::data::{Dataset, Field, FieldType, GeometryType, Value as V};
 use serde_json::{Value, json};
 
+use super::width_tests::{between, drag, drag_column, widths};
 use crate::RustGisApp;
 use crate::detach::Part;
 
@@ -20,7 +21,8 @@ struct Window {
     events: Vec<Event>,
     close: bool,
     passes: usize,
-    texts: Vec<String>,
+    /// Each text, and where it starts.
+    texts: Vec<(String, f32)>,
     position: Option<Pos2>,
     size: Option<egui::Vec2>,
     /// Where the system reports the window, and the time of the pass.
@@ -29,15 +31,17 @@ struct Window {
     screen: Option<egui::Vec2>,
     time: f64,
     asked: Vec<(ViewportId, ViewportCommand)>,
+    /// Where Column Statistics and Convert Field to Dates are in it.
+    dialogs: [Option<Rect>; 2],
 }
 
 thread_local! {
     static WINDOW: RefCell<Window> = RefCell::default();
 }
 
-fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+fn texts(shape: &egui::Shape, out: &mut Vec<(String, f32)>) {
     match shape {
-        egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+        egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.pos.x)),
         egui::Shape::Vec(all) => all.iter().for_each(|s| texts(s, out)),
         _ => {}
     }
@@ -66,10 +70,15 @@ fn system_windows() {
             info.events.push(ViewportEvent::Close);
         }
         input.viewports.insert(id, info);
-        let mut out = ctx.run_ui(input, |ui| (window.viewport_ui_cb)(ui));
+        let mut dialogs = [None; 2];
+        let mut out = ctx.run_ui(input, |ui| {
+            (window.viewport_ui_cb)(ui);
+            dialogs = ["column_statistics", "convert_dates"].map(|id| ui.ctx().memory(|m| m.area_rect(egui::Id::unique(id))));
+        });
         out.textures_delta.clear();
         WINDOW.with_borrow_mut(|w| {
             w.passes += 1;
+            w.dialogs = dialogs;
             w.texts.clear();
             out.shapes.iter().for_each(|s| texts(&s.shape, &mut w.texts));
         });
@@ -129,7 +138,7 @@ fn run(h: &mut Harness<'static, RustGisApp>, id: &str, params: Value) {
 }
 
 fn shown() -> Vec<String> {
-    WINDOW.with_borrow(|w| w.texts.clone())
+    WINDOW.with_borrow(|w| w.texts.iter().map(|(text, _)| text.clone()).collect())
 }
 
 fn in_window(text: &str) -> bool {
@@ -147,11 +156,11 @@ fn the_table_moves_to_its_window_and_back_with_its_state() {
     let (mut h, id) = harness(RustGisApp::with_sample(), true);
     h.get_by_label("Name").click();
     steps(&mut h);
-    h.state_mut().table.filter = "parcel".into();
+    h.state_mut().table.seed_filter_for_tests("parcel");
     h.state_mut().session.run("select.rows", &json!({"layer": id, "rows": [1], "mode": "new"})).unwrap();
     steps(&mut h);
-    let sort = h.state().table.sort;
-    assert!(sort.is_some());
+    let sort = h.state().table.sort.clone();
+    assert!(!sort.is_empty());
     h.get_by_label("Detach").click();
     steps(&mut h);
     assert!(h.state().table.window.out);
@@ -170,12 +179,49 @@ fn the_table_moves_to_its_window_and_back_with_its_state() {
     h.get_by_label("Alpha parcel");
     assert_eq!(h.state().session.table_layer, Some(id));
     assert_eq!(h.state().table.sort, sort);
-    assert_eq!(h.state().table.filter, "parcel");
+    assert!(h.state().table.views.values().all(|view| view.filter == "parcel"));
     assert_eq!(h.state().session.map().layer(id).unwrap().selection, [1]);
     // Without a value it goes the other way.
     run(&mut h, "ui.table.window", Value::Null);
     assert!(h.state().table.window.out);
     assert!(h.state_mut().run("ui.table.window", json!({"detached": "yes"})).is_err());
+}
+
+/// #5412: egui keeps the widths of the table under the map and of the one in the window apart.
+#[test]
+fn the_columns_keep_their_widths_in_the_window_and_back() {
+    let (mut h, id) = harness(RustGisApp::with_sample(), true);
+    run(&mut h, "edit.addField", json!({"layer": id, "name": "Owner", "type": "text"}));
+    drag_column(&mut h, "Name", 120.0, 200.0);
+    assert_eq!(widths(&h, &["Feature ID", "Name", "Owner"]), [90, 200]);
+    run(&mut h, "ui.table.window", json!({"detached": true}));
+    let left = |name: &str| WINDOW.with_borrow(|w| w.texts.iter().find(|(text, _)| text == name).map(|(_, left)| *left)).unwrap();
+    assert_eq!(between(&["Feature ID", "Name", "Owner"].map(left)), [90, 200], "in the window");
+    run(&mut h, "ui.table.window", json!({"detached": false}));
+    assert_eq!(widths(&h, &["Feature ID", "Name", "Owner"]), [90, 200], "under the map again");
+}
+
+/// #5412: in the browser egui lays out a window it opens once unseen, and once more as its edge is
+/// first dragged, each column only as wide as its text.
+#[test]
+fn inside_the_app_the_columns_keep_their_widths_as_the_window_opens_and_is_resized() {
+    let (mut h, id) = harness(RustGisApp::with_sample(), false);
+    run(&mut h, "edit.addField", json!({"layer": id, "name": "Owner", "type": "text"}));
+    drag_column(&mut h, "Name", 120.0, 200.0);
+    run(&mut h, "ui.table.window", json!({"detached": true}));
+    assert_eq!(widths(&h, &["Feature ID", "Name", "Owner"]), [90, 200], "in the window");
+
+    let right_edge = |h: &Harness<'static, RustGisApp>| h.get_by_label("Resize window right edge").rect().center();
+    let from = right_edge(&h);
+    drag(&mut h, from, from - egui::vec2(100.0, 0.0));
+    let narrower = from.x - right_edge(&h).x;
+    assert!((narrower - 100.0).abs() < 2.0, "the window is {narrower} narrower");
+    assert_eq!(widths(&h, &["Feature ID", "Name", "Owner"]), [90, 200], "in the narrower window");
+
+    drag_column(&mut h, "Feature ID", 90.0, 140.0);
+    assert_eq!(widths(&h, &["Feature ID", "Name", "Owner"]), [140, 200], "Feature ID was widened");
+    run(&mut h, "ui.table.window", json!({"detached": false}));
+    assert_eq!(widths(&h, &["Feature ID", "Name", "Owner"]), [140, 200], "under the map again");
 }
 
 #[test]
@@ -222,6 +268,22 @@ fn the_arrows_move_the_current_cell_in_the_window() {
     assert!(h.state().table.current.is_some());
     // Not taken by the main window, where the table isn't.
     assert_ne!(crate::inuse::pane(h.state()), crate::inuse::Pane::Table);
+}
+
+/// Column Statistics and Convert Field to Dates open near the middle of the table's window (#5417).
+#[test]
+fn a_columns_windows_open_near_the_middle_of_the_tables_window() {
+    let (mut h, id) = harness(RustGisApp::with_sample(), true);
+    run(&mut h, "ui.table.window", json!({"detached": true}));
+    let app = h.state_mut();
+    super::ask_statistics(app, json!({"layer": id, "field": "Name"}));
+    let l = app.session.map().layer(id).unwrap();
+    let (key, rows) = (super::ViewKey::Layer(l.instance_id()), l.dataset.clone());
+    app.table.dates = Some(super::dates::Dialog::new(key, None, rows, 0, "date", Value::Null));
+    steps(&mut h);
+    let (size, dialogs) = WINDOW.with_borrow(|w| (w.size.unwrap(), w.dialogs));
+    let near = dialogs.map(|at| at.is_some_and(|at| at.center().distance((size / 2.0).to_pos2()) < 60.0));
+    assert_eq!(near, [true, true], "in a window of {size:?}: {dialogs:?}");
 }
 
 #[test]

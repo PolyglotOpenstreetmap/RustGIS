@@ -726,16 +726,19 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     too narrow they close up and long labels run into the next or past the box, and a box too
     short fills each column in turn and leaves out the last rows (a **Fit**, below, can change
     that).
-    A legend says when its box loses rows or closes its columns up when it is given `"columns"`,
-    `"textSize"` (`null` included), `"showNoData"`, `"labels"`, `"classLabels"`, `"hiddenClasses"`, `"headings"`, `"patches"`, `"fit"`, `"showLayerNames"`, `"showCounts"`, `"title"`, `"subtitle"`, `"sizes"`, `"patchWidth"`, `"patchHeight"`, `"wrapWidth"`, `"font"`, `"fallback"`, `"titleBold"`, `"layerNameBold"`,
-    `"labelBold"`, `"titleSizeFactor"`, `"layerNameSizeFactor"` or `"labelSizeFactor"` (each of these six
-    also when it is `null`), and,
-    in columns, at a text size of its own or with a fit, when its box, the order of its layers or
-    what it lists changes. A legend in one column at the default size and with no fit is told so
-    only when given one of those. A manual legend is checked when it is added or changed, as it always has been, not again
-    when the map's layers change later. A legend with a fit is checked then too, and again by every
-    export, which says, in the same words, when its fit no longer makes it fit (a layer added to the
-    map, the frame's scale changed); the drawing itself fits again on every draw, as below.
+    A legend says when its box loses rows, closes its columns up or is too narrow for one column's
+    labels, which then run past it: when it is added, when it is given `"w"`, `"h"`, `"columns"`,
+    `"textSize"` (`null` included), `"showNoData"`, `"labels"`, `"classLabels"`, `"hiddenClasses"`,
+    `"headings"`, `"classDetails"`, `"patches"`, `"fit"`, `"showLayerNames"`, `"showCounts"`,
+    `"title"`, `"subtitle"`, `"sizes"`, `"patchWidth"`, `"patchHeight"`, `"wrapWidth"`, `"font"`,
+    `"fallback"`, `"titleBold"`, `"layerNameBold"`, `"labelBold"`, `"titleSizeFactor"`,
+    `"layerNameSizeFactor"` or `"labelSizeFactor"` (each of these six also when it is `null`), and
+    when the order of its layers or what it lists changes. When its map has a layer read in place,
+    which the check reads whole, a legend of one column at the usual text size with no fit is
+    checked only when it is given one of these other than its box. Every export checks it again and
+    says, in the same words, when rows are left out or columns close up (a layer added to the map,
+    the frame's scale changed): with the loss code [`changed.cut`](loss-codes.md#changed.cut) where
+    rows are left out. A legend with a fit is fitted again on every draw, as below.
   - **Title** (`"title"`): a title wider than the legend's box wraps to it, as a colorbar's does,
     and the rows start under its last line, so a long title leaves them less room (said as above).
     Lines that don't fit the box's height are left out, and the cut-off notice counts the legend. The
@@ -913,6 +916,27 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     layer removed, is taken off, which is said too. A project or layout file with such a legend
     lists it in its `requires`; one whose heading names nothing, or a layer or class twice, is
     brought into range on opening.
+  - **Class titles** (`"classDetails"`, set by commands): a title the legend writes for a class, in
+    bold by default (or regular when `"labelBold"` is `false`) in place of its label, as the sheets
+    of geological and soil maps do:
+    `layout.update {"element": 3, "classDetails": {"Geology": {"Qa": {"title": "Alluvium"}}}}`. A
+    class is named as in `"classLabels"`, by the label the layer shows for it. The title takes the
+    label's place, so a class can't have one and a text in `"classLabels"` too: the second is
+    refused, in the class's label box of the Format pane as well, saying how to take off the first
+    (if a file gives a class both, the title is drawn and the skipped `"classLabels"` text is said
+    when the legend is drawn).
+    `"showCounts"` still writes the count after a title. A class with no title keeps its row as it
+    was, and a hidden one shows none. At most 200 characters a title, for 1000 classes; more is
+    refused, and so is a layer the map hasn't or a class its layer doesn't list. `null` or `{}`
+    takes off all a class has (a blank or `null` `"title"` takes off the title alone, keeping a
+    file's code and text), a layer's `null` or `{}` all of its classes', and `{}` the whole
+    legend's. Sizes drawn one inside another (`"sizes": "nested"`) keep their labels, which is said
+    when the legend is drawn. Titles follow a renamed layer as its class labels do; when a class's
+    own label changes, its title waits for it under the old one, as its class label does. A project
+    or layout file with such a legend lists it in its `requires`, and longer titles (past 200
+    characters), codes (past 20) and texts (past 1000) in one are cut on opening, and said. A code
+    or a text a file gives a class (`code`, `text`) is kept and not drawn, which is said on opening
+    it and when the legend is drawn.
   - **Patches** (`"patches"`, or the colour button beside a class in the Layers section): a patch
     of the legend's own for a layer or a class, drawn in place of its symbol's colours while the map
     keeps the symbol, a white outline on white paper say:
@@ -1305,7 +1329,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   a setting put back to its default is no longer saved. A project that uses them can't be opened
   by an older RustGIS, and a layout file (`.rgislayout`) with such a text lists them in its
   header, so an older RustGIS refuses it as well.
-  **Picture** places a PNG or JPEG. A picture added from a file remembers the file. Its image is
+  **Picture** places a PNG or JPEG. A JPEG, such as a phone photo, is shown upright, as its EXIF
+  orientation says. A picture added from a file remembers the file. Its image is
   kept in the project, so the page doesn't need the file; but a picture that has no image (a
   layout another program wrote without one, say) is drawn as a grey box with its file's name in
   it, and its file can be read again: select it and use **Choose File…** in the **Format** pane,
@@ -1701,7 +1726,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   page. In the browser and on phones, **Export** opens a menu: pick the resolution (96, 150 or
   300 dpi; 150 at first) and then **PDF**, **PNG** or **SVG**, which downloads the layout in that
   format. The `ui.exportLayout` command takes the same choices as `"format"` and `"dpi"`.
-  A page that would pass 12,000 pixels a side, or 60 million pixels in all (25 million in the
+  A page that would pass 12,000 pixels a side, or 100 million pixels in all (25 million in the
   browser), is drawn at a lower dpi, and the export says which, with the loss code
   [`approximated.resolution`](loss-codes.md#approximated.resolution): a PNG at that dpi, a PDF's or
   SVG's pictures and the detail of its vectors.
@@ -1762,12 +1787,29 @@ Add a text element such as
 first page; the displayed `{page}` starts at 1.
 
 The frame fits each feature's extent anew, so its scale varies by page. `margin` is a fraction
-of the feature's longitude/latitude extent added on **each side**: `0.1` (the default) adds
-10% of its width on the left and right, and 10% of its height above and below, however small
-the feature; a lone point, which has no size to take a margin of, shows 0.01° around it. Bind a
+of the feature's extent on the map added on **each side**: `0.1` (the default) adds 10% of its
+width on the left and right, and 10% of its height above and below, however small the feature,
+and `0` fits the feature to the frame, touching two opposite sides of it; in a frame turned to a
+bearing, it fits the feature's box as the frame turns it, so no corner is cut (a feature that isn't
+a rectangle lined up with the map may get more room than it needs). On a map in the index layer's
+own coordinate system, an index of sheets shaped and sized for the frame at a fixed scale therefore
+prints at that scale with `"margin": 0`, to the projection's scale factor: a frame's scale is
+measured on the ground, so it can differ from the sheets' by a few parts in ten thousand in a UTM
+zone. A lone point, which has no size to take a margin of, shows 0.01° around it. Bind a
 scale bar to the series frame; `{scale}` text uses the layout's first
-map frame, so keep the series on that frame when using it. A feature without geometry or with
-an empty extent leaves the frame at the preceding view.
+map frame, so keep the series on that frame when using it. A feature without geometry, or none the
+frame's map can place (all of it past a polar or orthographic map's horizon), leaves the frame at
+the preceding view, said with
+[`changed.series-frame`](loss-codes.md#changed.series-frame); an export of every page says once
+how many pages did, and which. On a map in another coordinate system than the index layer's, a feature of
+more than 20,000 places, or with places the map can't convert, is fitted to the box round it,
+with more room round it than its margin, said with [`approximated.series-fit`](loss-codes.md#approximated.series-fit).
+
+RustGIS 0.12 and earlier added a further 10% round the feature on top of `margin`. A series saved
+by one of them keeps its number, so its pages draw about 10% tighter from the next page step,
+refresh or export of every page, and those versions draw a series saved now about 10% looser. To
+keep the earlier room, run `layout.series` again with a larger margin: `0.16` for the earlier
+`0.1`, or `0.05` for `0`.
 
 For a locator, add a second map frame and pan/zoom it to the whole study area. Select that
 locator frame, then **Publish › Map Frames › Extent Indicator** and choose the main frame.

@@ -6,7 +6,7 @@ use std::sync::Weak;
 use egui::{Context, Key, Rangef, Stroke, StrokeKind, Ui};
 use rustgis_engine::data::{Dataset, ValueRef};
 
-use super::{CellEdit, ViewKey, tag};
+use super::{CellEdit, ViewKey, stranded_text, tag};
 use crate::RustGisApp;
 use crate::inuse::Pane;
 use crate::theme::Tokens;
@@ -96,34 +96,66 @@ impl Shown<'_> {
         self.cell(at, field)
     }
 
+    /// The cell Tab (`back`: Shift+Tab) goes to from field `field` of the row at `row`: the next
+    /// one along the row, as the columns are shown, that can be typed in. Feature ID, pictures and
+    /// a column whose name finds another field are passed over. None at the end of the row.
+    pub fn beside(&self, (row, fid, field): (usize, u64, usize), back: bool) -> Option<(usize, u64, usize)> {
+        let at = self.columns.iter().position(|&c| c == field)?;
+        let typed = |&c: &usize| {
+            let named = self.ds.fields.get(c).is_some_and(|f| self.ds.field_index(&f.name) == Some(c));
+            named && !matches!(self.ds.value(row, c), ValueRef::Text(s) if crate::mapview::is_picture(s))
+        };
+        let next = if back {
+            self.columns.get(..at)?.iter().copied().rev().find(typed)
+        } else {
+            self.columns.get(at + 1..)?.iter().copied().find(typed)
+        };
+        Some((row, fid, next?))
+    }
+
     /// Opens the editor on field `field` of feature `fid`, in row `row`: what a double-click on a
     /// cell does, and Enter on the current one. What the editor open before it holds is kept first,
     /// in `commits` (once: it may have been kept on losing the focus, or left by `cancel`). False,
     /// with nothing changed, for a column whose name finds another field, where its value would be
-    /// written.
+    /// written. Text typed for a box replaced before it was drawn is added to `replaced`.
     pub fn open_editor(
         &self,
         (row, fid, field): (usize, u64, usize),
         editing: &mut Option<CellEdit>,
-        commits: &mut Vec<(u64, usize, String, String)>,
+        commits: &mut Vec<Commit>,
         cancel: Option<(u64, usize)>,
+        replaced: &mut String,
     ) -> bool {
         let fields = &self.ds.fields;
         if fields.get(field).is_some_and(|f| self.ds.field_index(&f.name) != Some(field)) {
             return false;
         }
-        if let Some(e) = editing.take()
-            && !commits.iter().any(|q| q.0 == e.fid && q.1 == e.col)
-            && cancel != Some((e.fid, e.col))
-        {
-            commits.push((e.fid, e.col, e.text, e.was));
+        if let Some(e) = editing.take() {
+            replaced.push_str(&stranded_text(&e.typed));
+            if !commits.iter().any(|q| q.0 == e.fid && q.1 == e.col) && cancel != Some((e.fid, e.col)) {
+                let was = e.opened_with();
+                commits.push((e.fid, e.col, e.text, was));
+            }
         }
-        let value = self.ds.value(row, field);
-        let text = if matches!(value, ValueRef::Null) { String::new() } else { value.to_string() };
+        let text = edit_text(self.ds.value(row, field));
         *editing = Some(CellEdit::new(self.view, fid, field, text, fields, self.table_instance));
         true
     }
 }
+
+/// Text shown in the cell editor when opening a cell: empty for null, and full precision for
+/// floats instead of the table's six-decimal display rounding (matching Copy Value).
+pub(super) fn edit_text(value: ValueRef<'_>) -> String {
+    match value {
+        ValueRef::Null => String::new(),
+        ValueRef::Float(number) => number.to_string(),
+        shown => shown.to_string(),
+    }
+}
+
+/// A cell's value to write: its feature's id, its column, the text, and the text its editor opened
+/// with (none once typed in: see [`CellEdit::opened_with`]).
+pub(super) type Commit = (u64, usize, String, Option<String>);
 
 /// The current cell. Its feature is kept by id and its field by [`tag`], so sorting, filtering,
 /// hiding or moving columns and edits to other rows and fields leave it where it is.
@@ -146,6 +178,11 @@ pub(super) struct Current {
 }
 
 impl Current {
+    /// Its feature's id.
+    pub fn fid(&self) -> u64 {
+        self.fid
+    }
+
     /// The index of its field: Some(None) for Feature ID, None when the field has gone.
     fn field_index(&self, ds: &Dataset) -> Option<Option<usize>> {
         let Some((name, nth)) = &self.field else { return Some(None) };
@@ -217,5 +254,45 @@ pub(super) fn outline(ui: &Ui, t: &Tokens, view: Rangef) {
         let mut painter = ui.painter().clone();
         painter.set_clip_rect(clip);
         painter.rect_stroke(rect, 2.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rustgis_engine::data::{Dataset, Field, FieldType, GeometryType, Value};
+
+    use super::*;
+
+    #[test]
+    fn open_editor_keeps_full_float_precision_and_leaves_null_empty() {
+        let mut ds = Dataset::new(
+            "Rates",
+            GeometryType::Point,
+            vec![Field::new("rate", FieldType::Double), Field::new("empty", FieldType::Double), Field::new("note", FieldType::Text)],
+        );
+        ds.push(None, vec![Value::Float(12.345_678_912_3), Value::Null, Value::Text("Alpha".into())]);
+        let fid = ds.features.row(0).unwrap().id();
+        let shown = Shown { view: ViewKey::Layer(1), table_instance: None, ds: &ds, rows: None, columns: &[0, 1, 2] };
+        let mut editing = None;
+        let mut commits = Vec::new();
+
+        assert_eq!(edit_text(ValueRef::Float(0.000_000_1)), "0.0000001");
+        assert_eq!(edit_text(ValueRef::Float(42.0)), "42");
+        assert_eq!(edit_text(ValueRef::Int(7)), "7");
+
+        assert!(shown.open_editor((0, fid, 0), &mut editing, &mut commits, None, &mut String::new()));
+        let float_edit = editing.take().unwrap();
+        assert_eq!(float_edit.text, "12.3456789123");
+        assert_eq!(float_edit.was, "12.3456789123");
+        assert_eq!(Value::parse("112.3456789123", FieldType::Double), Value::Float(112.345_678_912_3));
+
+        assert!(shown.open_editor((0, fid, 1), &mut editing, &mut commits, None, &mut String::new()));
+        let null_edit = editing.take().unwrap();
+        assert_eq!(null_edit.text, "");
+        assert_eq!(null_edit.was, "");
+
+        assert!(shown.open_editor((0, fid, 2), &mut editing, &mut commits, None, &mut String::new()));
+        let text_edit = editing.take().unwrap();
+        assert_eq!(text_edit.text, "Alpha");
     }
 }

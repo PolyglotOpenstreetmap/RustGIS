@@ -169,14 +169,277 @@ mod desktop {
 
     impl Drop for Made {
         fn drop(&mut self) {
+            // A file another run reused, which its list may name, is left (#4795); once the runs
+            // using it are taken back too, the last one removes it.
             for file in &self.files {
-                let _ = std::fs::remove_file(file);
+                claims::remove_unheld(file);
             }
             // Only an empty folder is removed.
             for folder in &self.folders {
                 let _ = std::fs::remove_dir(folder);
             }
         }
+    }
+
+    /// The files runs have reused that another run made (#4795): a run taken back (cancelled or
+    /// failed) doesn't remove one, as the run that reused it may have listed it. A run that
+    /// finishes keeps its claims for as long as the app runs; one taken back gives them up. A file
+    /// reused is never removed by a cleanup, though every run that used it is taken back.
+    mod claims {
+        use std::collections::HashMap;
+        use std::path::{Path, PathBuf};
+        use std::sync::{Mutex, MutexGuard};
+
+        /// Who holds a file.
+        #[derive(Default)]
+        pub(super) struct Hold {
+            /// Which making of this entry it is: a claim made on an earlier one (the file was deleted
+            /// and made again meanwhile) is not this entry's.
+            id: u64,
+            /// Runs still going that reuse it.
+            live: usize,
+            /// A finished run's list may name it: it stays.
+            kept: bool,
+        }
+
+        static CLAIMED: Mutex<Option<HashMap<PathBuf, Hold>>> = Mutex::new(None);
+
+        /// The claims, held while a run takes back what it made, so none is made meanwhile.
+        fn held() -> MutexGuard<'static, Option<HashMap<PathBuf, Hold>>> {
+            // A poisoned lock still holds the claims: taking it keeps files, where giving up would remove them.
+            CLAIMED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+
+        /// The key a file is held under: its place as the file system has it, so one reached by
+        /// a relative and an absolute path, or through a link, is one file. A file that isn't there
+        /// is its folder's and its name.
+        fn key(path: &Path) -> PathBuf {
+            std::fs::canonicalize(path)
+                .ok()
+                .or_else(|| Some(std::fs::canonicalize(path.parent()?).ok()?.join(path.file_name()?)))
+                .unwrap_or_else(|| path.to_path_buf())
+        }
+
+        /// Removes `file`, which a run taken back made, unless a run holds it. A held file stays: even
+        /// when the runs holding it are taken back too, nothing is removed that a run other than its
+        /// maker may have listed, at the cost of a file left behind. The claims stay locked from the
+        /// look to the removal, so none is taken between.
+        pub(super) fn remove_unheld(file: &Path) {
+            let mut held = held();
+            match held.as_mut().and_then(|map| map.get_mut(&key(file))) {
+                Some(_) => {}
+                None => {
+                    let _ = std::fs::remove_file(file);
+                }
+            }
+        }
+
+        /// A run's use of a file already there.
+        pub(super) struct Claim(Option<(PathBuf, u64)>);
+
+        impl Claim {
+            /// Claims `path` when it is a file there now; `None` when it isn't.
+            pub(super) fn take(path: &Path) -> Option<Claim> {
+                take_locked(&mut held(), path)
+            }
+
+            /// Kept: the run finished and its list may name the file. The file is protected as it is
+            /// now, even when it is not the one claimed: it was deleted and made again meanwhile, and
+            /// the list names the path.
+            pub(super) fn keep(mut self) {
+                let Some((path, id)) = self.0.take() else { return };
+                let mut held = held();
+                let map = held.get_or_insert_with(HashMap::new);
+                match map.get_mut(&path) {
+                    Some(hold) if hold.id == id => {
+                        hold.kept = true;
+                        hold.live = hold.live.saturating_sub(1);
+                    }
+                    // Another making's: its holders' count is theirs.
+                    Some(hold) => hold.kept = true,
+                    None if path.is_file() => {
+                        map.insert(path, Hold { id: next_id(), kept: true, ..Hold::default() });
+                    }
+                    None => {}
+                }
+            }
+        }
+
+        fn next_id() -> u64 {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        }
+
+        /// [`Claim::take`] with the claims already locked.
+        fn take_locked(held: &mut Option<HashMap<PathBuf, Hold>>, path: &Path) -> Option<Claim> {
+            if !path.is_file() {
+                // A claim on a file since deleted is stale: what is made there next is its maker's.
+                if let Some(map) = held.as_mut() {
+                    map.remove(&key(path));
+                }
+                return None;
+            }
+            let key = key(path);
+            let hold =
+                held.get_or_insert_with(HashMap::new).entry(key.clone()).or_insert_with(|| Hold { id: next_id(), ..Hold::default() });
+            hold.live += 1;
+            Some(Claim(Some((key, hold.id))))
+        }
+
+        /// What putting a downloaded file in its place came to.
+        pub(super) enum Published {
+            /// It is at its name now, made by this run.
+            Made,
+            /// A file was there already, made while this one was fetched: that one is used, claimed,
+            /// and this one is discarded.
+            Reused(Claim),
+        }
+
+        /// Puts `staged`, a whole download, at `path`, only where nothing is: the claims stay locked
+        /// from the look to the link, so a run reusing a file doesn't have it replaced under it. On a file
+        /// system without links the file is renamed in place instead, so another process writing the name
+        /// in the moment between the look and the rename is not guarded against. A file
+        /// there is claimed as a reused one is, and `staged` removed.
+        pub(super) fn publish(staged: &Path, path: &Path) -> Result<Published, String> {
+            let mut held = held();
+            let there = path.symlink_metadata().is_ok();
+            let linked = if there { Err(std::io::ErrorKind::AlreadyExists.into()) } else { std::fs::hard_link(staged, path) };
+            match linked {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(staged);
+                    return Ok(Published::Made);
+                }
+                // A file system without links: renamed, the look above having found nothing there.
+                Err(e) if !there && e.kind() != std::io::ErrorKind::AlreadyExists => {
+                    return std::fs::rename(staged, path).map(|()| Published::Made).map_err(|e| {
+                        let _ = std::fs::remove_file(staged);
+                        format!("{}: {e}", path.display())
+                    });
+                }
+                _ => {}
+            }
+            let _ = std::fs::remove_file(staged);
+            match take_locked(&mut held, path) {
+                Some(claim) => Ok(Published::Reused(claim)),
+                None => Err(format!("{} already exists and is not a regular file", path.display())),
+            }
+        }
+
+        impl Drop for Claim {
+            fn drop(&mut self) {
+                let Some((path, id)) = self.0.take() else { return };
+                let mut held = held();
+                let Some(map) = held.as_mut() else { return };
+                if let Some(hold) = map.get_mut(&path).filter(|hold| hold.id == id) {
+                    hold.live = hold.live.saturating_sub(1);
+                    if hold.live == 0 && !hold.kept {
+                        map.remove(&path);
+                    }
+                }
+            }
+        }
+    }
+
+    /// What one item's download came to.
+    type Fetched = Result<(PathBuf, Option<claims::Claim>, bool, ListEntry), (Option<String>, String)>;
+
+    /// The most files fetched at once. They wait on the network, not the processor, so the count is
+    /// its own ([`rustgis_data::threads`]): enough to fill a fast link with several small files, few
+    /// enough for a catalog that limits one client's connections. The user's thread setting lowers it.
+    const CONNECTIONS: usize = 4;
+
+    /// The longest a server's own "try again in" (a 429 or 503 with a wait) is waited for, once.
+    const MOST_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+    #[cfg(test)]
+    thread_local! {
+        /// For tests: the connections to use in place of [`CONNECTIONS`], set on the test's thread.
+        static TEST_CONNECTIONS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// The connections to fetch `items` items on: [`CONNECTIONS`], the user's thread setting at most,
+    /// and one for one item.
+    fn connections(items: usize) -> usize {
+        #[cfg(test)]
+        if let Some(n) = TEST_CONNECTIONS.with(std::cell::Cell::get) {
+            return n.min(items).max(1);
+        }
+        CONNECTIONS.min(rustgis_data::threads::max()).min(items).max(1)
+    }
+
+    /// Fetches every item on `connections` threads, each result in the place of its item; an item
+    /// not reached because Cancel came first is `None`. Each thread looks at Cancel before taking the
+    /// next item and counts an item when it is done. A thread the system refuses costs speed, not the run.
+    fn fetch_all(
+        items: &[Value],
+        asset: Option<&str>,
+        folder: &Path,
+        anonymous: bool,
+        login: Option<&Carried>,
+        connections: usize,
+    ) -> Vec<Option<Fetched>> {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let next = AtomicUsize::new(0);
+        let slots: Mutex<Vec<Option<Fetched>>> = Mutex::new(items.iter().map(|_| None).collect());
+        let probe = rustgis_data::progress::current();
+        let guard = rustgis_data::open_guard::current();
+        let still = cache::current_still();
+        let capture = rustgis_data::diagnostics::Capture::current();
+        let run_items = || {
+            while rustgis_data::progress::check().is_ok() {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(given) = items.get(i) else { break };
+                let got = one_waiting(given, asset, folder, anonymous, login);
+                if let Some(slot) = slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(i) {
+                    *slot = Some(got);
+                }
+                if rustgis_data::progress::step(1).is_err() {
+                    break;
+                }
+            }
+        };
+        let worker = || {
+            let _probe = rustgis_data::progress::install(probe.clone());
+            let _diagnostic_scope = capture.enter();
+            cache::with_optional_still(still.clone(), || {
+                rustgis_data::open_guard::with_guard(guard.clone(), run_items);
+            });
+        };
+        std::thread::scope(|scope| {
+            let others: Vec<_> = (1..connections).filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, worker).ok()).collect();
+            run_items();
+            for h in others {
+                if let Err(p) = h.join() {
+                    std::panic::resume_unwind(p);
+                }
+            }
+        });
+        slots.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// [`one`], and once more after the wait a server asked for (a 429 or 503 saying how long), when it
+    /// is short: several connections at once are likelier to meet one. The wait looks at Cancel and
+    /// request liveness.
+    fn one_waiting(given: &Value, asset: Option<&str>, folder: &Path, anonymous: bool, login: Option<&Carried>) -> Fetched {
+        let got = one(given, asset, folder, anonymous, login);
+        let Err((_, why)) = &got else { return got };
+        let Some(wait) = crate::render::rustgis_tiles::cache::retry_after(why).filter(|w| *w <= MOST_WAIT) else { return got };
+        let until = web_time::Instant::now() + wait;
+        loop {
+            let now = web_time::Instant::now();
+            if now >= until {
+                break;
+            }
+            if rustgis_data::progress::check().is_err() || cache::check_still(&cache::current_still()).is_err() {
+                return got;
+            }
+            std::thread::sleep(until.saturating_duration_since(now).min(Duration::from_millis(100)));
+        }
+        if rustgis_data::progress::check().is_err() || cache::check_still(&cache::current_still()).is_err() {
+            return got;
+        }
+        one(given, asset, folder, anonymous, login)
     }
 
     fn download(
@@ -191,26 +454,35 @@ mod desktop {
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
         rustgis_data::open_guard::check(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
         // Before anything is fetched: a name that will be refused costs no download.
-        if let Some(name) = list {
-            replaces_a_list(&folder.join(name))?;
-        }
+        // What the name held then is what the list is saved against, after the files are fetched.
+        let initial = list.map(|name| first_look(&folder.join(name))).transpose()?.flatten();
         let mut made = Made::default();
         made.folders = folder.ancestors().take_while(|a| !a.as_os_str().is_empty() && !a.exists()).map(Path::to_path_buf).collect();
         std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
         let (mut files, mut failed, mut entries) = (Vec::new(), Vec::new(), Vec::new());
         let (mut codes, mut bare) = (Vec::new(), Vec::new());
-        let (mut reused, mut shortened, mut collection_omitted) = (0usize, 0usize, 0usize);
-        for (n, given) in items.iter().enumerate() {
-            rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            match one(given, asset, folder, anonymous, login) {
+        let (mut shortened, mut collection_omitted) = (0usize, 0usize);
+        let mut kept: Vec<(PathBuf, claims::Claim)> = Vec::new();
+        // The items go over several connections at once, a file each; what each gave is taken in the
+        // order of the items, as one connection would have taken it, so the answer and the list are the
+        // same whatever the count. Every result is taken before Cancel is looked at, so the files the
+        // other connections made are in `made` to be taken away.
+        let got = fetch_all(items, asset, folder, anonymous, login, connections(items.len()));
+        for (n, got) in got.into_iter().enumerate() {
+            let Some(got) = got else { continue };
+            match got {
                 Ok((path, had, cut, entry)) => {
                     let saved = path.display().to_string();
+                    // Record ownership before deduplicating: when two ticked items name one address,
+                    // a later item can publish first (`had = None`) while an earlier one gets a
+                    // reuse claim (`had = Some`).
+                    if had.is_none() && !made.files.contains(&path) {
+                        made.files.push(path.clone());
+                    }
                     // Two ticked items may name one address: one file, counted once.
                     if !files.contains(&saved) {
-                        if had {
-                            reused += 1;
-                        } else {
-                            made.files.push(path);
+                        if let Some(claim) = had {
+                            kept.push((path, claim));
                         }
                         files.push(saved);
                         collection_omitted += usize::from(entry.collection_omitted);
@@ -220,16 +492,18 @@ mod desktop {
                 }
                 Err((name, why)) => {
                     let name = name.unwrap_or_else(|| format!("item {}", n + 1));
-                    let code = rustgis_data::error::ErrorCode::from_message(&why);
+                    let failure = rustgis_data::error::Fail::from_legacy(why.as_str());
                     // The item's words without its code, for a code every item shares to lead once.
-                    let body = code.and_then(|code| why.strip_prefix(&code.message(""))).unwrap_or(&why);
-                    bare.push(format!("{name}: {body}"));
-                    codes.push(code);
+                    bare.push(format!("{name}: {}", failure.body()));
+                    codes.push(failure.code());
                     failed.push(format!("{name}: {why}"));
                 }
             }
-            rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
         }
+        // Any claim taken by an earlier duplicate item on a file this run itself published is
+        // dropped before Cancel cleanup and reuse counting.
+        kept.retain(|(path, _)| !made.files.contains(path));
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
         if files.is_empty() {
             // One cause for every item (the server can't be reached) leads, once (#4972).
             let shared = codes.first().copied().flatten().filter(|code| codes.iter().all(|c| *c == Some(*code)));
@@ -238,12 +512,14 @@ mod desktop {
                 None => format!("nothing was downloaded: {}", named(&failed)),
             });
         }
-        let downloaded = files.len() - reused;
+        let downloaded = made.files.len().min(files.len());
+        let reused = files.len().saturating_sub(downloaded);
         // Written while the run can still take its files away: a list that can't be saved fails it.
-        let listed = list.map(|name| write_list(folder, name, &files, entries)).transpose()?;
-        // Finished: what it made stays.
+        let listed = list.map(|name| write_list(folder, name, &files, entries, initial)).transpose()?;
+        // Finished: what it made stays, and what it reused stays claimed.
         made.files.clear();
         made.folders.clear();
+        kept.into_iter().for_each(|(_, claim)| claim.keep());
         let mut notes = Notes::new();
         if reused > 0 {
             notes.push(Note::plain(format!(
@@ -286,7 +562,7 @@ mod desktop {
             answer,
             notes,
             diagnostics: Vec::new(),
-            refused_notes: Vec::new(),
+            refused_notes: Default::default(),
             written_path: Some(folder.display().to_string()),
             download: None,
             then: None,
@@ -334,7 +610,7 @@ mod desktop {
         folder: &Path,
         anonymous: bool,
         login: Option<&Carried>,
-    ) -> Result<(PathBuf, bool, bool, ListEntry), (Option<String>, String)> {
+    ) -> Result<(PathBuf, Option<claims::Claim>, bool, ListEntry), (Option<String>, String)> {
         // An item given whole is read as `stac.addAsset` reads one: its assets may only be public.
         let mut wrapped = if given.get("url").is_some() && given.get("assets").is_none() { given.clone() } else { json!({"item": given}) };
         // An item's address at the connection's own origin is read with its login, normalized as `stac::item` trims it.
@@ -357,8 +633,8 @@ mod desktop {
         let (name, cut) = file_name(&item.id, &href, &media);
         let path = folder.join(&name);
         let entry = list_entry(&item, &key, &media, &name);
-        if path.is_file() {
-            return Ok((path, true, cut, entry));
+        if let Some(claim) = claims::Claim::take(&path) {
+            return Ok((path, Some(claim), cut, entry));
         }
         // Refuse a dangling symlink or directory rather than writing through or removing it on cancel.
         if path.symlink_metadata().is_ok() {
@@ -373,7 +649,11 @@ mod desktop {
         let url = crate::service_logins::fetch_url(anonymous, &signed);
         let ceiling = asset_ceiling(item.origin_reach, &url);
         // Written through an owner-only temporary file, renamed into place when whole: a failure or a Cancel leaves none.
-        rustgis_data::io::write_atomic_private_with(&path, |out| {
+        // Fetched under a name of its own and put in place only where nothing is by then: a run that
+        // made the file meanwhile, and listed it, has it kept, not replaced under it.
+        static STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let staged = folder.join(format!(".{}.{}.part", std::process::id(), STAGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        rustgis_data::io::write_atomic_private_with(&staged, |out| {
             match cache::download_blocking_into(&url, MAX_FILE, FILE_WAIT, ceiling, out) {
                 // Kept, an empty file would count as downloaded on every later run.
                 Ok(0) => Err(Refused(format!("the server sent no bytes for its {key} asset"))),
@@ -386,7 +666,10 @@ mod desktop {
             }
         })
         .map_err(|e| fail(e.0))?;
-        Ok((path, false, cut, entry))
+        match claims::publish(&staged, &path).map_err(fail)? {
+            claims::Published::Made => Ok((path, None, cut, entry)),
+            claims::Published::Reused(claim) => Ok((path, Some(claim), cut, entry)),
+        }
     }
 
     /// Canonical origin (`scheme://host[:port]`) of `addr`'s path-only prefix (after unwrapping
@@ -492,47 +775,141 @@ mod desktop {
         ListEntry { value: entry, collection_omitted: !item.collection.is_empty() && collection.is_none() }
     }
 
-    /// Whether `v` is a list of this kind: a FeatureCollection whose every feature carries `assets`, as each
-    /// entry written here does. A user's own vector file of that name has features without them.
+    /// Whether `v` is a list of this kind: a FeatureCollection whose every feature is a STAC item
+    /// (a `Feature` with a `stac_version`) with an asset at an address, as each entry written here
+    /// is. A user's own vector file of that name, even one whose features carry an `assets` object,
+    /// isn't (#4766).
     fn is_a_list(v: &Value) -> bool {
+        let item = |i: &Value| {
+            i.get("type").and_then(Value::as_str) == Some("Feature")
+                && i.get("stac_version").is_some_and(Value::is_string)
+                && i.get("assets").and_then(Value::as_object).is_some_and(|assets| {
+                    assets.values().any(|a| a.get("href").and_then(Value::as_str).is_some_and(|h| !h.trim().is_empty()))
+                })
+        };
         v.get("type").and_then(Value::as_str) == Some("FeatureCollection")
-            && v.get("features")
-                .and_then(Value::as_array)
-                .is_some_and(|f| !f.is_empty() && f.iter().all(|i| i.get("assets").is_some_and(Value::is_object)))
+            && v.get("features").and_then(Value::as_array).is_some_and(|f| !f.is_empty() && f.iter().all(item))
     }
 
-    /// Whether a list saved at `path` replaces an earlier one, refusing anything else already there.
-    fn replaces_a_list(path: &Path) -> Result<bool, String> {
-        match std::fs::metadata(path) {
+    /// The most bytes a list named `name` takes: what its reader reads back (#4766).
+    fn list_limit(name: &str) -> u64 {
+        if rustgis_data::vpc::is_vpc_name(name) { rustgis_data::vpc::MAX_VPC_BYTES } else { rustgis_data::raster::mosaic::MAX_LIST_BYTES }
+    }
+
+    /// The earlier list a list saved at `path` replaces, as it was read, refusing anything else
+    /// already there: a file that isn't a list, a folder, or a link, through which the list would be
+    /// saved in another folder where its tiles' names don't lead to them (#4766).
+    fn replaces_a_list(path: &Path) -> Result<Option<Vec<u8>>, String> {
+        match std::fs::symlink_metadata(path) {
+            Ok(m) if m.file_type().is_symlink() => Err(format!("{} is a link: give list another name", path.display())),
             Ok(m) if m.is_file() => {
-                let earlier = (m.len() <= 64 << 20).then(|| std::fs::read(path).ok()).flatten();
-                let ours = earlier.and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()).is_some_and(|v| is_a_list(&v));
-                if !ours {
-                    return Err(format!("{} already exists and isn't a list: give list another name", path.display()));
+                let most = path.file_name().map_or(rustgis_data::raster::mosaic::MAX_LIST_BYTES, |n| list_limit(&n.to_string_lossy()));
+                let earlier = read_bounded(path, most);
+                match earlier {
+                    Some(bytes) if serde_json::from_slice::<Value>(&bytes).is_ok_and(|v| is_a_list(&v)) => Ok(Some(bytes)),
+                    None if m.len() > most => Err(format!(
+                        "{} is larger than the {} MB a list is read back at: give list another name",
+                        path.display(),
+                        most >> 20
+                    )),
+                    _ => Err(format!("{} already exists and isn't a list: give list another name", path.display())),
                 }
-                Ok(true)
             }
             Ok(_) => Err(format!("{} already exists and isn't a file: give list another name", path.display())),
-            Err(_) => Ok(false),
+            Err(_) => Ok(None),
         }
+    }
+
+    /// What a list held when it was looked at: its length and a digest, not the list, which may take
+    /// 64 MB and would be held through every fetch.
+    type Seen = (u64, u64);
+
+    fn seen_of(bytes: &[u8]) -> Seen {
+        use std::hash::{Hash, Hasher};
+        let mut digest = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut digest);
+        (bytes.len() as u64, digest.finish())
+    }
+
+    /// [`replaces_a_list`], as what it held (`None`: nothing there).
+    fn first_look(path: &Path) -> Result<Option<Seen>, String> {
+        Ok(replaces_a_list(path)?.map(|bytes| seen_of(&bytes)))
+    }
+
+    /// What a regular file (not a link or a pipe) holds, when it is no more than `most` bytes.
+    fn read_bounded(path: &Path, most: u64) -> Option<Vec<u8>> {
+        use std::io::Read;
+        if !std::fs::symlink_metadata(path).ok()?.is_file() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(path).ok()?.take(most + 1).read_to_end(&mut bytes).ok()?;
+        (bytes.len() as u64 <= most).then_some(bytes)
     }
 
     /// Saves the list of `entries` as `name` in `folder`, and says whether it replaced one. A file of that
     /// name that is not a list (a STAC item, a notes file) is never replaced, nor is one named as a tile.
-    fn write_list(folder: &Path, name: &str, files: &[String], entries: Vec<Value>) -> Result<(String, bool), String> {
+    fn write_list(
+        folder: &Path,
+        name: &str,
+        files: &[String],
+        entries: Vec<Value>,
+        initial: Option<Seen>,
+    ) -> Result<(String, bool), String> {
         let path = folder.join(name);
-        if files.iter().any(|f| Path::new(f).file_name().is_some_and(|n| n == name)) {
+        // In any case: on a file system that ignores it, the list would replace that file (#4766).
+        if files.iter().any(|f| Path::new(f).file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name))) {
             return Err(format!("{name} is the name of a downloaded file: give list another name"));
         }
         // Looked at again: the folder may have changed while the files were fetched.
         rustgis_data::open_guard::check(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-        let replaced = replaces_a_list(&path)?;
+        // The refusals again (a link, a file that isn't a list), then the save is against the first look.
+        let earlier = match (initial, first_look(&path)?) {
+            (None, None) => None,
+            (Some(first), Some(now)) if first == now => Some(first),
+            _ => return Err(format!("{} changed while the files were fetched: download again", path.display())),
+        };
         // A virtual point cloud names each tile's file as its `data` asset, as PDAL writes it and
         // the readers of one look for it.
         let entries = if rustgis_data::vpc::is_vpc_name(name) { entries.into_iter().map(as_data_asset).collect() } else { entries };
-        let text = serde_json::to_vec_pretty(&json!({"type": "FeatureCollection", "features": entries})).map_err(|e| e.to_string())?;
-        rustgis_data::io::write_atomic(&path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok((path.display().to_string(), replaced))
+        // Compact, and no more than its reader reads back: refused before it is saved (#4766).
+        let count = entries.len();
+        let text = serde_json::to_vec(&json!({"type": "FeatureCollection", "features": entries})).map_err(|e| e.to_string())?;
+        let most = list_limit(name);
+        if text.len() as u64 > most {
+            return Err(format!(
+                "the list of {} items would take {} MB, more than the {} MB it is read back at: download fewer items, or give no list",
+                count,
+                text.len() >> 20,
+                most >> 20
+            ));
+        }
+        let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+        match &earlier {
+            // A new list is saved only where nothing is yet: a file made there since the look above
+            // isn't replaced (#4795).
+            None => {
+                use std::io::Write;
+                let staged =
+                    rustgis_data::io::stage_streamed_new(&path, None, |out| out.write_all(&text)).map_err(|e: std::io::Error| {
+                        if e.kind() == std::io::ErrorKind::AlreadyExists {
+                            format!("{} was made while the files were fetched: give list another name", path.display())
+                        } else {
+                            failed(e)
+                        }
+                    })?;
+                staged.0.commit().map_err(failed)?;
+            }
+            // An earlier list is replaced only if it is still the one read just before: checked, not
+            // guaranteed against a change from outside in the moment before the rename (#4795).
+            Some(seen) => {
+                if read_bounded(&path, list_limit(name)).map(|b| seen_of(&b)).as_ref() != Some(seen) {
+                    return Err(format!("{} changed while the files were fetched: download again", path.display()));
+                }
+                rustgis_data::io::write_atomic(&path, &text).map_err(failed)?;
+            }
+        }
+        Ok((path.display().to_string(), earlier.is_some()))
     }
 
     /// An entry whose one asset is under its own key, as the item named it, with that asset under
@@ -739,6 +1116,8 @@ mod desktop {
             let items: Vec<Value> = ids.iter().map(|id| json!({"url": format!("{base}/{id}.json")})).collect();
             let s = Session::new(crate::Project::default());
             let work = download_work(&s, &json!({"items": items, "folder": folder})).unwrap();
+            // One connection, as the single-threaded server and the order these tests rely on need.
+            let _connections = with_test_connections(1);
             let installed = rustgis_data::progress::install(Some(stop));
             let done = work();
             drop(installed);
@@ -759,6 +1138,398 @@ mod desktop {
             assert!(sent < 32 << 20, "{sent} bytes were sent");
             assert!(left(&folder).is_empty(), "{:?}", left(&folder));
             let _ = std::fs::remove_dir_all(&folder);
+        }
+
+        /// What the threaded server saw: the most `.tif` files in flight at once, and how many `hold`
+        /// files had sent their first bytes.
+        #[derive(Default)]
+        struct Seen {
+            inflight: std::sync::atomic::AtomicUsize,
+            most: std::sync::atomic::AtomicUsize,
+            held: std::sync::atomic::AtomicUsize,
+            release: AtomicBool,
+        }
+
+        /// A server that answers each connection on a thread of its own: `<id>.json` items whose `data`
+        /// asset is `<id>.tif`, 1 KiB after a short wait, so downloads overlap; a `hold…` file sends a
+        /// part, counts itself, and waits for `release`. Stops when dropped.
+        fn serve_many(ids: &[&str], seen: Arc<Seen>) -> Server {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let done = Arc::new(AtomicBool::new(false));
+            let stopped = done.clone();
+            let ids: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
+            std::thread::Builder::new()
+                .spawn(move || {
+                    for stream in listener.incoming() {
+                        let Ok(mut s) = stream else { continue };
+                        if stopped.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let (ids, seen) = (ids.clone(), seen.clone());
+                        let _ = std::thread::Builder::new().spawn(move || {
+                            let mut buf = [0u8; 4096];
+                            let read = s.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..read]).to_string();
+                            let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                            let id = path.trim_start_matches('/').split('.').next().unwrap_or_default().to_string();
+                            if !ids.contains(&id) {
+                                let _ = write!(s, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            } else if path.ends_with(".json") {
+                                let item = json!({"type": "Feature", "stac_version": "1.0.0", "id": id, "geometry": null,
+                                "properties": {"datetime": "2025-01-01T00:00:00Z"}, "links": [],
+                                "assets": {"data": {"href": format!("./{id}.tif"), "type": "image/tiff"}}});
+                                let body = item.to_string();
+                                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                            } else {
+                                let now = seen.inflight.fetch_add(1, Ordering::SeqCst) + 1;
+                                seen.most.fetch_max(now, Ordering::SeqCst);
+                                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n");
+                                if id.starts_with("hold") {
+                                    let _ = s.write_all(&[7u8; 512]);
+                                    let _ = s.flush();
+                                    seen.held.fetch_add(1, Ordering::SeqCst);
+                                    let until = std::time::Instant::now() + PATIENCE; // test-wait: the test releases it
+                                    while !seen.release.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+                                        std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: polls for the test's release; the deadline only ends a failed test
+                                    }
+                                    let _ = s.write_all(&[7u8; 512]);
+                                } else {
+                                    std::thread::sleep(std::time::Duration::from_millis(200)); // test-wait: holds each file long enough for downloads to overlap
+                                    let _ = s.write_all(&[7u8; 1024]);
+                                }
+                                seen.inflight.fetch_sub(1, Ordering::SeqCst);
+                            }
+                        });
+                    }
+                })
+                .unwrap();
+            Server { base: format!("http://{addr}"), addr, done }
+        }
+
+        /// Restores [`TEST_CONNECTIONS`] on drop so one test cannot leak its override to another.
+        struct ResetConnections(Option<usize>);
+
+        impl Drop for ResetConnections {
+            fn drop(&mut self) {
+                TEST_CONNECTIONS.with(|c| c.set(self.0));
+            }
+        }
+
+        fn with_test_connections(n: usize) -> ResetConnections {
+            ResetConnections(TEST_CONNECTIONS.with(|c| c.replace(Some(n))))
+        }
+
+        /// Downloads `ids` from `server` into `folder` on `connections` connections.
+        fn download_on(server: &Server, ids: &[&str], folder: &Path, connections: usize) -> Result<Wrote, String> {
+            let items: Vec<Value> = ids.iter().map(|id| json!({"url": format!("{}/{id}.json", server.base)})).collect();
+            let s = Session::new(crate::Project::default());
+            let _connections = with_test_connections(connections);
+            download_work(&s, &json!({"items": items, "folder": folder, "list": "m.json"})).unwrap()()
+        }
+
+        /// Several files arrive at once, and the answer, the files and the list are those of one
+        /// connection, in the order of the items.
+        #[test]
+        fn files_download_on_several_connections_with_the_answer_of_one() {
+            let ids = ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7"];
+            let (one, four) = (Arc::new(Seen::default()), Arc::new(Seen::default()));
+            let base = std::env::temp_dir().join(format!("rustgis-stac-par-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let (a, b) = (base.join("one"), base.join("four"));
+            let (server_one, server_four) = (serve_many(&ids, one.clone()), serve_many(&ids, four.clone()));
+            let first = download_on(&server_one, &ids, &a, 1).unwrap();
+            let second = download_on(&server_four, &ids, &b, 4).unwrap();
+            assert_eq!(one.most.load(Ordering::SeqCst), 1, "one connection fetches one file at a time");
+            let most = four.most.load(Ordering::SeqCst);
+            assert!((2..=4).contains(&most), "{most} files were in flight at once");
+            // A file's name ends in a digest of its address (the two servers differ), so the items are
+            // told by the id in front, and the files by their place.
+            let files = |w: &Wrote| -> Vec<PathBuf> {
+                w.answer["files"].as_array().unwrap().iter().map(|f| PathBuf::from(f.as_str().unwrap())).collect()
+            };
+            let id_of = |p: &PathBuf| p.file_name().unwrap().to_string_lossy().split('_').next().unwrap_or_default().to_string();
+            let (fa, fb) = (files(&first), files(&second));
+            assert_eq!(fa.iter().map(id_of).collect::<Vec<_>>(), ids, "the order of the items");
+            assert_eq!(fb.iter().map(id_of).collect::<Vec<_>>(), ids, "the order of the items");
+            assert_eq!(first.answer["downloaded"], second.answer["downloaded"]);
+            for (x, y) in fa.iter().zip(&fb) {
+                assert_eq!(std::fs::read(x).unwrap(), std::fs::read(y).unwrap(), "{}", x.display());
+            }
+            let order = |dir: &Path| -> Vec<String> {
+                let list: Value = serde_json::from_slice(&std::fs::read(dir.join("m.json")).unwrap()).unwrap();
+                list["features"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap().to_string()).collect()
+            };
+            assert_eq!(order(&a), order(&b));
+            assert!(left(&b).iter().all(|n| !n.ends_with(".part")), "{:?}", left(&b));
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        /// Cancel with several files arriving takes every one of them away, and a file left by none.
+        #[test]
+        fn cancel_with_several_files_arriving_leaves_nothing() {
+            let ids = ["hold0", "hold1", "hold2", "hold3"];
+            let seen = Arc::new(Seen::default());
+            let server = serve_many(&ids, seen.clone());
+            let folder = std::env::temp_dir().join(format!("rustgis-stac-par-cancel-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&folder);
+            let stop = Arc::new(Stop::default());
+            let (flag, watch) = (stop.clone(), seen.clone());
+            let helper = std::thread::Builder::new()
+                .spawn(move || {
+                    // test-wait: two files have begun, so they are in flight together; the timeout only ends a failed test
+                    let until = std::time::Instant::now() + PATIENCE;
+                    while watch.held.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < until {
+                        std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: polls until two files have begun; the deadline only ends a failed test
+                    }
+                    flag.0.store(true, Ordering::Relaxed);
+                    watch.release.store(true, Ordering::SeqCst);
+                })
+                .unwrap();
+            let installed = rustgis_data::progress::install(Some(stop));
+            let done = download_on(&server, &ids, &folder, 4);
+            drop(installed);
+            let _ = helper.join();
+            assert!(seen.held.load(Ordering::SeqCst) >= 2, "two files were in flight together");
+            assert_eq!(done.err().as_deref(), Some("cancelled"));
+            assert!(left(&folder).is_empty(), "{:?}", left(&folder));
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+
+        /// Spawned download workers inherit the calling thread's request context (`still`): both
+        /// scope marks (such as `held_still`, restricting requests to the internet) and revocation.
+        #[test]
+        fn workers_inherit_request_context_marks_and_liveness() {
+            let ids = ["c0", "c1", "c2", "c3"];
+            let seen = Arc::new(Seen::default());
+            let server = serve_many(&ids, seen.clone());
+            let folder = std::env::temp_dir().join(format!("rustgis-stac-par-still-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&folder);
+            // A revoked context stops every worker before it contacts the server.
+            let revoked = cache::with_still(Arc::new(|| false), || download_on(&server, &ids, &folder, 4));
+            assert!(revoked.is_err(), "revoked context must fail all items");
+            assert_eq!(seen.most.load(Ordering::SeqCst), 0, "revoked context must not download on any worker");
+            assert!(left(&folder).is_empty(), "{:?}", left(&folder));
+            // A held context (`held_still`) blocks loopback on every worker, not just the caller.
+            let held =
+                cache::with_still(rustgis_data::source::remote::held_still(Arc::new(|| true)), || download_on(&server, &ids, &folder, 4));
+            assert!(held.is_err(), "held context must refuse loopback on every worker");
+            assert_eq!(seen.most.load(Ordering::SeqCst), 0, "held context must not reach loopback on any worker");
+            assert!(left(&folder).is_empty(), "{:?}", left(&folder));
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+
+        /// When two ticked items name the same asset and the later item publishes first, the file
+        /// still counts as downloaded (not reused) and is removed if the run is cancelled.
+        #[test]
+        fn duplicate_address_items_in_parallel_count_as_downloaded_and_clean_up_on_cancel() {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let done = Arc::new(AtomicBool::new(false));
+            let stopped = done.clone();
+            let second_published = Arc::new(AtomicBool::new(false));
+            let first_sent = Arc::new(AtomicBool::new(false));
+            let hold_started = Arc::new(AtomicBool::new(false));
+            let hold_release = Arc::new(AtomicBool::new(false));
+            let (pub_srv, first_srv, hold_s, hold_r) =
+                (second_published.clone(), first_sent.clone(), hold_started.clone(), hold_release.clone());
+            std::thread::Builder::new()
+                .spawn(move || {
+                    for stream in listener.incoming() {
+                        let Ok(mut s) = stream else { continue };
+                        if stopped.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let (pub_srv, first_srv, hold_s, hold_r) = (pub_srv.clone(), first_srv.clone(), hold_s.clone(), hold_r.clone());
+                        let _ = std::thread::Builder::new().spawn(move || {
+                            let mut buf = [0u8; 4096];
+                            let read = s.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..read]).to_string();
+                            let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                            if path == "/first.json" {
+                                // Wait until the second item has finished fetching `same.tif`, then
+                                // pause briefly so it publishes before `first.json` resolves.
+                                let until = std::time::Instant::now() + PATIENCE; // test-wait: waits for second item to fetch same.tif
+                                while !pub_srv.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+                                    std::thread::sleep(Duration::from_millis(5)); // test-wait: polls until second item fetched same.tif
+                                }
+                                std::thread::sleep(Duration::from_millis(50)); // test-wait: lets second item publish before first checks claims
+                                let item = json!({"type": "Feature", "stac_version": "1.0.0", "id": "same", "geometry": null,
+                                    "properties": {"datetime": "2025-01-01T00:00:00Z"}, "links": [],
+                                    "assets": {"data": {"href": "./same.tif", "type": "image/tiff"}}});
+                                let body = item.to_string();
+                                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                                first_srv.store(true, Ordering::SeqCst);
+                            } else if path == "/second.json" {
+                                let item = json!({"type": "Feature", "stac_version": "1.0.0", "id": "same", "geometry": null,
+                                    "properties": {"datetime": "2025-01-01T00:00:00Z"}, "links": [],
+                                    "assets": {"data": {"href": "./same.tif", "type": "image/tiff"}}});
+                                let body = item.to_string();
+                                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                            } else if path == "/same.tif" {
+                                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n");
+                                let _ = s.write_all(&[9u8; 1024]);
+                                let _ = s.flush();
+                                pub_srv.store(true, Ordering::SeqCst);
+                            } else if path == "/hold.json" {
+                                let item = json!({"type": "Feature", "stac_version": "1.0.0", "id": "hold", "geometry": null,
+                                    "properties": {"datetime": "2025-01-01T00:00:00Z"}, "links": [],
+                                    "assets": {"data": {"href": "./hold.tif", "type": "image/tiff"}}});
+                                let body = item.to_string();
+                                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                            } else if path == "/hold.tif" {
+                                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n");
+                                let _ = s.write_all(&[7u8; 512]);
+                                let _ = s.flush();
+                                hold_s.store(true, Ordering::SeqCst);
+                                let until = std::time::Instant::now() + PATIENCE; // test-wait: waits for test to cancel and release
+                                while !hold_r.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+                                    std::thread::sleep(Duration::from_millis(10)); // test-wait: polls for test release
+                                }
+                                let _ = s.write_all(&[7u8; 512]);
+                            }
+                        });
+                    }
+                })
+                .unwrap();
+            let server = Server { base: format!("http://{addr}"), addr, done };
+            let base = std::env::temp_dir().join(format!("rustgis-stac-par-dup-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+
+            // 1) Normal completion: item 1 publishes first, item 0 reuses it, yet answer matches serial.
+            let done_dir = base.join("done");
+            let wrote = download_on(&server, &["first", "second"], &done_dir, 4).unwrap();
+            assert_eq!(wrote.answer["downloaded"], 1, "{}", wrote.answer);
+            assert_eq!(wrote.answer["reused"], 0, "{}", wrote.answer);
+            assert_eq!(wrote.answer["files"].as_array().unwrap().len(), 1);
+            assert!(!wrote.notes.texts().any(|t| t.contains("already been downloaded")));
+
+            // 2) Cancel after both duplicate items finished: the published file is cleaned up.
+            second_published.store(false, Ordering::SeqCst);
+            first_sent.store(false, Ordering::SeqCst);
+            hold_started.store(false, Ordering::SeqCst);
+            hold_release.store(false, Ordering::SeqCst);
+            let cancel_dir = base.join("cancel");
+            let stop = Arc::new(Stop::default());
+            let (flag, fs, hs, hr) = (stop.clone(), first_sent.clone(), hold_started.clone(), hold_release.clone());
+            let helper = std::thread::Builder::new()
+                .spawn(move || {
+                    let until = std::time::Instant::now() + PATIENCE; // test-wait: waits for both duplicates and hold to start
+                    while !(fs.load(Ordering::SeqCst) && hs.load(Ordering::SeqCst)) && std::time::Instant::now() < until {
+                        std::thread::sleep(Duration::from_millis(10)); // test-wait: polls until duplicate items finished and hold started
+                    }
+                    std::thread::sleep(Duration::from_millis(50)); // test-wait: lets first item finish claiming before cancel
+                    flag.0.store(true, Ordering::Relaxed);
+                    hr.store(true, Ordering::SeqCst);
+                })
+                .unwrap();
+            let installed = rustgis_data::progress::install(Some(stop));
+            let res = download_on(&server, &["first", "second", "hold"], &cancel_dir, 4);
+            drop(installed);
+            let _ = helper.join();
+            assert_eq!(res.err().as_deref(), Some("cancelled"));
+            assert!(left(&cancel_dir).is_empty(), "{:?}", left(&cancel_dir));
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        /// A 429 with a short `Retry-After` is waited for once and retried; a wait past
+        /// `MOST_WAIT` fails at once without a second request; Cancel stops the wait promptly.
+        #[test]
+        fn retry_after_waits_once_skips_long_waits_and_honors_cancel() {
+            use std::sync::atomic::AtomicUsize;
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let done = Arc::new(AtomicBool::new(false));
+            let stopped = done.clone();
+            let short_hits = Arc::new(AtomicUsize::new(0));
+            let long_hits = Arc::new(AtomicUsize::new(0));
+            let cancel_hits = Arc::new(AtomicUsize::new(0));
+            let (sh, lh, ch) = (short_hits.clone(), long_hits.clone(), cancel_hits.clone());
+            std::thread::Builder::new()
+                .spawn(move || {
+                    for stream in listener.incoming() {
+                        let Ok(mut s) = stream else { continue };
+                        if stopped.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let (sh, lh, ch) = (sh.clone(), lh.clone(), ch.clone());
+                        let _ = std::thread::Builder::new().spawn(move || {
+                            let mut buf = [0u8; 4096];
+                            let read = s.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..read]).to_string();
+                            let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                            let id = path.trim_start_matches('/').split('.').next().unwrap_or_default().to_string();
+                            if path.ends_with(".json") {
+                                let item = json!({"type": "Feature", "stac_version": "1.0.0", "id": id, "geometry": null,
+                                    "properties": {"datetime": "2025-01-01T00:00:00Z"}, "links": [],
+                                    "assets": {"data": {"href": format!("./{id}.tif"), "type": "image/tiff"}}});
+                                let body = item.to_string();
+                                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                            } else if id == "short" {
+                                if sh.fetch_add(1, Ordering::SeqCst) == 0 {
+                                    let _ = write!(
+                                        s,
+                                        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    );
+                                } else {
+                                    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\n");
+                                    let _ = s.write_all(&[5u8; 64]);
+                                }
+                            } else if id == "long" {
+                                lh.fetch_add(1, Ordering::SeqCst);
+                                let _ = write!(
+                                    s,
+                                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                );
+                            } else if id == "waitcancel" {
+                                ch.fetch_add(1, Ordering::SeqCst);
+                                let _ = write!(
+                                    s,
+                                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 20\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                );
+                            }
+                        });
+                    }
+                })
+                .unwrap();
+            let server = Server { base: format!("http://{addr}"), addr, done };
+            let base = std::env::temp_dir().join(format!("rustgis-stac-par-retry-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+
+            // 1) Short 429 wait (1 s): retried once and succeeds.
+            let ok = download_on(&server, &["short"], &base.join("short"), 1).unwrap();
+            assert_eq!(short_hits.load(Ordering::SeqCst), 2);
+            assert_eq!(ok.answer["downloaded"], 1);
+
+            // 2) Wait longer than MOST_WAIT (60 s > 30 s): fails immediately with no retry.
+            let started = std::time::Instant::now();
+            let err = download_on(&server, &["long"], &base.join("long"), 1);
+            assert!(err.is_err());
+            assert_eq!(long_hits.load(Ordering::SeqCst), 1);
+            assert!(started.elapsed() < Duration::from_secs(5), "long wait should not sleep: {:?}", started.elapsed());
+
+            // 3) Cancel during a 20 s wait stops promptly without retrying.
+            let stop = Arc::new(Stop::default());
+            let (flag, hits) = (stop.clone(), cancel_hits.clone());
+            let helper = std::thread::Builder::new()
+                .spawn(move || {
+                    let until = std::time::Instant::now() + PATIENCE; // test-wait: waits for first 429 request
+                    while hits.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < until {
+                        std::thread::sleep(Duration::from_millis(10)); // test-wait: polls until 429 sent
+                    }
+                    std::thread::sleep(Duration::from_millis(50)); // test-wait: lets worker enter wait loop
+                    flag.0.store(true, Ordering::Relaxed);
+                })
+                .unwrap();
+            let started = std::time::Instant::now();
+            let installed = rustgis_data::progress::install(Some(stop));
+            let res = download_on(&server, &["waitcancel"], &base.join("cancel"), 1);
+            drop(installed);
+            let _ = helper.join();
+            assert_eq!(res.err().as_deref(), Some("cancelled"));
+            assert_eq!(cancel_hits.load(Ordering::SeqCst), 1);
+            assert!(started.elapsed() < Duration::from_secs(5), "cancel during wait took {:?}", started.elapsed());
+            let _ = std::fs::remove_dir_all(&base);
         }
 
         /// A cancel during the last file ends the run as cancelled and keeps nothing (a regression check: the
@@ -918,6 +1689,184 @@ mod desktop {
             assert_eq!(asset_ceiling(Reach::Forbidden, local_url), Reach::Forbidden);
             assert_eq!(asset_ceiling(Reach::Public, local_url), Reach::Public);
             assert_eq!(asset_ceiling(Reach::Local, local_url), Reach::Local);
+        }
+
+        /// An entry as `list_entry` writes one: a STAC item with an asset at an address.
+        fn entry(id: &str, file: &str) -> Value {
+            json!({"type": "Feature", "stac_version": "1.0.0", "id": id, "geometry": null, "properties": {"datetime": null}, "links": [], "assets": {"data": {"href": file}}})
+        }
+
+        /// A folder of its own, removed when dropped.
+        struct Folder(PathBuf);
+
+        impl Folder {
+            fn new(test: &str) -> Self {
+                let path = std::env::temp_dir().join(format!("rustgis-stac-list-{}-{test}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&path);
+                std::fs::create_dir_all(&path).unwrap();
+                Self(path)
+            }
+        }
+
+        impl Drop for Folder {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        /// Only a FeatureCollection of STAC items with an asset at an address is a list this
+        /// replaces: features with an empty `assets`, or no `stac_version`, aren't (#4766).
+        #[test]
+        fn only_a_list_of_stac_items_is_taken_as_a_list() {
+            let item = entry("a", "a.tif");
+            assert!(is_a_list(&json!({"type": "FeatureCollection", "features": [item.clone()]})));
+            let mut empty = item.clone();
+            empty["assets"] = json!({});
+            let mut unaddressed = item.clone();
+            unaddressed["assets"] = json!({"data": {"title": "no href"}});
+            let mut plain = item;
+            plain.as_object_mut().unwrap().remove("stac_version");
+            for feature in [empty, unaddressed, plain] {
+                assert!(!is_a_list(&json!({"type": "FeatureCollection", "features": [feature]})), "{feature}");
+            }
+        }
+
+        /// A list isn't saved through a link, nor over a downloaded file whose name differs only in
+        /// case, nor past what its reader reads back (#4766).
+        #[test]
+        fn a_list_is_not_saved_through_a_link_over_a_file_or_past_its_reader() {
+            let dir = Folder::new("refused");
+            let why =
+                write_list(&dir.0, "A.TIF", &[dir.0.join("a.tif").display().to_string()], vec![entry("a", "a.tif")], None).unwrap_err();
+            assert!(why.contains("the name of a downloaded file"), "{why}");
+            // Past 64 MiB of items.
+            let huge: Vec<Value> = (0..40)
+                .map(|i| {
+                    let mut e = entry(&format!("i{i}"), "a.tif");
+                    e["properties"]["note"] = json!("x".repeat(2 << 20));
+                    e
+                })
+                .collect();
+            let why = write_list(&dir.0, "big.json", &[], huge, None).unwrap_err();
+            assert!(why.contains("more than the 64 MB it is read back at") && !dir.0.join("big.json").exists(), "{why}");
+            // A link at the list's name.
+            #[cfg(unix)]
+            {
+                let elsewhere = Folder::new("refused-target");
+                std::fs::write(elsewhere.0.join("t.json"), "{}").unwrap();
+                std::os::unix::fs::symlink(elsewhere.0.join("t.json"), dir.0.join("linked.json")).unwrap();
+                let why = write_list(&dir.0, "linked.json", &[], vec![entry("a", "a.tif")], None).unwrap_err();
+                assert!(why.contains("is a link"), "{why}");
+            }
+        }
+
+        /// A new list isn't saved over a file made at its name meanwhile; an earlier list is replaced
+        /// only while it is the one read (#4795).
+        #[test]
+        fn a_list_is_saved_only_where_it_was_looked_for() {
+            let dir = Folder::new("race");
+            let (path, replaced) = write_list(&dir.0, "m.json", &[], vec![entry("a", "a.tif")], None).unwrap();
+            assert!(!replaced && std::path::Path::new(&path).is_file());
+            let (_, replaced) =
+                write_list(&dir.0, "m.json", &[], vec![entry("b", "b.tif")], first_look(&dir.0.join("m.json")).unwrap()).unwrap();
+            assert!(replaced);
+            // Compact: one line.
+            assert!(!std::fs::read_to_string(dir.0.join("m.json")).unwrap().contains('\n'));
+            // A list made at the name while the files were fetched isn't replaced, though it is a list.
+            let first = first_look(&dir.0.join("late.json")).unwrap();
+            assert!(first.is_none());
+            write_list(&dir.0, "late.json", &[], vec![entry("c", "c.tif")], None).unwrap();
+            let why = write_list(&dir.0, "late.json", &[], vec![entry("d", "d.tif")], first).unwrap_err();
+            assert!(why.contains("changed while the files were fetched"), "{why}");
+            assert!(std::fs::read_to_string(dir.0.join("late.json")).unwrap().contains("\"c\""));
+            // A new list is installed without replacing: a file made at its name after the look is
+            // refused, not overwritten.
+            std::fs::write(dir.0.join("n.json"), "mine").unwrap();
+            let staged = rustgis_data::io::stage_streamed_new(&dir.0.join("n.json"), None, |_| Ok::<(), std::io::Error>(()));
+            assert_eq!(staged.err().map(|e| e.kind()), Some(std::io::ErrorKind::AlreadyExists));
+            assert_eq!(std::fs::read_to_string(dir.0.join("n.json")).unwrap(), "mine");
+        }
+
+        /// A file another run reused isn't removed when the run that made it is taken back (#4795).
+        #[test]
+        fn a_file_another_run_reused_stays_when_its_maker_is_taken_back() {
+            let dir = Folder::new("claims");
+            let (mine, theirs) = (dir.0.join("mine.tif"), dir.0.join("theirs.tif"));
+            std::fs::write(&mine, "a").unwrap();
+            std::fs::write(&theirs, "b").unwrap();
+            let claim = claims::Claim::take(&theirs).unwrap();
+            assert!(claims::Claim::take(&dir.0.join("absent.tif")).is_none());
+            drop(Made { files: vec![mine.clone(), theirs.clone()], folders: Vec::new() });
+            assert!(!mine.exists() && theirs.exists(), "the claimed file stays");
+            // A claim given up (its run taken back too) lets the next take-back remove it.
+            drop(claim);
+            drop(Made { files: vec![theirs.clone()], folders: Vec::new() });
+            assert!(!theirs.exists());
+            // A claim kept on a file since deleted is forgotten: a file made there next is its maker's.
+            std::fs::write(&theirs, "b").unwrap();
+            claims::Claim::take(&theirs).unwrap().keep();
+            std::fs::remove_file(&theirs).unwrap();
+            assert!(claims::Claim::take(&theirs).is_none());
+            std::fs::write(&theirs, "c").unwrap();
+            drop(Made { files: vec![theirs.clone()], folders: Vec::new() });
+            assert!(!theirs.exists());
+            // Its maker taken back, then the run that reused it: it stays, as a run other than its
+            // maker may have listed it, and nothing here is removed through a path it didn't make.
+            let orphaned = dir.0.join("orphaned.tif");
+            std::fs::write(&orphaned, "o").unwrap();
+            let reused = claims::Claim::take(&orphaned).unwrap();
+            drop(Made { files: vec![orphaned.clone()], folders: Vec::new() });
+            drop(reused);
+            assert!(orphaned.exists());
+            // A claim on a file made again since isn't the new file's: A's claim, then X deleted and
+            // made again by B, reused by C. A taken back changes nothing of C's, and B taken back
+            // leaves what C's finished list names.
+            let again = dir.0.join("again.tif");
+            std::fs::write(&again, "1").unwrap();
+            let a = claims::Claim::take(&again).unwrap();
+            std::fs::remove_file(&again).unwrap();
+            assert!(claims::Claim::take(&again).is_none());
+            std::fs::write(&again, "2").unwrap();
+            let c = claims::Claim::take(&again).unwrap();
+            drop(a);
+            c.keep();
+            drop(Made { files: vec![again.clone()], folders: Vec::new() });
+            assert!(again.exists(), "named by a finished run's list");
+            // One file reached by two spellings of its folder is one claim.
+            let spelled = dir.0.join("spelled.tif");
+            std::fs::write(&spelled, "s").unwrap();
+            std::fs::create_dir_all(dir.0.join("sub")).unwrap();
+            let other = dir.0.join("sub").join("..").join("spelled.tif");
+            let (one, two) = (claims::Claim::take(&spelled).unwrap(), claims::Claim::take(&other).unwrap());
+            two.keep();
+            drop(Made { files: vec![spelled.clone()], folders: Vec::new() });
+            drop(one);
+            assert!(spelled.exists(), "kept through the other spelling");
+            // A download put in place only where nothing is: one made there meanwhile is used, kept.
+            let (first, second) = (dir.0.join("first.part"), dir.0.join("second.part"));
+            let target = dir.0.join("fetched.tif");
+            std::fs::write(&first, "one").unwrap();
+            std::fs::write(&second, "two").unwrap();
+            assert!(matches!(claims::publish(&first, &target), Ok(claims::Published::Made)));
+            let Ok(claims::Published::Reused(reused)) = claims::publish(&second, &target) else { panic!("not reused") };
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "one");
+            assert!(!first.exists() && !second.exists());
+            drop(reused);
+            // A run that kept a claim on a file deleted and made again protects the new one.
+            let renewed = dir.0.join("renewed.tif");
+            std::fs::write(&renewed, "1").unwrap();
+            let b = claims::Claim::take(&renewed).unwrap();
+            std::fs::remove_file(&renewed).unwrap();
+            assert!(claims::Claim::take(&renewed).is_none());
+            std::fs::write(&renewed, "2").unwrap();
+            b.keep();
+            drop(Made { files: vec![renewed.clone()], folders: Vec::new() });
+            assert!(renewed.exists(), "named by B's finished list");
+            // One kept (its run finished) stays claimed.
+            std::fs::write(&theirs, "b").unwrap();
+            claims::Claim::take(&theirs).unwrap().keep();
+            drop(Made { files: vec![theirs.clone()], folders: Vec::new() });
+            assert!(theirs.exists());
         }
 
         /// Direct `list_entry` coverage for cases an HTTP fixture cannot produce: an item with no
