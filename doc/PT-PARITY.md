@@ -46,8 +46,8 @@ Status: **–** not started, **part** partly there, **done**.
 
 | Phase | Function | Status |
 | ---: | --- | --- |
-| 2 | "Ways and Stops": stops beside their ways, gap count, previous and next gap | – |
-| 2 | Add the ways next to the stops | – |
+| 2 | "Ways and Stops": stops beside their ways, gap count, previous and next gap | done |
+| 2 | Add the ways next to the stops, from the loaded ways (download: phase 5) | part |
 | 2 | Compare lines, `ref` and mode of a route with its route master | part |
 | 3 | Style: validation and direction | – |
 | 3 | Style: network levels | – |

@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// nearest carriageway needn't be the one it is served from.
 const PASSED: f64 = 30.;
 /// Two stops of which the first lies up to this much further on are still in order.
-const SLACK: f64 = 20.;
+pub(crate) const SLACK: f64 = 20.;
 
 /// Puts ways in an order with fewer gaps, each once. Pieces that already join stay together when `runs`.
 /// At a fork it takes the way that comes next in the present order.
@@ -75,7 +75,7 @@ fn chain(ways: &[Way<'_>], gaps: &[usize], runs: bool) -> Vec<usize> {
 }
 
 /// The longest run of visits that are passed in order, with where each is. `None` for the others.
-fn in_order(passes: &[Vec<f64>]) -> Vec<Option<f64>> {
+pub(crate) fn in_order(passes: &[Vec<f64>], slack: f64) -> Vec<Option<f64>> {
     // For each pass of each visit: how many are in order up to it, and the one before.
     let mut best: Vec<Vec<(usize, Option<(usize, usize)>)>> = vec![];
     for (v, visit) in passes.iter().enumerate() {
@@ -85,7 +85,7 @@ fn in_order(passes: &[Vec<f64>]) -> Vec<Option<f64>> {
                 let mut most = (1, None);
                 for (u, (earlier, counts)) in passes.iter().zip(&best).enumerate().take(v) {
                     for (p, (before, (count, _))) in earlier.iter().zip(counts).enumerate() {
-                        if *before <= at + SLACK && count + 1 > most.0 {
+                        if *before <= at + slack && count + 1 > most.0 {
                             most = (count + 1, Some((u, p)));
                         }
                     }
@@ -109,7 +109,7 @@ fn in_order(passes: &[Vec<f64>]) -> Vec<Option<f64>> {
 
 impl<'a> Route<'a> {
     /// How far along the route each visit is passed. `None` when the direction of a way isn't known.
-    fn passes(&self, travel: &Travel<'a>, beside: &[Vec<(i64, Spot)>]) -> Option<Vec<Vec<f64>>> {
+    pub(crate) fn passes(&self, travel: &Travel<'a>, beside: &[Vec<(i64, Spot)>]) -> Option<Vec<Vec<f64>>> {
         let mut on: BTreeMap<i64, Vec<(f64, f64, Direction, Vec<f64>)>> = BTreeMap::new();
         let mut sum = 0.;
         for (way, drive) in travel.ways.iter().zip(&travel.drives) {
@@ -146,7 +146,7 @@ impl<'a> Route<'a> {
     }
 
     /// For each visit the ways of the route it can be served from.
-    fn beside(&self) -> Vec<Vec<(i64, Spot)>> {
+    pub(crate) fn beside(&self) -> Vec<Vec<(i64, Spot)>> {
         let ways: BTreeSet<i64> = self.travel.ways.iter().map(|w| w.id).collect();
         (self.stops.visits.iter().zip(&self.places))
             .map(|(visit, placed)| {
@@ -336,7 +336,7 @@ impl<'a> Route<'a> {
             out.push(finding);
             return;
         }
-        let kept = in_order(passes);
+        let kept = in_order(passes, SLACK);
         let late: Vec<usize> =
             kept.iter().zip(passes).enumerate().filter(|(_, (kept, p))| kept.is_none() && !p.is_empty()).map(|(v, _)| v).collect();
         if late.is_empty() {
@@ -499,7 +499,7 @@ impl<'a> Route<'a> {
 }
 
 fn misplaced(passes: &[Vec<f64>]) -> usize {
-    in_order(passes).iter().zip(passes).filter(|(kept, p)| kept.is_none() && !p.is_empty()).count()
+    in_order(passes, SLACK).iter().zip(passes).filter(|(kept, p)| kept.is_none() && !p.is_empty()).count()
 }
 
 fn open(way: &Way<'_>, direction: Direction, mode: Mode) -> bool {

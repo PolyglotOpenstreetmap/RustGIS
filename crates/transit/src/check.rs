@@ -96,7 +96,7 @@ pub(crate) struct Route<'a> {
 }
 
 /// Whether everything the relation needs for a check is loaded.
-fn complete(data: &Snapshot, members: &[Member]) -> bool {
+pub(crate) fn complete(data: &Snapshot, members: &[Member]) -> bool {
     let placed = |n: &NodeId| matches!(live(data, ObjectId::Node(*n)).map(|o| &o.element), Some(Element::Node { position: Some(_), .. }));
     members.iter().all(|m| match live(data, m.target).map(|o| &o.element) {
         Some(Element::Node { id, .. }) => placed(id),

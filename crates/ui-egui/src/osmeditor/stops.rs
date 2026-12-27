@@ -29,7 +29,7 @@ impl Row {
     }
 }
 
-fn leg_color(i: usize) -> Color32 {
+pub(super) fn leg_color(i: usize) -> Color32 {
     egui::ecolor::Hsva::new((i as f32 * 0.618034 + 0.56).fract(), 0.86, 0.82, 1.).into()
 }
 

@@ -38,4 +38,9 @@ It doesn't cover lines by others in the same files; rule 1 still leaves those ou
 
 | Java file | Plugin commit | Rust file | Left out |
 | --- | --- | --- | --- |
-| none yet | | | |
+| `editor/StopsBesideWays` | `6ca640ac` | `crates/transit/src/beside.rs` | `import` lines by darya and Florian Schäfer; drawing of JOSM's connection column |
+| `editor/WaysAtStops` | `6ca640ac` | `crates/transit/src/beside.rs` | `import` lines by darya, Simon Legner and Florian Schäfer; GPX track and download |
+| `editor/UnplacedStopWays` | `6ca640ac` | `crates/transit/src/beside.rs` | `import` lines by darya and Simon Legner |
+
+What these files call in other packages (`StopWayFinder`, `TrackRoads`, `PtNetwork`, `StopRoles`)
+wasn't read or taken over: RustGIS's own placement and roads do that work.

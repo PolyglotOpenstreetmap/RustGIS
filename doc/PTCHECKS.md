@@ -88,6 +88,23 @@ in this order:
 One is only offered when the route has fewer gaps with it. A path that needs a way split first, or
 that breaks a turn restriction, isn't offered.
 
+## Ways and Stops
+
+The Relations panel shows a public transport route as a list or in two columns: the ways as they are
+listed, and each stop beside the way it is at. A stop that two ways fit goes to the one that keeps the
+stops in order. Red are stops without a way or out of order, and ways before the first or after the
+last stop. A stop's number has the colour of the leg that starts there.
+
+"Add the ways next to the stops" takes for each stop without a way, in this order:
+
+1. The way its stop position is on. At a junction, the one that most other loaded routes at the stop
+   have; with several as many, the one nearest the platform, as a guess.
+2. The way most other loaded routes of the same mode use there. With several as many, a guess.
+3. The nearest road within 30 m the mode may use. A guess when another is at most 5 m further.
+
+It goes beside a way of the route it touches between the stops before and after, else into the gap
+there, else where the stop is in the order of the stops. The ways between the stops aren't added.
+
 ## Not yet
 
 14 to 17 (stop areas), 24 to 26 (GPX), 27 to 29 (GTFS), and 30 (gaps in

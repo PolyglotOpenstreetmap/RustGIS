@@ -100,6 +100,8 @@ enum Done {
     Validated(rustgis_osm_editor::mapcss::Report, Option<Arc<rustgis_osm_editor::mapcss::Sheet>>, rustgis_transit::check::Report),
     /// Some routes checked again.
     Routes(std::collections::BTreeSet<i64>, rustgis_transit::check::Report),
+    /// Ways for the stops of a route that have none.
+    Ways(rustgis_transit::beside::Added),
     Authorized(rustgis_osm_editor::api::Account),
     Uploaded(rustgis_osm_editor::api::Receipt),
     Incoming(xml::Document),
@@ -205,6 +207,8 @@ pub(super) struct Panel {
     target: String,
     role: String,
     relation: relation::Selection,
+    /// Members are shown as "Ways and Stops", for the next route too.
+    beside: bool,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -240,6 +244,7 @@ impl Panel {
             bar: std::mem::take(&mut self.bar),
             profile: self.profile,
             snap: self.snap,
+            beside: self.beside,
             view: self.view.closed(),
             ..Default::default()
         }
@@ -396,6 +401,11 @@ impl Panel {
                 Ok(Ok(Done::Routes(routes, report))) => {
                     if !job.cancel.load(Ordering::Relaxed) {
                         self.validation.routes_checked(&routes, report);
+                    }
+                }
+                Ok(Ok(Done::Ways(added))) => {
+                    if !job.cancel.load(Ordering::Relaxed) {
+                        self.ways_found(&added);
                     }
                 }
                 Ok(Ok(Done::Validated(report, sheet, routes))) => {
@@ -922,6 +932,7 @@ fn node_position(data: &Snapshot, id: NodeId) -> Option<Position> {
 mod areapicker;
 mod bar;
 mod basic;
+mod beside;
 mod canvas;
 mod catalog;
 mod changes;
