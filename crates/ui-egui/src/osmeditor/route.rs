@@ -78,11 +78,25 @@ impl State {
     }
 }
 
+/// The members of a column, as it shows them.
+fn column(found: &Beside, stops: bool) -> Vec<usize> {
+    let ways = found.rows.iter().filter(|r| r.first).filter_map(|r| r.way);
+    if stops { found.rows.iter().filter_map(|r| r.stop).collect() } else { ways.collect() }
+}
+
+/// What a column shows from one member to another. `None` when they aren't in the same one.
+fn between(found: &Beside, a: usize, b: usize) -> Option<BTreeSet<usize>> {
+    let own = column(found, found.is_stop(a));
+    let place = |slot| own.iter().position(|s| *s == slot);
+    let (a, b) = (place(a)?, place(b)?);
+    own.get(a.min(b)..=a.max(b)).map(|slots| slots.iter().copied().collect())
+}
+
 enum Ask {
     Choose(usize, egui::Modifiers),
     Go(usize),
-    /// Chooses all of a column.
-    All(BTreeSet<usize>),
+    /// Chooses all stops, or all ways.
+    All(bool),
     Shift(bool),
     Remove,
     Sort(Option<usize>),
@@ -142,12 +156,13 @@ impl Table<'_> {
         let rows = &self.found.rows;
         let Some(lead) = lead else { return rows.iter().find_map(|r| r.way.or(r.stop)) };
         let stop = self.found.is_stop(lead);
-        let mut own = (0..self.members.len()).filter(|slot| self.found.is_stop(*slot) == stop);
+        let own = column(self.found, stop);
+        let place = own.iter().position(|slot| *slot == lead);
         match key {
-            egui::Key::ArrowUp => own.rfind(|slot| *slot < lead),
-            egui::Key::ArrowDown => own.find(|slot| *slot > lead),
-            egui::Key::Home => own.next(),
-            egui::Key::End => own.next_back(),
+            egui::Key::ArrowUp => own.get(place?.checked_sub(1)?).copied(),
+            egui::Key::ArrowDown => own.get(place? + 1).copied(),
+            egui::Key::Home => own.first().copied(),
+            egui::Key::End => own.last().copied(),
             egui::Key::ArrowLeft if !stop => None,
             egui::Key::ArrowRight if stop => None,
             _ => {
@@ -176,10 +191,14 @@ fn keys(ui: &egui::Ui, t: &Table<'_>, state: &mut State) -> (Option<Press>, Opti
     if press.is_some() {
         return (press, None);
     }
-    let (first, last) = (t.chosen.first().copied(), t.chosen.last().copied());
+    // Where Shift goes on from, and what is chosen in its column as that is shown.
+    let from = Some(state.slot.saturating_sub(1)).filter(|slot| t.chosen.contains(slot)).or(t.chosen.first().copied());
+    let own = from.map(|from| column(t.found, t.found.is_stop(from))).unwrap_or_default();
+    let mut chosen = own.iter().copied().filter(|slot| t.chosen.contains(slot));
+    let (first, last) = (chosen.next(), chosen.next_back());
+    let last = last.or(first);
     if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::A)) {
-        let stop = first.is_some_and(|row| t.found.is_stop(row));
-        return (None, Some(Ask::All((0..t.members.len()).filter(|row| t.found.is_stop(*row) == stop).collect())));
+        return (None, Some(Ask::All(first.is_some_and(|row| t.found.is_stop(row)))));
     }
     let pressed = |key: &Key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, *key));
     if pressed(&Key::Delete) {
@@ -189,7 +208,7 @@ fn keys(ui: &egui::Ui, t: &Table<'_>, state: &mut State) -> (Option<Press>, Opti
         return (None, None);
     };
     // With Shift the first one chosen stays, and the other end moves.
-    let lead = if first.is_some_and(|row| row + 1 < state.slot) { first } else { last };
+    let lead = if first != from { first } else { last };
     let Some(row) = t.step(key, lead) else { return (None, None) };
     state.reveal = Some(row);
     let across = matches!(key, Key::ArrowLeft | Key::ArrowRight);
@@ -335,7 +354,8 @@ impl Panel {
         drop(editor);
         if let Some(asked) = asked {
             // After a button or a member the keys are for the columns, until something else is clicked.
-            if !matches!(asked, Ask::Role(..)) {
+            // Asked again while they have them, egui would take the next arrow for itself.
+            if !matches!(asked, Ask::Role(..)) && !ui.memory(|m| m.has_focus(focus())) {
                 ui.memory_mut(|m| m.request_focus(focus()));
             }
             ui.ctx().request_repaint();
@@ -363,7 +383,11 @@ impl Panel {
         // The edits, and what is chosen after them.
         let (edits, then): (Result<Vec<Edit>, String>, _) = match asked {
             Ask::Choose(row, modifiers) => {
-                state.chosen.choose(row, &mut state.slot, modifiers);
+                let shown = state.found.as_ref().filter(|_| modifiers.shift && !state.chosen.rows.is_empty());
+                match shown.and_then(|found| between(found, state.slot.saturating_sub(1), row)) {
+                    Some(rows) => state.chosen.rows = rows,
+                    None => state.chosen.choose(row, &mut state.slot, modifiers),
+                }
                 if modifiers.is_none() {
                     state.role = members.get(row).and_then(|m| m.role.clone()).unwrap_or_default();
                 }
@@ -373,8 +397,10 @@ impl Panel {
                 state.choose(BTreeSet::from([row]));
                 return;
             }
-            Ask::All(rows) => {
-                state.chosen.rows = rows;
+            Ask::All(stops) => {
+                let rows = state.found.as_ref().map(|found| column(found, stops)).unwrap_or_default();
+                state.slot = rows.first().map_or(1, |row| row + 1);
+                state.chosen.rows = rows.into_iter().collect();
                 return;
             }
             Ask::History(undo) => {
@@ -591,7 +617,8 @@ fn columns(ui: &mut egui::Ui, t: &Table<'_>, state: &mut State) -> Option<Ask> {
     }
     ui.painter().hline(head.x_range(), head.bottom(), ui.visuals().widgets.noninteractive.bg_stroke);
     let mut area = egui::ScrollArea::vertical().id_salt(("route-members", state.route)).auto_shrink([false, false]);
-    if let Some(slot) = state.reveal.take()
+    let (reveal, room) = (state.reveal.take(), state.view.1);
+    if let Some(slot) = reveal
         && let Some(at) = t.found.rows.iter().position(|r| r.way == Some(slot) || r.stop == Some(slot))
         && let Some(offset) = scroll_to(at as f32 * t.height, t.height, state.view)
     {
@@ -605,6 +632,11 @@ fn columns(ui: &mut egui::Ui, t: &Table<'_>, state: &mut State) -> Option<Ask> {
         }
     });
     state.view = (shown.state.clamped_offset().y, shown.inner_rect.height());
+    if reveal.is_some() && state.view.1 != room {
+        // It was looked for in columns of another height.
+        state.reveal = reveal;
+        ui.ctx().request_repaint();
+    }
     if response.has_focus() {
         ui.painter().rect_stroke(whole, 0., ui.visuals().selection.stroke, egui::StrokeKind::Inside);
     }
@@ -1066,6 +1098,56 @@ pub(super) mod tests {
         assert_eq!(press(&mut h, Modifiers::NONE, Key::Home), [0]);
         assert_eq!(press(&mut h, Modifiers::NONE, Key::ArrowLeft), [3]);
         assert_eq!(held(&h), "11 12 13 1 2 3");
+    }
+
+    #[test]
+    fn the_keys_follow_the_order_in_which_the_stops_are_shown() {
+        use egui::{Key, Modifiers};
+        // Stop 1 is listed after stop 3, and shown above it.
+        let mut h = harness(&[13, 11, 12, 1, 2, 3], 1000.);
+        click(&mut h, "Stop 1");
+        assert_eq!(press(&mut h, Modifiers::NONE, Key::ArrowDown), [2]);
+        assert_eq!(press(&mut h, Modifiers::NONE, Key::ArrowDown), [0]);
+        assert_eq!(press(&mut h, Modifiers::NONE, Key::ArrowDown), [0]);
+        assert_eq!(press(&mut h, Modifiers::NONE, Key::Home), [1]);
+        assert_eq!(press(&mut h, Modifiers::NONE, Key::End), [0]);
+        assert_eq!(press(&mut h, Modifiers::SHIFT, Key::ArrowUp), [0, 2]);
+        assert_eq!(press(&mut h, Modifiers::SHIFT, Key::ArrowUp), [0, 1, 2]);
+        assert_eq!(press(&mut h, Modifiers::SHIFT, Key::ArrowDown), [0, 2]);
+        assert_eq!(press(&mut h, Modifiers::SHIFT, Key::ArrowDown), [0]);
+    }
+
+    #[test]
+    fn shift_goes_on_from_a_whole_column() {
+        use egui::{Key, Modifiers};
+        let mut h = harness(&[11, 1, 2, 3, 4], 1000.);
+        click(&mut h, "Street 3");
+        assert_eq!(press(&mut h, Modifiers::COMMAND, Key::A), [1, 2, 3, 4]);
+        assert_eq!(press(&mut h, Modifiers::SHIFT, Key::ArrowDown), [1, 2, 3, 4]);
+        assert_eq!(press(&mut h, Modifiers::SHIFT, Key::ArrowUp), [1, 2, 3]);
+    }
+
+    #[test]
+    fn arrows_in_one_frame_after_another_stay_in_the_columns() {
+        let mut h = harness(&[11, 12, 1, 2, 3, 4, 5], 1000.);
+        click(&mut h, "Street 1");
+        for _ in 0..4 {
+            h.key_down(egui::Key::ArrowDown);
+            h.step();
+        }
+        h.run_steps(2);
+        assert!(h.ctx.memory(|m| m.has_focus(focus())));
+        assert_eq!(h.state().route_editor.chosen.rows, BTreeSet::from([6]));
+    }
+
+    #[test]
+    fn a_row_is_scrolled_to_when_the_columns_just_got_smaller() {
+        let mut h = harness(&[&[11, 12][..], &[1, 2].repeat(40)].concat(), 1000.);
+        h.state_mut().route_editor.view = (0., 5000.);
+        h.state_mut().route_editor.reveal = Some(60);
+        h.run_steps(4);
+        let state = &h.state().route_editor;
+        assert!(state.view.0 > 0. && state.reveal.is_none(), "{:?}", state.view);
     }
 
     #[test]

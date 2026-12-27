@@ -125,9 +125,9 @@ After a click on a member the columns have the keyboard, until something else is
 | Alt+↑, Alt+↓ | moves the chosen members |
 | Alt+Delete, Delete | removes them from the route; the objects stay |
 | Alt+End | sorts the ways |
-| ↑, ↓, Home, End | chooses another member of the column, with Shift more of them |
+| ↑, ↓, Home, End | chooses another member of the column, in the order shown, with Shift more of them |
 | ←, → | goes to the ways or the stops |
-| Ctrl+A | chooses the whole column |
+| Ctrl+A (Cmd+A on macOS) | chooses the whole column |
 
 ## Not yet
 
