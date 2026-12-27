@@ -26,12 +26,13 @@ Shares are of the lines in `master` at `d7d9d1b8`, measured on 26 December 2026.
 
 ## Confirmation
 
-**Open. No code or data is ported before this is filled in.** To be confirmed by Jo:
+Jo answered these questions with "yes to both" on 27 December 2026:
 
-- that the commits under the names Polyglot, PolyglotOpenstreetmap, polyglot and Jo are their
-  own work and contain nothing taken from others
-- that the files in the table below may be used under Apache-2.0
-- where the name rules in the De Lijn operator profile (`delijn.json`) come from
+1. May the code Jo wrote in PT Assistant be used here under Apache-2.0?
+2. Did Jo make the name rules in the De Lijn operator profile (`delijn.json`)?
+
+This covers what `git blame` shows as written by Polyglot, PolyglotOpenstreetmap, polyglot or Jo.
+It doesn't cover lines by others in the same files; rule 1 still leaves those out.
 
 ## Ported files
 
