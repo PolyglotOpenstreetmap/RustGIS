@@ -136,8 +136,9 @@ pub fn insert(data: &Snapshot, route: i64, objects: &[ObjectId], put: Put, chose
     let (mut ways, mut stops) = (vec![], vec![]);
     for object in objects.iter().filter(|id| **id != route.object.id()).filter_map(|id| live(data, *id)) {
         let (platform, node) = (is_platform(object), matches!(object.id(), ObjectId::Node(_)));
-        // A pole beside the road is where people wait, whatever else it is tagged with.
+        // `public_transport` says which it is, as in the checks. A pole without it is where people wait.
         let role = match () {
+            () if node && tag(object, "public_transport") == Some("stop_position") => "stop",
             () if platform || node && tag(object, "highway") == Some("bus_stop") => "platform",
             () if node && stop_tags(object) => "stop",
             () => "",
@@ -716,6 +717,28 @@ mod tests {
         assert_eq!(add(route, &[2], Put::Before, &[1])?, "11 13 1 2 3");
         assert_eq!(add("", &[2, 12], Put::Before, &[])?, "12 2");
         assert!(add(route, &[99], Put::End, &[]).is_err(), "an object that isn't loaded");
+        Ok(())
+    }
+
+    #[test]
+    fn a_stop_gets_the_role_its_tags_say() -> Result<(), String> {
+        for (tags, role) in [
+            (&[("highway", "bus_stop")][..], "platform"),
+            (&[("public_transport", "platform"), ("highway", "bus_stop")], "platform"),
+            (&[("public_transport", "stop_position")], "stop"),
+            (&[("public_transport", "stop_position"), ("highway", "bus_stop")], "stop"),
+            (&[("railway", "tram_stop")], "stop"),
+        ] {
+            let tags: String = tags.iter().map(|(k, v)| format!("<tag k='{k}' v='{v}'/>")).collect();
+            let doc = street("1", &format!("<node id='77' lat='0' lon='0.001'>{tags}</node>"))?;
+            let stop = ObjectId::Node(NodeId(77));
+            let (fix, rows) = insert(&doc.snapshot, 9, &[stop], Put::End, &BTreeSet::new()).ok_or("nothing")?;
+            let mut editor = Editor::new(doc)?;
+            editor.apply(fix.edits(&editor.document().snapshot)?)?;
+            let members = members(&editor.document().snapshot);
+            let given = rows.first().and_then(|row| members.get(*row)).and_then(|m| m.role.as_deref());
+            assert_eq!(given, Some(role), "{tags}");
+        }
         Ok(())
     }
 

@@ -25,6 +25,8 @@ pub(super) struct State {
     pub(super) route: Option<i64>,
     /// The members the buttons work on.
     pub(super) chosen: Selection,
+    /// The members the choice was made among. `None` when it was made after the last edit.
+    among: Option<Vec<Member>>,
     slot: usize,
     /// The route as it is laid out, until the next edit.
     found: Option<Beside>,
@@ -51,10 +53,22 @@ struct Tags {
 impl State {
     pub(super) fn edited(&mut self) {
         self.found = None;
-        self.draft = None;
     }
 
+    /// After an edit, Undo or Redo: a row that now has another member is no longer chosen or typed in.
+    fn follow(&mut self, members: &[Member]) {
+        if let Some(before) = self.among.take() {
+            let same = |row: usize| before.get(row).zip(members.get(row)).is_some_and(|(a, b)| a.target == b.target);
+            self.chosen.rows.retain(|row| same(*row));
+            self.draft.take_if(|(row, _)| !same(*row));
+        }
+        self.among = Some(members.to_vec());
+    }
+
+    /// Chooses these of the members as they are now.
     fn choose(&mut self, rows: BTreeSet<usize>) {
+        self.among = None;
+        self.draft = None;
         self.slot = rows.first().map_or(1, |row| row + 1);
         self.reveal = !rows.is_empty();
         self.chosen.rows = rows;
@@ -117,7 +131,8 @@ impl Panel {
         let Some(editor) = self.editor.clone() else { return };
         let data = &editor.document().snapshot;
         let mut state = std::mem::take(&mut self.route_editor);
-        if state.found.is_none() {
+        let edited = state.found.is_none();
+        if edited {
             state.found = state.route.and_then(|route| beside::beside(data, route));
         }
         let object = state.route.and_then(|route| Some((route, data.get(ObjectId::Relation(route))?)));
@@ -136,6 +151,9 @@ impl Panel {
             return;
         };
         let Element::Relation { members, .. } = &object.element else { return };
+        if edited || state.among.is_none() {
+            state.follow(members);
+        }
         state.chosen.rows.retain(|row| *row < members.len());
         let mut asked = None;
         let place = self.layout.item(layout::Which::Route).map(|i| i.place).unwrap_or_default();
@@ -734,12 +752,19 @@ pub(super) fn paint(app: &crate::RustGisApp, ui: &egui::Ui, rect: Rect) {
                 }
             }
             (_, Some(Element::Way { nodes, .. })) => {
-                let line = nodes.iter().filter_map(|n| canvas::place(app, data, rect, *n)).collect();
-                painter.add(egui::Shape::line(line, egui::Stroke::new(13., color)));
+                let places: Vec<_> = nodes.iter().map(|n| canvas::place(app, data, rect, *n)).collect();
+                for line in runs(&places) {
+                    painter.add(egui::Shape::line(line, egui::Stroke::new(13., color)));
+                }
             }
             _ => {}
         }
     }
+}
+
+/// The parts of a way between nodes that aren't loaded.
+fn runs(places: &[Option<egui::Pos2>]) -> Vec<Vec<egui::Pos2>> {
+    places.split(Option::is_none).filter(|run| run.len() > 1).map(|run| run.iter().flatten().copied().collect()).collect()
 }
 
 #[cfg(test)]
@@ -820,6 +845,54 @@ pub(super) mod tests {
         click(&mut h, "Undo");
         assert_eq!(held(&h), "11 13 1 3");
         assert_eq!(h.state().route_editor.route, Some(9));
+    }
+
+    #[test]
+    fn undo_and_redo_never_choose_another_member() {
+        let mut h = harness(&[11, 13, 1, 3], 1000.);
+        h.state_mut().focus(ObjectId::Node(NodeId(12)));
+        h.run_steps(3);
+        click(&mut h, "Stop 1");
+        click(&mut h, "Add after");
+        assert_eq!((held(&h).as_str(), &h.state().route_editor.chosen.rows), ("11 12 13 1 3", &BTreeSet::from([1])));
+        click(&mut h, "Undo");
+        assert_eq!(held(&h), "11 13 1 3");
+        assert!(h.state().route_editor.chosen.rows.is_empty(), "stop 13 is in the row of stop 12 now");
+        // A member that keeps its row stays chosen, and one that gets another isn't.
+        click(&mut h, "Stop 1");
+        click(&mut h, "Redo");
+        assert_eq!((held(&h).as_str(), &h.state().route_editor.chosen.rows), ("11 12 13 1 3", &BTreeSet::from([0])));
+        click(&mut h, "Street 1");
+        click(&mut h, "Undo");
+        assert!(h.state().route_editor.chosen.rows.is_empty());
+    }
+
+    #[test]
+    fn a_role_being_typed_outlives_an_edit_elsewhere() {
+        let mut h = harness(&[11, 12, 1, 2], 1000.);
+        h.get_by_label("Role of #2").click();
+        h.run_steps(2);
+        h.get_by_label("Role of #2").type_text("_exit_only");
+        h.run_steps(2);
+        let typed = Some((1, "platform_exit_only".to_owned()));
+        assert_eq!(h.state().route_editor.draft, typed);
+        assert!(h.state_mut().commit(vec![Edit::Tag(ObjectId::Way(1), "ref".into(), Some("N1".into()))]));
+        h.run_steps(3);
+        assert_eq!(h.state().route_editor.draft, typed, "another object was tagged");
+        assert!(h.state_mut().commit(members::remove(9, &BTreeSet::from([0]))));
+        h.run_steps(3);
+        assert_eq!(held(&h), "12 1 2");
+        assert_eq!(h.state().route_editor.draft, None, "row 2 is a street now");
+    }
+
+    #[test]
+    fn a_way_is_marked_up_to_a_node_that_is_missing() {
+        let at = |x: f32| Some(egui::pos2(x, 0.));
+        let xs =
+            |places: &[Option<egui::Pos2>]| -> Vec<Vec<f32>> { runs(places).iter().map(|run| run.iter().map(|p| p.x).collect()).collect() };
+        assert_eq!(xs(&[at(1.), at(2.), at(3.)]), [vec![1., 2., 3.]]);
+        assert_eq!(xs(&[at(1.), at(2.), None, at(4.), at(5.)]), [vec![1., 2.], vec![4., 5.]]);
+        assert!(xs(&[at(1.), None, at(3.)]).is_empty());
     }
 
     #[test]
