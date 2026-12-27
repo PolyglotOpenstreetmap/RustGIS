@@ -776,20 +776,19 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
             if resp.secondary_clicked() {
                 panel.basic.context = coord;
             }
-            // Its commands are for the selection.
-            if panel.id.is_none() {
-                return;
+            // Its commands are for the selection. Without one a click still selects, below.
+            if panel.id.is_some() {
+                resp.context_menu(|ui| {
+                    ui.set_max_width(230.);
+                    basic::menu(ui, &mut panel.basic, panel.profile);
+                    if panel.basic.request == Some("Move") {
+                        panel.basic.anchor = panel.basic.context.take();
+                    }
+                    if panel.basic.request.is_some() {
+                        ui.close();
+                    }
+                });
             }
-            resp.context_menu(|ui| {
-                ui.set_max_width(230.);
-                basic::menu(ui, &mut panel.basic, panel.profile);
-                if panel.basic.request == Some("Move") {
-                    panel.basic.anchor = panel.basic.context.take();
-                }
-                if panel.basic.request.is_some() {
-                    ui.close();
-                }
-            });
         }
     }
 
@@ -1200,6 +1199,19 @@ mod tests {
         key(&mut h, egui::Key::Z, egui::Modifiers::COMMAND);
         assert_eq!(h.state().osm_editor.id, None);
         assert!(!h.state().osm_editor.dirty());
+    }
+
+    #[test]
+    fn a_click_selects_when_nothing_is_selected_in_either_style() {
+        for style in ["id", "josm"] {
+            let mut h = harness(WAY);
+            h.state_mut().osm_editor.load_style(style);
+            h.state_mut().osm_editor.deselect();
+            h.run_steps(3);
+            let at = node(&h);
+            click(&mut h, at);
+            assert_eq!(h.state().osm_editor.id, Some(ObjectId::Node(NodeId(1))), "{style}");
+        }
     }
 
     /// Reversing says which tags turn and which to look at, before it is applied.
