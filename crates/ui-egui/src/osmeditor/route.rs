@@ -35,6 +35,10 @@ pub(super) struct State {
     role: String,
     /// The member to scroll to.
     reveal: Option<usize>,
+    /// The member to show in the middle, once it is known how much room there is.
+    center: Option<usize>,
+    /// Whether it was looked at if the ways end where the stops do.
+    ends_checked: bool,
     /// From where and how far the columns are in view.
     view: (f32, f32),
     /// What is typed in the tag form here, apart from that for the object selected on the map.
@@ -76,6 +80,19 @@ impl State {
         self.reveal = rows.first().copied();
         self.chosen.rows = rows;
     }
+
+    /// Goes to the first stop if there are ways too many or too few there, else to the last if it is so
+    /// there: once, when all members are loaded, and not when something is chosen already.
+    fn check_ends(&mut self, found: &Beside) {
+        if self.ends_checked || !found.complete {
+            return;
+        }
+        self.ends_checked = true;
+        if self.chosen.rows.is_empty() {
+            let end = [false, true].into_iter().find(|last| found.end_wrong(*last));
+            self.center = end.and_then(|last| found.end_stop(last).first().copied());
+        }
+    }
 }
 
 /// The members of a column, as it shows them.
@@ -95,6 +112,8 @@ fn between(found: &Beside, a: usize, b: usize) -> Option<BTreeSet<usize>> {
 enum Ask {
     Choose(usize, egui::Modifiers),
     Go(usize),
+    /// Chooses the first or the last stop, and shows what is around it.
+    End(BTreeSet<usize>),
     /// Chooses all stops, or all ways.
     All(bool),
     Shift(bool),
@@ -266,6 +285,7 @@ impl Panel {
             state.follow(members);
         }
         state.chosen.rows.retain(|row| *row < members.len());
+        state.check_ends(&found);
         let mut asked = None;
         let place = self.layout.item(layout::Which::Route).map(|i| i.place).unwrap_or_default();
 
@@ -395,6 +415,11 @@ impl Panel {
             }
             Ask::Go(row) => {
                 state.choose(BTreeSet::from([row]));
+                return;
+            }
+            Ask::End(rows) => {
+                state.choose(rows);
+                state.center = state.reveal.take();
                 return;
             }
             Ask::All(stops) => {
@@ -588,6 +613,17 @@ fn stop_buttons(ui: &mut egui::Ui, t: &Table<'_>) -> Option<Ask> {
     let mut asked = None;
     egui::ScrollArea::vertical().id_salt("stop-buttons").show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 2.;
+        for (last, icon, title, hint) in [
+            (false, "stop_first", tl!("First stop"), tl!("Goes to the first stop.")),
+            (true, "stop_last", tl!("Last stop"), tl!("Goes to the last stop.")),
+        ] {
+            let stop = t.found.end_stop(last);
+            let why = stop.is_empty().then_some(tl!("The route has no stops."));
+            if button(ui, icon, title, hint, why) {
+                asked = Some(Ask::End(stop));
+            }
+        }
+        ui.separator();
         let hint = tl!("Puts the stops in the order in which the route passes them.");
         if button(ui, "sort_stops", tl!("Sort the stops"), hint, None) {
             asked = Some(Ask::SortStops);
@@ -617,12 +653,17 @@ fn columns(ui: &mut egui::Ui, t: &Table<'_>, state: &mut State) -> Option<Ask> {
     }
     ui.painter().hline(head.x_range(), head.bottom(), ui.visuals().widgets.noninteractive.bg_stroke);
     let mut area = egui::ScrollArea::vertical().id_salt(("route-members", state.route)).auto_shrink([false, false]);
-    let (reveal, room) = (state.reveal.take(), state.view.1);
+    let (reveal, middle, room) = (state.reveal.take(), state.center.take(), state.view.1);
+    let place = |slot: usize| t.found.rows.iter().position(|r| r.way == Some(slot) || r.stop == Some(slot)).map(|at| at as f32 * t.height);
     if let Some(slot) = reveal
-        && let Some(at) = t.found.rows.iter().position(|r| r.way == Some(slot) || r.stop == Some(slot))
-        && let Some(offset) = scroll_to(at as f32 * t.height, t.height, state.view)
+        && let Some(offset) = place(slot).and_then(|y| scroll_to(y, t.height, state.view))
     {
         area = area.vertical_scroll_offset(offset);
+    }
+    if let Some(y) = middle.and_then(place)
+        && room >= t.height
+    {
+        area = area.vertical_scroll_offset(center(y, t.height, room, t.found.rows.len()));
     }
     let shown = area.show_rows(ui, t.height, t.found.rows.len(), |ui, range| {
         ui.spacing_mut().item_spacing.y = 0.;
@@ -632,9 +673,9 @@ fn columns(ui: &mut egui::Ui, t: &Table<'_>, state: &mut State) -> Option<Ask> {
         }
     });
     state.view = (shown.state.clamped_offset().y, shown.inner_rect.height());
-    if reveal.is_some() && state.view.1 != room {
+    if state.view.1 != room && (reveal.is_some() || middle.is_some()) {
         // It was looked for in columns of another height.
-        state.reveal = reveal;
+        (state.reveal, state.center) = (reveal, middle);
         ui.ctx().request_repaint();
     }
     if response.has_focus() {
@@ -659,6 +700,11 @@ fn scroll_to(y: f32, height: f32, (top, room): (f32, f32)) -> Option<f32> {
         }
     }
     Some((y - 2. * height).max(0.))
+}
+
+/// The offset that shows a row at `y` in the middle, or as near to it as the ends of the list allow.
+fn center(y: f32, height: f32, room: f32, rows: usize) -> f32 {
+    (y - (room - height) / 2.).min(rows as f32 * height - room).max(0.)
 }
 
 fn row(ui: &mut egui::Ui, t: &Table<'_>, at: usize, rect: Rect, draft: &mut Option<(usize, String)>) -> Option<Ask> {
@@ -1171,6 +1217,54 @@ pub(super) mod tests {
         assert_eq!(scroll_to(300., 20., view), Some(120.));
         assert_eq!(scroll_to(600., 20., view), Some(560.));
         assert_eq!(scroll_to(0., 20., (0., 0.)), Some(0.));
+    }
+
+    #[test]
+    fn a_stop_is_shown_in_the_middle_where_the_list_allows_it() {
+        assert_eq!(center(1000., 20., 220., 100), 900.);
+        assert_eq!(center(40., 20., 220., 100), 0.);
+        assert_eq!(center(1980., 20., 220., 100), 1780.);
+        assert_eq!(center(40., 20., 220., 3), 0., "all of it is in view");
+    }
+
+    /// Route 9 of `town` passes street 1 and 2 many times, between a first stop 11 and the last one.
+    fn long(first: &[i64], last: &[i64]) -> Harness<'static, Panel> {
+        let middle = [1, 2].repeat(40);
+        harness(&[first, &middle, last].concat(), 1000.)
+    }
+
+    #[test]
+    fn the_first_and_the_last_stop_have_a_button() {
+        let mut h = long(&[11, 13], &[3]);
+        click(&mut h, "Last stop");
+        let state = &h.state().route_editor;
+        assert_eq!(state.chosen.rows, BTreeSet::from([1]));
+        assert!(state.view.0 > 0. && h.query_by_label("Stop 3").is_some() && h.query_by_label("Stop 1").is_none());
+        click(&mut h, "First stop");
+        let state = &h.state().route_editor;
+        assert_eq!((&state.chosen.rows, state.view.0), (&BTreeSet::from([0]), 0.));
+        assert!(h.query_by_label("Stop 1").is_some());
+        assert_eq!(h.state().route_editor.slot, 1, "Shift goes on from it");
+    }
+
+    #[test]
+    fn it_opens_at_the_end_where_the_ways_are_wrong() {
+        // Right at both ends: from the top.
+        let h = long(&[11, 13], &[3]);
+        assert_eq!(h.state().route_editor.view.0, 0.);
+        // No way gets to the last stop: it is shown, and nothing is chosen.
+        let mut h = long(&[11, 14], &[]);
+        assert!(h.state().route_editor.view.0 > 0. && h.query_by_label("Stop 4").is_some());
+        assert!(h.state().route_editor.chosen.rows.is_empty() && h.state().route_editor.ends_checked);
+        // Only when it opens, not after each edit.
+        click(&mut h, "First stop");
+        h.state_mut().focus(ObjectId::Way(3));
+        h.run_steps(3);
+        click(&mut h, "Add at the start");
+        assert!(h.state().route_editor.center.is_none() && h.state().route_editor.view.0 < 100.);
+        // Wrong at both: the first.
+        let h = long(&[15, 14], &[]);
+        assert_eq!(h.state().route_editor.view.0, 0.);
     }
 
     #[test]

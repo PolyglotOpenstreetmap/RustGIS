@@ -921,6 +921,15 @@ pub fn paint(painter: &Painter, r: Rect, name: &str, ink: Color32, accent: Color
             p.line(&[(17.0, 12.0 - 7.0 * d), (17.0, 12.0 + 6.0 * d)], 1.8, ink);
             p.line(&[(13.0, 12.0 + 2.5 * d), (17.0, 12.0 + 7.0 * d), (21.0, 12.0 + 2.5 * d)], 1.8, ink);
         }
+        "stop_first" | "stop_last" => {
+            // A route from its first stop down to its last, with an arrow to one of them.
+            let (end, other) = if name == "stop_first" { (5.0, 19.5) } else { (19.0, 4.5) };
+            p.line(&[(6.5, 4.5), (6.5, 19.5)], 2.6, green);
+            p.circle(6.5, other, 2.2, Some(accent), None);
+            p.circle(6.5, end, 3.6, Some(amber), Some((1.2, ink)));
+            p.line(&[(22.0, end), (13.0, end)], 1.8, ink);
+            p.line(&[(16.5, end - 3.5), (13.0, end), (16.5, end + 3.5)], 1.8, ink);
+        }
         "sort_ways" | "sort_below" | "sort_stops" => {
             // Members with an arrow down them: lines for ways, dots for stops.
             for (y, w) in [(4.0, 4.0), (9.5, 6.5), (15.0, 9.0), (20.5, 11.0)] {
@@ -1611,6 +1620,8 @@ pub const ALL: &[&str] = &[
     "redo",
     "gap_previous",
     "gap_next",
+    "stop_first",
+    "stop_last",
     "sort_ways",
     "sort_below",
     "sort_stops",
