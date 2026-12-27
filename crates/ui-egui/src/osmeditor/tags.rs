@@ -54,6 +54,7 @@ impl Panel {
         self.session_saved = false;
         self.stops = None;
         self.relation.edited();
+        self.route_editor.edited();
         self.transit.stale = true;
         self.validation.stale = true;
     }

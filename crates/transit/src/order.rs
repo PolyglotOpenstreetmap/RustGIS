@@ -175,29 +175,55 @@ impl<'a> Route<'a> {
         Some(self.fix(what, Recipe::Members { members, sorted }))
     }
 
+    /// The order of the ways, from the one at `from` on, that leaves the fewest gaps: how many, and the
+    /// members in it. `None` when no order found has fewer than there are.
+    fn sorted(&self, from: usize, beside: &[Vec<(i64, Spot)>]) -> Option<(usize, Vec<Member>)> {
+        let ways = &self.travel.ways;
+        let gaps = self.travel.gaps.len();
+        if gaps == 0 {
+            return None;
+        }
+        // Gaps left, stops out of order, ways against a oneway.
+        let score = |order: &[usize]| {
+            let travel = follow(order.iter().filter_map(|i| ways.get(*i).copied()).collect(), self.mode);
+            let late = self.passes(&travel, beside).map_or(0, |p| misplaced(&p));
+            let against = travel.ways.iter().zip(&travel.drives).filter(|(w, d)| d.is_some_and(|d| !open(w, d.direction, self.mode)));
+            (travel.gaps.len(), late, against.count())
+        };
+        let tail = ways.get(from..)?;
+        let inside: Vec<usize> = self.travel.gaps.iter().filter_map(|g| g.checked_sub(from)).filter(|g| *g > 0).collect();
+        let mut orders: Vec<Vec<usize>> = [true, false].map(|runs| chain(tail, &inside, runs)).into();
+        orders.extend(orders.clone().into_iter().map(|o| o.into_iter().rev().collect()));
+        let whole = orders.into_iter().map(|o| (0..from).chain(o.into_iter().map(|i| i + from)).collect::<Vec<_>>());
+        let ((left, ..), order) = whole.map(|o| (score(&o), o)).min_by_key(|(s, _)| *s).filter(|(s, _)| s.0 < gaps)?;
+        let slots: Vec<usize> = ways.iter().map(|w| w.slot).collect();
+        let new: Vec<usize> = order.iter().filter_map(|i| slots.get(*i).copied()).collect();
+        Some((left, self.reordered(&slots, &new)?))
+    }
+
+    /// Sorts the ways on request: all, or those after the member `below`.
+    pub(crate) fn sort_ways(&self, below: Option<usize>) -> Option<crate::check::Fix> {
+        let from = below.map_or(0, |slot| self.travel.ways.iter().take_while(|w| w.slot <= slot).count());
+        let (left, members) = self.sorted(from, &self.beside())?;
+        self.members_fix("Sorts the ways of the route", members, left == 0)
+    }
+
+    /// Sorts the stops on request. `None` when they are in order, or when that isn't known.
+    pub(crate) fn sort_stops(&self) -> Option<crate::check::Fix> {
+        let mut found = vec![];
+        self.stop_order(&self.passes(&self.travel, &self.beside())?, &mut found);
+        found.into_iter().find_map(|f| f.fix)
+    }
+
     pub(crate) fn order(&self, go: &dyn Fn() -> bool, out: &mut Vec<Finding>) {
         let ways = &self.travel.ways;
         let gaps = self.travel.gaps.len();
         let tagged = is(self.object, "fixme:relation", "order members");
         let beside = self.beside();
         let slots: Vec<usize> = ways.iter().map(|w| w.slot).collect();
-        // Gaps left, stops out of order, ways against a oneway.
-        let score = |order: &[usize]| {
-            let travel = follow(order.iter().filter_map(|i| ways.get(*i).copied()).collect(), self.mode);
-            let late = self.passes(&travel, &beside).map_or(0, |p| misplaced(&p));
-            let against = travel.ways.iter().zip(&travel.drives).filter(|(w, d)| d.is_some_and(|d| !open(w, d.direction, self.mode)));
-            (travel.gaps.len(), late, against.count())
-        };
-        let mut sorted = None;
-        if gaps > 0 {
-            let mut orders: Vec<Vec<usize>> = [true, false].map(|runs| chain(ways, &self.travel.gaps, runs)).into();
-            orders.extend(orders.clone().into_iter().map(|o| o.into_iter().rev().collect()));
-            sorted = orders.into_iter().map(|o| (score(&o), o)).min_by_key(|(s, _)| *s).filter(|(s, _)| s.0 < gaps);
-        }
-        let fix = sorted.as_ref().and_then(|((left, ..), order)| {
-            let new: Vec<usize> = order.iter().filter_map(|i| slots.get(*i).copied()).collect();
-            self.members_fix("Sorts the ways of the route", self.reordered(&slots, &new)?, *left == 0)
-        });
+        let sorted = self.sorted(0, &beside);
+        let left = sorted.as_ref().map(|(left, _)| *left);
+        let fix = sorted.and_then(|(left, members)| self.members_fix("Sorts the ways of the route", members, left == 0));
         if tagged {
             let mut finding =
                 self.finding(18, Level::Warning, vec![], "Route needs to be sorted: it has the tag fixme:relation=order members");
@@ -210,7 +236,7 @@ impl<'a> Route<'a> {
             out.push(finding);
         }
         let at_gaps = || self.travel.gaps.iter().filter_map(|i| slots.get(*i).copied()).collect::<Vec<_>>();
-        if let Some(((left, ..), _)) = sorted {
+        if let Some(left) = left {
             let (test, text) = if left == 0 {
                 (4, "Route contains a gap that can be fixed by sorting")
             } else {

@@ -15,6 +15,7 @@ pub(super) enum Which {
     Object,
     Tags,
     Relation,
+    Route,
     Transit,
     Validation,
     Changes,
@@ -24,10 +25,11 @@ pub(super) enum Which {
 }
 
 impl Which {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Object,
         Self::Tags,
         Self::Relation,
+        Self::Route,
         Self::Transit,
         Self::Validation,
         Self::Changes,
@@ -42,6 +44,7 @@ impl Which {
             Self::Object => "object",
             Self::Tags => "tags",
             Self::Relation => "relation",
+            Self::Route => "route",
             Self::Transit => "transit",
             Self::Validation => "validation",
             Self::Changes => "changes",
@@ -60,6 +63,7 @@ impl Which {
             Self::Object => "table",
             Self::Tags => "label_properties",
             Self::Relation => "link",
+            Self::Route => "ways_at_stops",
             Self::Transit => "directions",
             Self::Validation => "message_log",
             Self::Changes => "history",
@@ -75,6 +79,7 @@ impl Which {
             Self::Object => tl!("Object inspector"),
             Self::Tags => tl!("Tags and presets"),
             Self::Relation => tl!("Relation members"),
+            Self::Route => tl!("Route editor"),
             Self::Transit => tl!("Public transport"),
             Self::Validation => tl!("Validation"),
             Self::Changes => tl!("Working copy changes"),
@@ -126,7 +131,9 @@ type Items = Vec<Item>;
 
 fn standard() -> Items {
     let open = |w| matches!(w, Which::Object | Which::Tags | Which::Relation);
-    Which::ALL.into_iter().map(|which| Item { which, place: Place::Dock, open: open(which), folded: false, height: None }).collect()
+    // Two columns and the selection need the width.
+    let place = |w| if w == Which::Route { Place::Float } else { Place::Dock };
+    Which::ALL.into_iter().map(|which| Item { which, place: place(which), open: open(which), folded: false, height: None }).collect()
 }
 
 pub(super) struct Layout {
@@ -282,7 +289,7 @@ impl Panel {
             Which::Background => self.imagery.picker.expand,
             Which::Photos => self.imagery.street.open,
             Which::Styles => self.styles.open,
-            Which::Tags | Which::Relation | Which::Transit | Which::Validation => {
+            Which::Tags | Which::Relation | Which::Route | Which::Transit | Which::Validation => {
                 self.layout.items.iter().any(|i| i.which == which && i.open)
             }
         }
@@ -295,7 +302,7 @@ impl Panel {
             Which::Background => self.imagery.picker.expand = open,
             Which::Photos => self.imagery.street.open = open,
             Which::Styles => self.styles.open = open,
-            Which::Tags | Which::Relation | Which::Transit | Which::Validation => {}
+            Which::Tags | Which::Relation | Which::Route | Which::Transit | Which::Validation => {}
         }
         if let Some(item) = self.layout.item(which) {
             item.open = open;
@@ -313,6 +320,8 @@ impl Panel {
             let now = self.is_open(which);
             let open = match which {
                 Which::Object if first => now && kept,
+                // It is for one route, which a new copy doesn't have.
+                Which::Route if first => self.route_editor.route.is_some(),
                 _ if first => now || kept,
                 _ => now,
             };

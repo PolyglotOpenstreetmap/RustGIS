@@ -323,7 +323,7 @@ fn answer(p: &mut Panel, which: Which, ask: Ask) {
 fn content(app: &mut RustGisApp, ui: &mut Ui, which: Which) {
     let ctx = ui.ctx().clone();
     let p = &mut app.osm_editor;
-    let waits = matches!(which, Which::Tags | Which::Relation | Which::Transit | Which::Validation | Which::Changes);
+    let waits = matches!(which, Which::Tags | Which::Relation | Which::Route | Which::Transit | Which::Validation | Which::Changes);
     if waits && p.occupied() {
         ui.weak(tl!("Finish the current operation first."));
         return;
@@ -337,6 +337,7 @@ fn content(app: &mut RustGisApp, ui: &mut Ui, which: Which) {
                 ui.weak(tl!("Nothing selected"));
             }
         },
+        Which::Route => p.route_panel(ui),
         Which::Transit => p.transit_panel(ui, &ctx, p.id),
         Which::Validation => p.validation_panel(ui, &ctx),
         Which::Changes => p.changes_panel(ui),
@@ -402,14 +403,23 @@ fn dock(app: &mut RustGisApp, ui: &mut Ui, items: &[Item], height: f32) {
     }
 }
 
-fn float(app: &mut RustGisApp, ctx: &egui::Context, item: &Item) {
+fn float(app: &mut RustGisApp, ctx: &egui::Context, item: &Item, map: egui::Rect) {
     let locked = item.which == Which::Object && app.osm_editor.needs_inspector();
     let (mut open, mut ask) = (true, None);
+    // The route editor fills its window, and scrolls only its columns. It starts at the bottom of the
+    // map, below the tabs of the views, so that there is map left to select on.
+    let wide = item.which == Which::Route;
+    let (size, at) = if wide {
+        let size = egui::vec2((map.width() - 24.).clamp(300., 900.), (map.height() - 170.).clamp(160., 540.));
+        (size, egui::pos2(map.left() + 8., (map.bottom() - size.y - 60.).max(map.top() + 40.)))
+    } else {
+        (egui::vec2(380., 360.), ctx.content_rect().center() - egui::vec2(180., 180.))
+    };
     let window = egui::Window::new(item.which.heading())
         .id(egui::Id::unique(("osm-float", item.which.key())))
-        .default_pos(ctx.content_rect().center() - egui::vec2(180., 180.))
-        .default_size(egui::vec2(380., 360.))
-        .scroll([true, true]);
+        .default_pos(at)
+        .default_size(size)
+        .scroll([!wide, !wide]);
     // The question the inspector asks can't be closed away.
     let window = if locked { window } else { window.open(&mut open) };
     window.show(ctx, |ui| {
@@ -468,10 +478,11 @@ pub(crate) fn show(app: &mut RustGisApp, ui: &mut Ui) {
             });
         });
     }
+    let map = ui.available_rect_before_wrap();
     let ctx = ui.ctx().clone();
     for item in open.iter().filter(|i| i.place == Place::Float) {
         if app.osm_editor.active() {
-            float(app, &ctx, item);
+            float(app, &ctx, item, map);
         }
     }
     // Not at every step of a drag.

@@ -105,6 +105,19 @@ last stop. A stop's number has the colour of the leg that starts there.
 It goes beside a way of the route it touches between the stops before and after, else into the gap
 there, else where the stop is in the order of the stops. The ways between the stops aren't added.
 
+### The route editor
+
+"Edit route…" in the Relations panel opens the route in a window with the same columns, its roles and
+its tags. It stays with that route while other objects are selected on the map. It can also be docked
+on the right or below the map. Each change is one undo step; there is no OK or Cancel.
+
+What is selected on the map is added per column: at the start, before the first or after the last
+chosen member, or at the end. When only members of the other column are chosen, it goes beside those.
+A new platform or bus stop gets the role `platform`, a stop position the role `stop`.
+
+"Sort the ways" and "Sort below" only change the order when fewer gaps are left. Chosen members are
+purple on the map; a red bar in the columns marks what is selected on the map.
+
 ## Not yet
 
 14 to 17 (stop areas), 24 to 26 (GPX), 27 to 29 (GTFS), and 30 (gaps in

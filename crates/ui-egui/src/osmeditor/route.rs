@@ -1,0 +1,890 @@
+//! The route editor: the members of a public transport route in two columns, each stop beside the way
+//! it is at, with the tags above and what is selected on the map next to them. It stays with its
+//! route while other objects are selected, so that these can be added to it.
+//!
+//! The layout and what each button does follow PT Assistant's `StopsBesideWaysTab`, ported by its
+//! author; see doc/PT-ORIGIN.md. Each change is made at once, as one undo step.
+use super::beside::{badge, stop_hint, way_hint};
+use super::relation::Selection;
+use super::*;
+use crate::i18n::fmt;
+use egui::{Align, Color32, Layout, Rect, UiBuilder, pos2, vec2};
+use rustgis_osm_editor::edit::members;
+use rustgis_transit::beside::{self, Added, Beside, Problem, Put};
+use rustgis_transit::check::Fix;
+use std::collections::BTreeSet;
+
+/// Roles of stops, for choosing instead of typing.
+const ROLES: [&str; 6] = ["platform", "platform_entry_only", "platform_exit_only", "stop", "stop_entry_only", "stop_exit_only"];
+/// Narrower than this, as in the dock, the roles are left out and the selection goes below.
+const WIDE: f32 = 620.;
+const BAR: f32 = 38.;
+
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) route: Option<i64>,
+    /// The members the buttons work on.
+    pub(super) chosen: Selection,
+    slot: usize,
+    /// The route as it is laid out, until the next edit.
+    found: Option<Beside>,
+    /// The role being typed in a cell, and its member.
+    draft: Option<(usize, String)>,
+    role: String,
+    reveal: bool,
+    /// What is typed in the tag form here, apart from that for the object selected on the map.
+    tags: Tags,
+}
+
+/// The parts of the panel the tag form works with.
+#[derive(Default)]
+struct Tags {
+    id: Option<ObjectId>,
+    state: tags::State,
+    basic: basic::State,
+    key: String,
+    value: String,
+    remove: bool,
+    resolve: bool,
+}
+
+impl State {
+    pub(super) fn edited(&mut self) {
+        self.found = None;
+        self.draft = None;
+    }
+
+    fn choose(&mut self, rows: BTreeSet<usize>) {
+        self.slot = rows.first().map_or(1, |row| row + 1);
+        self.reveal = !rows.is_empty();
+        self.chosen.rows = rows;
+    }
+}
+
+enum Ask {
+    Choose(usize, egui::Modifiers),
+    Go(usize),
+    Shift(bool),
+    Remove,
+    Sort(Option<usize>),
+    SortStops,
+    Reverse,
+    AddWays,
+    Insert(Put),
+    Role(BTreeSet<usize>, String),
+    /// Selects these members on the map, and shows them there.
+    Show(BTreeSet<usize>),
+    /// Chooses the members that are selected on the map.
+    Find,
+    History(bool),
+}
+
+/// What a row is drawn from.
+struct Table<'a> {
+    data: &'a Snapshot,
+    members: &'a [Member],
+    found: &'a Beside,
+    chosen: &'a BTreeSet<usize>,
+    /// The objects selected on the map.
+    picked: BTreeSet<ObjectId>,
+    height: f32,
+    wide: bool,
+}
+
+/// The cells of a row: the role, the name and the line of a way, then the number, the role and the name
+/// of a stop.
+fn cells(row: Rect, wide: bool) -> [Rect; 6] {
+    let (way_role, stop_role) = if wide { (56., 128.) } else { (0., 0.) };
+    let (line, number) = (20., 34.);
+    let names = (row.width() - way_role - stop_role - line - number).max(80.);
+    let mut x = row.left();
+    [way_role, names * 0.5, line, number, stop_role, names * 0.5].map(|width| {
+        let cell = Rect::from_min_max(pos2(x, row.top()), pos2(x + width, row.bottom()));
+        x += width;
+        cell
+    })
+}
+
+impl Panel {
+    /// Opens the editor on a route. The selection is let go of, for the objects to add to it.
+    pub(crate) fn edit_route(&mut self, route: i64) {
+        self.choose(None);
+        self.route_editor = State { route: Some(route), slot: 1, ..State::default() };
+        self.set_open(layout::Which::Route, true);
+    }
+
+    pub(super) fn route_panel(&mut self, ui: &mut egui::Ui) {
+        let Some(editor) = self.editor.clone() else { return };
+        let data = &editor.document().snapshot;
+        let mut state = std::mem::take(&mut self.route_editor);
+        if state.found.is_none() {
+            state.found = state.route.and_then(|route| beside::beside(data, route));
+        }
+        let object = state.route.and_then(|route| Some((route, data.get(ObjectId::Relation(route))?)));
+        let (Some((route, object)), Some(found)) = (object, state.found.take()) else {
+            // Opened by its button, or the route was deleted.
+            state = State::default();
+            let own = self.route().filter(|route| beside::beside(data, *route).is_some());
+            ui.label(tl!("Select a public transport route on the map or in a list, then edit it here."));
+            if ui.add_enabled(own.is_some(), egui::Button::new(tl!("Edit this route"))).clicked()
+                && let Some(route) = own
+            {
+                self.edit_route(route);
+                return;
+            }
+            self.route_editor = state;
+            return;
+        };
+        let Element::Relation { members, .. } = &object.element else { return };
+        state.chosen.rows.retain(|row| *row < members.len());
+        let mut asked = None;
+        let place = self.layout.item(layout::Which::Route).map(|i| i.place).unwrap_or_default();
+
+        ui.horizontal(|ui| {
+            for (undo, icon, title) in [(true, "undo", tl!("Undo")), (false, "redo", tl!("Redo"))] {
+                if crate::widgets::flat_icon_button(ui, icon, title, title, true).clicked() {
+                    asked = Some(Ask::History(undo));
+                }
+            }
+            status(ui, &found);
+            ui.add(egui::Label::new(egui::RichText::new(names::short(data, object.id())).strong()).truncate())
+                .on_hover_text(names::detail(data, object.id()));
+        });
+        let folded = egui::CollapsingHeader::new(fmt("Tags ({n})", &[("n", &object.tags.len().to_string())])).id_salt("route-tags");
+        let id = object.id();
+        // An edit in the form needs the copy to itself, and takes the layout with it.
+        drop(editor);
+        self.route_editor.found = Some(Beside::default());
+        folded.show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("route-tags").max_height(190.).show(ui, |ui| {
+                state.tags.id = Some(id);
+                self.swap(&mut state.tags);
+                self.tags_panel(ui, id);
+                self.swap(&mut state.tags);
+            });
+        });
+        let same = self.route_editor.found.is_some();
+        let (Some(editor), true) = (self.editor.clone(), same) else {
+            state.edited();
+            self.route_editor = state;
+            ui.ctx().request_repaint();
+            return;
+        };
+        let data = &editor.document().snapshot;
+        let Some(Element::Relation { members, .. }) = data.get(id).map(|o| &o.element) else { return };
+
+        let picked = self.selection();
+        let table = Table {
+            data,
+            members,
+            found: &found,
+            chosen: &state.chosen.rows.clone(),
+            picked: picked.iter().copied().collect(),
+            height: ui.spacing().interact_size.y,
+            wide: ui.available_width() >= WIDE,
+        };
+        // The row with the role is below the columns.
+        let foot = table.height + 12.;
+        let room = match place {
+            layout::Place::Float => ui.available_height() - foot,
+            layout::Place::Below => ui.clip_rect().bottom() - ui.cursor().top() - foot,
+            layout::Place::Dock => 14. * table.height,
+        };
+        let (body, _) = ui.allocate_exact_size(vec2(ui.available_width(), room.clamp(130., 2000.)), egui::Sense::hover());
+        let side = if table.wide { (body.width() * 0.24).clamp(170., 280.) } else { 0. };
+        let [mut left, mut middle, mut right, mut select] = [body; 4];
+        left.max.x = body.left() + BAR;
+        select.min.x = body.right() - side;
+        right.max.x = select.min.x - if table.wide { 8. } else { 0. };
+        right.min.x = right.max.x - BAR;
+        middle = Rect::from_x_y_ranges(left.right() + 2. ..=right.left() - 2., middle.y_range());
+        let part = |ui: &mut egui::Ui, rect: Rect, salt: &str| {
+            let mut part = ui.new_child(UiBuilder::new().id_salt(salt).max_rect(rect).layout(Layout::top_down(Align::Min)));
+            part.shrink_clip_rect(rect);
+            part
+        };
+        let say = |new: Option<Ask>, asked: &mut Option<Ask>| *asked = asked.take().or(new);
+        say(way_buttons(&mut part(ui, left, "way-buttons"), &table), &mut asked);
+        say(stop_buttons(&mut part(ui, right, "stop-buttons"), &table), &mut asked);
+        say(columns(&mut part(ui, middle, "columns"), &table, &mut state), &mut asked);
+        if table.wide {
+            say(selection(&mut part(ui, select, "selection"), &table, &picked), &mut asked);
+        }
+        say(role_row(ui, &table, &mut state.role), &mut asked);
+        if !table.wide {
+            ui.separator();
+            say(selection(ui, &table, &picked), &mut asked);
+        }
+
+        state.found = Some(found);
+        let members = members.clone();
+        self.route_editor = state;
+        // An edit needs the copy to itself.
+        drop(editor);
+        if let Some(asked) = asked {
+            self.route_asked(ui.ctx(), route, &members, asked);
+        }
+    }
+
+    /// Lets the tag form work on the route instead of on the selection, and back.
+    fn swap(&mut self, tags: &mut Tags) {
+        std::mem::swap(&mut self.id, &mut tags.id);
+        std::mem::swap(&mut self.tags, &mut tags.state);
+        std::mem::swap(&mut self.basic, &mut tags.basic);
+        std::mem::swap(&mut self.key, &mut tags.key);
+        std::mem::swap(&mut self.value, &mut tags.value);
+        std::mem::swap(&mut self.remove, &mut tags.remove);
+        std::mem::swap(&mut self.resolve, &mut tags.resolve);
+    }
+
+    fn route_asked(&mut self, ctx: &egui::Context, route: i64, members: &[Member], asked: Ask) {
+        let Some(editor) = self.editor.clone() else { return };
+        let data = &editor.document().snapshot;
+        let state = &mut self.route_editor;
+        let rows = state.chosen.rows.clone();
+        let nothing = tl!("No change");
+        // The edits, and what is chosen after them.
+        let (edits, then): (Result<Vec<Edit>, String>, _) = match asked {
+            Ask::Choose(row, modifiers) => {
+                state.chosen.choose(row, &mut state.slot, modifiers);
+                if modifiers.is_none() {
+                    state.role = members.get(row).and_then(|m| m.role.clone()).unwrap_or_default();
+                }
+                return;
+            }
+            Ask::Go(row) => {
+                state.choose(BTreeSet::from([row]));
+                return;
+            }
+            Ask::History(undo) => {
+                drop(editor);
+                self.history(undo);
+                return;
+            }
+            Ask::Find => {
+                let picked = self.selection();
+                let rows: BTreeSet<usize> =
+                    members.iter().enumerate().filter(|(_, m)| picked.contains(&m.target)).map(|(row, _)| row).collect();
+                if rows.is_empty() {
+                    self.message = tl!("Nothing that is selected on the map is in this route.").into();
+                }
+                self.route_editor.choose(rows);
+                return;
+            }
+            Ask::Show(rows) => {
+                let live = |id: &ObjectId| data.get(*id).is_some_and(|o| o.metadata.action != Some(Action::Delete));
+                let targets: Vec<ObjectId> = rows.iter().filter_map(|row| members.get(*row)).map(|m| m.target).filter(live).collect();
+                let extent = extent(data, &targets);
+                self.choose(None);
+                for target in targets {
+                    self.pick(target, true, false);
+                }
+                self.extent = extent.or(self.extent);
+                return;
+            }
+            Ask::AddWays => {
+                drop(editor);
+                self.find_ways(ctx, route, rows);
+                return;
+            }
+            Ask::Shift(up) => match members::shift(route, &rows, members.len(), up) {
+                Some((edits, moved)) => (Ok(edits), moved),
+                None => return,
+            },
+            Ask::Remove => (Ok(members::remove(route, &rows)), BTreeSet::new()),
+            Ask::Role(rows, role) => (Ok(members::set_role(route, &rows, &role)), rows),
+            Ask::Insert(put) => match beside::insert(data, route, &self.selection(), put, &rows) {
+                Some((fix, rows)) => (fix.edits(data), rows),
+                None => (Err(tl!("Select ways or stops on the map first.").into()), rows),
+            },
+            Ask::Sort(below) => {
+                let why = tl!("Sorting doesn't close any of the gaps.");
+                (edits_of(beside::sort_ways(data, route, below), data, why), BTreeSet::new())
+            }
+            Ask::SortStops => {
+                let why = tl!("The stops are in order, or their order can't be told until the ways are connected.");
+                (edits_of(beside::sort_stops(data, route), data, why), BTreeSet::new())
+            }
+            Ask::Reverse => (edits_of(beside::reverse(data, route, &rows), data, nothing), rows),
+        };
+        drop(editor);
+        match edits {
+            Ok(edits) => {
+                if self.commit(edits) {
+                    // The map and this list show what was done.
+                    self.route_editor.choose(then);
+                }
+            }
+            Err(e) => self.message = crate::i18n::t(&e).to_owned(),
+        }
+    }
+
+    /// Looks for the ways next to the stops, in the background.
+    pub(super) fn find_ways(&mut self, ctx: &egui::Context, route: i64, chosen: BTreeSet<usize>) {
+        let Some(editor) = self.editor.clone() else { return };
+        self.start(ctx, false, move |cancel| {
+            let go = || !cancel.load(Ordering::Relaxed);
+            beside::add_ways(&editor.document().snapshot, route, &chosen, &go).map(Done::Ways).ok_or("Cancelled".into())
+        });
+    }
+
+    /// Chooses the ways that were added, where the route is being edited.
+    pub(super) fn ways_added(&mut self, route: i64, added: &Added, rows: &BTreeSet<usize>) {
+        if self.route_editor.route == Some(route) && !added.ways.is_empty() {
+            self.route_editor.choose(rows.clone());
+        }
+    }
+}
+
+fn edits_of(fix: Option<Fix>, data: &Snapshot, why: &str) -> Result<Vec<Edit>, String> {
+    fix.ok_or_else(|| why.to_owned())?.edits(data)
+}
+
+/// The box around objects in degrees, with some room.
+fn extent(data: &Snapshot, targets: &[ObjectId]) -> Option<[f64; 4]> {
+    let nodes = targets.iter().flat_map(|target| match (target, data.get(*target).map(|o| &o.element)) {
+        (ObjectId::Node(n), _) => vec![*n],
+        (_, Some(Element::Way { nodes, .. })) => nodes.clone(),
+        _ => vec![],
+    });
+    let at = nodes.filter_map(|n| node_position(data, n)).map(|p| (p.lon_e7 as f64 / 1e7, p.lat_e7 as f64 / 1e7));
+    let around = at.fold(None, |found: Option<[f64; 4]>, (x, y)| {
+        let [w, s, e, n] = found.unwrap_or([x, y, x, y]);
+        Some([w.min(x), s.min(y), e.max(x), n.max(y)])
+    })?;
+    let pad = ((around[2] - around[0]).max(around[3] - around[1]) * 0.2).max(0.0008);
+    Some([around[0] - pad, around[1] - pad, around[2] + pad, around[3] + pad])
+}
+
+/// Whether the route is ready, or how many gaps there are.
+fn status(ui: &mut egui::Ui, found: &Beside) {
+    if !found.gaps.is_empty() {
+        ui.colored_label(problem(ui), fmt("{n} gaps", &[("n", &found.gaps.len().to_string())]));
+    }
+    if !found.complete {
+        ui.label("?").on_hover_text(tl!("Not all members are in this copy, so there can be other gaps."));
+    } else if found.whole() {
+        let hint = tl!("The ways are connected from the first to the last, and all stops are at one of them.");
+        ui.colored_label(Color32::from_rgb(46, 139, 87), "✔").on_hover_text(hint);
+    } else if found.gaps.is_empty() {
+        ui.weak("…").on_hover_text(tl!(
+            "The ways are connected, but not all stops are at one of them in the right order, or there are ways beyond the first or the last stop."
+        ));
+    }
+}
+
+fn problem(ui: &egui::Ui) -> Color32 {
+    ui.visuals().error_fg_color
+}
+
+fn button(ui: &mut egui::Ui, icon: &str, title: &str, hint: &str, why: Option<&str>) -> bool {
+    workspace::icon(ui, icon, title, &format!("{title}\n{hint}"), false, why)
+}
+
+/// Left of the ways, in the order the plugin has them.
+fn way_buttons(ui: &mut egui::Ui, t: &Table<'_>) -> Option<Ask> {
+    let mut asked = None;
+    let none = t.chosen.is_empty().then_some(tl!("Choose members in the columns first."));
+    egui::ScrollArea::vertical().id_salt("way-buttons").show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 2.;
+        for (up, icon, title) in [(true, "up", tl!("Move up")), (false, "down", tl!("Move down"))] {
+            let stays = t.found.can_move(t.chosen, up);
+            let why = none.or((!stays).then_some(tl!("They are at the end of their column.")));
+            if button(ui, icon, title, tl!("Moves the chosen members by one place."), why) {
+                asked = Some(Ask::Shift(up));
+            }
+        }
+        ui.separator();
+        for (forward, icon, title) in [(false, "gap_previous", tl!("Previous gap")), (true, "gap_next", tl!("Next gap"))] {
+            let gap = t.found.next_gap(t.chosen, forward);
+            let why = gap.is_none().then_some(tl!("There is no gap on that side."));
+            if button(ui, icon, title, tl!("Goes to the way before the gap."), why) {
+                asked = gap.map(Ask::Go);
+            }
+        }
+        let below = t.chosen.iter().rev().copied().find(|row| !t.found.is_stop(*row));
+        let whole = t.found.gaps.is_empty().then_some(tl!("The ways have no gaps."));
+        let why = whole.or(below.is_none().then_some(tl!("Choose the way to sort from first.")));
+        if button(ui, "sort_below", tl!("Sort below"), tl!("Sorts the ways after the chosen one."), why) {
+            asked = Some(Ask::Sort(below));
+        }
+        ui.separator();
+        let hint = tl!("Reverses the chosen members, or all if fewer than two are chosen. The ways and the stops are reversed separately.");
+        if button(ui, "reverse_members", tl!("Reverse"), hint, None) {
+            asked = Some(Ask::Reverse);
+        }
+        ui.separator();
+        if button(ui, "delete", tl!("Remove from the route"), tl!("The objects themselves stay."), none) {
+            asked = Some(Ask::Remove);
+        }
+        if button(ui, "sort_ways", tl!("Sort the ways"), tl!("Puts all ways in an order with fewer gaps."), whole) {
+            asked = Some(Ask::Sort(None));
+        }
+        if button(ui, "zoom_sel", tl!("Show on the map"), tl!("Selects the chosen members on the map and zooms to them."), none) {
+            asked = Some(Ask::Show(t.chosen.clone()));
+        }
+    });
+    asked
+}
+
+/// Right of the stops.
+fn stop_buttons(ui: &mut egui::Ui, t: &Table<'_>) -> Option<Ask> {
+    let mut asked = None;
+    egui::ScrollArea::vertical().id_salt("stop-buttons").show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 2.;
+        let hint = tl!("Puts the stops in the order in which the route passes them.");
+        if button(ui, "sort_stops", tl!("Sort the stops"), hint, None) {
+            asked = Some(Ask::SortStops);
+        }
+        let hint = tl!("Adds a way for the chosen stops that have none, or for all of them if none is chosen. Only loaded ways are used.");
+        let why = (!t.found.without_way()).then_some(tl!("Every stop is at a way of the route."));
+        if button(ui, "ways_at_stops", tl!("Add the ways next to the stops"), hint, why) {
+            asked = Some(Ask::AddWays);
+        }
+    });
+    asked
+}
+
+fn columns(ui: &mut egui::Ui, t: &Table<'_>, state: &mut State) -> Option<Ask> {
+    let mut asked = None;
+    ui.spacing_mut().item_spacing.y = 0.;
+    let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), t.height), egui::Sense::hover());
+    let titles = [tl!("Role"), tl!("Ways"), "", tl!("No."), tl!("Role"), tl!("Stops")];
+    for (cell, title) in cells(head, t.wide).into_iter().zip(titles) {
+        if cell.width() > 1. && !title.is_empty() {
+            let mut ui = ui.new_child(UiBuilder::new().max_rect(cell.shrink2(vec2(4., 0.))).layout(Layout::left_to_right(Align::Center)));
+            ui.add(egui::Label::new(egui::RichText::new(title).strong()).truncate());
+        }
+    }
+    ui.painter().hline(head.x_range(), head.bottom(), ui.visuals().widgets.noninteractive.bg_stroke);
+    let mut area = egui::ScrollArea::vertical().id_salt(("route-members", state.route)).auto_shrink([false, false]);
+    if std::mem::take(&mut state.reveal) {
+        let first = t.chosen.first().copied();
+        let at = t.found.rows.iter().position(|r| first.is_some() && (r.way == first || r.stop == first)).unwrap_or(0);
+        area = area.vertical_scroll_offset(at.saturating_sub(2) as f32 * t.height);
+    }
+    area.show_rows(ui, t.height, t.found.rows.len(), |ui, range| {
+        ui.spacing_mut().item_spacing.y = 0.;
+        for at in range {
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), t.height), egui::Sense::hover());
+            asked = row(ui, t, at, rect, &mut state.draft).or(asked.take());
+        }
+    });
+    asked
+}
+
+fn row(ui: &mut egui::Ui, t: &Table<'_>, at: usize, rect: Rect, draft: &mut Option<(usize, String)>) -> Option<Ask> {
+    let row = t.found.rows.get(at)?;
+    let [way_role, way_name, line, number, stop_role, stop_name] = cells(rect, t.wide);
+    let mut asked = None;
+    let grid = ui.visuals().widgets.noninteractive.bg_stroke;
+    let next = t.found.rows.get(at + 1);
+    // Between two ways, and around each stop; the rows of one way are not divided.
+    if next.is_none_or(|n| n.first || n.way != row.way) {
+        ui.painter().hline(way_role.left()..=line.right(), rect.bottom(), grid);
+    }
+    if row.stop.is_some() || next.is_some_and(|n| n.stop.is_some()) {
+        ui.painter().hline(number.left()..=stop_name.right(), rect.bottom(), grid);
+    }
+    paint_line(ui, t, at, line);
+
+    if let Some((slot, member)) = row.way.and_then(|slot| Some((slot, t.members.get(slot)?))) {
+        let (beyond, twice) = (t.found.beyond(slot), t.found.repeated.contains(&slot));
+        let fill = twice.then(|| ui.visuals().warn_fg_color.gamma_multiply(0.18));
+        background(ui, t, Rect::from_min_max(way_role.min, way_name.max), slot, member, fill);
+        if row.first {
+            let hint = way_hint(t.data, member, slot, beyond, twice);
+            asked = name(ui, t, way_name, slot, member, beyond, &hint).or(asked);
+            asked = role(ui, t, way_role, slot, member, draft).or(asked);
+        }
+    } else if row.problem == Problem::NoWay {
+        let mut ui = ui.new_child(UiBuilder::new().max_rect(way_name.shrink2(vec2(4., 0.))).layout(Layout::left_to_right(Align::Center)));
+        ui.add(egui::Label::new(egui::RichText::new(tl!("no way for this stop")).color(problem(&ui))).truncate());
+    }
+    if let Some((slot, member)) = row.stop.and_then(|slot| Some((slot, t.members.get(slot)?))) {
+        background(ui, t, Rect::from_min_max(stop_role.min, stop_name.max), slot, member, None);
+        let mut cell = ui.new_child(UiBuilder::new().max_rect(number.shrink2(vec2(3., 1.))).layout(Layout::left_to_right(Align::Center)));
+        badge(&mut cell, t.found, slot);
+        let wrong = matches!(row.problem, Problem::NoWay | Problem::OutOfOrder);
+        asked = name(ui, t, stop_name, slot, member, wrong, &stop_hint(t.data, member, slot, row.problem)).or(asked);
+        asked = role(ui, t, stop_role, slot, member, draft).or(asked);
+    }
+    asked
+}
+
+/// The fill of a chosen member, over all rows of a way, and a bar for what is selected on the map.
+fn background(ui: &egui::Ui, t: &Table<'_>, rect: Rect, slot: usize, member: &Member, fill: Option<Color32>) {
+    let fill = if t.chosen.contains(&slot) { Some(ui.visuals().selection.bg_fill) } else { fill };
+    if let Some(fill) = fill {
+        ui.painter().rect_filled(rect.shrink2(vec2(0., 0.5)), 0., fill);
+    }
+    if t.picked.contains(&member.target) {
+        let bar = Rect::from_min_size(rect.min, vec2(3., rect.height()));
+        ui.painter().rect_filled(bar, 0., Color32::from_rgb(255, 20, 20));
+    }
+}
+
+fn name(ui: &mut egui::Ui, t: &Table<'_>, rect: Rect, slot: usize, member: &Member, wrong: bool, hint: &str) -> Option<Ask> {
+    let mut text = egui::RichText::new(names::short(t.data, member.target));
+    if wrong {
+        text = text.color(problem(ui));
+    } else if t.data.get(member.target).is_none() {
+        text = text.weak();
+    }
+    let mut ui = ui.new_child(UiBuilder::new().id_salt(("name", slot)).max_rect(rect).layout(Layout::top_down_justified(Align::Min)));
+    // The fill is that of the whole row of cells.
+    let response = ui.add(egui::Button::selectable(t.chosen.contains(&slot), text).truncate().fill(Color32::TRANSPARENT));
+    let response = response.on_hover_text(hint);
+    if response.double_clicked() {
+        return Some(Ask::Show(BTreeSet::from([slot])));
+    }
+    let mut asked = None;
+    response.context_menu(|ui| {
+        // The menu is for all that is chosen when this is part of it.
+        let rows = if t.chosen.contains(&slot) { t.chosen.clone() } else { BTreeSet::from([slot]) };
+        if ui.button(tl!("Show on the map")).clicked() {
+            asked = Some(Ask::Show(rows.clone()));
+            ui.close();
+        }
+        if t.found.is_stop(slot) {
+            ui.separator();
+            for role in ROLES {
+                if ui.button(role).clicked() {
+                    asked = Some(Ask::Role(rows.clone(), role.into()));
+                    ui.close();
+                }
+            }
+        }
+    });
+    asked.or_else(|| response.clicked().then(|| Ask::Choose(slot, ui.input(|i| i.modifiers))))
+}
+
+/// A role, typed in its cell. Enter or leaving it takes it, Escape gives the old one back.
+fn role(ui: &mut egui::Ui, t: &Table<'_>, rect: Rect, slot: usize, member: &Member, draft: &mut Option<(usize, String)>) -> Option<Ask> {
+    if !t.wide {
+        return None;
+    }
+    let old = member.role.as_deref().unwrap_or_default();
+    let mut text = draft.as_ref().filter(|(own, _)| *own == slot).map_or_else(|| old.to_owned(), |(_, text)| text.clone());
+    let mut ui = ui.new_child(
+        UiBuilder::new().id_salt(("role", slot)).max_rect(rect.shrink2(vec2(4., 0.))).layout(Layout::left_to_right(Align::Center)),
+    );
+    let edit = egui::TextEdit::singleline(&mut text)
+        .id_salt(("route-role", slot))
+        .align(egui::Align2::LEFT_CENTER)
+        .min_size(vec2(0., rect.height()))
+        .frame(egui::Frame::NONE)
+        .desired_width(rect.width() - 8.);
+    let response = ui.add(edit);
+    let title = fmt("Role of #{n}", &[("n", &(slot + 1).to_string())]);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, &title));
+    if response.changed() {
+        *draft = Some((slot, text));
+    }
+    if !response.lost_focus() {
+        return None;
+    }
+    let (_, text) = draft.take_if(|(own, _)| *own == slot)?;
+    (text != old && !ui.input(|i| i.key_pressed(egui::Key::Escape))).then(|| Ask::Role(BTreeSet::from([slot]), text))
+}
+
+/// The line beside the ways: whole where they touch, with a cross where they don't.
+fn paint_line(ui: &egui::Ui, t: &Table<'_>, at: usize, rect: Rect) {
+    let way = |at: usize| t.found.rows.get(at).and_then(|r| r.way);
+    // A stop without a way stands between two of them.
+    let own = way(at);
+    let before = (0..at).rev().find_map(way);
+    let after = (at + 1..t.found.rows.len()).find_map(way);
+    let held = |slot: Option<usize>| {
+        slot.and_then(|slot| t.members.get(slot)).is_some_and(|m| matches!(m.target, ObjectId::Way(_)) && t.data.get(m.target).is_some())
+    };
+    let joined = |a: Option<usize>, b: Option<usize>| held(a) && held(b) && (a == b || a.is_some_and(|a| !t.found.gaps.contains(&a)));
+    let (x, middle) = (rect.center().x, rect.center().y);
+    let stroke = egui::Stroke::new(4., Color32::from_rgb(46, 139, 87));
+    let from = own.or(before);
+    if own.is_none() {
+        if joined(before, after) {
+            ui.painter().vline(x, rect.y_range(), stroke);
+        }
+    } else {
+        if joined(before, own) {
+            ui.painter().vline(x, rect.top()..=middle, stroke);
+        }
+        if joined(own, after) {
+            ui.painter().vline(x, middle..=rect.bottom(), stroke);
+        }
+        if held(own) && t.found.rows.get(at).is_some_and(|r| r.first) {
+            ui.painter().circle_filled(pos2(x, middle), 4., stroke.color);
+        } else if !held(own) {
+            ui.painter().circle_stroke(pos2(x, middle), 3., egui::Stroke::new(1.5, ui.visuals().weak_text_color()));
+        }
+    }
+    // On the border below the last row before the gap.
+    let last = after.is_some() && after != from && way(at + 1) == after;
+    if last && from.is_some_and(|from| t.found.gaps.contains(&from)) {
+        let (y, stroke) = (rect.bottom() - 4., egui::Stroke::new(2.5, problem(ui)));
+        ui.painter().line_segment([pos2(x - 5., y - 5.), pos2(x + 5., y + 5.)], stroke);
+        ui.painter().line_segment([pos2(x + 5., y - 5.), pos2(x - 5., y + 5.)], stroke);
+    }
+}
+
+/// The role of what is chosen, below the columns.
+fn role_row(ui: &mut egui::Ui, t: &Table<'_>, text: &mut String) -> Option<Ask> {
+    let mut asked = None;
+    ui.horizontal(|ui| {
+        ui.label(fmt("{n} chosen", &[("n", &t.chosen.len().to_string())]));
+        let name = ui.label(tl!("Role"));
+        ui.add(egui::TextEdit::singleline(text).id_salt("route-roles").desired_width(130.)).labelled_by(name.id);
+        let usual = egui::ComboBox::from_id_salt("route-usual").selected_text("").width(18.).show_ui(ui, |ui| {
+            for role in ROLES {
+                ui.selectable_value(text, role.to_owned(), role);
+            }
+        });
+        usual.response.labelled_by(name.id).on_hover_text(tl!("Usual roles"));
+        if ui.add_enabled(!t.chosen.is_empty(), egui::Button::new(tl!("Set role"))).clicked() {
+            asked = Some(Ask::Role(t.chosen.clone(), text.trim().to_owned()));
+        }
+    });
+    asked
+}
+
+/// What is selected on the map, and where to put it in the route.
+fn selection(ui: &mut egui::Ui, t: &Table<'_>, picked: &[ObjectId]) -> Option<Ask> {
+    let mut asked = None;
+    ui.horizontal(|ui| {
+        ui.strong(tl!("Selection"));
+        ui.weak(picked.len().to_string());
+    });
+    let none = picked.is_empty().then_some(tl!("Select ways or stops on the map first."));
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.;
+        let beside = none.or(t.chosen.is_empty().then_some(tl!("Choose members in the columns first.")));
+        for (put, icon, title, hint, why) in [
+            (
+                Put::Start,
+                "add_at_start",
+                tl!("Add at the start"),
+                tl!("Adds the selected ways before the first way, and the selected stops before the first stop."),
+                none,
+            ),
+            (
+                Put::Before,
+                "add_before",
+                tl!("Add before"),
+                tl!("Adds the selected ways and stops to their own column, before the first chosen member."),
+                beside,
+            ),
+            (
+                Put::After,
+                "add_after",
+                tl!("Add after"),
+                tl!("Adds the selected ways and stops to their own column, after the last chosen member."),
+                beside,
+            ),
+            (
+                Put::End,
+                "add_at_end",
+                tl!("Add at the end"),
+                tl!("Adds the selected ways after the last way, and the selected stops after the last stop."),
+                none,
+            ),
+        ] {
+            if button(ui, icon, title, hint, why) {
+                asked = Some(Ask::Insert(put));
+            }
+        }
+        if button(ui, "select", tl!("Find in the route"), tl!("Chooses the members that are selected on the map."), none) {
+            asked = Some(Ask::Find);
+        }
+    });
+    let again = picked.iter().filter(|id| t.members.iter().any(|m| m.target == **id)).count();
+    if again > 0 {
+        ui.weak(fmt("Already in the route: {n}", &[("n", &again.to_string())]));
+    }
+    if picked.is_empty() {
+        ui.weak(tl!("Select ways or stops on the map to add them to the route."));
+    }
+    egui::ScrollArea::vertical().id_salt("route-selection").auto_shrink([false, true]).show_rows(
+        ui,
+        t.height,
+        picked.len(),
+        |ui, range| {
+            for id in picked.get(range).unwrap_or_default() {
+                ui.add(egui::Label::new(names::short(t.data, *id)).truncate()).on_hover_text(names::detail(t.data, *id));
+            }
+        },
+    );
+    asked
+}
+
+/// Marks the chosen members on the map, wide and see-through, apart from what is selected there.
+pub(super) fn paint(app: &crate::RustGisApp, ui: &egui::Ui, rect: Rect) {
+    let panel = &app.osm_editor;
+    let state = &panel.route_editor;
+    let (Some(route), Some(editor)) = (state.route.filter(|_| panel.is_open(layout::Which::Route)), &panel.editor) else { return };
+    let data = &editor.document().snapshot;
+    let Some(Element::Relation { members, .. }) = data.get(ObjectId::Relation(route)).map(|o| &o.element) else { return };
+    let painter = ui.painter_at(rect);
+    let color = Color32::from_rgb(214, 0, 190).gamma_multiply(0.45);
+    for member in state.chosen.rows.iter().filter_map(|row| members.get(*row)) {
+        match (member.target, data.get(member.target).map(|o| &o.element)) {
+            (ObjectId::Node(n), _) => {
+                if let Some(at) = canvas::place(app, data, rect, n) {
+                    painter.circle_stroke(at, 11., egui::Stroke::new(5., color));
+                }
+            }
+            (_, Some(Element::Way { nodes, .. })) => {
+                let line = nodes.iter().filter_map(|n| canvas::place(app, data, rect, *n)).collect();
+                painter.add(egui::Shape::line(line, egui::Stroke::new(13., color)));
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    /// Streets 1 to 5 east along one line with platforms 11 to 15 beside them, and route 9 over
+    /// `members`: a number of two figures is a platform, the others are streets.
+    pub(crate) fn town(members: &[i64]) -> String {
+        let mut text = String::from("<osm version='0.6'>");
+        for n in 1..=6 {
+            text += &format!("<node id='{n}' lat='0' lon='0.00{n}'/>");
+        }
+        for n in 1..=5 {
+            text += &format!(
+                "<node id='1{n}' lat='0.0001' lon='0.00{n}5'><tag k='public_transport' v='platform'/><tag k='name' v='Stop {n}'/></node>"
+            );
+            text += &format!(
+                "<way id='{n}'><nd ref='{n}'/><nd ref='{}'/><tag k='highway' v='primary'/><tag k='name' v='Street {n}'/></way>",
+                n + 1
+            );
+        }
+        text += "<relation id='9'><tag k='type' v='route'/><tag k='route' v='bus'/><tag k='public_transport:version' v='2'/><tag k='name' v='Bus 9'/>";
+        for n in members {
+            let (kind, role) = if *n > 9 { ("node", "platform") } else { ("way", "") };
+            text += &format!("<member type='{kind}' ref='{n}' role='{role}'/>");
+        }
+        text + "</relation></osm>"
+    }
+
+    fn harness(members: &[i64], width: f32) -> Harness<'static, Panel> {
+        let mut p = Panel::default();
+        p.select(&serde_json::json!({"object": "relation 9", "text": town(members)})).unwrap();
+        p.edit_route(9);
+        let mut h = Harness::builder().with_size(vec2(width, 700.)).allow_missing_glyphs().build_ui_state(
+            |ui, p: &mut Panel| {
+                let ctx = ui.ctx().clone();
+                p.show(&ctx);
+                if !p.busy() {
+                    p.route_panel(ui);
+                }
+            },
+            p,
+        );
+        h.run_steps(3);
+        h
+    }
+
+    fn held(h: &Harness<'static, Panel>) -> String {
+        let data = &h.state().editor.as_ref().unwrap().document().snapshot;
+        let Some(Element::Relation { members, .. }) = data.get(ObjectId::Relation(9)).map(|o| &o.element) else { return String::new() };
+        members.iter().map(|m| xml::identity(m.target).1.to_string()).collect::<Vec<_>>().join(" ")
+    }
+
+    fn click(h: &mut Harness<'static, Panel>, label: &str) {
+        h.get_by_label(label).click();
+        h.run_steps(4);
+    }
+
+    #[test]
+    fn what_is_selected_on_the_map_goes_to_its_column() {
+        let mut h = harness(&[11, 13, 1, 3], 1000.);
+        assert!(h.state().id.is_none(), "the selection is free for what to add");
+        assert!(h.query_by_label("1 gaps").is_some());
+        // A click on the map, which doesn't leave the route.
+        h.state_mut().focus(ObjectId::Way(2));
+        h.state_mut().pick(ObjectId::Node(NodeId(12)), true, false);
+        h.run_steps(3);
+        click(&mut h, "Street 1");
+        assert_eq!(h.state().route_editor.chosen.rows, BTreeSet::from([2]));
+        click(&mut h, "Add after");
+        // The stop goes after the one beside the chosen way.
+        assert_eq!(held(&h), "11 12 13 1 2 3");
+        assert_eq!(h.state().route_editor.chosen.rows, BTreeSet::from([1, 4]));
+        assert!(h.query_by_label("✔").is_some() && h.query_by_label("Already in the route: 2").is_some());
+        assert_eq!(h.state().selection().len(), 2, "what was selected stays so");
+        click(&mut h, "Undo");
+        assert_eq!(held(&h), "11 13 1 3");
+        assert_eq!(h.state().route_editor.route, Some(9));
+    }
+
+    #[test]
+    fn members_are_sorted_moved_and_removed() {
+        let mut h = harness(&[11, 15, 1, 3, 2, 5, 4], 1000.);
+        click(&mut h, "Sort the ways");
+        assert_eq!(held(&h), "11 15 1 2 3 4 5");
+        assert!(h.query_by_label("✔").is_some());
+        click(&mut h, "Street 5");
+        click(&mut h, "Move up");
+        assert_eq!(held(&h), "11 15 1 2 3 5 4");
+        click(&mut h, "Street 2");
+        click(&mut h, "Sort below");
+        assert_eq!(held(&h), "11 15 1 2 3 4 5");
+        click(&mut h, "Street 1");
+        click(&mut h, "Remove from the route");
+        assert_eq!(held(&h), "11 15 2 3 4 5");
+        assert!(h.query_by_label("no way for this stop").is_some());
+        click(&mut h, "Stop 1");
+        click(&mut h, "Show on the map");
+        assert_eq!(h.state().selection(), [ObjectId::Node(NodeId(11))]);
+        assert!(h.state().extent.is_some() && h.state().route_editor.route == Some(9));
+    }
+
+    #[test]
+    fn roles_and_tags_are_those_of_the_route() {
+        let mut h = harness(&[11, 12, 1, 2], 1000.);
+        let role = |h: &Harness<'static, Panel>, at: usize| {
+            let data = &h.state().editor.as_ref().unwrap().document().snapshot;
+            let Some(Element::Relation { members, .. }) = data.get(ObjectId::Relation(9)).map(|o| &o.element) else { return None };
+            members.get(at).and_then(|m| m.role.clone())
+        };
+        h.get_by_label("Role of #1").click();
+        h.run_steps(2);
+        h.get_by_label("Role of #1").type_text("_entry_only");
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        assert_eq!(role(&h, 0).as_deref(), Some("platform_entry_only"));
+        // The tags are the route's while a street is selected.
+        h.state_mut().focus(ObjectId::Way(1));
+        h.run_steps(3);
+        click(&mut h, "Tags (4)");
+        h.state_mut().route_editor.tags.key = "ref".into();
+        h.state_mut().route_editor.tags.value = "9".into();
+        h.run_steps(3);
+        h.get_by_label("Apply tag").scroll_to_me();
+        h.run_steps(5);
+        click(&mut h, "Apply tag");
+        let data = &h.state().editor.as_ref().unwrap().document().snapshot;
+        let tagged = |id| data.get(id).unwrap().tags.iter().any(|(k, v)| k == "ref" && v == "9");
+        assert!(tagged(ObjectId::Relation(9)) && !tagged(ObjectId::Way(1)));
+        assert_eq!((h.state().id, h.state().key.as_str()), (Some(ObjectId::Way(1)), ""));
+    }
+
+    #[test]
+    fn a_narrow_place_leaves_out_the_roles() {
+        let mut h = harness(&[11, 12, 1, 2], 360.);
+        assert!(h.query_by_label("Role of #1").is_none());
+        click(&mut h, "Street 2");
+        click(&mut h, "Remove from the route");
+        assert_eq!(held(&h), "11 12 1");
+        // Without a route, or when it is gone, it says what to do.
+        h.state_mut().route_editor = State::default();
+        h.run_steps(3);
+        assert!(h.query_by_label("Edit this route").is_some());
+    }
+}

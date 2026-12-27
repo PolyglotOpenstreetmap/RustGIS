@@ -314,11 +314,11 @@ pub(crate) fn sources(visit: &PtStop<'_>) -> Vec<(usize, ObjectId)> {
     found
 }
 
-fn is_platform(o: &Object) -> bool {
+pub(crate) fn is_platform(o: &Object) -> bool {
     ["public_transport", "highway", "railway"].iter().any(|k| is(o, k, "platform"))
 }
 
-fn stop_tags(o: &Object) -> bool {
+pub(crate) fn stop_tags(o: &Object) -> bool {
     is_platform(o)
         || is(o, "public_transport", "stop_position")
         || is(o, "highway", "bus_stop")

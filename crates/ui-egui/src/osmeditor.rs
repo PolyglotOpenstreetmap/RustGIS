@@ -20,6 +20,12 @@ use std::{
     thread::JoinHandle,
 };
 
+/// A small route for the tests of other modules.
+#[cfg(test)]
+pub(crate) fn route_sample() -> String {
+    route::tests::town(&[11, 12, 14, 1, 2, 4])
+}
+
 fn identity(text: &str) -> Result<ObjectId, String> {
     let (kind, n) = text.split_once(' ').ok_or("Expected an OSM type and ID")?;
     let id = n.parse::<i64>().map_err(|_| "Invalid OSM ID")?;
@@ -209,6 +215,7 @@ pub(super) struct Panel {
     relation: relation::Selection,
     /// Members are shown as "Ways and Stops", for the next route too.
     beside: bool,
+    route_editor: route::State,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -948,6 +955,7 @@ mod names;
 mod picker;
 mod publish;
 mod relation;
+mod route;
 mod stops;
 mod street;
 mod style_paint;
@@ -1288,6 +1296,9 @@ mod tests {
         steps(&mut h);
         assert!(h.query_by_label("OSM object").is_none());
         for button in ["Working copy changes", "Background and offsets", "Street imagery", "MapCSS styles"] {
+            // The last ones can be below the edge of the window.
+            h.get_by_role_and_label(Role::Button, button).scroll_to_me();
+            steps(&mut h);
             h.get_by_role_and_label(Role::Button, button).click();
             steps(&mut h);
             let p = &h.state().osm_editor;

@@ -911,6 +911,68 @@ pub fn paint(painter: &Painter, r: Rect, name: &str, ink: Color32, accent: Color
             p.line(&[(6.0, 10.0), (6.0, 17.0), (7.2, 17.0)], 1.7, green);
             p.fill(&[(6.8, 15.0), (9.3, 17.0), (6.8, 19.0)], green);
         }
+        "gap_previous" | "gap_next" => {
+            // A broken line, and which way to go along it.
+            let d = if name == "gap_next" { 1.0 } else { -1.0 };
+            p.line(&[(7.0, 2.0), (7.0, 8.0)], 2.6, green);
+            p.line(&[(7.0, 16.0), (7.0, 22.0)], 2.6, green);
+            p.line(&[(4.5, 9.5), (9.5, 14.5)], 1.8, red);
+            p.line(&[(9.5, 9.5), (4.5, 14.5)], 1.8, red);
+            p.line(&[(17.0, 12.0 - 7.0 * d), (17.0, 12.0 + 6.0 * d)], 1.8, ink);
+            p.line(&[(13.0, 12.0 + 2.5 * d), (17.0, 12.0 + 7.0 * d), (21.0, 12.0 + 2.5 * d)], 1.8, ink);
+        }
+        "sort_ways" | "sort_below" | "sort_stops" => {
+            // Members with an arrow down them: lines for ways, dots for stops.
+            for (y, w) in [(4.0, 4.0), (9.5, 6.5), (15.0, 9.0), (20.5, 11.0)] {
+                match name {
+                    "sort_stops" => p.circle(5.5, y, 2.1, Some(accent), None),
+                    // What is above stays as it is.
+                    "sort_below" if y < 9.0 => p.line(&[(2.0, y), (13.0, y)], 2.2, green),
+                    _ => p.line(&[(2.0, y), (2.0 + w, y)], 2.2, accent),
+                }
+            }
+            let top = if name == "sort_below" { 9.0 } else { 3.0 };
+            p.line(&[(18.0, top), (18.0, 20.0)], 1.8, ink);
+            p.line(&[(14.5, 16.0), (18.0, 20.5), (21.5, 16.0)], 1.8, ink);
+        }
+        "reverse_members" => {
+            p.line(&[(8.0, 20.0), (8.0, 4.0)], 1.8, ink);
+            p.line(&[(4.5, 8.0), (8.0, 4.0), (11.5, 8.0)], 1.8, ink);
+            p.line(&[(16.0, 4.0), (16.0, 20.0)], 1.8, accent);
+            p.line(&[(12.5, 16.0), (16.0, 20.0), (19.5, 16.0)], 1.8, accent);
+        }
+        "ways_at_stops" => {
+            // A road with a stop beside each part of it.
+            p.line(&[(8.0, 2.0), (8.0, 22.0)], 3.0, green);
+            for (y, color) in [(5.0, accent), (12.0, amber), (19.0, accent)] {
+                p.line(&[(9.5, y), (14.5, y)], 1.2, ink);
+                p.circle(17.5, y, 2.7, Some(color), Some((1.0, ink)));
+            }
+        }
+        "add_at_start" | "add_before" | "add_after" | "add_at_end" => {
+            // The list, and the new member's place in it.
+            let new = match name {
+                "add_at_start" => 3.5,
+                "add_before" => 9.0,
+                "add_after" => 15.0,
+                _ => 20.5,
+            };
+            for y in [3.5, 9.0, 15.0, 20.5] {
+                if y != new {
+                    p.line(&[(3.0, y), (13.0, y)], 1.8, ink);
+                }
+            }
+            // Beside the chosen one, or at an end of the list.
+            if matches!(name, "add_before" | "add_after") {
+                p.rect(2.0, 12.0 - 1.5, 12.0, 3.0, Some(accent), None, 0.5);
+            } else {
+                let edge = if name == "add_at_start" { 1.0 } else { 23.0 };
+                p.line(&[(2.0, edge), (14.0, edge)], 1.2, ink);
+            }
+            p.line(&[(3.0, new), (13.0, new)], 3.0, green);
+            p.line(&[(22.0, new), (16.5, new)], 1.8, green);
+            p.line(&[(18.8, new - 2.4), (16.2, new), (18.8, new + 2.4)], 1.8, green);
+        }
         "up" => p.line(&[(6.0, 15.0), (12.0, 9.0), (18.0, 15.0)], 1.8, ink),
         "down" => p.line(&[(6.0, 9.0), (12.0, 15.0), (18.0, 9.0)], 1.8, ink),
         "logo" => {
@@ -1547,6 +1609,17 @@ pub const ALL: &[&str] = &[
     "new",
     "undo",
     "redo",
+    "gap_previous",
+    "gap_next",
+    "sort_ways",
+    "sort_below",
+    "sort_stops",
+    "reverse_members",
+    "ways_at_stops",
+    "add_at_start",
+    "add_before",
+    "add_after",
+    "add_at_end",
     "reload",
     "restore_fill",
     "delete",
