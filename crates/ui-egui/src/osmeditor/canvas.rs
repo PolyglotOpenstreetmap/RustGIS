@@ -152,6 +152,7 @@ pub(super) fn place(app: &crate::RustGisApp, data: &Snapshot, rect: egui::Rect, 
 
 pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: &egui::Response) {
     draw(app, ui, rect, resp);
+    route::paint(app, ui, rect);
     if std::mem::take(&mut app.osm_editor.basic.dropped) {
         app.osm_editor.drop_now();
         ui.ctx().request_repaint();
@@ -1212,6 +1213,27 @@ mod tests {
             click(&mut h, at);
             assert_eq!(h.state().osm_editor.id, Some(ObjectId::Node(NodeId(1))), "{style}");
         }
+    }
+
+    /// The route editor stays with its route while the map selects what to add to it.
+    #[test]
+    fn a_click_on_the_map_is_for_the_route_editor_to_add() {
+        // Where the test's view is.
+        let text = crate::osmeditor::route_sample().replace("lat='0", "lat='50").replace("lon='0.", "lon='4.");
+        let mut h = harness(&text);
+        h.state_mut().osm_editor.edit_route(9);
+        // Below the map, where it covers none of it.
+        if let Some(item) = h.state_mut().osm_editor.layout.item(layout::Which::Route) {
+            item.place = layout::Place::Below;
+        }
+        h.run_steps(4);
+        let app = h.state();
+        let (rect, _) = app.map.view_rect.expect("a view");
+        let data = &app.osm_editor.editor.as_ref().expect("a copy").document().snapshot;
+        let at = place(app, data, rect, NodeId(1)).filter(|p| rect.contains(*p)).expect("in view");
+        click(&mut h, at);
+        let panel = &h.state().osm_editor;
+        assert_eq!((panel.id, panel.route_editor.route), (Some(ObjectId::Node(NodeId(1))), Some(9)));
     }
 
     /// Reversing says which tags turn and which to look at, before it is applied.

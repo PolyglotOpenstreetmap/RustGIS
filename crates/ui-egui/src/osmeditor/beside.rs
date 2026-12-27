@@ -23,10 +23,17 @@ impl Panel {
         if !matches!(self.relation.beside, Some((_, Some(_)))) {
             return false;
         }
-        ui.horizontal(|ui| {
+        let mut edit = false;
+        ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.beside, false, tl!("Member list"));
             ui.selectable_value(&mut self.beside, true, tl!("Ways and Stops")).on_hover_text(tl!("The stops next to the ways they are at"));
+            let hint = tl!("Opens the route in an editor that stays while you select what to add to it on the map.");
+            edit = ui.button(tl!("Edit route…")).on_hover_text(hint).clicked();
         });
+        if edit {
+            self.edit_route(route);
+            return false;
+        }
         self.beside
     }
 
@@ -76,13 +83,8 @@ impl Panel {
                 None => self.message = tl!("No change").into(),
             },
             Some(Ask::Add) => {
-                if let Some(editor) = self.editor.clone() {
-                    let (ctx, chosen) = (ui.ctx().clone(), self.relation.rows.clone());
-                    self.start(&ctx, false, move |cancel| {
-                        let go = || !cancel.load(Ordering::Relaxed);
-                        beside::add_ways(&editor.document().snapshot, route, &chosen, &go).map(Done::Ways).ok_or("Cancelled".into())
-                    });
-                }
+                let chosen = self.relation.rows.clone();
+                self.find_ways(ui.ctx(), route, chosen);
             }
             None => {}
         }
@@ -111,7 +113,9 @@ impl Panel {
             {
                 let new = |m: &Member| matches!(m.target, ObjectId::Way(id) if added.ways.contains(&id));
                 let rows: BTreeSet<usize> = members.iter().enumerate().filter(|(_, m)| new(m)).map(|(slot, _)| slot).collect();
-                if self.id == Some(ObjectId::Relation(fix.route())) {
+                let route = fix.route();
+                self.ways_added(route, added, &rows);
+                if self.id == Some(ObjectId::Relation(route)) {
                     self.slot = rows.first().map_or(1, |slot| slot + 1);
                     self.relation.rows = rows;
                     self.relation.reveal = true;
@@ -151,6 +155,42 @@ fn buttons(ui: &mut egui::Ui, found: &Beside, chosen: &BTreeSet<usize>) -> Optio
         }
     });
     asked
+}
+
+/// The number of a visit, in the color of the leg that starts there, as "Show legs" draws it.
+pub(super) fn badge(ui: &mut egui::Ui, found: &Beside, slot: usize) {
+    if let Some(visit) = found.visits.get(&slot) {
+        // The last stop has the leg that ends there.
+        let last = found.visits.values().max().copied().unwrap_or(0);
+        let color = stops::leg_color((*visit).min(last.saturating_sub(1)));
+        let ink = if color.intensity() > 0.5 { Color32::BLACK } else { Color32::WHITE };
+        egui::Frame::new().fill(color).corner_radius(4).inner_margin(egui::Margin::symmetric(4, 0)).show(ui, |ui| {
+            ui.set_min_width(14.);
+            ui.label(egui::RichText::new((visit + 1).to_string()).strong().color(ink));
+        });
+    }
+}
+
+pub(super) fn way_hint(data: &Snapshot, member: &Member, slot: usize, beyond: bool, twice: bool) -> String {
+    let mut hint = names::line(&[&format!("#{}", slot + 1), &names::detail(data, member.target)]);
+    if beyond {
+        hint = format!("{hint}\n{}", tl!("Before the first stop or after the last one"));
+    }
+    if twice {
+        hint = format!("{hint}\n{}", tl!("In the route more than once"));
+    }
+    hint
+}
+
+pub(super) fn stop_hint(data: &Snapshot, member: &Member, slot: usize, problem: Problem) -> String {
+    let hint = names::line(&[&format!("#{}", slot + 1), &names::detail(data, member.target), member.role.as_deref().unwrap_or_default()]);
+    let problem = match problem {
+        Problem::None => return hint,
+        Problem::NoWay => tl!("None of the ways of the route passes this stop"),
+        Problem::NotLoaded => tl!("Its way isn't known, as not all members are in this copy"),
+        Problem::OutOfOrder => tl!("The route passes this stop earlier or later than it is listed"),
+    };
+    format!("{hint}\n{problem}")
 }
 
 /// How whole the route is, above the ways.
@@ -203,16 +243,11 @@ fn way(
             text = text.color(ui.visuals().error_fg_color);
         }
         let mut button = egui::Button::selectable(chosen.contains(&slot), text).truncate();
-        let mut hint = names::line(&[&format!("#{}", slot + 1), &names::detail(data, member.target)]);
-        if beyond {
-            hint = format!("{hint}\n{}", tl!("Before the first stop or after the last one"));
+        let twice = found.repeated.contains(&slot);
+        if twice && !chosen.contains(&slot) {
+            button = button.fill(ui.visuals().warn_fg_color.gamma_multiply(0.18));
         }
-        if found.repeated.contains(&slot) {
-            hint = format!("{hint}\n{}", tl!("In the route more than once"));
-            if !chosen.contains(&slot) {
-                button = button.fill(ui.visuals().warn_fg_color.gamma_multiply(0.18));
-            }
-        }
+        let hint = way_hint(data, member, slot, beyond, twice);
         ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| ui.add(button).on_hover_text(hint).clicked()).inner
     })
     .inner
@@ -223,31 +258,12 @@ fn stop(ui: &mut egui::Ui, data: &Snapshot, members: &[Member], found: &Beside, 
     let slot = row.stop?;
     let member = members.get(slot)?;
     ui.horizontal(|ui| {
-        if let Some(visit) = found.visits.get(&slot) {
-            // The leg that starts here, as "Show legs" draws it; the last stop has the one that ends there.
-            let last = found.visits.values().max().copied().unwrap_or(0);
-            let color = stops::leg_color((*visit).min(last.saturating_sub(1)));
-            let ink = if color.intensity() > 0.5 { Color32::BLACK } else { Color32::WHITE };
-            egui::Frame::new().fill(color).corner_radius(4).inner_margin(egui::Margin::symmetric(4, 0)).show(ui, |ui| {
-                ui.set_min_width(14.);
-                ui.label(egui::RichText::new((visit + 1).to_string()).strong().color(ink));
-            });
-        }
-        let mut hint =
-            names::line(&[&format!("#{}", slot + 1), &names::detail(data, member.target), member.role.as_deref().unwrap_or_default()]);
-        let problem = match row.problem {
-            Problem::None => None,
-            Problem::NoWay => Some(tl!("None of the ways of the route passes this stop")),
-            Problem::NotLoaded => Some(tl!("Its way isn't known, as not all members are in this copy")),
-            Problem::OutOfOrder => Some(tl!("The route passes this stop earlier or later than it is listed")),
-        };
+        badge(ui, found, slot);
         let mut text = egui::RichText::new(names::short(data, member.target));
-        if let Some(problem) = problem {
-            hint = format!("{hint}\n{problem}");
-            if row.problem != Problem::NotLoaded {
-                text = text.color(ui.visuals().error_fg_color);
-            }
+        if matches!(row.problem, Problem::NoWay | Problem::OutOfOrder) {
+            text = text.color(ui.visuals().error_fg_color);
         }
+        let hint = stop_hint(data, member, slot, row.problem);
         let button = egui::Button::selectable(chosen.contains(&slot), text).truncate();
         ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| ui.add(button).on_hover_text(hint).clicked()).inner
     })

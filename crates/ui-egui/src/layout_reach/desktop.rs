@@ -143,6 +143,19 @@ fn surfaces() -> Vec<Surface> {
             .then(move |app, _| app.osm_editor.show_only(keys)),
         );
     }
+    // It needs a public transport route with ways and stops.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    all.push(
+        Surface::new(
+            "OSM route editor",
+            vec![("ui.osmTags", json!({"object":"relation 9","text":crate::osmeditor::route_sample()}))],
+            |app, _| app.osm_editor.active() && app.osm_editor.shows_only(&["route"]),
+        )
+        .then(|app, _| {
+            app.osm_editor.show_only(&["route"]);
+            app.osm_editor.edit_route(9);
+        }),
+    );
     // The Imagery extension's tab too: it is on by default.
     let imagery = rustgis_engine::extensions::tab_id("imagery");
     for tab in crate::ribbon::TABS.into_iter().map(String::from).chain([imagery]) {

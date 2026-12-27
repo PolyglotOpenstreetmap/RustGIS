@@ -3,7 +3,7 @@
 //!
 //! Ported by its author from PT Assistant's `StopsBesideWays`, `WaysAtStops` and
 //! `UnplacedStopWays`; see doc/PT-ORIGIN.md.
-use crate::check::{Fix, Route, complete, live, sources, tag};
+use crate::check::{Fix, Route, complete, is_platform, live, sources, stop_tags, tag};
 use crate::order::{ground, in_order};
 use crate::travel::{Drive, Way, travel};
 use rustgis_data::osm::model::{Element, Member, NodeId, ObjectId, Snapshot};
@@ -104,6 +104,59 @@ pub fn reverse(data: &Snapshot, route: i64, chosen: &BTreeSet<usize>) -> Option<
     let route = read(data, route)?;
     let members = route.beside_ways().reversed(route.members, chosen);
     (members != route.members).then(|| route.members_fix("Reverses the ways and the stops", members, false)).flatten()
+}
+
+/// Sorts the ways so that fewer gaps are left: all, or those after the member `below`. The stops stay.
+/// `None` when that doesn't help.
+pub fn sort_ways(data: &Snapshot, route: i64, below: Option<usize>) -> Option<Fix> {
+    read(data, route)?.sort_ways(below)
+}
+
+/// Puts the stops in the order in which the route passes them. `None` when they are, or when it isn't known.
+pub fn sort_stops(data: &Snapshot, route: i64) -> Option<Fix> {
+    read(data, route)?.sort_stops()
+}
+
+/// Where new members go in their own column.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Put {
+    Start,
+    /// Before the first chosen member.
+    Before,
+    /// After the last chosen member.
+    After,
+    End,
+}
+
+/// Adds objects to the route, the ways among the ways and the stops among the stops, with the rows
+/// they get. `None` when none of them can be a member.
+pub fn insert(data: &Snapshot, route: i64, objects: &[ObjectId], put: Put, chosen: &BTreeSet<usize>) -> Option<(Fix, BTreeSet<usize>)> {
+    let route = read(data, route)?;
+    let found = route.beside_ways();
+    let (mut ways, mut stops) = (vec![], vec![]);
+    for object in objects.iter().filter(|id| **id != route.object.id()).filter_map(|id| live(data, *id)) {
+        let (platform, node) = (is_platform(object), matches!(object.id(), ObjectId::Node(_)));
+        // `public_transport` says which it is, as in the checks. A pole without it is where people wait.
+        let role = match () {
+            () if node && tag(object, "public_transport") == Some("stop_position") => "stop",
+            () if platform || node && tag(object, "highway") == Some("bus_stop") => "platform",
+            () if node && stop_tags(object) => "stop",
+            () => "",
+        };
+        let member = Member { target: object.id(), role: Some(role.into()) };
+        if platform || node { &mut stops } else { &mut ways }.push(member);
+    }
+    if ways.is_empty() && stops.is_empty() {
+        return None;
+    }
+    let (way_at, stop_at) = (found.insert_at(false, put, chosen), found.insert_at(true, put, chosen));
+    let (way_row, stop_row) =
+        (way_at + if stop_at <= way_at { stops.len() } else { 0 }, stop_at + if stop_at > way_at { ways.len() } else { 0 });
+    let rows = (way_row..way_row + ways.len()).chain(stop_row..stop_row + stops.len()).collect();
+    let mut members = route.members.to_vec();
+    members.splice(way_at..way_at, ways);
+    members.splice(stop_row..stop_row, stops);
+    Some((route.members_fix("Adds members to the route", members, false)?, rows))
 }
 
 impl Route<'_> {
@@ -426,6 +479,35 @@ impl Beside {
         if forward { self.gaps.iter().find(|g| **g >= way) } else { self.gaps.iter().rev().find(|g| **g < way) }.copied()
     }
 
+    /// Where members go in the column of the stops or of the ways. When only members of the other
+    /// column are chosen, it is beside those.
+    fn insert_at(&self, stops: bool, put: Put, chosen: &BTreeSet<usize>) -> usize {
+        let own = || (0..self.count).filter(|slot| self.is_stop(*slot) == stops);
+        // Stops are listed before the ways.
+        let start = || own().next().unwrap_or(if stops { 0 } else { self.count });
+        let end = || own().next_back().map_or(if stops { 0 } else { self.count }, |slot| slot + 1);
+        let before = match put {
+            Put::Start => return start(),
+            Put::End => return end(),
+            Put::Before => true,
+            Put::After => false,
+        };
+        let mut picked = own().filter(|slot| chosen.contains(slot));
+        if let Some(slot) = if before { picked.next() } else { picked.next_back() } {
+            return if before { slot } else { slot + 1 };
+        }
+        let column = |row: &Row| if stops { row.stop } else { row.way };
+        let other = |row: &Row| if stops { row.way } else { row.stop }.is_some_and(|slot| chosen.contains(&slot));
+        let rows = if before {
+            self.rows.iter().position(other).and_then(|first| self.rows.get(first..))
+        } else {
+            self.rows.iter().rposition(other).and_then(|last| self.rows.get(..=last))
+        };
+        // Nothing on that side: at the other end of the column.
+        let mut slots = rows.unwrap_or(&self.rows).iter().filter_map(column);
+        if before { slots.min().unwrap_or_else(end) } else { slots.by_ref().max().map_or_else(start, |slot| slot + 1) }
+    }
+
     /// Whether the chosen members can move by one place and stay among those of their column.
     pub fn can_move(&self, chosen: &BTreeSet<usize>, up: bool) -> bool {
         let stays = |from: &usize| {
@@ -606,6 +688,77 @@ mod tests {
         assert!(!found.can_move(&set(&[5]), false) && !found.can_move(&set(&[]), true));
         assert_eq!(after(street("11 13 15 1 3 5", "")?, reverse(&doc.snapshot, 9, &set(&[])))?, "15 13 11 5 3 1");
         assert_eq!(after(street("11 13 15 1 3 5", "")?, reverse(&doc.snapshot, 9, &set(&[3, 4])))?, "11 13 15 3 1 5");
+        Ok(())
+    }
+
+    #[test]
+    fn a_selection_goes_to_its_own_column() -> Result<(), String> {
+        let add = |members: &str, objects: &[i64], put, chosen: &[usize]| -> Result<_, String> {
+            let doc = street(members, "")?;
+            let id = |n: &i64| if *n > 9 { ObjectId::Node(NodeId(*n)) } else { ObjectId::Way(*n) };
+            let objects: Vec<ObjectId> = objects.iter().map(id).collect();
+            let (fix, rows) = insert(&doc.snapshot, 9, &objects, put, &chosen.iter().copied().collect()).ok_or("nothing")?;
+            let mut editor = Editor::new(doc)?;
+            editor.apply(fix.edits(&editor.document().snapshot)?)?;
+            let Some(Element::Relation { members, .. }) = editor.document().snapshot.get(ObjectId::Relation(9)).map(|o| &o.element) else {
+                return Err("no route".into());
+            };
+            let new: Vec<ObjectId> = rows.iter().filter_map(|r| members.get(*r)).map(|m| m.target).collect();
+            assert!(new.len() == objects.len() && objects.iter().all(|o| new.contains(o)), "{new:?}");
+            Ok(members.iter().map(|m| rustgis_data::osm::xml::identity(m.target).1.to_string()).collect::<Vec<_>>().join(" "))
+        };
+        let route = "11 13 1 3";
+        assert_eq!(add(route, &[2, 12], Put::Start, &[])?, "12 11 13 2 1 3");
+        assert_eq!(add(route, &[2, 12], Put::End, &[])?, "11 13 12 1 3 2");
+        assert_eq!(add(route, &[2, 12], Put::After, &[0, 2])?, "11 12 13 1 2 3");
+        assert_eq!(add(route, &[2, 12], Put::Before, &[1, 3])?, "11 12 13 1 2 3");
+        // Beside what is chosen in the other column.
+        assert_eq!(add(route, &[12], Put::After, &[2])?, "11 12 13 1 3");
+        assert_eq!(add(route, &[2], Put::Before, &[1])?, "11 13 1 2 3");
+        assert_eq!(add("", &[2, 12], Put::Before, &[])?, "12 2");
+        assert!(add(route, &[99], Put::End, &[]).is_err(), "an object that isn't loaded");
+        Ok(())
+    }
+
+    #[test]
+    fn a_stop_gets_the_role_its_tags_say() -> Result<(), String> {
+        for (tags, role) in [
+            (&[("highway", "bus_stop")][..], "platform"),
+            (&[("public_transport", "platform"), ("highway", "bus_stop")], "platform"),
+            (&[("public_transport", "stop_position")], "stop"),
+            (&[("public_transport", "stop_position"), ("highway", "bus_stop")], "stop"),
+            (&[("railway", "tram_stop")], "stop"),
+        ] {
+            let tags: String = tags.iter().map(|(k, v)| format!("<tag k='{k}' v='{v}'/>")).collect();
+            let doc = street("1", &format!("<node id='77' lat='0' lon='0.001'>{tags}</node>"))?;
+            let stop = ObjectId::Node(NodeId(77));
+            let (fix, rows) = insert(&doc.snapshot, 9, &[stop], Put::End, &BTreeSet::new()).ok_or("nothing")?;
+            let mut editor = Editor::new(doc)?;
+            editor.apply(fix.edits(&editor.document().snapshot)?)?;
+            let members = members(&editor.document().snapshot);
+            let given = rows.first().and_then(|row| members.get(*row)).and_then(|m| m.role.as_deref());
+            assert_eq!(given, Some(role), "{tags}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ways_are_sorted_from_a_member_on() -> Result<(), String> {
+        let sort = |members: &str, below| -> Result<Option<String>, String> {
+            let doc = street(members, "")?;
+            let Some(fix) = sort_ways(&doc.snapshot, 9, below) else { return Ok(None) };
+            let mut editor = Editor::new(doc)?;
+            editor.apply(fix.edits(&editor.document().snapshot)?)?;
+            let Some(Element::Relation { members, .. }) = editor.document().snapshot.get(ObjectId::Relation(9)).map(|o| &o.element) else {
+                return Err("no route".into());
+            };
+            Ok(Some(members.iter().map(|m| rustgis_data::osm::xml::identity(m.target).1.to_string()).collect::<Vec<_>>().join(" ")))
+        };
+        assert_eq!(sort("11 15 1 3 2 5 4", None)?.as_deref(), Some("11 15 1 2 3 4 5"));
+        // The ways up to the chosen one stay where they are, gap and all.
+        assert_eq!(sort("11 15 2 1 5 3 4", Some(3))?.as_deref(), Some("11 15 2 1 5 4 3"));
+        assert_eq!(sort("11 15 1 2 3", None)?, None);
+        assert_eq!(sort("11 15 1 3 2", Some(4))?, None);
         Ok(())
     }
 }
