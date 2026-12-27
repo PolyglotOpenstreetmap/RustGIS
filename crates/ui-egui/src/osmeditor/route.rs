@@ -323,7 +323,11 @@ impl Panel {
                 let why = tl!("The stops are in order, or their order can't be told until the ways are connected.");
                 (edits_of(beside::sort_stops(data, route), data, why), BTreeSet::new())
             }
-            Ask::Reverse => (edits_of(beside::reverse(data, route, &rows), data, nothing), rows),
+            Ask::Reverse => {
+                let edits = edits_of(beside::reverse(data, route, &rows), data, nothing);
+                // Two or more change places among themselves; for fewer, the whole route is reversed.
+                (edits, if rows.len() < 2 { BTreeSet::new() } else { rows })
+            }
         };
         drop(editor);
         match edits {
@@ -865,6 +869,20 @@ pub(super) mod tests {
         click(&mut h, "Street 1");
         click(&mut h, "Undo");
         assert!(h.state().route_editor.chosen.rows.is_empty());
+    }
+
+    #[test]
+    fn reverse_never_chooses_another_member() {
+        let mut h = harness(&[11, 12, 1, 2], 1000.);
+        click(&mut h, "Stop 1");
+        click(&mut h, "Reverse");
+        assert_eq!(held(&h), "12 11 2 1");
+        assert!(h.state().route_editor.chosen.rows.is_empty(), "stop 12 is in the row of stop 11 now");
+        // Chosen members that change places stay chosen.
+        h.state_mut().route_editor.choose(BTreeSet::from([2, 3]));
+        h.run_steps(3);
+        click(&mut h, "Reverse");
+        assert_eq!((held(&h).as_str(), &h.state().route_editor.chosen.rows), ("12 11 1 2", &BTreeSet::from([2, 3])));
     }
 
     #[test]
