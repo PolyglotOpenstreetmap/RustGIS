@@ -47,7 +47,7 @@ Status: **–** not started, **part** partly there, **done**.
 | Phase | Function | Status |
 | ---: | --- | --- |
 | 2 | "Ways and Stops": stops beside their ways, gap count, previous and next gap | done |
-| 2 | Relation editor tab "Ways and Stops": roles, sort, sort below, reverse, add the selection per column | done, as the route editor; no keyboard shortcuts yet |
+| 2 | Relation editor tab "Ways and Stops": roles, sort, sort below, reverse, add the selection per column | done, as the route editor |
 | 2 | Add the ways next to the stops, from the loaded ways (download: phase 5) | part |
 | 2 | Compare lines, `ref` and mode of a route with its route master | part |
 | 3 | Style: validation and direction | – |

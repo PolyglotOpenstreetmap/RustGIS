@@ -118,6 +118,17 @@ A new platform or bus stop gets the role `platform`, a stop position the role `s
 "Sort the ways" and "Sort below" only change the order when fewer gaps are left. Chosen members are
 purple on the map; a red bar in the columns marks what is selected on the map.
 
+After a click on a member the columns have the keyboard, until something else is clicked:
+
+| Key | Does |
+| --- | --- |
+| Alt+↑, Alt+↓ | moves the chosen members |
+| Alt+Delete, Delete | removes them from the route; the objects stay |
+| Alt+End | sorts the ways |
+| ↑, ↓, Home, End | chooses another member of the column, with Shift more of them |
+| ←, → | goes to the ways or the stops |
+| Ctrl+A | chooses the whole column |
+
 ## Not yet
 
 14 to 17 (stop areas), 24 to 26 (GPX), 27 to 29 (GTFS), and 30 (gaps in

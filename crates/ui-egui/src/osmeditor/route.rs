@@ -33,7 +33,10 @@ pub(super) struct State {
     /// The role being typed in a cell, and its member.
     draft: Option<(usize, String)>,
     role: String,
-    reveal: bool,
+    /// The member to scroll to.
+    reveal: Option<usize>,
+    /// From where and how far the columns are in view.
+    view: (f32, f32),
     /// What is typed in the tag form here, apart from that for the object selected on the map.
     tags: Tags,
 }
@@ -70,7 +73,7 @@ impl State {
         self.among = None;
         self.draft = None;
         self.slot = rows.first().map_or(1, |row| row + 1);
-        self.reveal = !rows.is_empty();
+        self.reveal = rows.first().copied();
         self.chosen.rows = rows;
     }
 }
@@ -78,6 +81,8 @@ impl State {
 enum Ask {
     Choose(usize, egui::Modifiers),
     Go(usize),
+    /// Chooses all of a column.
+    All(BTreeSet<usize>),
     Shift(bool),
     Remove,
     Sort(Option<usize>),
@@ -93,6 +98,32 @@ enum Ask {
     History(bool),
 }
 
+/// The buttons that have a key, the same as in JOSM's relation editor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Press {
+    Up,
+    Down,
+    Remove,
+    Sort,
+}
+
+impl Press {
+    fn shortcut(self) -> egui::KeyboardShortcut {
+        let key = match self {
+            Self::Up => egui::Key::ArrowUp,
+            Self::Down => egui::Key::ArrowDown,
+            Self::Remove => egui::Key::Delete,
+            Self::Sort => egui::Key::End,
+        };
+        egui::KeyboardShortcut::new(egui::Modifiers::ALT, key)
+    }
+}
+
+/// The columns have the keyboard focus as a whole, so that it stays when rows scroll out of view.
+pub(super) fn focus() -> egui::Id {
+    egui::Id::unique("osm-route-columns")
+}
+
 /// What a row is drawn from.
 struct Table<'a> {
     data: &'a Snapshot,
@@ -103,6 +134,67 @@ struct Table<'a> {
     picked: BTreeSet<ObjectId>,
     height: f32,
     wide: bool,
+}
+
+impl Table<'_> {
+    /// The member that `key` goes to from `lead`.
+    fn step(&self, key: egui::Key, lead: Option<usize>) -> Option<usize> {
+        let rows = &self.found.rows;
+        let Some(lead) = lead else { return rows.iter().find_map(|r| r.way.or(r.stop)) };
+        let stop = self.found.is_stop(lead);
+        let mut own = (0..self.members.len()).filter(|slot| self.found.is_stop(*slot) == stop);
+        match key {
+            egui::Key::ArrowUp => own.rfind(|slot| *slot < lead),
+            egui::Key::ArrowDown => own.find(|slot| *slot > lead),
+            egui::Key::Home => own.next(),
+            egui::Key::End => own.next_back(),
+            egui::Key::ArrowLeft if !stop => None,
+            egui::Key::ArrowRight if stop => None,
+            _ => {
+                // To what is beside it in the other column, or else the nearest there.
+                let at = rows.iter().position(|r| if stop { r.stop } else { r.way } == Some(lead))?;
+                let other = |r: &beside::Row| if stop { r.way } else { r.stop };
+                let after = rows.iter().skip(at).find_map(other);
+                after.or_else(|| rows.iter().take(at).rev().find_map(other))
+            }
+        }
+    }
+}
+
+/// The keys, while the columns have the focus. Elsewhere they are the map's, where Delete deletes
+/// the object itself.
+fn keys(ui: &egui::Ui, t: &Table<'_>, state: &mut State) -> (Option<Press>, Option<Ask>) {
+    use egui::{Key, Modifiers};
+    if !ui.memory(|m| m.has_focus(focus())) {
+        return (None, None);
+    }
+    let filter = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
+    ui.memory_mut(|m| m.set_focus_lock_filter(focus(), filter));
+    // Those with Alt first: egui takes Alt+↑ for ↑ too.
+    let all = [Press::Up, Press::Down, Press::Remove, Press::Sort];
+    let press = all.into_iter().find(|p| ui.input_mut(|i| i.consume_shortcut(&p.shortcut())));
+    if press.is_some() {
+        return (press, None);
+    }
+    let (first, last) = (t.chosen.first().copied(), t.chosen.last().copied());
+    if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::A)) {
+        let stop = first.is_some_and(|row| t.found.is_stop(row));
+        return (None, Some(Ask::All((0..t.members.len()).filter(|row| t.found.is_stop(*row) == stop).collect())));
+    }
+    let pressed = |key: &Key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, *key));
+    if pressed(&Key::Delete) {
+        return (Some(Press::Remove), None);
+    }
+    let Some(key) = [Key::ArrowUp, Key::ArrowDown, Key::ArrowLeft, Key::ArrowRight, Key::Home, Key::End].into_iter().find(pressed) else {
+        return (None, None);
+    };
+    // With Shift the first one chosen stays, and the other end moves.
+    let lead = if first.is_some_and(|row| row + 1 < state.slot) { first } else { last };
+    let Some(row) = t.step(key, lead) else { return (None, None) };
+    state.reveal = Some(row);
+    let across = matches!(key, Key::ArrowLeft | Key::ArrowRight);
+    let shift = !across && ui.input(|i| i.modifiers.shift);
+    (None, Some(Ask::Choose(row, if shift { Modifiers::SHIFT } else { Modifiers::NONE })))
 }
 
 /// The cells of a row: the role, the name and the line of a way, then the number, the role and the name
@@ -222,7 +314,9 @@ impl Panel {
             part
         };
         let say = |new: Option<Ask>, asked: &mut Option<Ask>| *asked = asked.take().or(new);
-        say(way_buttons(&mut part(ui, left, "way-buttons"), &table), &mut asked);
+        let (press, moved) = keys(ui, &table, &mut state);
+        say(moved, &mut asked);
+        say(way_buttons(&mut part(ui, left, "way-buttons"), &table, press), &mut asked);
         say(stop_buttons(&mut part(ui, right, "stop-buttons"), &table), &mut asked);
         say(columns(&mut part(ui, middle, "columns"), &table, &mut state), &mut asked);
         if table.wide {
@@ -240,6 +334,11 @@ impl Panel {
         // An edit needs the copy to itself.
         drop(editor);
         if let Some(asked) = asked {
+            // After a button or a member the keys are for the columns, until something else is clicked.
+            if !matches!(asked, Ask::Role(..)) {
+                ui.memory_mut(|m| m.request_focus(focus()));
+            }
+            ui.ctx().request_repaint();
             self.route_asked(ui.ctx(), route, &members, asked);
         }
     }
@@ -272,6 +371,10 @@ impl Panel {
             }
             Ask::Go(row) => {
                 state.choose(BTreeSet::from([row]));
+                return;
+            }
+            Ask::All(rows) => {
+                state.chosen.rows = rows;
                 return;
             }
             Ask::History(undo) => {
@@ -403,16 +506,21 @@ fn button(ui: &mut egui::Ui, icon: &str, title: &str, hint: &str, why: Option<&s
     workspace::icon(ui, icon, title, &format!("{title}\n{hint}"), false, why)
 }
 
-/// Left of the ways, in the order the plugin has them.
-fn way_buttons(ui: &mut egui::Ui, t: &Table<'_>) -> Option<Ask> {
+/// Left of the ways, in the order the plugin has them. `pressed` is the button whose key was pressed.
+fn way_buttons(ui: &mut egui::Ui, t: &Table<'_>, pressed: Option<Press>) -> Option<Ask> {
     let mut asked = None;
+    let keyed = |ui: &mut egui::Ui, key: Press, icon: &str, title: &str, hint: &str, why: Option<&str>| {
+        let hint = format!("{hint}\n{}", ui.ctx().format_shortcut(&key.shortcut()));
+        button(ui, icon, title, &hint, why) || pressed == Some(key) && why.is_none()
+    };
     let none = t.chosen.is_empty().then_some(tl!("Choose members in the columns first."));
     egui::ScrollArea::vertical().id_salt("way-buttons").show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 2.;
         for (up, icon, title) in [(true, "up", tl!("Move up")), (false, "down", tl!("Move down"))] {
             let stays = t.found.can_move(t.chosen, up);
             let why = none.or((!stays).then_some(tl!("They are at the end of their column.")));
-            if button(ui, icon, title, tl!("Moves the chosen members by one place."), why) {
+            let key = if up { Press::Up } else { Press::Down };
+            if keyed(ui, key, icon, title, tl!("Moves the chosen members by one place."), why) {
                 asked = Some(Ask::Shift(up));
             }
         }
@@ -436,10 +544,10 @@ fn way_buttons(ui: &mut egui::Ui, t: &Table<'_>) -> Option<Ask> {
             asked = Some(Ask::Reverse);
         }
         ui.separator();
-        if button(ui, "delete", tl!("Remove from the route"), tl!("The objects themselves stay."), none) {
+        if keyed(ui, Press::Remove, "delete", tl!("Remove from the route"), tl!("The objects themselves stay."), none) {
             asked = Some(Ask::Remove);
         }
-        if button(ui, "sort_ways", tl!("Sort the ways"), tl!("Puts all ways in an order with fewer gaps."), whole) {
+        if keyed(ui, Press::Sort, "sort_ways", tl!("Sort the ways"), tl!("Puts all ways in an order with fewer gaps."), whole) {
             asked = Some(Ask::Sort(None));
         }
         if button(ui, "zoom_sel", tl!("Show on the map"), tl!("Selects the chosen members on the map and zooms to them."), none) {
@@ -470,6 +578,9 @@ fn stop_buttons(ui: &mut egui::Ui, t: &Table<'_>) -> Option<Ask> {
 fn columns(ui: &mut egui::Ui, t: &Table<'_>, state: &mut State) -> Option<Ask> {
     let mut asked = None;
     ui.spacing_mut().item_spacing.y = 0.;
+    let whole = ui.max_rect();
+    let response = ui.interact(whole, focus(), egui::Sense::focusable_noninteractive());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, tl!("Ways and stops of the route")));
     let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), t.height), egui::Sense::hover());
     let titles = [tl!("Role"), tl!("Ways"), "", tl!("No."), tl!("Role"), tl!("Stops")];
     for (cell, title) in cells(head, t.wide).into_iter().zip(titles) {
@@ -480,19 +591,42 @@ fn columns(ui: &mut egui::Ui, t: &Table<'_>, state: &mut State) -> Option<Ask> {
     }
     ui.painter().hline(head.x_range(), head.bottom(), ui.visuals().widgets.noninteractive.bg_stroke);
     let mut area = egui::ScrollArea::vertical().id_salt(("route-members", state.route)).auto_shrink([false, false]);
-    if std::mem::take(&mut state.reveal) {
-        let first = t.chosen.first().copied();
-        let at = t.found.rows.iter().position(|r| first.is_some() && (r.way == first || r.stop == first)).unwrap_or(0);
-        area = area.vertical_scroll_offset(at.saturating_sub(2) as f32 * t.height);
+    if let Some(slot) = state.reveal.take()
+        && let Some(at) = t.found.rows.iter().position(|r| r.way == Some(slot) || r.stop == Some(slot))
+        && let Some(offset) = scroll_to(at as f32 * t.height, t.height, state.view)
+    {
+        area = area.vertical_scroll_offset(offset);
     }
-    area.show_rows(ui, t.height, t.found.rows.len(), |ui, range| {
+    let shown = area.show_rows(ui, t.height, t.found.rows.len(), |ui, range| {
         ui.spacing_mut().item_spacing.y = 0.;
         for at in range {
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), t.height), egui::Sense::hover());
             asked = row(ui, t, at, rect, &mut state.draft).or(asked.take());
         }
     });
+    state.view = (shown.state.clamped_offset().y, shown.inner_rect.height());
+    if response.has_focus() {
+        ui.painter().rect_stroke(whole, 0., ui.visuals().selection.stroke, egui::StrokeKind::Inside);
+    }
     asked
+}
+
+/// The offset that brings a row at `y` into view, `None` when it is: by one row from just outside it,
+/// and from further away with two rows above it.
+fn scroll_to(y: f32, height: f32, (top, room): (f32, f32)) -> Option<f32> {
+    let bottom = y + height;
+    if room >= height {
+        if y >= top && bottom <= top + room {
+            return None;
+        }
+        if bottom >= top && y < top {
+            return Some(y);
+        }
+        if y <= top + room && bottom > top + room {
+            return Some(bottom - room);
+        }
+    }
+    Some((y - 2. * height).max(0.))
 }
 
 fn row(ui: &mut egui::Ui, t: &Table<'_>, at: usize, rect: Rect, draft: &mut Option<(usize, String)>) -> Option<Ask> {
@@ -883,6 +1017,78 @@ pub(super) mod tests {
         h.run_steps(3);
         click(&mut h, "Reverse");
         assert_eq!((held(&h).as_str(), &h.state().route_editor.chosen.rows), ("12 11 1 2", &BTreeSet::from([2, 3])));
+    }
+
+    fn press(h: &mut Harness<'static, Panel>, modifiers: egui::Modifiers, key: egui::Key) -> Vec<usize> {
+        h.key_press_modifiers(modifiers, key);
+        h.run_steps(4);
+        h.state().route_editor.chosen.rows.iter().copied().collect()
+    }
+
+    #[test]
+    fn the_keys_of_the_columns_do_what_the_buttons_do() {
+        use egui::{Key, Modifiers};
+        let mut h = harness(&[11, 12, 13, 1, 2, 3], 1000.);
+        click(&mut h, "Street 1");
+        assert_eq!(press(&mut h, Modifiers::ALT, Key::ArrowDown), [4]);
+        assert_eq!(press(&mut h, Modifiers::ALT, Key::ArrowDown), [5]);
+        assert_eq!(held(&h), "11 12 13 2 3 1");
+        press(&mut h, Modifiers::ALT, Key::ArrowDown);
+        assert_eq!(held(&h), "11 12 13 2 3 1", "at the end of its column");
+        assert_eq!(press(&mut h, Modifiers::ALT, Key::ArrowUp), [4]);
+        assert_eq!(held(&h), "11 12 13 2 1 3");
+        press(&mut h, Modifiers::ALT, Key::End);
+        assert_eq!(held(&h), "11 12 13 1 2 3");
+        click(&mut h, "Stop 2");
+        press(&mut h, Modifiers::ALT, Key::Delete);
+        assert_eq!(held(&h), "11 13 1 2 3");
+        click(&mut h, "Street 3");
+        press(&mut h, Modifiers::NONE, Key::Delete);
+        assert_eq!(held(&h), "11 13 1 2");
+        press(&mut h, Modifiers::NONE, Key::Delete);
+        assert_eq!(held(&h), "11 13 1 2", "nothing is chosen");
+    }
+
+    #[test]
+    fn arrows_go_through_a_column_and_to_the_other() {
+        use egui::{Key, Modifiers};
+        let mut h = harness(&[11, 12, 13, 1, 2, 3], 1000.);
+        click(&mut h, "Street 1");
+        assert_eq!(press(&mut h, Modifiers::NONE, Key::ArrowUp), [3], "the stops are not above the ways");
+        assert_eq!(press(&mut h, Modifiers::NONE, Key::ArrowDown), [4]);
+        assert_eq!(press(&mut h, Modifiers::NONE, Key::ArrowRight), [1]);
+        assert_eq!(press(&mut h, Modifiers::NONE, Key::ArrowRight), [1]);
+        assert_eq!(press(&mut h, Modifiers::SHIFT, Key::ArrowDown), [1, 2]);
+        assert_eq!(press(&mut h, Modifiers::SHIFT, Key::ArrowUp), [1]);
+        assert_eq!(press(&mut h, Modifiers::SHIFT, Key::ArrowUp), [0, 1]);
+        assert_eq!(press(&mut h, Modifiers::COMMAND, Key::A), [0, 1, 2]);
+        assert_eq!(press(&mut h, Modifiers::NONE, Key::End), [2]);
+        assert_eq!(press(&mut h, Modifiers::NONE, Key::Home), [0]);
+        assert_eq!(press(&mut h, Modifiers::NONE, Key::ArrowLeft), [3]);
+        assert_eq!(held(&h), "11 12 13 1 2 3");
+    }
+
+    #[test]
+    fn keys_typed_in_a_role_stay_there() {
+        use egui::{Key, Modifiers};
+        let mut h = harness(&[11, 12, 1, 2], 1000.);
+        click(&mut h, "Stop 1");
+        h.get_by_label("Role of #2").click();
+        h.run_steps(2);
+        press(&mut h, Modifiers::NONE, Key::Delete);
+        press(&mut h, Modifiers::ALT, Key::ArrowDown);
+        assert_eq!(held(&h), "11 12 1 2");
+    }
+
+    #[test]
+    fn a_row_is_scrolled_to_only_when_it_is_out_of_view() {
+        let view = (100., 200.);
+        assert_eq!(scroll_to(100., 20., view), None);
+        assert_eq!(scroll_to(280., 20., view), None);
+        assert_eq!(scroll_to(80., 20., view), Some(80.));
+        assert_eq!(scroll_to(300., 20., view), Some(120.));
+        assert_eq!(scroll_to(600., 20., view), Some(560.));
+        assert_eq!(scroll_to(0., 20., (0., 0.)), Some(0.));
     }
 
     #[test]

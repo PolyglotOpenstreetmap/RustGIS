@@ -1234,6 +1234,30 @@ mod tests {
         click(&mut h, at);
         let panel = &h.state().osm_editor;
         assert_eq!((panel.id, panel.route_editor.route), (Some(ObjectId::Node(NodeId(1))), Some(9)));
+
+        // Delete is the columns' after a click there, and leaves the object on the map alone.
+        use egui_kittest::kittest::Queryable;
+        let members = |h: &Harness<'static, crate::RustGisApp>| {
+            let data = &h.state().osm_editor.editor.as_ref().expect("a copy").document().snapshot;
+            match data.get(ObjectId::Relation(9)).map(|o| &o.element) {
+                Some(Element::Relation { members, .. }) => members.len(),
+                _ => 0,
+            }
+        };
+        let before = members(&h);
+        if let Some(item) = h.state_mut().osm_editor.layout.item(layout::Which::Route) {
+            item.place = layout::Place::Float;
+        }
+        h.state_mut().osm_editor.route_editor.chosen.rows = [0].into();
+        h.run_steps(4);
+        h.get_by_label("Next gap").click();
+        h.run_steps(4);
+        let chosen = h.state().osm_editor.route_editor.chosen.rows.len();
+        assert!(h.ctx.memory(|m| m.has_focus(crate::osmeditor::route::focus())), "the columns have the keyboard");
+        key(&mut h, egui::Key::Delete, egui::Modifiers::NONE);
+        assert_eq!((members(&h), chosen), (before - 1, 1));
+        let panel = &h.state().osm_editor;
+        assert!(panel.question().is_none() && panel.id == Some(ObjectId::Node(NodeId(1))), "{}", panel.message);
     }
 
     /// Reversing says which tags turn and which to look at, before it is applied.
