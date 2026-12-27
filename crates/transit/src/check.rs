@@ -19,10 +19,13 @@ pub struct Finding {
     pub route: i64,
     /// Positions in the member list, in order. Empty for the relation itself.
     pub slots: Vec<usize>,
-    /// To be translated, with `{name}` for each of `args`.
+    /// To be translated.
     pub text: &'static str,
-    pub args: Vec<(&'static str, String)>,
+    /// The values it is about: names, refs, keys. Often empty.
+    pub detail: String,
     pub fix: Option<Fix>,
+    /// Several corrections of which one has to be picked, each with what tells it apart.
+    pub choices: Vec<(String, Fix)>,
 }
 
 /// Which of the optional checks run.
@@ -44,6 +47,8 @@ pub struct Fix {
     route: i64,
     /// The members when the route was checked.
     seen: Vec<Member>,
+    /// What it does, to be translated.
+    pub what: &'static str,
     recipe: Recipe,
 }
 
@@ -106,18 +111,30 @@ fn complete(data: &Snapshot, members: &[Member]) -> bool {
 pub fn check(data: &Snapshot, routes: Option<&BTreeSet<i64>>, options: Options, go: &dyn Fn() -> bool) -> Option<Report> {
     let mut report = Report::default();
     let mut leisure: BTreeMap<(&str, Vec<ObjectId>), i64> = BTreeMap::new();
-    for object in data.objects() {
+    // Named routes are looked up; else all objects are gone through.
+    let named = routes.map(|r| r.iter().filter_map(|id| data.get(ObjectId::Relation(*id))).collect::<Vec<_>>());
+    let all = named.is_none().then(|| data.objects());
+    for object in named.into_iter().flatten().chain(all.into_iter().flatten()) {
         let Element::Relation { id, members } = &object.element else { continue };
-        if routes.is_some_and(|r| !r.contains(id)) || live(data, object.id()).is_none() || !is(object, "type", "route") {
+        if live(data, object.id()).is_none() || !is(object, "type", "route") {
             continue;
         }
         if let Some(kind @ ("bicycle" | "foot" | "horse")) = tag(object, "route") {
             let mut same: Vec<ObjectId> = members.iter().map(|m| m.target).collect();
             same.sort_unstable();
             if let (false, Some(first)) = (same.is_empty(), leisure.insert((kind, same), *id)) {
-                let text = "Route {other} of the same kind has identical members";
-                let args = vec![("other", first.to_string())];
-                report.findings.push(Finding { test: 31, level: Level::Warning, route: *id, slots: vec![], text, args, fix: None });
+                let text = "Another route of the same kind has identical members";
+                let detail = format!("relation {first}");
+                report.findings.push(Finding {
+                    test: 31,
+                    level: Level::Warning,
+                    route: *id,
+                    slots: vec![],
+                    text,
+                    detail,
+                    fix: None,
+                    choices: vec![],
+                });
             }
             continue;
         }
@@ -149,7 +166,7 @@ pub fn check(data: &Snapshot, routes: Option<&BTreeSet<i64>>, options: Options, 
         route.stop_nodes(&mut report.findings);
         route.tags(&mut report.findings);
         route.lines(&mut report.findings);
-        route.order(&mut report.findings);
+        route.order(go, &mut report.findings);
         route.ends(options, &mut report.findings);
         report.findings[start..].sort_by(|a, b| (a.test, &a.slots).cmp(&(b.test, &b.slots)));
     }
@@ -158,7 +175,7 @@ pub fn check(data: &Snapshot, routes: Option<&BTreeSet<i64>>, options: Options, 
 
 impl<'a> Route<'a> {
     pub(crate) fn finding(&self, test: u8, level: Level, slots: Vec<usize>, text: &'static str) -> Finding {
-        Finding { test, level, route: self.id, slots, text, args: vec![], fix: None }
+        Finding { test, level, route: self.id, slots, text, detail: String::new(), fix: None, choices: vec![] }
     }
 
     fn roads(&self, out: &mut Vec<Finding>) {
@@ -239,7 +256,8 @@ impl<'a> Route<'a> {
                 }
                 if is(o, "public_transport", "platform") && on_road && seen.insert(target) {
                     let mut finding = self.finding(9, Level::Warning, vec![slot], "Platform should not be part of a way");
-                    finding.fix = Some(self.fix(Recipe::StopPosition(slot)));
+                    finding.fix =
+                        Some(self.fix("Makes the platform a stop position, with the role stop in its routes", Recipe::StopPosition(slot)));
                     out.push(finding);
                 }
             }
@@ -253,8 +271,8 @@ impl<'a> Route<'a> {
     }
 
     fn tags(&self, out: &mut Vec<Finding>) {
-        let first = "The name of the first stop does not match the \"from\" tag of the route: {stop}, {tag}";
-        let last = "The name of the last stop does not match the \"to\" tag of the route: {stop}, {tag}";
+        let first = "The name of the first stop does not match the \"from\" tag of the route";
+        let last = "The name of the last stop does not match the \"to\" tag of the route";
         for (visit, key, text) in [(self.stops.visits.first(), "from", first), (self.stops.visits.last(), "to", last)] {
             let (Some(visit), Some(value)) = (visit, tag(self.object, key)) else { continue };
             let at = sources(visit);
@@ -272,14 +290,14 @@ impl<'a> Route<'a> {
             };
             if let (Some(name), false) = (names.first(), names.iter().any(|n| same(n))) {
                 let mut finding = self.finding(21, Level::Warning, at.iter().map(|s| s.0).collect(), text);
-                finding.args = vec![("stop", (*name).to_owned()), ("tag", value.to_owned())];
+                finding.detail = format!("{name} / {value}");
                 out.push(finding);
             }
         }
     }
 
-    pub(crate) fn fix(&self, recipe: Recipe) -> Fix {
-        Fix { route: self.id, seen: self.members.to_vec(), recipe }
+    pub(crate) fn fix(&self, what: &'static str, recipe: Recipe) -> Fix {
+        Fix { what, route: self.id, seen: self.members.to_vec(), recipe }
     }
 }
 
@@ -308,6 +326,10 @@ fn stop_tags(o: &Object) -> bool {
 }
 
 impl Fix {
+    pub fn route(&self) -> i64 {
+        self.route
+    }
+
     /// The edits on the snapshot of now. Refused when the route has other members than it had.
     pub fn edits(&self, data: &Snapshot) -> Result<Vec<Edit>, String> {
         let changed = || "The route changed since it was checked. Check it again.".to_owned();

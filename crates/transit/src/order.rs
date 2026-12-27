@@ -171,11 +171,11 @@ impl<'a> Route<'a> {
         Some(members)
     }
 
-    fn members_fix(&self, members: Vec<Member>, sorted: bool) -> Option<crate::check::Fix> {
-        Some(self.fix(Recipe::Members { members, sorted }))
+    pub(crate) fn members_fix(&self, what: &'static str, members: Vec<Member>, sorted: bool) -> Option<crate::check::Fix> {
+        Some(self.fix(what, Recipe::Members { members, sorted }))
     }
 
-    pub(crate) fn order(&self, out: &mut Vec<Finding>) {
+    pub(crate) fn order(&self, go: &dyn Fn() -> bool, out: &mut Vec<Finding>) {
         let ways = &self.travel.ways;
         let gaps = self.travel.gaps.len();
         let tagged = is(self.object, "fixme:relation", "order members");
@@ -196,13 +196,17 @@ impl<'a> Route<'a> {
         }
         let fix = sorted.as_ref().and_then(|((left, ..), order)| {
             let new: Vec<usize> = order.iter().filter_map(|i| slots.get(*i).copied()).collect();
-            self.members_fix(self.reordered(&slots, &new)?, *left == 0)
+            self.members_fix("Sorts the ways of the route", self.reordered(&slots, &new)?, *left == 0)
         });
         if tagged {
             let mut finding =
                 self.finding(18, Level::Warning, vec![], "Route needs to be sorted: it has the tag fixme:relation=order members");
             // Without gaps only the tag is left to take away.
-            finding.fix = if gaps == 0 { self.members_fix(self.members.to_vec(), true) } else { fix.clone() };
+            finding.fix = if gaps == 0 {
+                self.members_fix("Removes the tag: the ways are in order", self.members.to_vec(), true)
+            } else {
+                fix.clone()
+            };
             out.push(finding);
         }
         let at_gaps = || self.travel.gaps.iter().filter_map(|i| slots.get(*i).copied()).collect::<Vec<_>>();
@@ -216,7 +220,7 @@ impl<'a> Route<'a> {
             finding.fix = fix;
             out.push(finding);
         } else {
-            self.gaps(out);
+            self.gaps(go, out);
         }
         if gaps == 0
             && let Some(passes) = self.passes(&self.travel, &beside)
@@ -226,8 +230,9 @@ impl<'a> Route<'a> {
     }
 
     /// Gaps that sorting doesn't close.
-    fn gaps(&self, out: &mut Vec<Finding>) {
+    fn gaps(&self, go: &dyn Fn() -> bool, out: &mut Vec<Finding>) {
         let ways = &self.travel.ways;
+        let mut open = vec![];
         for &gap in &self.travel.gaps {
             let (Some(before), Some(after)) = (gap.checked_sub(1).and_then(|i| ways.get(i)), ways.get(gap)) else { continue };
             // The nodes the route comes to and goes on from.
@@ -252,7 +257,7 @@ impl<'a> Route<'a> {
                 if linking.len() == 1 {
                     let mut members = self.members.to_vec();
                     members.insert(after.slot, Member { target: ObjectId::Way(*first), role: Some(String::new()) });
-                    finding.fix = self.members_fix(members, false);
+                    finding.fix = self.members_fix("Adds the missing way", members, false);
                 }
                 out.push(finding);
                 continue;
@@ -268,10 +273,13 @@ impl<'a> Route<'a> {
                 let slots: Vec<usize> = spare.iter().filter_map(|i| ways.get(*i)).map(|w| w.slot).collect();
                 let left = self.members.iter().enumerate().filter(|(i, _)| !slots.contains(i)).map(|(_, m)| m.clone()).collect();
                 let mut finding = self.finding(33, Level::Warning, slots, text);
-                finding.fix = self.members_fix(left, false);
+                finding.fix = self.members_fix("Removes those ways from the route", left, false);
                 out.push(finding);
+            } else {
+                open.push(gap);
             }
         }
+        self.legs(&open, go, out);
     }
 
     /// Whether the route's vehicles can drive a way from one of `from` to one of `to`.
@@ -324,7 +332,7 @@ impl<'a> Route<'a> {
             apart.sort_unstable();
             let mut finding =
                 self.finding(35, Level::Warning, apart, "Stop position and platform of a stop are not next to each other in the route");
-            finding.fix = self.reordered(&slots, &order.concat()).and_then(|m| self.members_fix(m, false));
+            finding.fix = self.reordered(&slots, &order.concat()).and_then(|m| self.members_fix("Puts the stops in order", m, false));
             out.push(finding);
             return;
         }
@@ -358,7 +366,7 @@ impl<'a> Route<'a> {
             }
             order.sort_by(|a, b| a.0.total_cmp(&b.0));
             let order: Vec<usize> = order.into_iter().flat_map(|(_, s)| s).copied().collect();
-            finding.fix = self.reordered(&slots, &order).and_then(|m| self.members_fix(m, false));
+            finding.fix = self.reordered(&slots, &order).and_then(|m| self.members_fix("Puts the stops in order", m, false));
         }
         out.push(finding);
     }
@@ -422,7 +430,7 @@ impl<'a> Route<'a> {
                 if let Some(add) = near.iter().find(joins).or(near.first()) {
                     let mut members = self.members.to_vec();
                     members.insert(way.slot + usize::from(last), Member { target: ObjectId::Way(add.way), role: Some(String::new()) });
-                    finding.fix = self.members_fix(members, false);
+                    finding.fix = self.members_fix("Adds the way of the stop", members, false);
                 }
                 out.push(finding);
                 continue;
@@ -461,8 +469,8 @@ impl<'a> Route<'a> {
             .map(|(slot, _)| slot)
             .collect();
         if !lacking.is_empty() {
-            let mut finding = self.finding(23, Level::Warning, lacking, "The route_ref of these stops doesn't have the route's ref: {ref}");
-            finding.args = vec![("ref", tag(self.object, "ref").unwrap_or_default().to_owned())];
+            let mut finding = self.finding(23, Level::Warning, lacking, "The route_ref of a stop doesn't have the route's ref");
+            finding.detail = tag(self.object, "ref").unwrap_or_default().to_owned();
             out.push(finding);
         }
         let masters: BTreeSet<ObjectId> = self.data.parents(self.object.id()).map(|p| p.parent).collect();
@@ -482,9 +490,8 @@ impl<'a> Route<'a> {
             let refs = self.object.tags.iter().filter(|(k, _)| k.starts_with("ref:"));
             keys.extend(refs.filter(|(k, v)| differs(Some(v), tag(master, k))).map(|(k, _)| k.as_str()));
             if let (false, ObjectId::Relation(id)) = (keys.is_empty(), master.id()) {
-                let mut finding =
-                    self.finding(37, Level::Warning, vec![], "Route in the route_master of another line: {master} differs in {keys}");
-                finding.args = vec![("master", id.to_string()), ("keys", keys.join(", "))];
+                let mut finding = self.finding(37, Level::Warning, vec![], "Route in the route_master of another line");
+                finding.detail = format!("relation {id}: {}", keys.join(", "));
                 out.push(finding);
             }
         }
@@ -500,7 +507,7 @@ fn open(way: &Way<'_>, direction: Direction, mode: Mode) -> bool {
 }
 
 /// What stands beside the road: the platform when there is one.
-fn ground(evidence: Evidence<'_>) -> ObjectId {
+pub(crate) fn ground(evidence: Evidence<'_>) -> ObjectId {
     match evidence {
         Evidence::Stop(s) | Evidence::Platform(s) => s.member.target,
         Evidence::Pair { platform, .. } => platform.member.target,
@@ -584,6 +591,69 @@ mod tests {
         // Stops out of order, and past the end of the ways.
         fixed("11 14 13 15 1 2 3 4 5", END, &[34], "11 13 14 15 1 2 3 4 5")?;
         fixed("11 13 15 1 2 3 4", END, &[32], "11 13 15 1 2 3 4 5")?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_gap_between_two_stops_takes_the_ways_of_another_route_or_the_roads() -> Result<(), String> {
+        // Two ways are missing: over the loaded roads.
+        fixed("11 15 1 2 5", END, &[11], "11 15 1 2 3 4 5")?;
+        // Another route goes by way of 7 between the same stops.
+        let road = "<node id='8' lat='0.001' lon='0.0045'/><way id='7'><nd ref='3'/><nd ref='8'/><tag k='highway' v='primary'/></way><way id='8'><nd ref='8'/><nd ref='5'/><tag k='highway' v='primary'/></way>";
+        let other = |id: i64, ways: &str| {
+            let ways: String = ways.split(' ').map(|w| format!("<member type='way' ref='{w}' role=''/>")).collect();
+            format!(
+                "<relation id='{id}'><member type='node' ref='11' role='platform'/><member type='node' ref='15' role='platform'/>{ways}<tag k='type' v='route'/><tag k='route' v='bus'/><tag k='ref' v='{id}'/><tag k='public_transport:version' v='2'/></relation>"
+            )
+        };
+        let same = other(30, "1 2 3 4 5");
+        fixed("11 15 1 2 5", &format!("</relation>{same}"), &[11], "11 15 1 2 3 4 5")?;
+        let doc = street("11 15 1 2 5", &format!("</relation>{road}{same}{}{}", other(31, "1 2 7 8 5"), other(32, "1 2 7 8 5")))?;
+        let found = report(&doc.snapshot)?.findings;
+        let twelve: Vec<_> = found.iter().filter(|f| f.route == 9).collect();
+        assert_eq!(twelve.iter().map(|f| f.test).collect::<Vec<_>>(), [12], "{found:?}");
+        assert_eq!(twelve[0].choices.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["31, 32", "30"]);
+        assert_eq!(twelve[0].detail, "S1 → S5");
+        assert!(twelve[0].fix.is_none());
+        let mut editor = Editor::new(doc)?;
+        editor.apply(twelve[0].choices[0].1.edits(&editor.document().snapshot)?)?;
+        assert_eq!(members(&editor.document().snapshot), "11 15 1 2 7 8 5");
+        // Nothing leads there.
+        let alone = "</relation><node id='40' lat='1' lon='1'/><node id='41' lat='1' lon='1.001'/><way id='40'><nd ref='40'/><nd ref='41'/><tag k='highway' v='primary'/></way>";
+        let found = report(&street("11 15 1 2 40 40 40 5", alone)?.snapshot)?.findings;
+        assert!(found.iter().all(|f| f.test != 13), "a way round by the roads: {found:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_stop_where_two_ways_meet_keeps_its_own_way() -> Result<(), String> {
+        // The second stop is on the last way of the gap in the other routes, and here on the way after it.
+        let mut text = String::from("<osm version='0.6'>");
+        for n in 1..=7 {
+            let lat = if n == 7 { 0.001 } else { 0. };
+            text += &format!("<node id='{n}' lat='{lat}' lon='0.00{n}'><tag k='name' v='S{n}'/></node>");
+        }
+        for (id, a, b) in [(1, 1, 2), (2, 2, 3), (3, 3, 4), (4, 4, 5), (5, 5, 6), (6, 2, 7), (7, 7, 4)] {
+            text += &format!("<way id='{id}'><nd ref='{a}'/><nd ref='{b}'/><tag k='highway' v='primary'/></way>");
+        }
+        for (id, ways) in [(9, "1 4 5"), (10, "1 2 3 4 5"), (11, "1 6 7 4 5"), (12, "1 6 7 4 5")] {
+            let stops: String = [2, 4, 6].map(|n| format!("<member type='node' ref='{n}' role='stop'/>")).concat();
+            let ways: String = ways.split(' ').map(|w| format!("<member type='way' ref='{w}' role=''/>")).collect();
+            text += &format!(
+                "<relation id='{id}'>{stops}{ways}<tag k='type' v='route'/><tag k='route' v='bus'/><tag k='ref' v='{id}'/><tag k='public_transport:version' v='2'/></relation>"
+            );
+        }
+        text += "</osm>";
+        let doc = xml::read(text.as_bytes()).map_err(|e| e.to_string())?;
+        let found = report(&doc.snapshot)?.findings;
+        let gap: Vec<_> = found.iter().filter(|f| f.route == 9 && f.test == 12).collect();
+        assert_eq!(gap.len(), 1, "{found:?}");
+        assert_eq!(gap[0].choices.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["11, 12", "10"]);
+        for (choice, after) in gap[0].choices.iter().zip(["2 4 6 1 6 7 4 5", "2 4 6 1 2 3 4 5"]) {
+            let mut editor = Editor::new(xml::read(text.as_bytes()).map_err(|e| e.to_string())?)?;
+            editor.apply(choice.1.edits(&editor.document().snapshot)?)?;
+            assert_eq!(members(&editor.document().snapshot), after);
+        }
         Ok(())
     }
 

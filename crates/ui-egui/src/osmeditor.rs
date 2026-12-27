@@ -97,7 +97,9 @@ enum Done {
     Stops(stops::Report),
     Lines(Vec<transit::Row>),
     /// What a check found, and whether its rules were the mapper's own.
-    Validated(rustgis_osm_editor::mapcss::Report, Option<Arc<rustgis_osm_editor::mapcss::Sheet>>),
+    Validated(rustgis_osm_editor::mapcss::Report, Option<Arc<rustgis_osm_editor::mapcss::Sheet>>, rustgis_transit::check::Report),
+    /// Some routes checked again.
+    Routes(std::collections::BTreeSet<i64>, rustgis_transit::check::Report),
     Authorized(rustgis_osm_editor::api::Account),
     Uploaded(rustgis_osm_editor::api::Receipt),
     Incoming(xml::Document),
@@ -391,9 +393,14 @@ impl Panel {
                         self.lines_read(rows);
                     }
                 }
-                Ok(Ok(Done::Validated(report, sheet))) => {
+                Ok(Ok(Done::Routes(routes, report))) => {
                     if !job.cancel.load(Ordering::Relaxed) {
-                        self.validated(report, sheet);
+                        self.validation.routes_checked(&routes, report);
+                    }
+                }
+                Ok(Ok(Done::Validated(report, sheet, routes))) => {
+                    if !job.cancel.load(Ordering::Relaxed) {
+                        self.validated(report, sheet, routes);
                     }
                 }
                 Ok(Ok(Done::Authorized(account))) => {

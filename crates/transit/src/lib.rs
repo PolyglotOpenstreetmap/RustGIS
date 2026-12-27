@@ -1,5 +1,6 @@
 //! Public transport routes in OpenStreetMap: what is wrong with one and how to put it right.
 //! It reads a snapshot and proposes ordinary edits. See doc/PTCHECKS.md.
 pub mod check;
+mod leg;
 mod order;
 pub mod travel;

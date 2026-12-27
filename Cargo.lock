@@ -5698,6 +5698,7 @@ dependencies = [
  "rustgis-osm-editor",
  "rustgis-plugins",
  "rustgis-tiles",
+ "rustgis-transit",
  "rustix 1.1.6",
  "serde",
  "serde_json",

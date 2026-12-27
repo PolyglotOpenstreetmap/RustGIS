@@ -47,6 +47,9 @@ nodes, so a roundabout needs no split. Where the route could run either way noth
 | 10 | [Placement](PTROADS.md#placement) finds no way of the route at the stop, or only one more than 30 m away while a road the route doesn't have is at less than half that. For the first and the last stop this is 32 |
 | 4 | There are gaps and sorting closes all of them |
 | 6, 7 | The first or last way has no stop position; it has one that isn't at an end of the way. Optional |
+| 11 | A stretch between two stops has a gap that 4, 19, 20 and 33 don't settle, and there is one correction |
+| 12 | The same with up to five to choose from |
+| 13 | The same without any, or a gap before the first or after the last stop |
 | 18 | `fixme:relation=order members` |
 | 19 | Sorting closes some of the gaps |
 | 20 | Sorting doesn't help, and a loaded road the mode may drive that way joins both sides of the gap. With several there is no fix |
@@ -71,7 +74,21 @@ against a oneway is proposed, and only when it has fewer gaps than the route has
 This puts back a way or a block of ways that is out of place. A route shuffled at random that crosses
 or repeats itself is often sorted only in part, and test 19 says so.
 
+## Between two stops
+
+A stretch runs from the way of one stop to the way of the next that has one. The corrections are,
+in this order:
+
+1. The ways of loaded routes of the same mode that stop at the same stops one after the other and
+   have no gap there. The same ways count once; what most routes take comes first.
+   A stop where two ways meet can be on the one there and on the other here; then its own way stays.
+2. Without those, the shortest [path](PTROADS.md#paths) of at most 10 km from where the route breaks off to where
+   it goes on, and else from the one stop to the other.
+
+One is only offered when the route has fewer gaps with it. A path that needs a way split first, or
+that breaks a turn restriction, isn't offered.
+
 ## Not yet
 
-11 to 13 (between two stops), 14 to 17 (stop areas), 24 to 26 (GPX), 27 to 29 (GTFS), and 30 (gaps in
+14 to 17 (stop areas), 24 to 26 (GPX), 27 to 29 (GTFS), and 30 (gaps in
 bicycle, foot and horse routes).
