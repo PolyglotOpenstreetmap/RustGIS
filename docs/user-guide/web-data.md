@@ -636,6 +636,25 @@ rustgis-cli run --cmd 'osm.download={"bbox":[7.44,46.944,7.456,46.952],"preset":
 Both reach the network: the [AI Assistant](assistant.md) asks before it runs them, and plugins need
 the network permission. OpenStreetMap data is © OpenStreetMap contributors (ODbL).
 
+### Checking public transport routes
+
+`osm.checkRoutes` checks the public transport routes in an OpenStreetMap XML file (`.osm`), as JOSM
+or Overpass saves it, by the numbers of JOSM's PT Assistant plugin: gaps, roads the vehicle may not
+use, stops without a way or out of order, roles and tags. It is for scripts and the command line; the
+OSM editor's Validation panel does the same checks and can put things right. The file is never
+changed and no layer is added.
+
+```sh
+rustgis-cli run --cmd 'osm.checkRoutes={"path":"routes.osm"}'
+rustgis-cli run --cmd 'osm.checkRoutes={"path":"routes.osm","routes":[13508],"ends":false}'
+```
+
+The answer lists each finding with its check number, the route, a message and the members it is about,
+by their place in the member list, and `counts` has the number of findings by check. `"routes"` checks
+only those relations. `"ends": false` leaves out checks 6 and 7, which ask for a stop position at both
+ends. Routes that aren't wholly in the file, those without `public_transport:version=2` and those on
+demand (`bus=on_demand`) are not checked: the answer lists them and a notice says so.
+
 ## NASA
 
 NASA's data comes two ways: **NASA Earthdata…** adds imagery that NASA serves as map tiles, and

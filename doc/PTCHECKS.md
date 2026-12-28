@@ -10,13 +10,13 @@ and changes nothing.
 
 ## Which routes
 
-A `type=route` relation with a public transport mode and `public_transport:version=2`, but not
-`bus=on_demand`, which has no fixed way. Two kinds are left out and listed in the report, never
-passed over in silence:
+A `type=route` relation with a public transport mode and `public_transport:version=2`. Three
+kinds are left out and listed in the report, never passed over in silence:
 
 - **incomplete**: a member isn't loaded, or a way lacks a node or a node its position. A check would call
   what isn't loaded an error.
 - **other version**: a public transport route without `public_transport:version=2`.
+- **on demand**: `bus=on_demand`, which has no fixed way.
 
 ## Findings
 
@@ -56,7 +56,7 @@ nodes, so a roundabout needs no split. Where the route could run either way noth
 | 33 | The same without such a road, and there are fewer gaps without one or two ways next to it. Never the first or last way, nor the only way at a stop |
 | 21 | `from` or `to` isn't the name of the first or last stop, in any language, nor contained in it or it in them |
 | 22 | The first or last stop is on the route but not on its first or last way. Not beside 21, nor while the ways are unsorted |
-| 23 | A stop has a `route_ref` without the route's `ref`. A ref too many isn't reported, as the other routes may not be loaded |
+| 23 | A stop has a `route_ref`, or one of an operator such as `route_ref:De_Lijn`, and none of them has the route's `ref`. Shown as "Other", not as a warning. A ref too many isn't reported, as the other routes may not be loaded |
 | 31 | Two bicycle, foot or horse routes of one kind have the same members |
 | 32 | As 10, for the first and the last stop. The fix adds the nearest road, by preference one that joins the route |
 | 34 | The route has no gaps and passes stops in another order. A stop counts as passed on every way within 30 m; 20 m back is still in order |
@@ -133,6 +133,13 @@ After a click on a member the columns have the keyboard, until something else is
 | ↑, ↓, Home, End | chooses another member of the column, in the order shown, with Shift more of them |
 | ←, → | goes to the ways or the stops |
 | Ctrl+A (Cmd+A on macOS) | chooses the whole column |
+
+## On the command line
+
+`osm.checkRoutes` runs the same checks on an `.osm` file and answers with JSON, for scripts, Python and MCP;
+the [user guide](../docs/user-guide/web-data.md#checking-public-transport-routes) shows how. It uses
+the numbers above, and members count from 1. It proposes the fixes by name only: making them is
+for the editor.
 
 ## Not yet
 

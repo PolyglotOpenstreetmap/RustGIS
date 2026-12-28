@@ -2538,6 +2538,17 @@ fn sync_state_said(app: &mut RustGisApp, landed: Landed) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn route_check_said(app: &mut RustGisApp, landed: Landed) {
+    let Landed::Ran(Ok(v)) = landed else { return };
+    let checked = v.get("checked").and_then(Value::as_u64).unwrap_or(0);
+    let found =
+        v.get("counts").and_then(Value::as_object).into_iter().flat_map(|counts| counts.values()).filter_map(Value::as_u64).sum::<u64>();
+    let text =
+        i18n::fmt("Routes checked: {checked}, findings: {found}", &[("checked", &checked.to_string()), ("found", &found.to_string())]);
+    app.session.notify(text, false);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn label_report_said(app: &mut RustGisApp, landed: Landed) {
     let Landed::Ran(Ok(v)) = landed else { return };
     let layers = v.get("layers").and_then(Value::as_array);
@@ -5730,6 +5741,11 @@ impl RustGisApp {
             if id == "labels.report" {
                 let params = if params.is_null() { json!({}) } else { params };
                 return readjob::run_then(self, "labels.report", params, Some(label_report_said));
+            }
+            // Reading and checking an OSM file grows with the file.
+            if id == "osm.checkRoutes" {
+                let params = if params.is_null() { json!({}) } else { params };
+                return readjob::run_then(self, "osm.checkRoutes", params, Some(route_check_said));
             }
         }
         // While a project is read to open, the one it replaces doesn't change: what changed would

@@ -687,6 +687,7 @@ fn called<'a>(command: &str, what: &'a str) -> &'a str {
         (true, "analysis.route") => tl_raw!("Network Analysis"),
         (true, "analysis.simulate") => tl_raw!("Simulation"),
         (true, "labels.report") => tl_raw!("Label Report"),
+        (true, "osm.checkRoutes") => tl_raw!("Check Public Transport Routes"),
         (true, "layer.sizeBy") => tl_raw!("Size by Field"),
         (true, "layer.zoomTo") => tl_raw!("Zoom To Layer"),
         (true, "map.zoomFull") => tl_raw!("Full Extent"),

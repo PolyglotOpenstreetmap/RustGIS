@@ -464,6 +464,12 @@ pub fn read_from(input: impl BufRead, cancel: &AtomicBool) -> Result<Document> {
     read_with(input, MAX_COPY_BYTES, &mut None, Some(cancel), true)
 }
 
+/// [`read_lenient`] of a file as it is read, up to [`MAX_COPY_BYTES`], for work that looks at the
+/// objects and writes nothing. Setting `cancel` stops the read with an error.
+pub fn read_lenient_from(input: impl BufRead, cancel: &AtomicBool) -> Result<(Document, Lenient)> {
+    lenient(input, MAX_COPY_BYTES, Some(cancel))
+}
+
 /// Parse a snapshot for inspection, up to [`MAX_BYTES`], keeping what [`read`] keeps and counting
 /// the rest instead of refusing it: coordinates past seven decimals are rounded (JOSM), and
 /// unknown elements, attributes and text are left out (Overpass `<note>` and `<meta>`, JOSM
@@ -471,8 +477,12 @@ pub fn read_from(input: impl BufRead, cancel: &AtomicBool) -> Result<Document> {
 /// Still refused: a DTD, namespaces, duplicate identities, unreadable numbers and a node with
 /// one coordinate. [`write`] refuses the document when any count is not zero.
 pub fn read_lenient(bytes: &[u8]) -> Result<(Document, Lenient)> {
+    lenient(bytes, MAX_BYTES, None)
+}
+
+fn lenient(input: impl BufRead, limit: usize, cancel: Option<&AtomicBool>) -> Result<(Document, Lenient)> {
     let mut lax = Some(Lenient::default());
-    let mut doc = read_with(bytes, MAX_BYTES, &mut lax, None, false)?;
+    let mut doc = read_with(input, limit, &mut lax, cancel, false)?;
     let lenient = lax.unwrap_or_default();
     doc.lossy = lenient != Lenient::default();
     Ok((doc, lenient))

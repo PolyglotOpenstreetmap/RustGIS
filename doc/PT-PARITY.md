@@ -50,6 +50,7 @@ Status: **–** not started, **part** partly there, **done**.
 | 2 | Relation editor tab "Ways and Stops": roles, sort, sort below, reverse, add the selection per column | done, as the route editor |
 | 2 | Relation editor: buttons for the first and the last stop, and opening at the end where the ways are wrong | done |
 | 2 | Add the ways next to the stops, from the loaded ways (download: phase 5) | part |
+| 2 | Check a file from the command line (not in the plugin) | done |
 | 2 | Compare lines, `ref` and mode of a route with its route master | part |
 | 3 | Style: validation and direction | – |
 | 3 | Style: network levels | – |

@@ -48,6 +48,7 @@ pub mod layout;
 pub mod navigate;
 pub mod nldi;
 pub mod notebook;
+mod osm_routes;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod packages;
 pub mod pg;
@@ -164,6 +165,7 @@ pub fn all() -> Vec<CommandSpec> {
     v.extend(stac_download::commands());
     v.extend(stac_mosaic::commands());
     v.extend(portals::commands());
+    v.push(osm_routes::command());
     v.extend(catalogs::commands());
     v.extend(webdata::commands());
     v.extend(embeddings::commands());
