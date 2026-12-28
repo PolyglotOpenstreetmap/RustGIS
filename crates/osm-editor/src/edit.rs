@@ -3,6 +3,7 @@ use rustgis_data::osm::model::{Action, Element, Member, NodeId, Object, ObjectId
 use rustgis_data::osm::{tags, xml::Document};
 use std::collections::BTreeMap;
 
+#[derive(Clone, Debug, PartialEq)]
 pub enum Edit {
     Tag(ObjectId, String, Option<String>),
     ResolveDuplicates(ObjectId, String, Option<String>),

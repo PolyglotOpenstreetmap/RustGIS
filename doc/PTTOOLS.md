@@ -1,0 +1,72 @@
+# Tools for routes and stops
+
+What the tools in **Route tools** of the route editor and in **Customize stop** do. They come from the
+public description of the JOSM plugin PT Assistant and are written new; see
+[PT-ORIGIN.md](PT-ORIGIN.md). Code: `crates/transit/src/line.rs`, `missing.rs` and `stop.rs`.
+
+Rules for all of them:
+- Each is one undo step, all of it or nothing, and changes only the working copy.
+- They look at what is loaded. An opposite direction or a route master that is on OpenStreetMap but
+  isn't loaded can't be seen, and would be made a second time.
+- They refuse a route with members that aren't loaded where these would be needed.
+- What they leave out or can't tell is counted in the message.
+
+## Convert to version 2
+
+- Stops first in their order, then the ways. What is a stop is told by its role or its tags. A stop
+  position gets the role `stop` and a platform or a `highway=bus_stop` the role `platform`, with
+  `_entry_only` and `_exit_only` kept.
+- Sets `public_transport:version=2`, and `from` and `to` from the first and the last stop where they
+  are missing. A name without an arrow becomes `Bus 7: A => B`, with the word for the vehicle the name
+  had and the arrow that most loaded routes have.
+- A route with `forward` and `backward` roles has both directions in one relation. It keeps the way out
+  and a second relation is made for the way back, in the same route master. Where the directions run
+  apart, the ways of each are followed from where they part to where they meet. Ways neither passes,
+  and stops without a direction, go in both and are counted.
+
+## Create the opposite direction
+
+- `from`, `to` and `via` are turned round, and the name with them. Tags about one direction (notes,
+  `gtfs:*`, distance, names in other languages) aren't copied.
+- For each stop the nearest of the same name within 200 m that the route doesn't have. A stop without
+  one is left out and counted; the first and the last stop are used for both directions then.
+- The ways in reverse. Oneway roads that can't be driven back are left out, so that the checks show a
+  gap there.
+- Refused when a route of the line with these ends is loaded already.
+
+## Put the line in a route master
+
+- Routes of one line have the same mode and `ref`, no different `network` or `operator`, and at least one
+  of those two the same.
+- The loaded route master of the line is used, or one is made with the tags all the routes share.
+  Refused when several are loaded.
+
+## Add the stops it passes
+
+- Stops within 20 m of a way of the route, unless another road is nearer. Platforms, stop positions or
+  both, as the route has them. A stop tagged for other vehicles only is left out.
+- Only on the side where one gets on. The side vehicles drive on is told by the platforms of the route,
+  and of the other loaded routes when it has too few. Where the direction isn't known both sides are
+  added and counted.
+- An object with the name of a stop the route has within 60 m, or one without a name within 20 m, is
+  taken for that stop.
+- Those added are chosen in the list. A route may pass a stop without serving it, so they need a look.
+
+Measured on two De Lijn files: with all stops but the first and the last taken out of 90 complete
+routes, 98% came back (2,960 of 3,026). It also added 229 that weren't in them.
+
+## Customize stop
+
+- Key U, the map's menu or a toolbar button, for the selected node or platform. Reads old tags such as
+  `highway=bus_stop` too, and writes `public_transport`, the vehicles, name, number, lines, network,
+  operator and what the stop has. Other tags stay.
+- A platform node for buses gets `highway=bus_stop`. A stop position has to be on a road or a track.
+
+## Transfer details to platform node
+
+- Moves name, numbers, lines, network, operator, zone, `gtfs:*`, shelter, bench, bin, light and vehicles
+  from the selected platform way and from the stop position to the platform node. The stop position is
+  that of the stop area, or the nearest within 60 m of the same name; when two are as near, none.
+- The stop position keeps `public_transport=stop_position` and the vehicles; the way keeps surface,
+  `tactile_paving` and `wheelchair`. A value the node has otherwise stays where it is and is counted.
+- In routes the node takes their place, once for each visit. In a stop area it is added.

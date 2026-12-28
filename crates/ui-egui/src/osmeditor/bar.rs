@@ -104,6 +104,17 @@ pub(super) fn catalogue(profile: interaction::Profile, ctx: &egui::Context) -> V
         tl!("Route stops"),
         tl!("Read the stop visits and legs of the selected route.").into(),
     );
+    add(
+        "customizeStop".into(),
+        "edit",
+        tl!("Public transport"),
+        tl!("Customize stop"),
+        format!(
+            "{}\n{}",
+            tl!("Tag the selected stop, and transfer its details to the platform node."),
+            ctx.format_shortcut(&commands::CUSTOMIZE)
+        ),
+    );
     for which in Which::ALL {
         add(format!("panel.{}", which.key()), which.icon(), tl!("Panels"), which.title(), String::new());
     }
@@ -118,7 +129,7 @@ pub(super) fn catalogue(profile: interaction::Profile, ctx: &egui::Context) -> V
 fn known(id: &str) -> bool {
     use interaction::Profile::{Id, Josm};
     id == SEPARATOR
-        || matches!(id, "changeset" | "stops")
+        || matches!(id, "changeset" | "stops" | "customizeStop")
         || commands::SAVE.iter().chain(commands::HISTORY).any(|c| c.id == id)
         || [Josm, Id].into_iter().any(|p| commands::tools(p).any(|t| t.action == id))
         || id.strip_prefix("geo.").is_some_and(|n| commands::commands(Id).iter().any(|c| c.name == n))

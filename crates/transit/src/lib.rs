@@ -4,5 +4,8 @@ pub mod beside;
 pub mod check;
 pub mod extra;
 mod leg;
+pub mod line;
+mod missing;
 mod order;
+pub mod stop;
 pub mod travel;

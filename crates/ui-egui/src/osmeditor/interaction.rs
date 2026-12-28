@@ -119,6 +119,12 @@ impl Panel {
         if self.tool == Tool::Select && !matches!(self.id, Some(ObjectId::Relation(_))) && self.basic_shortcut(ctx) {
             return true;
         }
+        if ctx.input_mut(|i| i.consume_shortcut(&commands::CUSTOMIZE)) {
+            if let Err(e) = self.act("customizeStop", [0.; 4]) {
+                self.message = crate::i18n::t(&e).to_owned();
+            }
+            return true;
+        }
         let Some(tool) = commands::tools(self.profile).find(|tool| tool.key.is_some_and(pressed)) else {
             return false;
         };

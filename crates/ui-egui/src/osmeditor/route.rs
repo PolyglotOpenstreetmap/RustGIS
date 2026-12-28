@@ -10,8 +10,9 @@ use super::*;
 use crate::i18n::fmt;
 use egui::{Align, Color32, Layout, Rect, UiBuilder, pos2, vec2};
 use rustgis_osm_editor::edit::members;
-use rustgis_transit::beside::{self, Added, Beside, Problem, Put};
+use rustgis_transit::beside::{self, Added, Beside, Missing, Problem, Put};
 use rustgis_transit::check::Fix;
+use rustgis_transit::line;
 use std::collections::BTreeSet;
 
 /// Roles of stops, for choosing instead of typing.
@@ -19,6 +20,8 @@ const ROLES: [&str; 6] = ["platform", "platform_entry_only", "platform_exit_only
 /// Narrower than this, as in the dock, the roles are left out and the selection goes below.
 const WIDE: f32 = 620.;
 const BAR: f32 = 38.;
+/// How far from a way of the route a stop it passes may be, in metres.
+const REACH: f64 = 20.;
 
 #[derive(Default)]
 pub(super) struct State {
@@ -41,6 +44,8 @@ pub(super) struct State {
     ends_checked: bool,
     /// From where and how far the columns are in view.
     view: (f32, f32),
+    /// The route this one was made from, to go back to when that is undone.
+    from: Option<i64>,
     /// What is typed in the tag form here, apart from that for the object selected on the map.
     tags: Tags,
 }
@@ -129,6 +134,16 @@ enum Ask {
     /// Chooses the members that are selected on the map.
     Find,
     History(bool),
+    Line(Tool),
+}
+
+/// What is done to the route as a whole, or with the others of its line.
+#[derive(Clone, Copy)]
+enum Tool {
+    Version2,
+    Opposite,
+    Master,
+    Missing,
 }
 
 /// The buttons that have a key, the same as in JOSM's relation editor.
@@ -267,6 +282,12 @@ impl Panel {
         }
         let object = state.route.and_then(|route| Some((route, data.get(ObjectId::Relation(route))?)));
         let (Some((route, object)), Some(found)) = (object, state.found.take()) else {
+            // Made here, and that was undone.
+            if let Some(from) = state.from.filter(|from| beside::beside(data, *from).is_some()) {
+                self.edit_route(from);
+                ui.ctx().request_repaint();
+                return;
+            }
             // Opened by its button, or the route was deleted.
             state = State::default();
             let own = self.route().filter(|route| beside::beside(data, *route).is_some());
@@ -295,6 +316,37 @@ impl Panel {
                     asked = Some(Ask::History(undo));
                 }
             }
+            ui.menu_button(tl!("Route tools"), |ui| {
+                let version = object.tags.iter().any(|(k, v)| k == "public_transport:version" && v == "2");
+                // What isn't loaded can't be seen here, and would be made a second time.
+                let loaded = tl!("Only what is loaded is looked at: make sure that it isn't on OpenStreetMap already.");
+                for (tool, title, hint, why) in [
+                    (
+                        Tool::Version2,
+                        tl!("Convert to version 2"),
+                        tl!("Stops first, then the ways, with the roles of version 2. A route with both directions in one becomes two."),
+                        version.then(|| tl!("The route has version 2 already")),
+                    ),
+                    (
+                        Tool::Opposite,
+                        tl!("Create the opposite direction"),
+                        loaded,
+                        (!version).then(|| tl!("Convert the route to version 2 first")),
+                    ),
+                    (Tool::Master, tl!("Put the line in a route master"), loaded, None),
+                    (
+                        Tool::Missing,
+                        tl!("Add the stops it passes"),
+                        tl!("Adds the loaded stops within 20 m of the ways, on the side where one gets on, each at its place."),
+                        (!members.iter().any(|m| matches!(m.target, ObjectId::Way(_)))).then(|| tl!("The route has no ways yet")),
+                    ),
+                ] {
+                    let item = ui.add_enabled(why.is_none(), egui::Button::new(title)).on_hover_text(hint);
+                    if item.on_disabled_hover_text(why.unwrap_or_default()).clicked() {
+                        asked = Some(Ask::Line(tool));
+                    }
+                }
+            });
             status(ui, &found);
             ui.add(egui::Label::new(egui::RichText::new(names::short(data, object.id())).strong()).truncate())
                 .on_hover_text(names::detail(data, object.id()));
@@ -433,6 +485,21 @@ impl Panel {
                 self.history(undo);
                 return;
             }
+            Ask::Line(tool) => {
+                let plan = match tool {
+                    Tool::Missing => {
+                        drop(editor);
+                        self.find_stops(ctx, route);
+                        return;
+                    }
+                    Tool::Version2 => line::to_version_2(data, route),
+                    Tool::Opposite => line::opposite(data, route),
+                    Tool::Master => line::master(data, route),
+                };
+                drop(editor);
+                self.line_made(plan, matches!(tool, Tool::Opposite));
+                return;
+            }
             Ask::Find => {
                 let picked = self.selection();
                 let rows: BTreeSet<usize> =
@@ -492,6 +559,71 @@ impl Panel {
                 }
             }
             Err(e) => self.message = crate::i18n::t(&e).to_owned(),
+        }
+    }
+
+    /// Applies what a tool made and says what is left to look at. `open` goes on with the new route.
+    pub(super) fn line_made(&mut self, plan: Result<line::Plan, String>, open: bool) {
+        let done = plan.and_then(|plan| {
+            let editor = self.editor.as_mut().and_then(Arc::get_mut).ok_or("The working copy is busy")?;
+            let mut said: Vec<String> =
+                plan.notes.iter().map(|(text, n)| fmt("{what}: {n}", &[("what", crate::i18n::t(text)), ("n", &n.to_string())])).collect();
+            let new = plan.apply(editor)?;
+            if let Some(id) = new {
+                said.insert(0, fmt("Created {name}", &[("name", &names::short(&editor.document().snapshot, id))]));
+            }
+            Ok((new, said))
+        });
+        match done {
+            Ok((new, said)) => {
+                self.touched();
+                if let (true, Some(ObjectId::Relation(id))) = (open, new) {
+                    let from = self.route_editor.route;
+                    self.edit_route(id);
+                    self.route_editor.from = from;
+                }
+                self.message = if said.is_empty() { tl!("Applied to working copy").into() } else { said.join(". ") };
+            }
+            Err(e) => self.message = crate::i18n::t(&e).to_owned(),
+        }
+    }
+
+    /// Looks for stops the route passes, in the background.
+    fn find_stops(&mut self, ctx: &egui::Context, route: i64) {
+        let Some(editor) = self.editor.clone() else { return };
+        self.start(ctx, false, move |cancel| {
+            let go = || !cancel.load(Ordering::Relaxed);
+            beside::missing_stops(&editor.document().snapshot, route, REACH, &go).map(Done::Missing).ok_or("Cancelled".into())
+        });
+    }
+
+    /// Adds the stops that were found, chosen where the route is being edited.
+    pub(super) fn stops_found(&mut self, missing: &Missing) {
+        let (Some(fix), Some(editor)) = (&missing.fix, &self.editor) else {
+            self.message = tl!("No other stops are loaded along the route.").into();
+            return;
+        };
+        let edits = match fix.edits(&editor.document().snapshot) {
+            Ok(edits) => edits,
+            Err(e) => {
+                self.message = crate::i18n::t(&e).to_owned();
+                return;
+            }
+        };
+        if !self.commit(edits) {
+            return;
+        }
+        let members = self.editor.as_ref().and_then(|e| e.document().snapshot.get(ObjectId::Relation(fix.route())));
+        if let (true, Some(Element::Relation { members, .. })) = (self.route_editor.route == Some(fix.route()), members.map(|o| &o.element))
+        {
+            let new = members.iter().enumerate().filter(|(_, m)| missing.stops.contains(&m.target));
+            let rows = new.map(|(row, _)| row).collect();
+            self.route_editor.choose(rows);
+        }
+        self.message = fmt("Stops added: {n}. Check them.", &[("n", &missing.stops.len().to_string())]);
+        if missing.unsure > 0 {
+            let unsure = fmt("Perhaps on the wrong side, as the direction isn't known there: {n}", &[("n", &missing.unsure.to_string())]);
+            self.message = format!("{} {unsure}", self.message);
         }
     }
 
@@ -1039,6 +1171,57 @@ pub(super) mod tests {
     fn click(h: &mut Harness<'static, Panel>, label: &str) {
         h.get_by_label(label).click();
         h.run_steps(4);
+    }
+
+    #[test]
+    fn a_route_gets_version_2_then_its_way_back_and_a_route_master() {
+        let mut h = harness(&[1, 11, 2, 12], 1000.);
+        let tags = [("public_transport:version", None), ("ref", Some("9")), ("network", Some("N"))];
+        h.state_mut().commit(tags.map(|(k, v)| Edit::Tag(ObjectId::Relation(9), k.into(), v.map(String::from))).into());
+        h.run_steps(3);
+        let tool = |h: &mut Harness<'static, Panel>, name: &str| {
+            click(h, "Route tools");
+            click(h, name);
+        };
+        tool(&mut h, "Convert to version 2");
+        assert_eq!(held(&h), "11 12 1 2");
+        tool(&mut h, "Create the opposite direction");
+        // The new one is open. Both its stops are the only ones of their name.
+        assert_eq!(h.state().route_editor.route, Some(-1));
+        assert!(
+            h.state().message.contains("Bus 9: Stop 2 => Stop 1") && h.state().message.contains("both directions: 2"),
+            "{}",
+            h.state().message
+        );
+        tool(&mut h, "Put the line in a route master");
+        assert!(h.state().message.contains("Routes put in the route master: 2"), "{}", h.state().message);
+        assert_eq!(h.state().route_editor.route, Some(-1), "the route stays open");
+        click(&mut h, "Undo");
+        assert!(h.state().editor.as_ref().unwrap().document().snapshot.get(ObjectId::Relation(-2)).is_none());
+        // Back to the route it was made from.
+        click(&mut h, "Undo");
+        assert_eq!(h.state().route_editor.route, Some(9));
+        click(&mut h, "Undo");
+        assert_eq!(held(&h), "1 11 2 12");
+    }
+
+    #[test]
+    fn stops_along_the_route_are_added_and_chosen() {
+        let mut h = harness(&[11, 13, 1, 2, 3], 1000.);
+        click(&mut h, "Route tools");
+        click(&mut h, "Add the stops it passes");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while h.state().busy() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+            h.step();
+        }
+        h.run_steps(3);
+        assert_eq!(held(&h), "11 12 13 1 2 3");
+        assert_eq!(h.state().route_editor.chosen.rows, BTreeSet::from([1]));
+        assert!(h.state().message.starts_with("Stops added: 1."), "{}", h.state().message);
+        click(&mut h, "Undo");
+        assert_eq!(held(&h), "11 13 1 2 3");
     }
 
     #[test]

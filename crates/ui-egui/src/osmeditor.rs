@@ -108,6 +108,8 @@ enum Done {
     Routes(std::collections::BTreeSet<i64>, rustgis_transit::check::Report),
     /// Ways for the stops of a route that have none.
     Ways(rustgis_transit::beside::Added),
+    /// Stops a route passes and doesn't have.
+    Missing(rustgis_transit::beside::Missing),
     Authorized(rustgis_osm_editor::api::Account),
     Uploaded(rustgis_osm_editor::api::Receipt),
     Incoming(xml::Document),
@@ -216,6 +218,8 @@ pub(super) struct Panel {
     /// Members are shown as "Ways and Stops", for the next route too.
     beside: bool,
     route_editor: route::State,
+    /// The dialog for the tags of a stop, while it is open.
+    stop_form: Option<customize::Form>,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -367,6 +371,7 @@ impl Panel {
         if !self.visible && self.job.is_none() {
             return;
         }
+        self.stop_window(ctx);
         match self.queued.take() {
             Some(Queued::Open(path)) => self.start(ctx, false, move |cancel| files::open(Path::new(&path), cancel)),
             Some(Queued::Locate(path)) => self.start(ctx, false, move |_| files::locate(Path::new(&path))),
@@ -408,6 +413,11 @@ impl Panel {
                 Ok(Ok(Done::Routes(routes, report))) => {
                     if !job.cancel.load(Ordering::Relaxed) {
                         self.validation.routes_checked(&routes, report);
+                    }
+                }
+                Ok(Ok(Done::Missing(missing))) => {
+                    if !job.cancel.load(Ordering::Relaxed) {
+                        self.stops_found(&missing);
                     }
                 }
                 Ok(Ok(Done::Ways(added))) => {
@@ -945,6 +955,7 @@ mod catalog;
 mod changes;
 mod commands;
 mod context;
+mod customize;
 mod download;
 mod files;
 mod imagery;

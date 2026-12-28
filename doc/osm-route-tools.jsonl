@@ -1,0 +1,29 @@
+{"width": 1280, "height": 800, "pixelsPerPoint": 1}
+{"cmd": "project.new", "params": {"name": "Route tools"}}
+{"cmd": "map.zoomToExtent", "params": {"extent": [4.3493, 50.8474, 4.3531, 50.8494]}}
+{"cmd": "ui.osmTags", "params": {"object": "relation 9", "text": "<osm version=\"0.6\" upload=\"never\"><node id=\"1\" lat=\"50.8484\" lon=\"4.3496\"/><node id=\"2\" lat=\"50.8484\" lon=\"4.3502\"/><node id=\"3\" lat=\"50.8484\" lon=\"4.3508\"/><node id=\"4\" lat=\"50.8484\" lon=\"4.3514\"/><node id=\"5\" lat=\"50.8484\" lon=\"4.3520\"/><node id=\"6\" lat=\"50.8484\" lon=\"4.3526\"/><node id=\"11\" lat=\"50.84832\" lon=\"4.3499\"><tag k=\"highway\" v=\"bus_stop\"/><tag k=\"name\" v=\"Station\"/></node><node id=\"21\" lat=\"50.84848\" lon=\"4.3499\"><tag k=\"highway\" v=\"bus_stop\"/><tag k=\"name\" v=\"Station\"/></node><way id=\"1\"><nd ref=\"1\"/><nd ref=\"2\"/><tag k=\"highway\" v=\"secondary\"/><tag k=\"name\" v=\"Station Street\"/></way><node id=\"12\" lat=\"50.84832\" lon=\"4.3505\"><tag k=\"highway\" v=\"bus_stop\"/><tag k=\"name\" v=\"Market\"/></node><node id=\"22\" lat=\"50.84848\" lon=\"4.3505\"><tag k=\"highway\" v=\"bus_stop\"/><tag k=\"name\" v=\"Market\"/></node><way id=\"2\"><nd ref=\"2\"/><nd ref=\"3\"/><tag k=\"highway\" v=\"secondary\"/><tag k=\"name\" v=\"Market Street\"/></way><node id=\"13\" lat=\"50.84832\" lon=\"4.3511\"><tag k=\"highway\" v=\"bus_stop\"/><tag k=\"name\" v=\"School\"/></node><node id=\"23\" lat=\"50.84848\" lon=\"4.3511\"><tag k=\"highway\" v=\"bus_stop\"/><tag k=\"name\" v=\"School\"/></node><way id=\"3\"><nd ref=\"3\"/><nd ref=\"4\"/><tag k=\"highway\" v=\"secondary\"/><tag k=\"name\" v=\"School Street\"/></way><node id=\"14\" lat=\"50.84832\" lon=\"4.3517\"><tag k=\"highway\" v=\"bus_stop\"/><tag k=\"name\" v=\"Church\"/></node><node id=\"24\" lat=\"50.84848\" lon=\"4.3517\"><tag k=\"highway\" v=\"bus_stop\"/><tag k=\"name\" v=\"Church\"/></node><way id=\"4\"><nd ref=\"4\"/><nd ref=\"5\"/><tag k=\"highway\" v=\"secondary\"/><tag k=\"name\" v=\"Church Street\"/></way><node id=\"15\" lat=\"50.84832\" lon=\"4.3523\"><tag k=\"highway\" v=\"bus_stop\"/><tag k=\"name\" v=\"Harbour\"/></node><node id=\"25\" lat=\"50.84848\" lon=\"4.3523\"><tag k=\"highway\" v=\"bus_stop\"/><tag k=\"name\" v=\"Harbour\"/></node><way id=\"5\"><nd ref=\"5\"/><nd ref=\"6\"/><tag k=\"highway\" v=\"secondary\"/><tag k=\"name\" v=\"Harbour Street\"/></way><relation id=\"9\"><member type=\"way\" ref=\"1\" role=\"\"/><member type=\"way\" ref=\"2\" role=\"\"/><member type=\"way\" ref=\"3\" role=\"\"/><member type=\"way\" ref=\"4\" role=\"\"/><member type=\"way\" ref=\"5\" role=\"\"/><member type=\"node\" ref=\"11\" role=\"stop\"/><member type=\"node\" ref=\"15\" role=\"stop\"/><tag k=\"type\" v=\"route\"/><tag k=\"route\" v=\"bus\"/><tag k=\"ref\" v=\"7\"/><tag k=\"network\" v=\"City\"/></relation></osm>"}}
+{"steps": 10}
+{"cmd": "ui.osmAction", "params": {"action": "panel.route"}}
+{"steps": 10}
+{"click": "Edit this route", "exact": true}
+{"steps": 6}
+{"click": "Route tools", "exact": true}
+{"steps": 5}
+{"shot": "osm-route-tools-menu.png"}
+{"click": "Convert to version 2", "exact": true}
+{"steps": 6}
+{"click": "Route tools", "exact": true}
+{"steps": 4}
+{"click": "Add the stops it passes", "exact": true}
+{"steps": 30}
+{"shot": "osm-route-tools-stops.png"}
+{"click": "Route tools", "exact": true}
+{"steps": 4}
+{"click": "Create the opposite direction", "exact": true}
+{"steps": 8}
+{"shot": "osm-route-tools-opposite.png"}
+{"click": "Route tools", "exact": true}
+{"steps": 4}
+{"click": "Put the line in a route master", "exact": true}
+{"steps": 8}
+{"shot": "osm-route-tools-master.png"}
