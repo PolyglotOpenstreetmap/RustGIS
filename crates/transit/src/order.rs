@@ -424,7 +424,7 @@ impl<'a> Route<'a> {
     }
 
     pub(crate) fn ends(&self, options: Options, out: &mut Vec<Finding>) {
-        let named: Vec<usize> = out.iter().filter(|f| f.route == self.id && f.test == 21).flat_map(|f| f.slots.clone()).collect();
+        let named: Vec<usize> = out.iter().filter(|f| f.about == self.object.id() && f.test == 21).flat_map(|f| f.slots.clone()).collect();
         let texts = [
             [
                 "The way of the first stop is not in the route",
@@ -440,7 +440,7 @@ impl<'a> Route<'a> {
             ],
         ];
         // Which way is first isn't known before the ways are in order and run the right way.
-        let unordered = out.iter().any(|f| f.route == self.id && [4, 19, 36].contains(&f.test));
+        let unordered = out.iter().any(|f| f.about == self.object.id() && [4, 19, 36].contains(&f.test));
         let count = self.stops.visits.len();
         for (last, [absent, other, without, split]) in [false, true].into_iter().zip(texts) {
             let v = if last { count.saturating_sub(1) } else { 0 };
@@ -575,7 +575,7 @@ mod tests {
     }
 
     fn report(data: &Snapshot) -> Result<Report, String> {
-        check(data, None, Options { ends: false }, &|| true).ok_or("stopped".into())
+        check(data, None, Options { ends: false, ..Options::default() }, &|| true).ok_or("stopped".into())
     }
 
     fn members(data: &Snapshot) -> String {
@@ -639,7 +639,7 @@ mod tests {
         fixed("11 15 1 2 5", &format!("</relation>{same}"), &[11], "11 15 1 2 3 4 5")?;
         let doc = street("11 15 1 2 5", &format!("</relation>{road}{same}{}{}", other(31, "1 2 7 8 5"), other(32, "1 2 7 8 5")))?;
         let found = report(&doc.snapshot)?.findings;
-        let twelve: Vec<_> = found.iter().filter(|f| f.route == 9).collect();
+        let twelve: Vec<_> = found.iter().filter(|f| f.about == ObjectId::Relation(9)).collect();
         assert_eq!(twelve.iter().map(|f| f.test).collect::<Vec<_>>(), [12], "{found:?}");
         assert_eq!(twelve[0].choices.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["31, 32", "30"]);
         assert_eq!(twelve[0].detail, "S1 → S5");
@@ -675,7 +675,7 @@ mod tests {
         text += "</osm>";
         let doc = xml::read(text.as_bytes()).map_err(|e| e.to_string())?;
         let found = report(&doc.snapshot)?.findings;
-        let gap: Vec<_> = found.iter().filter(|f| f.route == 9 && f.test == 12).collect();
+        let gap: Vec<_> = found.iter().filter(|f| f.about == ObjectId::Relation(9) && f.test == 12).collect();
         assert_eq!(gap.len(), 1, "{found:?}");
         assert_eq!(gap[0].choices.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["11, 12", "10"]);
         for (choice, after) in gap[0].choices.iter().zip(["2 4 6 1 6 7 4 5", "2 4 6 1 2 3 4 5"]) {

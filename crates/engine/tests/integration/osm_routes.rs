@@ -121,10 +121,34 @@ fn an_overpass_answer_is_read_and_what_it_adds_is_told() {
 }
 
 #[test]
+fn stop_areas_and_leisure_routes_are_checked_when_asked() {
+    let area = "<tag k='type' v='public_transport'/><tag k='public_transport' v='stop_area'/>";
+    let walk = "<member type='way' ref='1' role=''/><member type='way' ref='4' role=''/><tag k='type' v='route'/><tag k='route' v='foot'/>";
+    let more = format!(
+        "<relation id='30'><member type='node' ref='11' role='platform'/>{area}</relation><relation id='31'><member type='node' ref='99' role=''/>{area}</relation><relation id='32'>{walk}</relation></osm>"
+    );
+    let file = File::new("extra.osm", &town(&["11 13 1 2 3"]).replace("</osm>", &more));
+    let (answer, said) = file.check(json!({"ends": false})).unwrap();
+    assert_eq!((&answer["counts"], said.len()), (&json!({}), 0), "{said:?}");
+    let (answer, said) = file.check(json!({"ends": false, "stopAreas": true, "leisure": true})).unwrap();
+    // Four of the five platforms are in no stop area.
+    assert_eq!(answer["counts"], json!({"14": 1, "16": 4, "30": 1}), "{answer}");
+    assert_eq!(
+        (&answer["stopAreasChecked"], &answer["leisureChecked"], &answer["incompleteStopAreas"]),
+        (&json!(1), &json!(1), &json!([31]))
+    );
+    assert!(said.len() == 1 && said[0].contains("stop area"), "{said:?}");
+    let find = |test: u8| answer["findings"].as_array().unwrap().iter().find(|f| f["check"] == json!(test)).unwrap();
+    assert_eq!((&find(14)["object"], &find(14)["route"]), (&json!({"type": "relation", "id": 30}), &Value::Null));
+    assert_eq!((&find(16)["object"]["type"], &find(16)["name"]), (&json!("node"), &json!("Stop 2")));
+    assert_eq!((&find(30)["route"], &find(30)["members"][0]["position"]), (&json!(32), &json!(2)));
+}
+
+#[test]
 fn cancel_stops_it_at_every_step() {
     let file = File::new("cancel.osm", &town(&["11 13 1 2 3", "11 13 1 3 2"]));
     let run = |control: &std::sync::Arc<Control>| {
-        run_under("Check", control, || file.check(json!({"ends": false})).map(|(answer, _)| answer["checked"].clone()))
+        run_under("Check", control, || file.check(json!({"ends": false, "stopAreas": true})).map(|(answer, _)| answer["checked"].clone()))
     };
     let whole = Control::cancelled_at_look(u64::MAX);
     assert_eq!(run(&whole).unwrap(), json!(2));
@@ -138,7 +162,15 @@ fn cancel_stops_it_at_every_step() {
 #[test]
 fn what_cannot_be_checked_is_refused() {
     let file = File::new("bad.osm", &town(&["11 1"]));
-    for bad in [json!({"routes": [1]}), json!({"routes": []}), json!({"routes": ["9"]}), json!({"ends": 1}), json!({"limit": -1})] {
+    for bad in [
+        json!({"routes": [1]}),
+        json!({"routes": []}),
+        json!({"routes": ["9"]}),
+        json!({"ends": 1}),
+        json!({"limit": -1}),
+        json!({"stopAreas": "yes"}),
+        json!({"stopAreas": true, "routes": [9]}),
+    ] {
         assert!(file.check(bad.clone()).is_err(), "{bad}");
     }
     assert!(File::new("cut.osm", "<osm version='0.6'><node").check(json!({})).is_err());

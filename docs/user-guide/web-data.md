@@ -653,7 +653,8 @@ rustgis-cli run --cmd 'osm.checkRoutes={"path":"routes.osm","routes":[13508],"en
 The answer lists each finding with its check number, the route, a message and the members it is about,
 by their place in the member list, and `counts` has the number of findings by check. `"routes"` checks
 only those relations. `"ends": false` leaves out checks 6 and 7, which ask for a stop position at both
-ends. Routes that aren't wholly in the file, those without `public_transport:version=2` and those on
+ends. `"stopAreas": true` adds checks 14 to 17, on stop areas and the stops that are in none, and
+`"leisure": true` check 30, on gaps in bicycle, foot and horse routes. Routes that aren't wholly in the file, those without `public_transport:version=2` and those on
 demand (`bus=on_demand`) are not checked: the answer lists them and a notice says so.
 
 ## NASA

@@ -24,7 +24,7 @@ Status: **–** not started, **part** partly there, **done**.
 | 9 | Platform is part of a way | make it a stop position | done |
 | 10 | Stop not served | open with the stop selected | done |
 | 11–13 | Ways between two stops: one, several or no fixes | replace the stretch | done |
-| 14–17 | Stop areas (optional) | none | – |
+| 14–17 | Stop areas (optional) | none | done |
 | 18 | `fixme:relation=order members` | sort | done |
 | 19 | Sorting closes some gaps | sort | done |
 | 20 | One way missing | add it | done |
@@ -33,7 +33,7 @@ Status: **–** not started, **part** partly there, **done**.
 | 23 | `route_ref` differs from the routes | none | done |
 | 24–26 | Comparison with a GPX track (phase 5) | mark as false positive (25) | – |
 | 27–29 | Comparison with a GTFS variant (phase 8) | add or review stops | – |
-| 30 | Gap in a bicycle, foot or horse route (optional) | none | – |
+| 30 | Gap in a bicycle, foot or horse route (optional) | none | done |
 | 31 | Duplicate bicycle, foot or horse route | none | done |
 | 32 | Way of the first or last stop not in the route | add it | done |
 | 33 | One or two ways too many at a gap | remove them | done |
