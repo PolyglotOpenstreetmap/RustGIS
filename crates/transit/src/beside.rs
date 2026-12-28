@@ -46,7 +46,8 @@ pub struct Beside {
     pub gaps: Vec<usize>,
     /// Everything is loaded, so that every gap is known.
     pub complete: bool,
-    /// The ways from the first stop to the last. `None` while that isn't known.
+    /// The ways from the first stop to the last, or from or to the end of the list when that stop has
+    /// no way. `None` when neither has one.
     pub served: Option<Range<usize>>,
     /// Ways that are in the route more than once.
     pub repeated: BTreeSet<usize>,
@@ -230,13 +231,13 @@ impl Route<'_> {
         }
         let unknown = !result.complete;
         let mut rows = vec![];
-        let without = |key: Option<usize>, rows: &mut Vec<Row>| {
-            for stop in after.get(&key).into_iter().flatten() {
-                let problem = if unknown { Problem::NotLoaded } else { Problem::NoWay };
-                rows.push(Row { way: None, stop: Some(*stop), first: false, problem });
-            }
+        let without = |stops: Option<Vec<usize>>, rows: &mut Vec<Row>| {
+            let problem = if unknown { Problem::NotLoaded } else { Problem::NoWay };
+            rows.extend(stops.into_iter().flatten().map(|stop| Row { way: None, stop: Some(stop), first: false, problem }));
         };
-        without(None, &mut rows);
+        without(after.remove(&None), &mut rows);
+        // Those after the last stop with a way go below the ways, where theirs are to be added.
+        let at_end = after.remove(&previous);
         for way in (0..self.members.len()).filter(|slot| !result.stops.contains(slot)) {
             let Some(stops) = at_way.get_mut(&way) else {
                 rows.push(Row { way: Some(way), stop: None, first: true, problem: Problem::None });
@@ -247,9 +248,10 @@ impl Route<'_> {
                 let wrong = result.visits.get(stop).is_some_and(|v| late.contains(v));
                 let problem = if wrong { Problem::OutOfOrder } else { Problem::None };
                 rows.push(Row { way: Some(way), stop: Some(*stop), first: n == 0, problem });
-                without(Some(*stop), &mut rows);
+                without(after.remove(&Some(*stop)), &mut rows);
             }
         }
+        without(at_end, &mut rows);
         result.rows = rows;
 
         // Where a way between them isn't loaded nothing is known about a gap.
@@ -270,12 +272,16 @@ impl Route<'_> {
         }
         result.repeated = seen.values().filter(|slots| slots.len() > 1).flatten().copied().collect();
         if spots.len() > 1
-            && let (Some(Some((first, _))), Some(Some((last, _)))) = (spots.first(), spots.last())
-            && first <= last
+            && let (Some(first), Some(last)) = (spots.first(), spots.last())
+            && (first.is_some() || last.is_some())
+            // Of all stops with a way, as either end can be without.
+            && spots.iter().flatten().next().map(|s| s.0) <= spots.iter().flatten().next_back().map(|s| s.0)
         {
             // A loop at the end can pass the stop twice: all of it belongs to the route.
-            let passes = |at: usize| ways.get(at).and_then(|w| seen.get(&w.id));
-            result.served = passes(*first).and_then(|s| s.first()).zip(passes(*last).and_then(|s| s.last())).map(|(a, b)| *a..*b + 1);
+            let passes = |spot: &Option<(usize, f64)>| spot.and_then(|(at, _)| ways.get(at)).and_then(|w| seen.get(&w.id));
+            let start = passes(first).and_then(|s| s.first()).copied().unwrap_or(0);
+            let end = passes(last).and_then(|s| s.last()).map_or(result.count, |slot| slot + 1);
+            result.served = Some(start..end);
         }
         result
     }
@@ -465,6 +471,21 @@ impl Beside {
         self.rows.iter().any(|r| r.problem == Problem::NoWay)
     }
 
+    /// The first or the last stop: a stop position together with its platform. Empty without stops.
+    pub fn end_stop(&self, last: bool) -> BTreeSet<usize> {
+        let Some(&end) = (if last { self.stops.last() } else { self.stops.first() }) else { return BTreeSet::new() };
+        let Some(visit) = self.visits.get(&end) else { return BTreeSet::from([end]) };
+        self.visits.iter().filter(|(_, v)| *v == visit).map(|(slot, _)| *slot).collect()
+    }
+
+    /// Whether the ways don't end where the stops do: no way gets to the first or the last stop, or
+    /// there are ways beyond it.
+    pub fn end_wrong(&self, last: bool) -> bool {
+        let stop = self.end_stop(last);
+        let past = |way: usize| self.served.as_ref().is_some_and(|s| if last { way >= s.end } else { way < s.start });
+        (self.rows.iter()).any(|r| r.problem == Problem::NoWay && r.stop.is_some_and(|s| stop.contains(&s)) || r.way.is_some_and(past))
+    }
+
     /// The way before the next or the previous gap, seen from the chosen members.
     pub fn next_gap(&self, chosen: &BTreeSet<usize>, forward: bool) -> Option<usize> {
         let member = if forward { chosen.last() } else { chosen.first() };
@@ -638,6 +659,49 @@ mod tests {
         assert_eq!(text, "1:11 :16? 2: 99: 4: 5:15");
         assert!(found.gaps.is_empty() && !found.complete && !found.whole());
         assert!(beside(&street("11 1", "")?.snapshot, 8).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_stop_at_the_end_without_a_way_is_below_the_ways() -> Result<(), String> {
+        let (text, found) = rows(&street("11 13 15 1 2 3 4", "")?)?;
+        assert_eq!(text, "1:11 2: 3:13 4: :15!");
+        // What goes before or after it goes to the end of the ways.
+        assert_eq!(found.insert_at(false, Put::Before, &BTreeSet::from([2])), 7);
+        assert_eq!(found.insert_at(false, Put::After, &BTreeSet::from([2])), 7);
+        // One at the start is above them, and so are all when none has a way.
+        let (text, found) = rows(&street("11 13 2 3", "")?)?;
+        assert_eq!(text, ":11! 2: 3:13");
+        assert_eq!(found.insert_at(false, Put::After, &BTreeSet::from([0])), 2);
+        assert_eq!(rows(&street("16 1", "")?)?.0, ":16! 1:");
+        Ok(())
+    }
+
+    #[test]
+    fn the_first_and_the_last_stop_are_found_and_whether_the_ways_end_there() -> Result<(), String> {
+        // The stop position and its platform are one stop.
+        let more = "<relation id='30'><member type='node' ref='3' role='stop'/><member type='node' ref='12' role='platform'/><tag k='type' v='public_transport'/><tag k='public_transport' v='stop_area'/></relation>";
+        let found = rows(&street("s3 12 15 1 2 3 4 5", more)?)?.1;
+        assert_eq!((found.end_stop(false), found.end_stop(true)), (BTreeSet::from([0, 1]), BTreeSet::from([2])));
+        let wrong = |members: &str| -> Result<_, String> {
+            let found = rows(&street(members, "")?)?.1;
+            Ok((found.end_wrong(false), found.end_wrong(true)))
+        };
+        assert_eq!(wrong("11 13 1 2 3")?, (false, false));
+        assert_eq!(wrong("11 13 1 2 3 4")?, (false, true), "a way too many at the end");
+        assert_eq!(wrong("12 13 1 2 3")?, (true, false), "and at the start");
+        assert_eq!(wrong("11 13 1 2")?, (false, true), "too few at the end");
+        assert_eq!(wrong("11 13 2 3")?, (true, false), "and at the start");
+        // One end is judged without the other: a way too many here, and too few there.
+        assert_eq!(wrong("12 15 1 2 3 4")?, (true, true));
+        assert!(rows(&street("12 15 1 2 3 4", "")?)?.1.beyond(2));
+        assert_eq!(wrong("11 14 2 3 4 5")?, (true, true));
+        assert!(rows(&street("11 14 2 3 4 5", "")?)?.1.beyond(5));
+        // Nothing is beyond stops that are listed the other way round.
+        assert_eq!(wrong("16 13 12 1 2 3 4")?, (true, false));
+        assert_eq!(wrong("11 16 13 1 2 3")?, (false, false), "another stop has none");
+        assert_eq!(wrong("1 2")?, (false, false), "no stops");
+        assert!(rows(&street("1 2", "")?)?.1.end_stop(true).is_empty());
         Ok(())
     }
 

@@ -93,7 +93,8 @@ that breaks a turn restriction, isn't offered.
 The Relations panel shows a public transport route as a list or in two columns: the ways as they are
 listed, and each stop beside the way it is at. A stop that two ways fit goes to the one that keeps the
 stops in order. Red are stops without a way or out of order, and ways before the first or after the
-last stop. A stop's number has the colour of the leg that starts there.
+last stop. A stop's number has the colour of the leg that starts there. Stops without a way are after
+the one they are listed after; those at the start are above the ways, those at the end below them.
 
 "Add the ways next to the stops" takes for each stop without a way, in this order:
 
@@ -118,6 +119,10 @@ A new platform or bus stop gets the role `platform`, a stop position the role `s
 "Sort the ways" and "Sort below" only change the order when fewer gaps are left. Chosen members are
 purple on the map; a red bar in the columns marks what is selected on the map.
 
+"First stop" and "Last stop" choose that stop, a stop position together with its platform, and show it
+in the middle. When all members are loaded the editor opens at the first stop if no way gets to it or
+there are ways before it, else at the last stop if it is so there. It does that once and chooses nothing.
+
 After a click on a member the columns have the keyboard, until something else is clicked:
 
 | Key | Does |
@@ -125,9 +130,9 @@ After a click on a member the columns have the keyboard, until something else is
 | Alt+↑, Alt+↓ | moves the chosen members |
 | Alt+Delete, Delete | removes them from the route; the objects stay |
 | Alt+End | sorts the ways |
-| ↑, ↓, Home, End | chooses another member of the column, with Shift more of them |
+| ↑, ↓, Home, End | chooses another member of the column, in the order shown, with Shift more of them |
 | ←, → | goes to the ways or the stops |
-| Ctrl+A | chooses the whole column |
+| Ctrl+A (Cmd+A on macOS) | chooses the whole column |
 
 ## Not yet
 

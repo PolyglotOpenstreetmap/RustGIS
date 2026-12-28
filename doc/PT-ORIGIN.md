@@ -39,6 +39,7 @@ It doesn't cover lines by others in the same files; rule 1 still leaves those ou
 | Java file | Plugin commit | Rust file | Left out |
 | --- | --- | --- | --- |
 | `editor/StopsBesideWays` | `6ca640ac` | `crates/transit/src/beside.rs` | `import` lines by darya and Florian Schäfer; drawing of JOSM's connection column |
+| `editor/StopsBesideWays`, `editor/StopsBesideWaysTab`: the first and the last stop | `1bc43ac2` | `crates/transit/src/beside.rs`, `crates/ui-egui/src/osmeditor/route.rs` | all Swing and JOSM code; the icons, which are drawn new |
 | `editor/WaysAtStops` | `6ca640ac` | `crates/transit/src/beside.rs` | `import` lines by darya, Simon Legner and Florian Schäfer; GPX track and download |
 | `editor/UnplacedStopWays` | `6ca640ac` | `crates/transit/src/beside.rs` | `import` lines by darya and Simon Legner |
 | `editor/StopsBesideWaysTab`, `editor/EditorButton` | `6ca640ac` | `crates/ui-egui/src/osmeditor/route.rs`: the layout, the order of the buttons and what they do | `import` lines and method headers by darya and Simon Legner; all Swing and JOSM code; the icons, which are drawn new |

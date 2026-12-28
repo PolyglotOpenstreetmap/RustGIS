@@ -35,6 +35,10 @@ pub(super) struct State {
     role: String,
     /// The member to scroll to.
     reveal: Option<usize>,
+    /// The member to show in the middle, once it is known how much room there is.
+    center: Option<usize>,
+    /// Whether it was looked at if the ways end where the stops do.
+    ends_checked: bool,
     /// From where and how far the columns are in view.
     view: (f32, f32),
     /// What is typed in the tag form here, apart from that for the object selected on the map.
@@ -76,13 +80,42 @@ impl State {
         self.reveal = rows.first().copied();
         self.chosen.rows = rows;
     }
+
+    /// Goes to the first stop if there are ways too many or too few there, else to the last if it is so
+    /// there: once, when all members are loaded, and not when something is chosen already.
+    fn check_ends(&mut self, found: &Beside) {
+        if self.ends_checked || !found.complete {
+            return;
+        }
+        self.ends_checked = true;
+        if self.chosen.rows.is_empty() {
+            let end = [false, true].into_iter().find(|last| found.end_wrong(*last));
+            self.center = end.and_then(|last| found.end_stop(last).first().copied());
+        }
+    }
+}
+
+/// The members of a column, as it shows them.
+fn column(found: &Beside, stops: bool) -> Vec<usize> {
+    let ways = found.rows.iter().filter(|r| r.first).filter_map(|r| r.way);
+    if stops { found.rows.iter().filter_map(|r| r.stop).collect() } else { ways.collect() }
+}
+
+/// What a column shows from one member to another. `None` when they aren't in the same one.
+fn between(found: &Beside, a: usize, b: usize) -> Option<BTreeSet<usize>> {
+    let own = column(found, found.is_stop(a));
+    let place = |slot| own.iter().position(|s| *s == slot);
+    let (a, b) = (place(a)?, place(b)?);
+    own.get(a.min(b)..=a.max(b)).map(|slots| slots.iter().copied().collect())
 }
 
 enum Ask {
     Choose(usize, egui::Modifiers),
     Go(usize),
-    /// Chooses all of a column.
-    All(BTreeSet<usize>),
+    /// Chooses the first or the last stop, and shows what is around it.
+    End(BTreeSet<usize>),
+    /// Chooses all stops, or all ways.
+    All(bool),
     Shift(bool),
     Remove,
     Sort(Option<usize>),
@@ -142,12 +175,13 @@ impl Table<'_> {
         let rows = &self.found.rows;
         let Some(lead) = lead else { return rows.iter().find_map(|r| r.way.or(r.stop)) };
         let stop = self.found.is_stop(lead);
-        let mut own = (0..self.members.len()).filter(|slot| self.found.is_stop(*slot) == stop);
+        let own = column(self.found, stop);
+        let place = own.iter().position(|slot| *slot == lead);
         match key {
-            egui::Key::ArrowUp => own.rfind(|slot| *slot < lead),
-            egui::Key::ArrowDown => own.find(|slot| *slot > lead),
-            egui::Key::Home => own.next(),
-            egui::Key::End => own.next_back(),
+            egui::Key::ArrowUp => own.get(place?.checked_sub(1)?).copied(),
+            egui::Key::ArrowDown => own.get(place? + 1).copied(),
+            egui::Key::Home => own.first().copied(),
+            egui::Key::End => own.last().copied(),
             egui::Key::ArrowLeft if !stop => None,
             egui::Key::ArrowRight if stop => None,
             _ => {
@@ -176,10 +210,14 @@ fn keys(ui: &egui::Ui, t: &Table<'_>, state: &mut State) -> (Option<Press>, Opti
     if press.is_some() {
         return (press, None);
     }
-    let (first, last) = (t.chosen.first().copied(), t.chosen.last().copied());
+    // Where Shift goes on from, and what is chosen in its column as that is shown.
+    let from = Some(state.slot.saturating_sub(1)).filter(|slot| t.chosen.contains(slot)).or(t.chosen.first().copied());
+    let own = from.map(|from| column(t.found, t.found.is_stop(from))).unwrap_or_default();
+    let mut chosen = own.iter().copied().filter(|slot| t.chosen.contains(slot));
+    let (first, last) = (chosen.next(), chosen.next_back());
+    let last = last.or(first);
     if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::A)) {
-        let stop = first.is_some_and(|row| t.found.is_stop(row));
-        return (None, Some(Ask::All((0..t.members.len()).filter(|row| t.found.is_stop(*row) == stop).collect())));
+        return (None, Some(Ask::All(first.is_some_and(|row| t.found.is_stop(row)))));
     }
     let pressed = |key: &Key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, *key));
     if pressed(&Key::Delete) {
@@ -189,7 +227,7 @@ fn keys(ui: &egui::Ui, t: &Table<'_>, state: &mut State) -> (Option<Press>, Opti
         return (None, None);
     };
     // With Shift the first one chosen stays, and the other end moves.
-    let lead = if first.is_some_and(|row| row + 1 < state.slot) { first } else { last };
+    let lead = if first != from { first } else { last };
     let Some(row) = t.step(key, lead) else { return (None, None) };
     state.reveal = Some(row);
     let across = matches!(key, Key::ArrowLeft | Key::ArrowRight);
@@ -247,6 +285,7 @@ impl Panel {
             state.follow(members);
         }
         state.chosen.rows.retain(|row| *row < members.len());
+        state.check_ends(&found);
         let mut asked = None;
         let place = self.layout.item(layout::Which::Route).map(|i| i.place).unwrap_or_default();
 
@@ -335,7 +374,8 @@ impl Panel {
         drop(editor);
         if let Some(asked) = asked {
             // After a button or a member the keys are for the columns, until something else is clicked.
-            if !matches!(asked, Ask::Role(..)) {
+            // Asked again while they have them, egui would take the next arrow for itself.
+            if !matches!(asked, Ask::Role(..)) && !ui.memory(|m| m.has_focus(focus())) {
                 ui.memory_mut(|m| m.request_focus(focus()));
             }
             ui.ctx().request_repaint();
@@ -363,7 +403,11 @@ impl Panel {
         // The edits, and what is chosen after them.
         let (edits, then): (Result<Vec<Edit>, String>, _) = match asked {
             Ask::Choose(row, modifiers) => {
-                state.chosen.choose(row, &mut state.slot, modifiers);
+                let shown = state.found.as_ref().filter(|_| modifiers.shift && !state.chosen.rows.is_empty());
+                match shown.and_then(|found| between(found, state.slot.saturating_sub(1), row)) {
+                    Some(rows) => state.chosen.rows = rows,
+                    None => state.chosen.choose(row, &mut state.slot, modifiers),
+                }
                 if modifiers.is_none() {
                     state.role = members.get(row).and_then(|m| m.role.clone()).unwrap_or_default();
                 }
@@ -373,8 +417,15 @@ impl Panel {
                 state.choose(BTreeSet::from([row]));
                 return;
             }
-            Ask::All(rows) => {
-                state.chosen.rows = rows;
+            Ask::End(rows) => {
+                state.choose(rows);
+                state.center = state.reveal.take();
+                return;
+            }
+            Ask::All(stops) => {
+                let rows = state.found.as_ref().map(|found| column(found, stops)).unwrap_or_default();
+                state.slot = rows.first().map_or(1, |row| row + 1);
+                state.chosen.rows = rows.into_iter().collect();
                 return;
             }
             Ask::History(undo) => {
@@ -562,6 +613,17 @@ fn stop_buttons(ui: &mut egui::Ui, t: &Table<'_>) -> Option<Ask> {
     let mut asked = None;
     egui::ScrollArea::vertical().id_salt("stop-buttons").show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 2.;
+        for (last, icon, title, hint) in [
+            (false, "stop_first", tl!("First stop"), tl!("Goes to the first stop.")),
+            (true, "stop_last", tl!("Last stop"), tl!("Goes to the last stop.")),
+        ] {
+            let stop = t.found.end_stop(last);
+            let why = stop.is_empty().then_some(tl!("The route has no stops."));
+            if button(ui, icon, title, hint, why) {
+                asked = Some(Ask::End(stop));
+            }
+        }
+        ui.separator();
         let hint = tl!("Puts the stops in the order in which the route passes them.");
         if button(ui, "sort_stops", tl!("Sort the stops"), hint, None) {
             asked = Some(Ask::SortStops);
@@ -591,11 +653,17 @@ fn columns(ui: &mut egui::Ui, t: &Table<'_>, state: &mut State) -> Option<Ask> {
     }
     ui.painter().hline(head.x_range(), head.bottom(), ui.visuals().widgets.noninteractive.bg_stroke);
     let mut area = egui::ScrollArea::vertical().id_salt(("route-members", state.route)).auto_shrink([false, false]);
-    if let Some(slot) = state.reveal.take()
-        && let Some(at) = t.found.rows.iter().position(|r| r.way == Some(slot) || r.stop == Some(slot))
-        && let Some(offset) = scroll_to(at as f32 * t.height, t.height, state.view)
+    let (reveal, middle, room) = (state.reveal.take(), state.center.take(), state.view.1);
+    let place = |slot: usize| t.found.rows.iter().position(|r| r.way == Some(slot) || r.stop == Some(slot)).map(|at| at as f32 * t.height);
+    if let Some(slot) = reveal
+        && let Some(offset) = place(slot).and_then(|y| scroll_to(y, t.height, state.view))
     {
         area = area.vertical_scroll_offset(offset);
+    }
+    if let Some(y) = middle.and_then(place)
+        && room >= t.height
+    {
+        area = area.vertical_scroll_offset(center(y, t.height, room, t.found.rows.len()));
     }
     let shown = area.show_rows(ui, t.height, t.found.rows.len(), |ui, range| {
         ui.spacing_mut().item_spacing.y = 0.;
@@ -605,6 +673,11 @@ fn columns(ui: &mut egui::Ui, t: &Table<'_>, state: &mut State) -> Option<Ask> {
         }
     });
     state.view = (shown.state.clamped_offset().y, shown.inner_rect.height());
+    if state.view.1 != room && (reveal.is_some() || middle.is_some()) {
+        // It was looked for in columns of another height.
+        (state.reveal, state.center) = (reveal, middle);
+        ui.ctx().request_repaint();
+    }
     if response.has_focus() {
         ui.painter().rect_stroke(whole, 0., ui.visuals().selection.stroke, egui::StrokeKind::Inside);
     }
@@ -627,6 +700,11 @@ fn scroll_to(y: f32, height: f32, (top, room): (f32, f32)) -> Option<f32> {
         }
     }
     Some((y - 2. * height).max(0.))
+}
+
+/// The offset that shows a row at `y` in the middle, or as near to it as the ends of the list allow.
+fn center(y: f32, height: f32, room: f32, rows: usize) -> f32 {
+    (y - (room - height) / 2.).min(rows as f32 * height - room).max(0.)
 }
 
 fn row(ui: &mut egui::Ui, t: &Table<'_>, at: usize, rect: Rect, draft: &mut Option<(usize, String)>) -> Option<Ask> {
@@ -1069,6 +1147,56 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn the_keys_follow_the_order_in_which_the_stops_are_shown() {
+        use egui::{Key, Modifiers};
+        // Stop 1 is listed after stop 3, and shown above it.
+        let mut h = harness(&[13, 11, 12, 1, 2, 3], 1000.);
+        click(&mut h, "Stop 1");
+        assert_eq!(press(&mut h, Modifiers::NONE, Key::ArrowDown), [2]);
+        assert_eq!(press(&mut h, Modifiers::NONE, Key::ArrowDown), [0]);
+        assert_eq!(press(&mut h, Modifiers::NONE, Key::ArrowDown), [0]);
+        assert_eq!(press(&mut h, Modifiers::NONE, Key::Home), [1]);
+        assert_eq!(press(&mut h, Modifiers::NONE, Key::End), [0]);
+        assert_eq!(press(&mut h, Modifiers::SHIFT, Key::ArrowUp), [0, 2]);
+        assert_eq!(press(&mut h, Modifiers::SHIFT, Key::ArrowUp), [0, 1, 2]);
+        assert_eq!(press(&mut h, Modifiers::SHIFT, Key::ArrowDown), [0, 2]);
+        assert_eq!(press(&mut h, Modifiers::SHIFT, Key::ArrowDown), [0]);
+    }
+
+    #[test]
+    fn shift_goes_on_from_a_whole_column() {
+        use egui::{Key, Modifiers};
+        let mut h = harness(&[11, 1, 2, 3, 4], 1000.);
+        click(&mut h, "Street 3");
+        assert_eq!(press(&mut h, Modifiers::COMMAND, Key::A), [1, 2, 3, 4]);
+        assert_eq!(press(&mut h, Modifiers::SHIFT, Key::ArrowDown), [1, 2, 3, 4]);
+        assert_eq!(press(&mut h, Modifiers::SHIFT, Key::ArrowUp), [1, 2, 3]);
+    }
+
+    #[test]
+    fn arrows_in_one_frame_after_another_stay_in_the_columns() {
+        let mut h = harness(&[11, 12, 1, 2, 3, 4, 5], 1000.);
+        click(&mut h, "Street 1");
+        for _ in 0..4 {
+            h.key_down(egui::Key::ArrowDown);
+            h.step();
+        }
+        h.run_steps(2);
+        assert!(h.ctx.memory(|m| m.has_focus(focus())));
+        assert_eq!(h.state().route_editor.chosen.rows, BTreeSet::from([6]));
+    }
+
+    #[test]
+    fn a_row_is_scrolled_to_when_the_columns_just_got_smaller() {
+        let mut h = harness(&[&[11, 12][..], &[1, 2].repeat(40)].concat(), 1000.);
+        h.state_mut().route_editor.view = (0., 5000.);
+        h.state_mut().route_editor.reveal = Some(60);
+        h.run_steps(4);
+        let state = &h.state().route_editor;
+        assert!(state.view.0 > 0. && state.reveal.is_none(), "{:?}", state.view);
+    }
+
+    #[test]
     fn keys_typed_in_a_role_stay_there() {
         use egui::{Key, Modifiers};
         let mut h = harness(&[11, 12, 1, 2], 1000.);
@@ -1089,6 +1217,54 @@ pub(super) mod tests {
         assert_eq!(scroll_to(300., 20., view), Some(120.));
         assert_eq!(scroll_to(600., 20., view), Some(560.));
         assert_eq!(scroll_to(0., 20., (0., 0.)), Some(0.));
+    }
+
+    #[test]
+    fn a_stop_is_shown_in_the_middle_where_the_list_allows_it() {
+        assert_eq!(center(1000., 20., 220., 100), 900.);
+        assert_eq!(center(40., 20., 220., 100), 0.);
+        assert_eq!(center(1980., 20., 220., 100), 1780.);
+        assert_eq!(center(40., 20., 220., 3), 0., "all of it is in view");
+    }
+
+    /// Route 9 of `town` passes street 1 and 2 many times, between a first stop 11 and the last one.
+    fn long(first: &[i64], last: &[i64]) -> Harness<'static, Panel> {
+        let middle = [1, 2].repeat(40);
+        harness(&[first, &middle, last].concat(), 1000.)
+    }
+
+    #[test]
+    fn the_first_and_the_last_stop_have_a_button() {
+        let mut h = long(&[11, 13], &[3]);
+        click(&mut h, "Last stop");
+        let state = &h.state().route_editor;
+        assert_eq!(state.chosen.rows, BTreeSet::from([1]));
+        assert!(state.view.0 > 0. && h.query_by_label("Stop 3").is_some() && h.query_by_label("Stop 1").is_none());
+        click(&mut h, "First stop");
+        let state = &h.state().route_editor;
+        assert_eq!((&state.chosen.rows, state.view.0), (&BTreeSet::from([0]), 0.));
+        assert!(h.query_by_label("Stop 1").is_some());
+        assert_eq!(h.state().route_editor.slot, 1, "Shift goes on from it");
+    }
+
+    #[test]
+    fn it_opens_at_the_end_where_the_ways_are_wrong() {
+        // Right at both ends: from the top.
+        let h = long(&[11, 13], &[3]);
+        assert_eq!(h.state().route_editor.view.0, 0.);
+        // No way gets to the last stop: it is shown, and nothing is chosen.
+        let mut h = long(&[11, 14], &[]);
+        assert!(h.state().route_editor.view.0 > 0. && h.query_by_label("Stop 4").is_some());
+        assert!(h.state().route_editor.chosen.rows.is_empty() && h.state().route_editor.ends_checked);
+        // Only when it opens, not after each edit.
+        click(&mut h, "First stop");
+        h.state_mut().focus(ObjectId::Way(3));
+        h.run_steps(3);
+        click(&mut h, "Add at the start");
+        assert!(h.state().route_editor.center.is_none() && h.state().route_editor.view.0 < 100.);
+        // Wrong at both: the first.
+        let h = long(&[15, 14], &[]);
+        assert_eq!(h.state().route_editor.view.0, 0.);
     }
 
     #[test]
