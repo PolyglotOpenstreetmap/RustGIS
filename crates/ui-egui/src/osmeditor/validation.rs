@@ -32,7 +32,11 @@ impl State {
         let Some(report) = &mut self.routes else { return };
         report.findings.retain(|f| !routes.contains(&f.route));
         report.findings.extend(new.findings);
-        for (old, new) in [(&mut report.incomplete, new.incomplete), (&mut report.other_version, new.other_version)] {
+        for (old, new) in [
+            (&mut report.incomplete, new.incomplete),
+            (&mut report.other_version, new.other_version),
+            (&mut report.on_demand, new.on_demand),
+        ] {
             old.retain(|r| !routes.contains(r));
             old.extend(new);
         }
@@ -171,7 +175,7 @@ fn header(title: egui::RichText) -> egui::CollapsingHeader<'static> {
 /// The findings about public transport routes, by test, and the routes that weren't checked.
 fn route_rows(ui: &mut egui::Ui, data: &Snapshot, report: &transit::Report, selected: Option<ObjectId>) -> Option<Ask> {
     let mut asked = None;
-    if report.checked + report.incomplete.len() + report.other_version.len() == 0 && report.findings.is_empty() {
+    if report.checked + report.incomplete.len() + report.other_version.len() + report.on_demand.len() == 0 && report.findings.is_empty() {
         return None;
     }
     ui.separator();
@@ -236,6 +240,7 @@ fn route_rows(ui: &mut egui::Ui, data: &Snapshot, report: &transit::Report, sele
     let left = [
         (tl!("Not checked, as not all of the route is loaded"), &report.incomplete),
         (tl!("Not checked, as it isn't tagged public_transport:version=2"), &report.other_version),
+        (tl!("Not checked, as it runs on demand"), &report.on_demand),
     ];
     for (text, routes) in left.into_iter().filter(|(_, routes)| !routes.is_empty()) {
         header(egui::RichText::new(format!("{text} ({})", routes.len()))).id_salt(text).show(ui, |ui| {

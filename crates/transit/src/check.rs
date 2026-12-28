@@ -69,6 +69,8 @@ pub struct Report {
     pub incomplete: Vec<i64>,
     /// Routes of another version of the scheme than 2.
     pub other_version: Vec<i64>,
+    /// Routes on demand, which have no fixed way.
+    pub on_demand: Vec<i64>,
 }
 
 pub(crate) fn live(data: &Snapshot, id: ObjectId) -> Option<&Object> {
@@ -140,6 +142,7 @@ pub fn check(data: &Snapshot, routes: Option<&BTreeSet<i64>>, options: Options, 
         }
         let Some(mode) = tag(object, "route").and_then(Mode::of_route).filter(|m| m.public_transport()) else { continue };
         if is(object, "bus", "on_demand") {
+            report.on_demand.push(*id);
             continue;
         }
         if !go() {
@@ -492,6 +495,8 @@ mod tests {
         assert_eq!((report.checked, &report.incomplete[..], &report.findings[..]), (0, &[7][..], &[][..]));
         let doc = town(&[(r#"k="public_transport:version" v="2""#, r#"k="public_transport:version" v="1""#)])?;
         assert_eq!(check(&doc.snapshot, None, QUIET, &|| true).ok_or("stopped")?.other_version, [7]);
+        let demand = town(&[(r#"k="public_transport:version" v="2""#, r#"k="bus" v="on_demand""#)])?;
+        assert_eq!(check(&demand.snapshot, None, QUIET, &|| true), Some(Report { on_demand: vec![7], ..Report::default() }));
         assert_eq!(check(&doc.snapshot, Some(&BTreeSet::from([8])), QUIET, &|| true), Some(Report::default()));
         assert_eq!(check(&doc.snapshot, None, QUIET, &|| false), None);
         Ok(())

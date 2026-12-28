@@ -464,6 +464,53 @@ pub fn read_from(input: impl BufRead, cancel: &AtomicBool) -> Result<Document> {
     read_with(input, MAX_COPY_BYTES, &mut None, Some(cancel), true)
 }
 
+/// What a snapshot holds of an object, its place in the maps and indexes included, as measured
+/// on files of a million nodes, 300,000 small ways and a million members: 340 bytes for a node,
+/// 730 for a way with two nodes and a tag, 170 for a member.
+fn held(o: &Object) -> usize {
+    const OBJECT: usize = 400;
+    const REFERENCE: usize = 170;
+    let text = |s: &String| size_of::<String>() + crate::memory::allocation_block(s.len());
+    let references = match &o.element {
+        Element::Node { .. } => 0,
+        Element::Way { nodes, .. } => nodes.len() * REFERENCE,
+        Element::Relation { members, .. } => members.iter().map(|m| REFERENCE + m.role.as_ref().map_or(0, String::len)).sum(),
+    };
+    OBJECT + references + o.tags.iter().map(|(k, v)| text(k) + text(v)).sum::<usize>()
+}
+
+/// The objects of a file as it is read, for work that looks at them and writes nothing: lenient as
+/// [`read_lenient`], up to [`MAX_COPY_BYTES`]. A file whose objects would take more memory than a
+/// job may plan for ([`crate::memory::planned`], at least 256 MiB) is refused before they do.
+/// Setting `cancel` stops the read with an error, and so does Cancel of the run it is part of.
+pub fn read_objects_from(input: impl BufRead, cancel: &AtomicBool) -> Result<(Snapshot, Lenient)> {
+    read_objects_within(input, cancel, crate::memory::planned(256 << 20, usize::MAX, 1))
+}
+
+fn read_objects_within(input: impl BufRead, cancel: &AtomicBool, budget: usize) -> Result<(Snapshot, Lenient)> {
+    let mut left = budget;
+    let mut keep = |o: &Object| {
+        left = left.checked_sub(held(o)).ok_or_else(|| {
+            DataError::Format(format!(
+                "OSM XML: its objects take more than the {} MiB of memory there is for them now; use a smaller extract, or close other programs",
+                budget >> 20
+            ))
+        })?;
+        Ok(true)
+    };
+    let mut lax = Some(Lenient::default());
+    // Every object is looked at when it is whole, so the input bounds what a single one can take.
+    let limit = MAX_COPY_BYTES.min(budget);
+    let (objects, ..) = scan(input, limit as u64, &mut lax, Some(cancel), Some(&mut keep), false)?;
+    Ok((assembled(objects, Some(cancel))?, lax.unwrap_or_default()))
+}
+
+/// The snapshot of the objects read. It looks at Cancel between its steps.
+fn assembled(objects: Vec<Object>, cancel: Option<&AtomicBool>) -> Result<Snapshot> {
+    let go = || !cancel.is_some_and(|c| c.load(Ordering::Relaxed)) && crate::progress::check().is_ok();
+    Snapshot::from_objects_while(objects, &go).map_err(|id| bad(format!("duplicate {id:?}")))?.ok_or_else(|| bad("cancelled"))
+}
+
 /// Parse a snapshot for inspection, up to [`MAX_BYTES`], keeping what [`read`] keeps and counting
 /// the rest instead of refusing it: coordinates past seven decimals are rounded (JOSM), and
 /// unknown elements, attributes and text are left out (Overpass `<note>` and `<meta>`, JOSM
@@ -480,10 +527,7 @@ pub fn read_lenient(bytes: &[u8]) -> Result<(Document, Lenient)> {
 
 fn read_with(input: impl BufRead, limit: usize, lax: &mut Option<Lenient>, cancel: Option<&AtomicBool>, round: bool) -> Result<Document> {
     let (objects, header, bounds, rounded) = scan(input, limit as u64, lax, cancel, None, round)?;
-    let go = || !cancel.is_some_and(|c| c.load(Ordering::Relaxed));
-    let snapshot =
-        Snapshot::from_objects_while(objects, &go).map_err(|id| bad(format!("duplicate {id:?}")))?.ok_or_else(|| bad("cancelled"))?;
-    Ok(Document { snapshot, header, bounds, lossy: false, rounded })
+    Ok(Document { snapshot: assembled(objects, cancel)?, header, bounds, lossy: false, rounded })
 }
 
 /// Whether a node at `position` is in `area`, edges included.
@@ -1167,6 +1211,28 @@ mod tests {
         assert!(read(text).is_err());
         assert_eq!(read_lenient(text).map(|(_, l)| l).ok(), Some(Lenient { text: 3, ..Default::default() }));
     }
+    /// Read only for its objects, a file is refused before they take more than their share, and
+    /// Cancel stops it in the steps after reading too.
+    #[test]
+    fn objects_stay_within_their_memory_and_stop_for_cancel() -> Result<()> {
+        use crate::progress::{install, tests::Counted};
+        let go = AtomicBool::new(false);
+        let text = "<osm version='0.6'><note>x</note><node id='1' lat='0' lon='0'/><way id='2'><nd ref='1'/><tag k='a' v='b'/></way></osm>";
+        let (data, lenient) = read_objects_from(text.as_bytes(), &go)?;
+        assert_eq!((data.objects().len(), lenient.elements), (2, 1));
+        let need: usize = data.objects().map(held).sum();
+        assert!(read_objects_within(text.as_bytes(), &go, need).is_ok());
+        assert!(read_objects_within(text.as_bytes(), &go, need - 1).is_err_and(|e| e.to_string().contains("smaller extract")));
+        // Its five looks: before sorting, and before and after each of the indexes.
+        for n in 0..5 {
+            let probe = std::sync::Arc::new(Counted { after_checks: Some(n), ..Default::default() });
+            let _run = install(Some(probe.clone()));
+            assert!(read_objects_from(text.as_bytes(), &go).is_err_and(|e| e.to_string().contains("cancelled")), "{n}");
+            assert_eq!(probe.checks.load(Ordering::Relaxed), n + 1);
+        }
+        Ok(())
+    }
+
     /// A file as JOSM saves it opens as a working copy: its coordinates past seven decimals are
     /// rounded and counted, only in what is kept, and the copy is whole and can be written.
     #[test]

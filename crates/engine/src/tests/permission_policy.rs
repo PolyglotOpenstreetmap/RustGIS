@@ -4612,6 +4612,7 @@ fn scoped_background_read_declarations_have_the_reviewed_ids() {
             "layer.sizeBy",
             "map.reloadTiles",
             "map.repairTiles",
+            "osm.checkRoutes",
             "raster.imageGrid",
             "raster.scaled",
             "raster.spectral",

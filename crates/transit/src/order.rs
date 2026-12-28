@@ -489,13 +489,16 @@ impl<'a> Route<'a> {
         let Some(own) = tag(self.object, "ref").map(plain).filter(|r| !r.is_empty()) else { return };
         let lacking: Vec<usize> = (self.stops.visits.iter().flat_map(sources))
             .filter(|(_, target)| {
-                let refs = live(self.data, *target).and_then(|o| tag(o, "route_ref"));
-                refs.is_some_and(|refs| !refs.split([';', ',']).any(|r| plain(r) == own))
+                // An operator's own lines are in a tag of their own where several operators
+                // stop: route_ref:De_Lijn beside the route_ref of another.
+                let Some(stop) = live(self.data, *target) else { return false };
+                let mut refs = stop.tags.iter().filter(|(k, _)| k == "route_ref" || k.starts_with("route_ref:")).peekable();
+                refs.peek().is_some() && !refs.any(|(_, refs)| refs.split([';', ',']).any(|r| plain(r) == own))
             })
             .map(|(slot, _)| slot)
             .collect();
         if !lacking.is_empty() {
-            let mut finding = self.finding(23, Level::Warning, lacking, "The route_ref of a stop doesn't have the route's ref");
+            let mut finding = self.finding(23, Level::Other, lacking, "The route_ref of a stop doesn't have the route's ref");
             finding.detail = tag(self.object, "ref").unwrap_or_default().to_owned();
             out.push(finding);
         }
@@ -689,6 +692,30 @@ mod tests {
             let found = report(&street(members, END)?.snapshot)?.findings;
             assert_eq!(found.iter().map(|f| f.test).collect::<Vec<_>>(), tests, "{members}: {found:?}");
             assert!(found.iter().all(|f| f.fix.is_none()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_stop_has_the_ref_in_any_of_its_route_refs() -> Result<(), String> {
+        for (tags, tests) in [
+            ("", &[][..]),
+            ("<tag k='route_ref' v='21;43B'/>", &[]),
+            ("<tag k='route_ref' v='21'/>", &[23]),
+            // Two operators: the route is one of the second.
+            ("<tag k='route_ref' v='21'/><tag k='route_ref:De_Lijn' v='7;43b'/>", &[]),
+            ("<tag k='route_ref:De_Lijn' v='43b'/>", &[]),
+            ("<tag k='route_ref:De_Lijn' v='7'/>", &[23]),
+            // Not a list of refs of this stop.
+            ("<tag k='route_reference' v='7'/>", &[]),
+        ] {
+            let text = xml::write(&street("11 15 1 2 3 4 5", END)?).map_err(|e| e.to_string())?;
+            let text = String::from_utf8(text).map_err(|e| e.to_string())?;
+            let with = text.replacen("<tag k=\"name\" v=\"S1\"/>", &format!("<tag k='name' v='S1'/>{tags}"), 1);
+            assert!(tags.is_empty() || with != text, "{text}");
+            let found = report(&xml::read(with.as_bytes()).map_err(|e| e.to_string())?.snapshot)?.findings;
+            assert_eq!(found.iter().map(|f| f.test).collect::<Vec<_>>(), tests, "{tags}");
+            assert!(found.iter().all(|f| f.level == crate::check::Level::Other), "{tags}");
         }
         Ok(())
     }

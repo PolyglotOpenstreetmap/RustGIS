@@ -882,6 +882,14 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
     read(&s, "labels.report", &json!({"layer": "Cities"}));
     s.run("labels.enable", &json!({"layer": "Cities", "on": false})).unwrap();
     read(&s, "layer.reloadData", &json!({"layer": "towns in place"}));
+    // The routes of an OSM file, read and then checked one by one.
+    let route =
+        "<tag k='type' v='route'/><tag k='route' v='bus'/><tag k='public_transport:version' v='2'/><member type='way' ref='1' role=''/>";
+    let routes = format!(
+        "<osm version='0.6'><node id='1' lat='0' lon='0'/><node id='2' lat='0' lon='0.001'/><way id='1'><nd ref='1'/><nd ref='2'/><tag k='highway' v='primary'/></way><relation id='1'>{route}</relation><relation id='2'>{route}</relation></osm>"
+    );
+    std::fs::write(out("routes.osm"), routes).unwrap();
+    read(&s, "osm.checkRoutes", &json!({"path": out("routes.osm")}));
     // A raster read again in its other units (#3954).
     {
         use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};

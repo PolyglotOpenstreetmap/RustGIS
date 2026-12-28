@@ -426,6 +426,7 @@ offline.open name
 offline.package path name? extent? legacyReturn?
 offline.remove name
 offline.sync name
+osm.checkRoutes path routes? ends? limit?
 osm.download bbox? view? preset? tags? url? name? answer?
 overture.add theme type? release? bbox? tiles? files? columns?
 pg.addLayer table where? limit? name? crs?
