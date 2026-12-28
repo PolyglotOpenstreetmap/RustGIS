@@ -56,8 +56,9 @@ fn routes(data: &Snapshot, id: ObjectId) -> impl Iterator<Item = ObjectId> + '_ 
     })
 }
 
-fn area(data: &Snapshot, id: ObjectId, members: &[Member], report: &mut Report) {
-    let parts: Vec<Part> = members.iter().map(|m| part(data, m)).collect();
+/// Tests 14, 15 and 17 on one stop area. `go` is asked at each member; `None` when it said no.
+fn area(data: &Snapshot, id: ObjectId, members: &[Member], go: &dyn Fn() -> bool, report: &mut Report) -> Option<()> {
+    let parts: Vec<Part> = members.iter().map(|m| go().then(|| part(data, m))).collect::<Option<_>>()?;
     let slots = |wanted: Part| parts.iter().enumerate().filter(move |(_, p)| **p == wanted).map(|(slot, _)| slot);
     let (no_stop, no_platform) = (slots(Part::Stop).next().is_none(), slots(Part::Platform).next().is_none());
     let incomplete = |report: &mut Report| {
@@ -67,7 +68,7 @@ fn area(data: &Snapshot, id: ObjectId, members: &[Member], report: &mut Report) 
     };
     if (no_stop || no_platform) && parts.contains(&Part::Unknown) {
         incomplete(report);
-        return;
+        return Some(());
     }
     if no_stop {
         report.findings.push(finding(14, id, vec![], "Stop area has no stop position"));
@@ -75,22 +76,30 @@ fn area(data: &Snapshot, id: ObjectId, members: &[Member], report: &mut Report) 
     if no_platform {
         report.findings.push(finding(15, id, vec![], "Stop area has no platform"));
     }
-    let of = |wanted: Part| -> BTreeSet<ObjectId> {
-        slots(wanted).filter_map(|slot| members.get(slot)).flat_map(|m| routes(data, m.target)).collect()
+    let of = |wanted: Part| -> Option<BTreeSet<ObjectId>> {
+        let mut found = BTreeSet::new();
+        for member in slots(wanted).filter_map(|slot| members.get(slot)) {
+            if !go() {
+                return None;
+            }
+            found.extend(routes(data, member.target));
+        }
+        Some(found)
     };
-    let (stops, platforms) = (of(Part::Stop), of(Part::Platform));
+    let (stops, platforms) = (of(Part::Stop)?, of(Part::Platform)?);
     // A member that isn't loaded and doesn't say what it is adds its routes to one of the two.
-    let unsure = of(Part::Unknown);
+    let unsure = of(Part::Unknown)?;
     // Where routes have only the platforms, or only the stop positions, there is nothing to compare.
     let compared = !stops.is_empty() && !platforms.is_empty();
-    let differing: Vec<ObjectId> = stops.symmetric_difference(&platforms).filter(|r| compared && !unsure.contains(r)).copied().collect();
+    let differing: BTreeSet<ObjectId> =
+        stops.symmetric_difference(&platforms).filter(|r| compared && !unsure.contains(r)).copied().collect();
     if differing.is_empty() {
         if unsure.iter().any(|r| !(stops.contains(r) && platforms.contains(r))) {
             incomplete(report);
         } else {
             report.areas += 1;
         }
-        return;
+        return Some(());
     }
     report.areas += 1;
     let names: BTreeSet<String> = (differing.iter())
@@ -99,21 +108,29 @@ fn area(data: &Snapshot, id: ObjectId, members: &[Member], report: &mut Report) 
             Some(live(data, *r).and_then(|o| tag(o, "ref")).filter(|r| !r.is_empty()).map_or_else(|| id.to_string(), str::to_owned))
         })
         .collect();
-    let concerned = |m: &Member| routes(data, m.target).any(|r| differing.contains(&r));
-    let slots = members.iter().enumerate().filter(|(_, m)| concerned(m)).map(|(slot, _)| slot).collect();
+    let mut slots = vec![];
+    for (slot, member) in members.iter().enumerate() {
+        if !go() {
+            return None;
+        }
+        if routes(data, member.target).any(|r| differing.contains(&r)) {
+            slots.push(slot);
+        }
+    }
     let mut found = finding(17, id, slots, "Stop positions and platforms of the stop area are in different routes");
     found.detail = names.iter().take(NAMED).map(String::as_str).collect::<Vec<_>>().join(", ");
     if names.len() > NAMED {
         found.detail += " …";
     }
     report.findings.push(found);
+    Some(())
 }
 
-/// Tests 14 to 17, on all that is loaded. `go` is asked before each stop area, stop position and
-/// platform; `None` when it said no.
-pub(crate) fn stop_areas(data: &Snapshot, go: &dyn Fn() -> bool, report: &mut Report) -> Option<()> {
+/// Tests 14 to 17, on all that is loaded. `next` is asked before each stop area, stop position and
+/// platform, and `go` at each member of a stop area; `None` when one said no.
+pub(crate) fn stop_areas(data: &Snapshot, next: &dyn Fn() -> bool, go: &dyn Fn() -> bool, report: &mut Report) -> Option<()> {
     for object in data.objects().filter(|o| of_stop_areas(o)) {
-        if !go() {
+        if !next() {
             return None;
         }
         let id = object.id();
@@ -121,7 +138,7 @@ pub(crate) fn stop_areas(data: &Snapshot, go: &dyn Fn() -> bool, report: &mut Re
             continue;
         }
         match &object.element {
-            Element::Relation { members, .. } if stop_area(object) => area(data, id, members, report),
+            Element::Relation { members, .. } if stop_area(object) => area(data, id, members, go, report)?,
             _ => {
                 if stop_tags(object) && !data.parents(id).any(|p| live(data, p.parent).is_some_and(stop_area)) {
                     report.findings.push(finding(16, id, vec![], "Stop position or platform is in no stop area"));
@@ -145,62 +162,84 @@ fn aside(member: &Member) -> bool {
     matches!(role, "alternative" | "alternate" | "excursion" | "approach" | "connection" | "detour" | "link")
 }
 
-/// The nodes of the ways of a member, those on the main route of a relation included. Asks `go`
+/// Whether test 30 looks at an object itself: a bicycle, foot or horse route.
+fn leisure(o: &Object) -> bool {
+    is(o, "type", "route") && tag(o, "route").and_then(Mode::of_route).is_some_and(|m| !m.public_transport())
+}
+
+/// The nodes of each way of a member, those on the main route of a relation included. The ways of a
+/// stage that is a route of its own are taken together, as a gap in it is reported there. Asks `go`
 /// before each object.
-fn nodes_of(data: &Snapshot, member: ObjectId, go: &dyn Fn() -> bool) -> Result<BTreeSet<ObjectId>, No> {
-    let (mut nodes, mut seen, mut left) = (BTreeSet::new(), BTreeSet::new(), vec![member]);
-    while let Some(id) = left.pop() {
-        if !seen.insert(id) {
+fn nodes_of(data: &Snapshot, member: ObjectId, go: &dyn Fn() -> bool) -> Result<Vec<BTreeSet<ObjectId>>, No> {
+    // With each object, the place in `parts` of the stage it is in.
+    let (mut parts, mut seen, mut left) = (Vec::<BTreeSet<ObjectId>>::new(), BTreeSet::new(), vec![(member, None)]);
+    while let Some((id, stage)) = left.pop() {
+        if !seen.insert((id, stage)) {
             continue;
         }
         if !go() {
             return Err(No::Stopped);
         }
-        match &live(data, id).ok_or(No::NotLoaded)?.element {
+        let object = live(data, id).ok_or(No::NotLoaded)?;
+        match &object.element {
             Element::Node { .. } => {}
-            Element::Way { nodes: way, .. } => nodes.extend(way.iter().map(|n| ObjectId::Node(*n))),
-            Element::Relation { members, .. } => left.extend(members.iter().filter(|m| !aside(m)).map(|m| m.target)),
+            Element::Way { nodes, .. } => {
+                let nodes = nodes.iter().map(|n| ObjectId::Node(*n));
+                match stage.and_then(|at: usize| parts.get_mut(at)) {
+                    Some(part) => part.extend(nodes),
+                    None => parts.push(nodes.collect()),
+                }
+            }
+            Element::Relation { members, .. } => {
+                let stage = stage.or_else(|| {
+                    leisure(object).then(|| {
+                        parts.push(BTreeSet::new());
+                        parts.len() - 1
+                    })
+                });
+                left.extend(members.iter().filter(|m| !aside(m)).map(|m| (m.target, stage)));
+            }
         }
     }
-    Ok(nodes)
+    parts.retain(|nodes| !nodes.is_empty());
+    Ok(parts)
 }
 
 /// The slots where a bicycle, foot or horse route goes on without a way there: the first of each
 /// piece but the first piece. The order of the members doesn't matter, as many such routes
 /// aren't sorted and have branches.
 pub(crate) fn pieces(data: &Snapshot, members: &[Member], go: &dyn Fn() -> bool) -> Result<Vec<usize>, No> {
-    // Which slot stands for the piece of each.
-    let mut piece: Vec<usize> = (0..members.len()).collect();
-    fn root(piece: &mut [usize], mut slot: usize) -> usize {
-        while let Some(up) = piece.get(slot).copied().filter(|up| *up != slot) {
+    fn root(piece: &mut [usize], mut part: usize) -> usize {
+        while let Some(up) = piece.get(part).copied().filter(|up| *up != part) {
             let above = piece.get(up).copied().unwrap_or(up);
-            if let Some(p) = piece.get_mut(slot) {
+            if let Some(p) = piece.get_mut(part) {
                 *p = above;
             }
-            slot = above;
+            part = above;
         }
-        slot
+        part
     }
-    let (mut at, mut on) = (BTreeMap::new(), vec![]);
-    for (slot, member) in members.iter().enumerate() {
-        if aside(member) {
-            continue;
-        }
-        let nodes = nodes_of(data, member.target, go)?;
-        if nodes.is_empty() {
-            continue;
-        }
-        on.push(slot);
-        for node in nodes {
-            let first = *at.entry(node).or_insert(slot);
-            let (a, b) = (root(&mut piece, first), root(&mut piece, slot));
-            // The lowest slot stands for the piece.
-            if let Some(p) = piece.get_mut(a.max(b)) {
-                *p = a.min(b);
+    // The slot of each part, and which part stands for the piece it is in.
+    let (mut slots, mut piece, mut at) = (vec![], vec![], BTreeMap::new());
+    for (slot, member) in members.iter().enumerate().filter(|(_, m)| !aside(m)) {
+        for nodes in nodes_of(data, member.target, go)? {
+            let part = piece.len();
+            piece.push(part);
+            slots.push(slot);
+            for node in nodes {
+                let first = *at.entry(node).or_insert(part);
+                let (a, b) = (root(&mut piece, first), root(&mut piece, part));
+                // The lowest part stands for the piece.
+                if let Some(p) = piece.get_mut(a.max(b)) {
+                    *p = a.min(b);
+                }
             }
         }
     }
-    Ok(on.into_iter().filter(|slot| root(&mut piece, *slot) == *slot).skip(1).collect())
+    let mut starts: Vec<usize> =
+        (slots.iter().enumerate()).filter(|(part, _)| root(&mut piece, *part) == *part).skip(1).map(|(_, slot)| *slot).collect();
+    starts.dedup();
+    Ok(starts)
 }
 
 #[cfg(test)]
@@ -308,6 +347,24 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_area_can_be_stopped_at_each_member() -> Result<(), String> {
+        let (stop, platform) = (("node", 1, "stop"), ("node", 2, "platform"));
+        let bus = |id, members: &[_]| relation(id, members, &[("type", "route"), ("route", "bus")]);
+        let body = format!("{S}{P}{}{}{}", area(&[stop, platform]), bus(20, &[stop]), bus(21, &[platform]));
+        let doc = xml::read(format!("<osm version='0.6'>{body}</osm>").as_bytes()).map_err(|e| e.to_string())?;
+        // Each of the two is looked at for what it is, its routes, and whether it is concerned.
+        for stop in 0..=6 {
+            let looks = std::cell::Cell::new(0);
+            let go = || looks.replace(looks.get() + 1) < stop;
+            let mut report = Report::default();
+            let done = stop_areas(&doc.snapshot, &|| true, &go, &mut report);
+            let found = report.findings.iter().any(|f| f.test == 17);
+            assert_eq!((done.is_some(), found), (stop == 6, stop == 6), "{stop}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn gaps_in_bicycle_foot_and_horse_routes() -> Result<(), String> {
         let mut land: String = (1..=6).map(|n| format!("<node id='{n}' lat='0' lon='0.00{n}'/>")).collect();
         for n in 1..=5 {
@@ -330,8 +387,10 @@ mod tests {
             (&[way(1), ("node", 6, "guidepost"), way(2)], Some(vec![])),
             (&[("relation", 30, ""), way(3)], Some(vec![])),
             (&[("relation", 30, ""), way(4)], Some(vec![1])),
-            // A gap inside a stage is the stage's own.
-            (&[("relation", 31, ""), way(2)], Some(vec![])),
+            // A gap inside a relation that isn't a route, which nothing else reports.
+            (&[("relation", 31, ""), way(2)], Some(vec![0])),
+            (&[way(2), ("relation", 31, "")], Some(vec![1])),
+            (&[("relation", 31, ""), way(2), way(3), way(4)], Some(vec![])),
             (&[("relation", 32, ""), way(2)], Some(vec![])),
             (&[("relation", 33, ""), way(3)], Some(vec![1])),
             (&[way(1), way(99)], None),
@@ -342,6 +401,14 @@ mod tests {
                 assert_eq!(tests(&report), expected.collect::<Vec<_>>(), "{members:?}");
                 assert_eq!((report.leisure, report.incomplete.len()), if found.is_some() { (1, 0) } else { (0, 1) });
             }
+        }
+        // A gap inside a stage that is a route is the stage's own, also where a way of it is a member too.
+        let stage = relation(31, &[way(1), way(5)], &[("type", "route"), ("route", "hiking")]);
+        let whole = land.replace(&relation(31, &[way(1), way(5)], &[]), &stage);
+        for members in [&[("relation", 31, ""), way(2)][..], &[way(1), ("relation", 31, ""), way(2)], &[("relation", 34, "")]] {
+            let holder = relation(34, &[("relation", 31, ""), way(1)], &[]);
+            let route = relation(9, members, &[("type", "route"), ("route", "hiking")]);
+            assert_eq!(tests(&report(&format!("{whole}{holder}{route}"))?), [(30, ObjectId::Relation(31), vec![1])], "{members:?}");
         }
         // Within a route it can be stopped at each object, which isn't counted as a route.
         let doc = xml::read(
