@@ -76,9 +76,17 @@ fn chain(ways: &[Way<'_>], gaps: &[usize], runs: bool) -> Vec<usize> {
 
 /// The longest run of visits that are passed in order, with where each is. `None` for the others.
 pub(crate) fn in_order(passes: &[Vec<f64>], slack: f64) -> Vec<Option<f64>> {
+    in_order_while(passes, slack, &|| true).unwrap_or_default()
+}
+
+/// [`in_order`], asking `go` before each visit whether to carry on; `None` when it said no.
+pub(crate) fn in_order_while(passes: &[Vec<f64>], slack: f64, go: &dyn Fn() -> bool) -> Option<Vec<Option<f64>>> {
     // For each pass of each visit: how many are in order up to it, and the one before.
     let mut best: Vec<Vec<(usize, Option<(usize, usize)>)>> = vec![];
     for (v, visit) in passes.iter().enumerate() {
+        if !go() {
+            return None;
+        }
         let row = visit
             .iter()
             .map(|at| {
@@ -104,7 +112,7 @@ pub(crate) fn in_order(passes: &[Vec<f64>], slack: f64) -> Vec<Option<f64>> {
         }
         at = best.get(v).and_then(|row| row.get(p)).and_then(|(_, before)| *before);
     }
-    kept
+    Some(kept)
 }
 
 impl<'a> Route<'a> {

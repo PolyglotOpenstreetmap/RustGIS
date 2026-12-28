@@ -67,7 +67,7 @@ pub struct Added {
     pub without: Vec<usize>,
 }
 
-fn read(data: &Snapshot, id: i64) -> Option<Route<'_>> {
+pub(crate) fn read(data: &Snapshot, id: i64) -> Option<Route<'_>> {
     let object = live(data, ObjectId::Relation(id))?;
     let Element::Relation { members, .. } = &object.element else { return None };
     let mode = tag(object, "route").and_then(Mode::of_route).filter(|m| m.public_transport())?;
@@ -77,7 +77,7 @@ fn read(data: &Snapshot, id: i64) -> Option<Route<'_>> {
 }
 
 /// How far through the way a spot is, 0 where the route enters it.
-fn through(way: &Way<'_>, drive: Option<Drive>, place: &Place) -> f64 {
+pub(crate) fn through(way: &Way<'_>, drive: Option<Drive>, place: &Place) -> f64 {
     let last = way.nodes.len().saturating_sub(1).max(1) as f64;
     let at = place.spot.index as f64 + place.spot.t;
     let Some(drive) = drive else { return at / last };
@@ -97,6 +97,16 @@ pub fn beside(data: &Snapshot, route: i64) -> Option<Beside> {
 /// when it said no, and for an object that isn't a public transport route.
 pub fn add_ways(data: &Snapshot, route: i64, selected: &BTreeSet<usize>, go: &dyn Fn() -> bool) -> Option<Added> {
     read(data, route)?.ways_to_add(selected, go)
+}
+
+pub use crate::missing::Missing;
+
+/// Finds the stops the route passes within `reach` metres and doesn't have. It asks `go` before each
+/// stop whether to carry on. Refused for a route that isn't wholly loaded, as the place and the side of
+/// a stop follow from the others.
+pub fn missing_stops(data: &Snapshot, route: i64, reach: f64, go: &dyn Fn() -> bool) -> Result<Missing, String> {
+    crate::line::route(data, route)?;
+    read(data, route).ok_or("Choose a public transport route")?.missing(reach, go).ok_or_else(|| "Cancelled".into())
 }
 
 /// Reverses the chosen members, or all when fewer than two are chosen: the ways and the stops each
@@ -163,13 +173,21 @@ pub fn insert(data: &Snapshot, route: i64, objects: &[ObjectId], put: Put, chose
 impl Route<'_> {
     /// For each visit, where in the ways it is: which one, and how far through it. A stop on two ways
     /// is at the one that keeps the stops in order.
-    fn spots(&self) -> Vec<Option<(usize, f64)>> {
+    pub(crate) fn spots(&self) -> Vec<Option<(usize, f64)>> {
+        self.spots_while(&|| true).unwrap_or_default()
+    }
+
+    /// [`Self::spots`], asking `go` at each visit whether to carry on; `None` when it said no.
+    pub(crate) fn spots_while(&self, go: &dyn Fn() -> bool) -> Option<Vec<Option<(usize, f64)>>> {
         let ways = &self.travel.ways;
         let all: Vec<Vec<f64>> = (self.places.iter().enumerate())
             .map(|(visit, placed)| {
+                if !go() {
+                    return None;
+                }
                 // A road across the block isn't the stop's, as in test 10.
                 if !self.served(visit) {
-                    return vec![];
+                    return Some(vec![]);
                 }
                 let mut found: Vec<f64> = (placed.places.iter())
                     .filter_map(|p| {
@@ -180,19 +198,20 @@ impl Route<'_> {
                     })
                     .collect();
                 found.sort_by(f64::total_cmp);
-                found
+                Some(found)
             })
-            .collect();
-        let kept = in_order(&all, 0.);
+            .collect::<Option<_>>()?;
+        let kept = crate::order::in_order_while(&all, 0., go)?;
         let mut before = 0.;
-        (kept.into_iter().zip(&all))
+        let spots = (kept.into_iter().zip(&all))
             .map(|(kept, all)| {
                 let near = |a: &&f64, b: &&f64| (**a - before).abs().total_cmp(&(**b - before).abs());
                 let at = kept.or_else(|| all.iter().min_by(near).copied())?;
                 before = at;
                 Some((at.floor() as usize, at.fract()))
             })
-            .collect()
+            .collect();
+        Some(spots)
     }
 
     fn beside_ways(&self) -> Beside {

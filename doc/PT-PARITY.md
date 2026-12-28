@@ -58,14 +58,14 @@ Status: **–** not started, **part** partly there, **done**.
 | 3 | Style: spider diagram | – |
 | 3 | Stop shading, platform triangles, opacity, labels, scale limits, names from tags | – |
 | 3 | Route explorer by way, leg or stretch | – |
-| 4 | Sort route members, convert to version 2, fix name, from and to | – |
-| 4 | Create the opposite direction and the route master | – |
-| 4 | Add missing stops | – |
+| 4 | Sort route members, convert to version 2, fix name, from and to ([PTTOOLS.md](PTTOOLS.md)) | part |
+| 4 | Create the opposite direction and the route master | done |
+| 4 | Add missing stops (the operator's choice of platforms or stop positions with phase 7) | part |
 | 4 | Extract into a new relation | – |
 | 4 | Entry-only and exit-only roles | – |
 | 4 | Distance between stops | – |
 | 4 | Add stop position, edge selection, double split, split roundabout | – |
-| 4 | Customize stop, transfer details to the platform node | – |
+| 4 | Customize stop, transfer details to the platform node | done |
 | 4 | Stop areas, settings for an area, `mapping-areas.json` | – |
 | 5 | Download incomplete members, around stops, around gaps, along a track | – |
 | 5 | Choice of Overpass server, OSM API as fallback | – |

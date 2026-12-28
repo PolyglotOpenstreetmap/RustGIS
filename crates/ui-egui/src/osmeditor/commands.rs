@@ -41,6 +41,9 @@ pub(super) fn commands(profile: Profile) -> [Command; 16] {
     ]
 }
 
+/// Opens the dialog for a stop, in either profile.
+pub(super) const CUSTOMIZE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::U);
+
 pub(super) fn pressed(profile: Profile, ctx: &egui::Context) -> Option<&'static str> {
     ctx.input_mut(|input| {
         // egui accepts extra Alt and Shift modifiers, so try Alt+J before J.
@@ -119,6 +122,7 @@ mod tests {
     fn command_names_and_shortcuts_are_unique_in_each_profile() {
         for profile in [Profile::Josm, Profile::Id] {
             let list = commands(profile);
+            assert!(list.iter().all(|c| c.shortcut != Some(CUSTOMIZE)));
             for group in [Group::Geometry, Group::Shape] {
                 let count = list.iter().filter(|cmd| cmd.group == group).count();
                 assert!((1..=12).contains(&count), "keep ribbon menus short enough for a laptop");

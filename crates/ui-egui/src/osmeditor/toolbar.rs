@@ -101,6 +101,7 @@ impl Panel {
             return if self.commit(edits) { Ok(()) } else { Err(self.message.clone()) };
         }
         match action {
+            "customizeStop" => self.customize_stop()?,
             "stops" => {
                 self.set_open(layout::Which::Transit, true);
                 self.queued = Some(Queued::Stops);
