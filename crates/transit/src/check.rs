@@ -1,4 +1,5 @@
 //! The checks of a route, by the numbers PT Assistant's users know. See doc/PTCHECKS.md.
+use crate::extra;
 use crate::travel::{Travel, travel};
 use rustgis_data::osm::model::{Action, Element, Member, NodeId, Object, ObjectId, Snapshot};
 use rustgis_data::osm::pt::{Evidence, Issue, Mode, Passage, Placed, PtStop, Refusal, RouteStops, passage, places, route_stops};
@@ -16,8 +17,9 @@ pub enum Level {
 pub struct Finding {
     pub test: u8,
     pub level: Level,
-    pub route: i64,
-    /// Positions in the member list, in order. Empty for the relation itself.
+    /// The route, stop area or stop it is about.
+    pub about: ObjectId,
+    /// Positions in the member list, in order. Empty for the object itself.
     pub slots: Vec<usize>,
     /// To be translated.
     pub text: &'static str,
@@ -33,11 +35,16 @@ pub struct Finding {
 pub struct Options {
     /// 6 and 7: a route starts and ends at a stop position, at the end of a way.
     pub ends: bool,
+    /// 14 to 17: stop areas, and the stop positions and platforms in none. Only when all routes are
+    /// checked, as they aren't about one.
+    pub stop_areas: bool,
+    /// 30: gaps in bicycle, foot and horse routes.
+    pub leisure: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { ends: true }
+        Self { ends: true, stop_areas: false, leisure: false }
     }
 }
 
@@ -71,6 +78,11 @@ pub struct Report {
     pub other_version: Vec<i64>,
     /// Routes on demand, which have no fixed way.
     pub on_demand: Vec<i64>,
+    /// Bicycle, foot and horse routes looked at for gaps.
+    pub leisure: usize,
+    pub areas: usize,
+    /// Stop areas of which a member that isn't loaded could be the stop position or platform.
+    pub incomplete_areas: Vec<i64>,
 }
 
 pub(crate) fn live(data: &Snapshot, id: ObjectId) -> Option<&Object> {
@@ -111,6 +123,18 @@ pub(crate) fn complete(data: &Snapshot, members: &[Member]) -> bool {
 /// Checks `routes`, or every loaded one. `go` is asked before each whether to carry on; `None` when
 /// it said no.
 pub fn check(data: &Snapshot, routes: Option<&BTreeSet<i64>>, options: Options, go: &dyn Fn() -> bool) -> Option<Report> {
+    check_with(data, routes, options, go, go)
+}
+
+/// [`check`], asking `next` before each route, stop area and stop, and `go` within a long one, for a
+/// caller that counts them.
+pub fn check_with(
+    data: &Snapshot,
+    routes: Option<&BTreeSet<i64>>,
+    options: Options,
+    next: &dyn Fn() -> bool,
+    go: &dyn Fn() -> bool,
+) -> Option<Report> {
     let mut report = Report::default();
     let mut leisure: BTreeMap<(&str, Vec<ObjectId>), i64> = BTreeMap::new();
     // Named routes are looked up; else all objects are gone through.
@@ -130,7 +154,7 @@ pub fn check(data: &Snapshot, routes: Option<&BTreeSet<i64>>, options: Options, 
                 report.findings.push(Finding {
                     test: 31,
                     level: Level::Warning,
-                    route: *id,
+                    about: object.id(),
                     slots: vec![],
                     text,
                     detail,
@@ -138,14 +162,42 @@ pub fn check(data: &Snapshot, routes: Option<&BTreeSet<i64>>, options: Options, 
                     choices: vec![],
                 });
             }
+        }
+        let Some(mode) = tag(object, "route").and_then(Mode::of_route) else { continue };
+        if !mode.public_transport() {
+            if options.leisure {
+                if !next() {
+                    return None;
+                }
+                match extra::pieces(data, members, go) {
+                    Err(extra::No::Stopped) => return None,
+                    Err(extra::No::NotLoaded) => report.incomplete.push(*id),
+                    Ok(slots) => {
+                        report.leisure += 1;
+                        if !slots.is_empty() {
+                            let text = "There is a gap in the bicycle, foot or horse route";
+                            let (about, detail) = (object.id(), String::new());
+                            report.findings.push(Finding {
+                                test: 30,
+                                level: Level::Warning,
+                                about,
+                                slots,
+                                text,
+                                detail,
+                                fix: None,
+                                choices: vec![],
+                            });
+                        }
+                    }
+                }
+            }
             continue;
         }
-        let Some(mode) = tag(object, "route").and_then(Mode::of_route).filter(|m| m.public_transport()) else { continue };
         if is(object, "bus", "on_demand") {
             report.on_demand.push(*id);
             continue;
         }
-        if !go() {
+        if !next() {
             return None;
         }
         if !is(object, "public_transport:version", "2") {
@@ -173,12 +225,15 @@ pub fn check(data: &Snapshot, routes: Option<&BTreeSet<i64>>, options: Options, 
         route.ends(options, &mut report.findings);
         report.findings[start..].sort_by(|a, b| (a.test, &a.slots).cmp(&(b.test, &b.slots)));
     }
+    if options.stop_areas && routes.is_none() {
+        extra::stop_areas(data, next, &mut report)?;
+    }
     Some(report)
 }
 
 impl<'a> Route<'a> {
     pub(crate) fn finding(&self, test: u8, level: Level, slots: Vec<usize>, text: &'static str) -> Finding {
-        Finding { test, level, route: self.id, slots, text, detail: String::new(), fix: None, choices: vec![] }
+        Finding { test, level, about: self.object.id(), slots, text, detail: String::new(), fix: None, choices: vec![] }
     }
 
     fn roads(&self, out: &mut Vec<Finding>) {
@@ -382,7 +437,7 @@ mod tests {
     use rustgis_data::osm::xml;
     use rustgis_osm_editor::edit::Editor;
 
-    const QUIET: Options = Options { ends: false };
+    const QUIET: Options = Options { ends: false, stop_areas: false, leisure: false };
 
     /// A street 1-2-3 east along the equator, in two ways, and a platform beside each end.
     fn town(change: &[(&str, &str)]) -> Result<xml::Document, String> {

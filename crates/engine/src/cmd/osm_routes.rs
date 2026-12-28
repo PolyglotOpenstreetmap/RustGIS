@@ -33,7 +33,7 @@ pub(super) fn command() -> C {
         .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
         .view()
         .params(
-            r#"{"path": "an OpenStreetMap XML file (.osm), as JOSM saves it, with the routes and all their members", "routes"?: [relation ids] (none: every route in the file), "ends"?: bool (true: checks 6 and 7, whether a route starts and ends at a stop position at the end of a way), "limit"?: 0 to 1000000 (the most findings listed; 1000)} → {"checked": number of routes, "counts": {"check number": findings}, "findings": [{"check": PT Assistant's number, "level": "error"|"warning"|"other", "route": relation id, "name"?, "message", "detail"?, "members": [{"position": place in the member list from 1, "type", "id", "name"?}], "fix"?: what the OSM editor can do about it, "choices"?: how many corrections it has to choose from}], "truncated": bool (the list was cut at limit; counts has all), "incomplete": [routes left out as not all of them is in the file], "otherVersion": [routes left out without public_transport:version=2], "onDemand": [routes left out as they are bus=on_demand]}; the file is never changed"#,
+            r#"{"path": "an OpenStreetMap XML file (.osm), as JOSM saves it, with the routes and all their members", "routes"?: [relation ids] (none: every route in the file), "ends"?: bool (true: checks 6 and 7, whether a route starts and ends at a stop position at the end of a way), "stopAreas"?: bool (false: checks 14 to 17, stop areas and the stops in none; not with routes), "leisure"?: bool (false: check 30, gaps in bicycle, foot and horse routes), "limit"?: 0 to 1000000 (the most findings listed; 1000)} → {"checked": number of routes, "counts": {"check number": findings}, "findings": [{"check": PT Assistant's number, "level": "error"|"warning"|"other", "route": relation id, or "object": {"type", "id"} of a stop area or stop, "name"?, "message", "detail"?, "members": [{"position": place in the member list from 1, "type", "id", "name"?}], "fix"?: what the OSM editor can do about it, "choices"?: how many corrections it has to choose from}], "truncated": bool (the list was cut at limit; counts has all), "incomplete": [routes left out as not all of them is in the file], "otherVersion": [routes left out without public_transport:version=2], "onDemand": [routes left out as they are bus=on_demand], "leisureChecked", "stopAreasChecked": numbers, "incompleteStopAreas": [ids]}; the file is never changed"#,
         )
 }
 
@@ -60,18 +60,27 @@ impl Job {
             }
             Some(_) => return Err("routes is a list of relation ids, such as [13508]".into()),
         };
-        let ends = match p.get("ends") {
-            None | Some(Value::Null) => Options::default().ends,
-            Some(Value::Bool(ends)) => *ends,
-            Some(_) => return Err("ends must be true or false".into()),
+        let choice = |key: &str, unless: bool| match p.get(key) {
+            None | Some(Value::Null) => Ok(unless),
+            Some(Value::Bool(on)) => Ok(*on),
+            Some(_) => Err(format!("{key} must be true or false")),
         };
+        let usual = Options::default();
+        let options = Options {
+            ends: choice("ends", usual.ends)?,
+            stop_areas: choice("stopAreas", usual.stop_areas)?,
+            leisure: choice("leisure", usual.leisure)?,
+        };
+        if options.stop_areas && routes.is_some() {
+            return Err("stopAreas looks at the whole file: leave out routes".into());
+        }
         let limit = match p.get("limit") {
             None | Some(Value::Null) => LISTED,
             Some(v) => {
                 v.as_u64().filter(|n| *n <= MOST_LISTED).ok_or_else(|| format!("limit must be a whole number from 0 to {MOST_LISTED}"))?
             }
         };
-        Ok(Self { path: path.into(), routes, options: Options { ends }, limit: limit as usize })
+        Ok(Self { path: path.into(), routes, options, limit: limit as usize })
     }
 }
 
@@ -118,7 +127,7 @@ fn name(data: &Snapshot, id: ObjectId) -> Option<&str> {
 }
 
 fn told(data: &Snapshot, finding: &Finding) -> Value {
-    let route = ObjectId::Relation(finding.route);
+    let route = finding.about;
     let members: &[Member] = match data.get(route).map(|o| &o.element) {
         Some(Element::Relation { members, .. }) => members,
         _ => &[],
@@ -138,12 +147,15 @@ fn told(data: &Snapshot, finding: &Finding) -> Value {
             Level::Warning => "warning",
             Level::Other => "other",
         },
-        "route": finding.route,
         "message": finding.text,
         "members": finding.slots.iter().filter_map(member).collect::<Vec<_>>(),
     });
     if let Some(told) = told.as_object_mut() {
+        let (kind, id) = xml::identity(route);
+        let is_route = kind == "relation" && data.get(route).is_some_and(|o| o.tags.iter().any(|(k, v)| k == "type" && v == "route"));
         let more = [
+            ("route", is_route.then(|| id.into())),
+            ("object", (!is_route).then(|| json!({"type": kind, "id": id}))),
             ("name", name(data, route).map(Value::from)),
             ("detail", (!finding.detail.is_empty()).then(|| finding.detail.as_str().into())),
             ("fix", finding.fix.as_ref().map(|fix| fix.what.into())),
@@ -171,8 +183,10 @@ fn work(job: &Job) -> Result<(Value, Vec<Note>), String> {
         }
     }
     let routes = |o: &rustgis_data::osm::model::Object| matches!(o.element, Element::Relation { id, .. } if is_route(id));
-    progress::begin(job.routes.as_ref().map_or_else(|| data.objects().filter(|o| routes(o)).count(), BTreeSet::len));
-    let report = check::check(data, job.routes.as_ref(), job.options, &|| progress::step(1).is_ok()).ok_or("cancelled")?;
+    let extra = |o: &rustgis_data::osm::model::Object| job.options.stop_areas && rustgis_transit::extra::of_stop_areas(o);
+    progress::begin(job.routes.as_ref().map_or_else(|| data.objects().filter(|o| routes(o) || extra(o)).count(), BTreeSet::len));
+    let report = check::check_with(data, job.routes.as_ref(), job.options, &|| progress::step(1).is_ok(), &|| progress::check().is_ok())
+        .ok_or("cancelled")?;
     let mut counts: BTreeMap<u8, usize> = BTreeMap::new();
     for finding in &report.findings {
         *counts.entry(finding.test).or_default() += 1;
@@ -201,7 +215,14 @@ fn work(job: &Job) -> Result<(Value, Vec<Note>), String> {
             said.push(Note::loss(LossCode::DroppedFeature, format!("{} route(s) were not checked, as {why}: {}", left.len(), few(left))));
         }
     }
-    let looked_at = report.checked + report.incomplete.len() + report.other_version.len() + report.on_demand.len();
+    if !report.incomplete_areas.is_empty() {
+        let (n, few) = (report.incomplete_areas.len(), few(&report.incomplete_areas));
+        said.push(Note::loss(
+            LossCode::DroppedFeature,
+            format!("{n} stop area(s) were not checked, as not all of their members are in the file: {few}"),
+        ));
+    }
+    let looked_at = report.checked + report.incomplete.len() + report.other_version.len() + report.on_demand.len() + report.leisure;
     let others = job.routes.as_ref().map_or(0, BTreeSet::len).saturating_sub(looked_at);
     if others > 0 {
         said.push(Note::plain(format!("{others} of the routes asked for are not public transport routes: only check 31 looks at them")));
@@ -218,6 +239,9 @@ fn work(job: &Job) -> Result<(Value, Vec<Note>), String> {
         "incomplete": report.incomplete,
         "otherVersion": report.other_version,
         "onDemand": report.on_demand,
+        "leisureChecked": report.leisure,
+        "stopAreasChecked": report.areas,
+        "incompleteStopAreas": report.incomplete_areas,
     });
     Ok((answer, said))
 }

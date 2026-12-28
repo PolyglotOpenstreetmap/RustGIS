@@ -15,14 +15,14 @@ pub(super) struct State {
     pub stale: bool,
     /// What the public transport checks found, each test's findings together.
     routes: Option<transit::Report>,
-    /// Tests 6 and 7 are left out.
-    no_ends: bool,
+    /// Which optional tests of routes and stops run.
+    options: transit::Options,
 }
 
 /// What a click in the list of routes asks for.
 enum Ask {
-    /// The route, and the member by position.
-    Show(i64, Option<usize>),
+    /// The object, and the member by position.
+    Show(ObjectId, Option<usize>),
     Fix(Vec<transit::Fix>),
 }
 
@@ -30,7 +30,7 @@ impl State {
     /// Takes over the result for `routes` and leaves that of the others.
     pub fn routes_checked(&mut self, routes: &BTreeSet<i64>, new: transit::Report) {
         let Some(report) = &mut self.routes else { return };
-        report.findings.retain(|f| !routes.contains(&f.route));
+        report.findings.retain(|f| !matches!(f.about, ObjectId::Relation(id) if routes.contains(&id)));
         report.findings.extend(new.findings);
         for (old, new) in [
             (&mut report.incomplete, new.incomplete),
@@ -45,14 +45,14 @@ impl State {
 }
 
 fn grouped(report: &mut transit::Report) {
-    report.findings.sort_by(|a, b| (a.level, a.test, a.text, a.route, &a.slots).cmp(&(b.level, b.test, b.text, b.route, &b.slots)));
+    report.findings.sort_by(|a, b| (a.level, a.test, a.text, a.about, &a.slots).cmp(&(b.level, b.test, b.text, b.about, &b.slots)));
 }
 
 impl Panel {
     pub(super) fn validated(&mut self, report: Report, sheet: Option<Arc<Sheet>>, mut routes: transit::Report) {
         grouped(&mut routes);
-        let no_ends = self.validation.no_ends;
-        self.validation = State { report: Some(report), sheet, stale: false, routes: Some(routes), no_ends };
+        let options = self.validation.options;
+        self.validation = State { report: Some(report), sheet, stale: false, routes: Some(routes), options };
     }
 
     pub(super) fn validation_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -61,8 +61,7 @@ impl Panel {
         ui.horizontal_wrapped(|ui| {
             let title = if self.validation.report.is_some() { tl!("Check again") } else { tl!("Check copy") };
             if ui.button(title).clicked() {
-                let (sheet, copy, options) =
-                    (self.styles.sheet.clone(), editor.clone(), transit::Options { ends: !self.validation.no_ends });
+                let (sheet, copy, options) = (self.styles.sheet.clone(), editor.clone(), self.validation.options);
                 self.start(ctx, false, move |cancel| {
                     let rules = if own { sheet.clone() } else { Arc::new(Sheet::parse(CHECKS)?) };
                     let report = rules.validate(&copy.document().snapshot, &|| !cancel.load(Ordering::Relaxed)).ok_or("Cancelled")?;
@@ -76,6 +75,20 @@ impl Panel {
             }
         });
         ui.weak(if own { tl!("Checks with the rules of the active MapCSS.") } else { tl!("Checks with the standard rules.") });
+        // Above what comes and goes, so that they stay under the pointer.
+        let hint = tl!("Routes should start and end at a stop position at the end of a way. Not every mapper adds stop positions.");
+        let areas = tl!(
+            "Stop areas without a stop position or a platform, stops in no stop area, and stop positions and platforms of one stop area in different routes."
+        );
+        let leisure = tl!("Bicycle, foot and horse routes whose ways don't all join.");
+        let options = &mut self.validation.options;
+        for (on, name, hint) in [
+            (&mut options.ends, tl!("Check the ends of routes (6, 7)"), hint),
+            (&mut options.stop_areas, tl!("Check stop areas (14 to 17)"), areas),
+            (&mut options.leisure, tl!("Check bicycle, foot and horse routes for gaps (30)"), leisure),
+        ] {
+            self.validation.stale |= ui.checkbox(on, name).on_hover_text(hint).changed();
+        }
         let Some(report) = &self.validation.report else { return };
         if self.validation.stale {
             ui.weak(tl!("Edited since. Check again to update the list."));
@@ -100,19 +113,14 @@ impl Panel {
             ui.label(crate::i18n::fmt("and {n} more", &[("n", &report.more.to_string())]));
         }
         let asked = self.validation.routes.as_ref().and_then(|routes| route_rows(ui, data, routes, self.id));
-        let mut ends = !self.validation.no_ends;
-        let hint = tl!("Routes should start and end at a stop position at the end of a way. Not every mapper adds stop positions.");
-        if ui.checkbox(&mut ends, tl!("Check the ends of routes (6, 7)")).on_hover_text(hint).changed() {
-            self.validation.no_ends = !ends;
-            self.validation.stale = true;
-        }
         match asked {
-            Some(Ask::Show(route, slot)) => {
+            Some(Ask::Show(id, slot)) if matches!(id, ObjectId::Relation(_)) => {
                 open = None;
-                self.focus(ObjectId::Relation(route));
+                self.focus(id);
                 self.slot = slot.unwrap_or_default() + 1;
                 self.relation.reveal = true;
             }
+            Some(Ask::Show(id, _)) => open = Some(id),
             Some(Ask::Fix(fixes)) => {
                 drop(editor);
                 self.fix_routes(ctx, &fixes);
@@ -157,7 +165,7 @@ impl Panel {
                 &[("n", &done.to_string()), ("left", &refused.len().to_string()), ("reason", crate::i18n::t(e))],
             ),
         };
-        let (Some(copy), options) = (self.editor.clone(), transit::Options { ends: !self.validation.no_ends }) else { return };
+        let (Some(copy), options) = (self.editor.clone(), self.validation.options) else { return };
         let routes: BTreeSet<i64> = fixes.iter().map(transit::Fix::route).collect();
         self.start(ctx, false, move |cancel| {
             let go = || !cancel.load(Ordering::Relaxed);
@@ -175,11 +183,18 @@ fn header(title: egui::RichText) -> egui::CollapsingHeader<'static> {
 /// The findings about public transport routes, by test, and the routes that weren't checked.
 fn route_rows(ui: &mut egui::Ui, data: &Snapshot, report: &transit::Report, selected: Option<ObjectId>) -> Option<Ask> {
     let mut asked = None;
-    if report.checked + report.incomplete.len() + report.other_version.len() + report.on_demand.len() == 0 && report.findings.is_empty() {
+    let left_out = report.incomplete.len() + report.other_version.len() + report.on_demand.len() + report.incomplete_areas.len();
+    if report.checked + report.leisure + report.areas + left_out == 0 && report.findings.is_empty() {
         return None;
     }
     ui.separator();
     ui.label(crate::i18n::fmt("Public transport routes checked: {n}", &[("n", &report.checked.to_string())]));
+    if report.leisure > 0 {
+        ui.label(crate::i18n::fmt("Bicycle, foot and horse routes checked: {n}", &[("n", &report.leisure.to_string())]));
+    }
+    if report.areas > 0 {
+        ui.label(crate::i18n::fmt("Stop areas checked: {n}", &[("n", &report.areas.to_string())]));
+    }
     let height = ui.spacing().interact_size.y;
     let area = |salt: &str| egui::ScrollArea::vertical().id_salt(salt.to_owned()).max_height(8. * height).auto_shrink([false, true]);
     for group in report.findings.chunk_by(|a, b| (a.test, a.text) == (b.test, b.text)) {
@@ -219,7 +234,7 @@ fn route_rows(ui: &mut egui::Ui, data: &Snapshot, report: &transit::Report, sele
                                 }
                             });
                         }
-                        let id = ObjectId::Relation(finding.route);
+                        let id = finding.about;
                         let member = finding.slots.first().and_then(|s| match data.get(id).map(|o| &o.element) {
                             Some(Element::Relation { members, .. }) => members.get(*s).map(|m| names::short(data, m.target)),
                             _ => None,
@@ -229,7 +244,7 @@ fn route_rows(ui: &mut egui::Ui, data: &Snapshot, report: &transit::Report, sele
                         let text = names::line(&[&names::short(data, id), member.as_deref().unwrap_or_default(), &more, &finding.detail]);
                         let row = ui.add(egui::Button::selectable(selected == Some(id), text).truncate());
                         if row.on_hover_text(names::detail(data, id)).clicked() {
-                            asked = Some(Ask::Show(finding.route, finding.slots.first().copied()));
+                            asked = Some(Ask::Show(id, finding.slots.first().copied()));
                         }
                     });
                 }
@@ -241,6 +256,7 @@ fn route_rows(ui: &mut egui::Ui, data: &Snapshot, report: &transit::Report, sele
         (tl!("Not checked, as not all of the route is loaded"), &report.incomplete),
         (tl!("Not checked, as it isn't tagged public_transport:version=2"), &report.other_version),
         (tl!("Not checked, as it runs on demand"), &report.on_demand),
+        (tl!("Not checked, as not all of the stop area is loaded"), &report.incomplete_areas),
     ];
     for (text, routes) in left.into_iter().filter(|(_, routes)| !routes.is_empty()) {
         header(egui::RichText::new(format!("{text} ({})", routes.len()))).id_salt(text).show(ui, |ui| {
@@ -248,7 +264,7 @@ fn route_rows(ui: &mut egui::Ui, data: &Snapshot, report: &transit::Report, sele
                 for route in routes.get(range).unwrap_or_default() {
                     let id = ObjectId::Relation(*route);
                     if ui.add(egui::Button::selectable(selected == Some(id), names::short(data, id)).truncate()).clicked() {
-                        asked = Some(Ask::Show(*route, None));
+                        asked = Some(Ask::Show(id, None));
                     }
                 }
             });
@@ -372,6 +388,30 @@ mod tests {
         wait(&mut h);
         assert_eq!(members(&h, 7), "node 1 node 5 way 1 way 5 way 6 way 4");
         assert!(h.query_by_label(title).is_none());
+    }
+
+    #[test]
+    fn stop_areas_and_leisure_routes_are_checked_when_ticked() {
+        let text = "<osm version='0.6'><node id='1' lat='0' lon='0'><tag k='public_transport' v='platform'/><tag k='name' v='Kerk'/></node><node id='2' lat='0' lon='0.001'><tag k='public_transport' v='platform'/><tag k='name' v='Markt'/></node><node id='3' lat='0' lon='0.002'/><node id='4' lat='0' lon='0.003'/><node id='5' lat='0' lon='0.004'/><node id='6' lat='0' lon='0.005'/><way id='1'><nd ref='3'/><nd ref='4'/><tag k='highway' v='path'/></way><way id='2'><nd ref='5'/><nd ref='6'/><tag k='highway' v='path'/></way><relation id='7'><member type='node' ref='1' role='platform'/><tag k='type' v='public_transport'/><tag k='public_transport' v='stop_area'/></relation><relation id='8'><member type='way' ref='1' role=''/><member type='way' ref='2' role=''/><tag k='type' v='route'/><tag k='route' v='foot'/></relation></osm>";
+        let mut h = checked(text);
+        let (area, stop) = ("14 · Stop area has no stop position (1)", "16 · Stop position or platform is in no stop area (1)");
+        let gap = "30 · There is a gap in the bicycle, foot or horse route (1)";
+        assert!([area, stop, gap].iter().all(|t| h.query_by_label(t).is_none()), "not without being asked");
+        h.get_by_label("Check stop areas (14 to 17)").click();
+        h.get_by_label("Check bicycle, foot and horse routes for gaps (30)").click();
+        h.run_steps(3);
+        assert!(h.state().validation.stale);
+        h.get_by_label("Check again").click();
+        wait(&mut h);
+        for told in [area, gap, "Stop areas checked: 1", "Bicycle, foot and horse routes checked: 1"] {
+            assert!(h.query_by_label(told).is_some(), "{told}: {:?}", h.state().validation.routes);
+        }
+        // A stop isn't a relation: it is selected itself.
+        h.get_by_label(stop).click();
+        h.run_steps(20);
+        h.get_by_label_contains("Markt").click();
+        h.run_steps(3);
+        assert_eq!(h.state().id, Some(ObjectId::Node(rustgis_data::osm::model::NodeId(2))));
     }
 
     #[test]

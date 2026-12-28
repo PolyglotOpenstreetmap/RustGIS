@@ -20,7 +20,7 @@ kinds are left out and listed in the report, never passed over in silence:
 
 ## Findings
 
-A finding has the test number, a level, the route, the member slots it is about, its message and
+A finding has the test number, a level, the route (for 14 to 17 the stop area or stop), the member slots it is about, its message and
 perhaps a fix. A test gives one finding a route with all its members, except where each has a
 fix of its own.
 
@@ -50,6 +50,9 @@ nodes, so a roundabout needs no split. Where the route could run either way noth
 | 11 | A stretch between two stops has a gap that 4, 19, 20 and 33 don't settle, and there is one correction |
 | 12 | The same with up to five to choose from |
 | 13 | The same without any, or a gap before the first or after the last stop |
+| 14, 15 | A stop area has no stop position, or no platform. Tags count before roles; a member that isn't loaded counts by its role. Optional |
+| 16 | A stop position or platform is in no loaded stop area. Optional |
+| 17 | The loaded public transport routes of the stop positions of a stop area aren't those of its platforms. Not where the routes have only the platforms, or only the stop positions, as many do. Optional |
 | 18 | `fixme:relation=order members` |
 | 19 | Sorting closes some of the gaps |
 | 20 | Sorting doesn't help, and a loaded road the mode may drive that way joins both sides of the gap. With several there is no fix |
@@ -57,6 +60,7 @@ nodes, so a roundabout needs no split. Where the route could run either way noth
 | 21 | `from` or `to` isn't the name of the first or last stop, in any language, nor contained in it or it in them |
 | 22 | The first or last stop is on the route but not on its first or last way. Not beside 21, nor while the ways are unsorted |
 | 23 | A stop has a `route_ref`, or one of an operator such as `route_ref:De_Lijn`, and none of them has the route's `ref`. Shown as "Other", not as a warning. A ref too many isn't reported, as the other routes may not be loaded |
+| 30 | The ways of a bicycle, foot or horse route (also `mtb`, `hiking` and `walking`) don't all join; the finding names the first way of each further piece. The order of the members doesn't matter, so a way missing from a closed loop isn't found. Ways with a role such as `alternative` or `excursion` are left out. Optional |
 | 31 | Two bicycle, foot or horse routes of one kind have the same members |
 | 32 | As 10, for the first and the last stop. The fix adds the nearest road, by preference one that joins the route |
 | 34 | The route has no gaps and passes stops in another order. A stop counts as passed on every way within 30 m; 20 m back is still in order |
