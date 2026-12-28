@@ -226,7 +226,7 @@ pub fn check_with(
         report.findings[start..].sort_by(|a, b| (a.test, &a.slots).cmp(&(b.test, &b.slots)));
     }
     if options.stop_areas && routes.is_none() {
-        extra::stop_areas(data, next, &mut report)?;
+        extra::stop_areas(data, next, go, &mut report)?;
     }
     Some(report)
 }
