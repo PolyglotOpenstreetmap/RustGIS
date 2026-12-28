@@ -102,9 +102,11 @@ pub fn add_ways(data: &Snapshot, route: i64, selected: &BTreeSet<usize>, go: &dy
 pub use crate::missing::Missing;
 
 /// Finds the stops the route passes within `reach` metres and doesn't have. It asks `go` before each
-/// stop whether to carry on. `None` when it said no, and for an object that isn't a public transport route.
-pub fn missing_stops(data: &Snapshot, route: i64, reach: f64, go: &dyn Fn() -> bool) -> Option<Missing> {
-    read(data, route)?.missing(reach, go)
+/// stop whether to carry on. Refused for a route that isn't wholly loaded, as the place and the side of
+/// a stop follow from the others.
+pub fn missing_stops(data: &Snapshot, route: i64, reach: f64, go: &dyn Fn() -> bool) -> Result<Missing, String> {
+    crate::line::route(data, route)?;
+    read(data, route).ok_or("Choose a public transport route")?.missing(reach, go).ok_or_else(|| "Cancelled".into())
 }
 
 /// Reverses the chosen members, or all when fewer than two are chosen: the ways and the stops each

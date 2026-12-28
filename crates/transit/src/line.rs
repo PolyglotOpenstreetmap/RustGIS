@@ -52,7 +52,7 @@ fn members(data: &Snapshot, relation: i64) -> Option<&[Member]> {
 }
 
 /// A public transport route with its members, all of them loaded.
-fn route(data: &Snapshot, id: i64) -> Result<(&Object, &[Member], Mode), String> {
+pub(crate) fn route(data: &Snapshot, id: i64) -> Result<(&Object, &[Member], Mode), String> {
     let object = live(data, ObjectId::Relation(id)).filter(|o| is(o, "type", "route")).ok_or("Choose a route")?;
     let mode = tag(object, "route").and_then(Mode::of_route).filter(|m| m.public_transport()).ok_or("Choose a public transport route")?;
     let members = members(data, id).ok_or("Choose a route")?;
@@ -353,20 +353,18 @@ fn by_name(data: &Snapshot) -> BTreeMap<&str, Vec<&Object>> {
     found
 }
 
-/// Whether two routes are of one line: the same mode and number, and no contradiction in the network
-/// and the operator, of which at least one is the same.
-fn one_line(a: &Object, b: &Object) -> bool {
+/// Whether two routes may be of one line: the same mode and number, or neither has a number, and no
+/// contradiction in the network and the operator.
+fn alike(a: &Object, b: &Object) -> bool {
     let mode = |o| tag(o, "route").or_else(|| tag(o, "route_master"));
-    let same = |key| match (tag(a, key), tag(b, key)) {
-        (Some(a), Some(b)) => Some(a == b),
-        _ => None,
-    };
-    let (network, operator) = (same("network"), same("operator"));
-    mode(a) == mode(b)
-        && same("ref") == Some(true)
-        && network != Some(false)
-        && operator != Some(false)
-        && (network.is_some() || operator.is_some())
+    let differs = |key| matches!((tag(a, key), tag(b, key)), (Some(a), Some(b)) if a != b);
+    mode(a) == mode(b) && tag(a, "ref") == tag(b, "ref") && !differs("network") && !differs("operator")
+}
+
+/// Whether two routes are of one line: they have a number, and the network or the operator is the same.
+fn one_line(a: &Object, b: &Object) -> bool {
+    let both = |key| tag(a, key).is_some() && tag(b, key).is_some();
+    alike(a, b) && both("ref") && (both("network") || both("operator"))
 }
 
 /// Creates the route the other way: the ways in reverse, and for each stop the one of the same name
@@ -391,7 +389,8 @@ pub fn opposite(data: &Snapshot, id: i64) -> Result<Plan, String> {
         return Err("The route ends where it starts, so it has no opposite direction".into());
     }
     let there = data.objects().filter(|o| matches!(o.element, Element::Relation { .. }) && live(data, o.id()).is_some());
-    let exists = |o: &Object| is(o, "type", "route") && one_line(object, o) && is(o, "from", to) && is(o, "to", from);
+    // The ends say enough where the network and the operator aren't tagged.
+    let exists = |o: &Object| is(o, "type", "route") && alike(object, o) && is(o, "from", to) && is(o, "to", from);
     if there.into_iter().any(exists) {
         return Err("The opposite direction is loaded already".into());
     }
@@ -399,9 +398,11 @@ pub fn opposite(data: &Snapshot, id: i64) -> Result<Plan, String> {
     let taken: BTreeSet<ObjectId> = stops.iter().map(|m| m.target).collect();
     let names = by_name(data);
     let (mut new, mut missing, mut kept, mut used) = (vec![], 0, 0, BTreeSet::new());
+    // A stop the route passes twice has the same one across the road both times.
+    let mut chosen: BTreeMap<ObjectId, ObjectId> = BTreeMap::new();
     let count = stops.len();
     for (at, member) in stops.into_iter().rev().enumerate() {
-        let across = (|| {
+        let across = chosen.get(&member.target).copied().or_else(|| {
             let (stop, here) = (live(data, member.target)?, position(data, member.target)?);
             let kind = |o: &Object| is(o, "public_transport", "stop_position");
             (names.get(tag(stop, "name")?)?.iter())
@@ -409,7 +410,8 @@ pub fn opposite(data: &Snapshot, id: i64) -> Result<Plan, String> {
                 .filter_map(|o| Some((metres(here, position(data, o.id())?), o.id())))
                 .filter(|(far, _)| *far <= ACROSS)
                 .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
-        })();
+                .map(|(_, id)| id)
+        });
         let mut turned = member.clone();
         // Where one could only get on, one can only get off.
         turned.role = member.role.as_deref().map(|role| match role.rsplit_once('_').and_then(|(a, _)| a.rsplit_once('_')) {
@@ -418,8 +420,9 @@ pub fn opposite(data: &Snapshot, id: i64) -> Result<Plan, String> {
             _ => role.to_owned(),
         });
         match across {
-            Some((_, other)) => {
+            Some(other) => {
                 used.insert(other);
+                chosen.insert(member.target, other);
                 turned.target = other;
             }
             None if at == 0 || at + 1 == count => kept += 1,
@@ -615,6 +618,33 @@ mod tests {
         assert_eq!(told(&e, 8), "9 -1", "it is in the route master too");
         assert!(opposite(&e.document().snapshot, 9).is_err_and(|e| e.contains("loaded already")));
         assert!(opposite(&e.document().snapshot, -1).is_err_and(|e| e.contains("loaded already")));
+        Ok(())
+    }
+
+    #[test]
+    fn the_source_is_seen_without_network_and_operator() -> Result<(), String> {
+        for tags in [V2.replace("|network=N|operator=O", ""), V2.replace("|ref=7|network=N|operator=O", "")] {
+            let mut e = town(&relation(9, "11:platform 15:platform 1 2", &tags))?;
+            let plan = opposite(&e.document().snapshot, 9)?;
+            plan.apply(&mut e)?;
+            for id in [9, -1] {
+                assert!(opposite(&e.document().snapshot, id).is_err_and(|e| e.contains("loaded already")), "{id} {tags}");
+            }
+        }
+        // One of another operator is another line's.
+        let other = V2.replace("from=S1|to=S5", "from=S5|to=S1").replace("operator=O", "operator=P");
+        let e = town(&format!("{}{}", relation(9, "11:platform 15:platform 1", V2), relation(10, "1", &other)))?;
+        assert!(opposite(&e.document().snapshot, 9).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn a_stop_passed_twice_is_passed_twice_the_other_way() -> Result<(), String> {
+        let mut e = town(&relation(9, "11:platform 12:platform 13:platform 12:platform 15:platform 1 2", V2))?;
+        let plan = opposite(&e.document().snapshot, 9)?;
+        assert_eq!(plan.notes, []);
+        plan.apply(&mut e)?;
+        assert_eq!(told(&e, -1), "25:platform 22:platform 23:platform 22:platform 21:platform 2 1");
         Ok(())
     }
 

@@ -4,6 +4,7 @@ use crate::check::{is, is_platform, live, stop_tags, tag};
 use crate::line::{Notes, Plan, metres, position};
 use rustgis_data::osm::model::{Element, Member, Object, ObjectId, Snapshot};
 use rustgis_osm_editor::edit::Edit;
+use std::collections::BTreeSet;
 
 /// The vehicles a stop can be for, as their tag.
 pub const VEHICLES: [&str; 9] = ["bus", "coach", "trolleybus", "share_taxi", "tram", "light_rail", "subway", "train", "ferry"];
@@ -123,8 +124,9 @@ fn detail(key: &str) -> bool {
         || VEHICLES.contains(&key)
 }
 
-/// The stop position of a platform: the one of its stop area, or the nearest with its name.
-fn stop_position(data: &Snapshot, platforms: &[ObjectId]) -> Option<ObjectId> {
+/// The stop position of a platform: the one of its stop area, or the nearest with its name. Else how
+/// many are too alike in distance to choose from, 0 when there is none.
+fn stop_position(data: &Snapshot, platforms: &[ObjectId]) -> Result<ObjectId, usize> {
     let position_node = |id: ObjectId| live(data, id).is_some_and(|o| is(o, "public_transport", "stop_position"));
     let near = |id| platforms.iter().filter_map(|p| Some(metres(position(data, *p)?, position(data, id)?))).min_by(f64::total_cmp);
     let mut found = vec![];
@@ -150,16 +152,21 @@ fn stop_position(data: &Snapshot, platforms: &[ObjectId]) -> Option<ObjectId> {
     found.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     found.dedup_by_key(|(_, id)| *id);
     match found[..] {
-        [(_, id)] => Some(id),
+        [] => Err(0),
+        [(_, id)] => Ok(id),
         // The stop of the other direction may be as near.
-        [(a, id), (b, _), ..] if b - a > 5. => Some(id),
-        _ => None,
+        [(a, _), ..] => match found.iter().filter(|(far, _)| far - a <= 5.).count() {
+            1 => found.first().map(|(_, id)| *id).ok_or(0),
+            n => Err(n),
+        },
     }
 }
 
 /// Moves what is about the stop from the platform `way` and from the stop position to the platform
 /// `node`, with their places in the routes. The stop position keeps that and its vehicles. `keep` leaves
 /// `public_transport=platform` on the way. A value the node has otherwise stays where it is, and is told.
+/// It runs on the interface's thread: it reads the objects at the stop, and goes through all of them once
+/// where the platform is in no stop area.
 pub fn transfer(data: &Snapshot, node: ObjectId, way: Option<ObjectId>, keep: bool) -> Result<Plan, String> {
     let to = live(data, node)
         .filter(|_| matches!(node, ObjectId::Node(_)) && !on_a_way(data, node))
@@ -172,7 +179,11 @@ pub fn transfer(data: &Snapshot, node: ObjectId, way: Option<ObjectId>, keep: bo
         None => None,
     };
     let platforms: Vec<ObjectId> = way.iter().map(|(id, _)| *id).chain([node]).collect();
-    let stop = stop_position(data, &platforms).and_then(|id| Some((id, live(data, id)?)));
+    let found = stop_position(data, &platforms);
+    let stop = found.ok().and_then(|id| Some((id, live(data, id)?)));
+    if way.is_none() && matches!(found, Err(n) if n > 0) {
+        return Err("Several stop positions are as near. Put the right one in a stop area with the platform first.".into());
+    }
     if way.is_none() && stop.is_none() {
         return Err("No platform way is selected and no stop position was found nearby".into());
     }
@@ -184,7 +195,7 @@ pub fn transfer(data: &Snapshot, node: ObjectId, way: Option<ObjectId>, keep: bo
             let vehicle = VEHICLES.contains(&key.as_str());
             match tags.iter().find(|(k, _)| k == key) {
                 Some((_, own)) if own != value => {
-                    differ += usize::from(!vehicle);
+                    differ += 1;
                     continue;
                 }
                 Some(_) => {}
@@ -236,20 +247,27 @@ pub fn transfer(data: &Snapshot, node: ObjectId, way: Option<ObjectId>, keep: bo
         let has = |id: ObjectId| members.iter().any(|m| m.target == id);
         if is(object, "type", "route") {
             // One place for each visit: of a platform and a stop position beside each other, one stays.
-            let old: Vec<&Member> = members.iter().collect();
+            // The same object once more is the next visit.
             let mut new: Vec<Member> = vec![];
-            for member in old {
-                if from.contains(&member.target) {
-                    let role = member.role.as_deref().unwrap_or_default();
-                    let suffix = ["_entry_only", "_exit_only"].into_iter().find(|s| role.ends_with(s)).unwrap_or_default();
-                    match new.last_mut().filter(|m| m.target == node) {
-                        // Only one of the two may say that one can't get on or off.
-                        Some(last) if !suffix.is_empty() => last.role = Some(format!("platform{suffix}")),
-                        Some(_) => {}
-                        None => new.push(Member { target: node, role: Some(format!("platform{suffix}")) }),
-                    }
-                } else if !(member.target == node && new.last().is_some_and(|m| m.target == node)) {
+            let mut visit: BTreeSet<ObjectId> = BTreeSet::new();
+            for member in members {
+                if member.target != node && !from.contains(&member.target) {
+                    visit.clear();
                     new.push(member.clone());
+                    continue;
+                }
+                if !visit.insert(member.target) {
+                    visit = BTreeSet::from([member.target]);
+                }
+                let role = member.role.as_deref().unwrap_or_default();
+                let suffix = ["_entry_only", "_exit_only"].into_iter().find(|s| role.ends_with(s)).unwrap_or_default();
+                let first = visit.len() == 1;
+                match new.last_mut().filter(|_| !first) {
+                    // Only one of the two may say that one can't get on or off.
+                    Some(last) if !suffix.is_empty() => last.role = Some(format!("platform{suffix}")),
+                    Some(_) => {}
+                    None if member.target == node => new.push(member.clone()),
+                    None => new.push(Member { target: node, role: Some(format!("platform{suffix}")) }),
                 }
             }
             plan.edits.extend((0..members.len()).rev().map(|at| Edit::RemoveMember { relation, at }));
@@ -261,8 +279,11 @@ pub fn transfer(data: &Snapshot, node: ObjectId, way: Option<ObjectId>, keep: bo
             plan.edits.push(Edit::InsertMember { relation, at: members.len(), member });
         }
     }
-    let notes: Notes =
-        vec![("Routes that now have the platform node", routes), ("Tags left where they were, as the node has another value", differ)];
+    let notes: Notes = vec![
+        ("Routes that now have the platform node", routes),
+        ("Tags left where they were, as the node has another value", differ),
+        ("Stop positions left as they are, as they are as near as each other", found.err().unwrap_or(0)),
+    ];
     plan.notes = notes.into_iter().filter(|(_, n)| *n > 0).collect();
     Ok(plan)
 }
@@ -383,6 +404,69 @@ mod tests {
         assert!(transfer(&e.document().snapshot, node(4), Some(WAY), false).is_err());
         let e = town(&[], "")?;
         assert!(transfer(&e.document().snapshot, node(4), None, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn stop_positions_as_near_as_each_other_are_told() -> Result<(), String> {
+        let stop = "public_transport=stop_position|name=A";
+        let on = [(node(4), "highway=bus_stop|name=A|bus=no"), (ObjectId::Way(2), "public_transport=platform|name=A|bus=yes")];
+        let more = |id, lon: &str| {
+            format!("<node id='{id}' lat='0' lon='{lon}'><tag k='public_transport' v='stop_position'/><tag k='name' v='A'/></node>")
+        };
+        let e = town(&[on.as_slice(), &[(node(2), stop)]].concat(), &more(7, "0.00201"))?;
+        let plan = transfer(&e.document().snapshot, node(4), Some(ObjectId::Way(2)), false)?;
+        // The vehicle the two don't agree on is told too.
+        let differ = ("Tags left where they were, as the node has another value", 1);
+        assert_eq!(plan.notes, [differ, ("Stop positions left as they are, as they are as near as each other", 2)]);
+        assert!(!plan.edits.iter().any(|e| matches!(e, Edit::Tag(id, ..) if [node(2), node(7)].contains(id))));
+        assert!(transfer(&e.document().snapshot, node(4), None, false).is_err_and(|e| e.contains("as near")));
+        let e = town(&[on.as_slice(), &[(node(2), stop)]].concat(), &more(7, "0.0023"))?;
+        assert_eq!(transfer(&e.document().snapshot, node(4), Some(ObjectId::Way(2)), false)?.notes, [differ]);
+        Ok(())
+    }
+
+    #[test]
+    fn each_visit_keeps_its_place_in_the_route() -> Result<(), String> {
+        let on = [
+            (node(2), "public_transport=stop_position|name=A"),
+            (node(4), "highway=bus_stop|name=A"),
+            (ObjectId::Way(2), "public_transport=platform"),
+        ];
+        let member = |m: &str| {
+            let (id, role) = m.split_once(':').unwrap_or((m, ""));
+            // `s` is the stop position, `w` the platform way, `n` the node and `r` the road.
+            let (kind, id) =
+                [("s", ("node", 2)), ("w", ("way", 2)), ("n", ("node", 4)), ("r", ("way", 1))].into_iter().find(|(k, _)| *k == id)?.1;
+            Some(format!("<member type='{kind}' ref='{id}' role='{role}'/>"))
+        };
+        for (old, new) in [
+            ("s:stop s:stop r", "platform platform -"),
+            ("s:stop w:platform s:stop_exit_only w:platform r", "platform platform_exit_only -"),
+            ("s:stop n:platform r", "platform -"),
+            ("n:platform n:platform s:stop r", "platform platform -"),
+            ("s:stop r s:stop", "platform - platform"),
+        ] {
+            let members: String = old.split(' ').filter_map(member).collect();
+            let relation = format!("<relation id='9'>{members}<tag k='type' v='route'/><tag k='route' v='bus'/></relation>");
+            let mut e = town(&on, &relation)?;
+            transfer(&e.document().snapshot, node(4), Some(ObjectId::Way(2)), false)?.apply(&mut e)?;
+            let Some(Element::Relation { members, .. }) = live(&e.document().snapshot, ObjectId::Relation(9)).map(|o| &o.element) else {
+                return Err("gone".into());
+            };
+            let told: Vec<&str> = (members.iter())
+                .map(|m| {
+                    if m.target == node(4) {
+                        m.role.as_deref().unwrap_or_default()
+                    } else if m.target == WAY {
+                        "-"
+                    } else {
+                        "?"
+                    }
+                })
+                .collect();
+            assert_eq!(told.join(" "), new, "{old}");
+        }
         Ok(())
     }
 }

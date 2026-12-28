@@ -110,6 +110,8 @@ enum Done {
     Ways(rustgis_transit::beside::Added),
     /// Stops a route passes and doesn't have.
     Missing(rustgis_transit::beside::Missing),
+    /// What a route tool made, and whether to open the new route.
+    Line(rustgis_transit::line::Plan, bool),
     Authorized(rustgis_osm_editor::api::Account),
     Uploaded(rustgis_osm_editor::api::Receipt),
     Incoming(xml::Document),
@@ -418,6 +420,11 @@ impl Panel {
                 Ok(Ok(Done::Missing(missing))) => {
                     if !job.cancel.load(Ordering::Relaxed) {
                         self.stops_found(&missing);
+                    }
+                }
+                Ok(Ok(Done::Line(plan, open))) => {
+                    if !job.cancel.load(Ordering::Relaxed) {
+                        self.line_made(Ok(plan), open);
                     }
                 }
                 Ok(Ok(Done::Ways(added))) => {

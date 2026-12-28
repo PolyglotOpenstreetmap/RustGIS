@@ -156,6 +156,18 @@ fn surfaces() -> Vec<Surface> {
             app.osm_editor.edit_route(9);
         }),
     );
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    all.push(
+        Surface::new(
+            "OSM Customize stop",
+            vec![("ui.osmTags", json!({"object":"node 11","text":crate::osmeditor::route_sample()}))],
+            |app, _| app.osm_editor.customizing(),
+        )
+        .then(|app, _| {
+            app.osm_editor.show_only(&[]);
+            let _ = app.osm_editor.act("customizeStop", [0.; 4]);
+        }),
+    );
     // The Imagery extension's tab too: it is on by default.
     let imagery = rustgis_engine::extensions::tab_id("imagery");
     for tab in crate::ribbon::TABS.into_iter().map(String::from).chain([imagery]) {

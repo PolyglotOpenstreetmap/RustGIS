@@ -486,18 +486,19 @@ impl Panel {
                 return;
             }
             Ask::Line(tool) => {
-                let plan = match tool {
+                // They go through all that is loaded, at most a few times: Cancel leaves the result out.
+                let make = match tool {
                     Tool::Missing => {
                         drop(editor);
                         self.find_stops(ctx, route);
                         return;
                     }
-                    Tool::Version2 => line::to_version_2(data, route),
-                    Tool::Opposite => line::opposite(data, route),
-                    Tool::Master => line::master(data, route),
+                    Tool::Version2 => line::to_version_2,
+                    Tool::Opposite => line::opposite,
+                    Tool::Master => line::master,
                 };
-                drop(editor);
-                self.line_made(plan, matches!(tool, Tool::Opposite));
+                let open = matches!(tool, Tool::Opposite);
+                self.start(ctx, false, move |_| make(&editor.document().snapshot, route).map(|plan| Done::Line(plan, open)));
                 return;
             }
             Ask::Find => {
@@ -593,7 +594,7 @@ impl Panel {
         let Some(editor) = self.editor.clone() else { return };
         self.start(ctx, false, move |cancel| {
             let go = || !cancel.load(Ordering::Relaxed);
-            beside::missing_stops(&editor.document().snapshot, route, REACH, &go).map(Done::Missing).ok_or("Cancelled".into())
+            beside::missing_stops(&editor.document().snapshot, route, REACH, &go).map(Done::Missing)
         });
     }
 
@@ -1173,6 +1174,17 @@ pub(super) mod tests {
         h.run_steps(4);
     }
 
+    /// Waits for what runs in the background.
+    fn wait(h: &mut Harness<'static, Panel>) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while h.state().busy() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+            h.step();
+        }
+        h.run_steps(3);
+    }
+
     #[test]
     fn a_route_gets_version_2_then_its_way_back_and_a_route_master() {
         let mut h = harness(&[1, 11, 2, 12], 1000.);
@@ -1182,6 +1194,7 @@ pub(super) mod tests {
         let tool = |h: &mut Harness<'static, Panel>, name: &str| {
             click(h, "Route tools");
             click(h, name);
+            wait(h);
         };
         tool(&mut h, "Convert to version 2");
         assert_eq!(held(&h), "11 12 1 2");
@@ -1210,13 +1223,7 @@ pub(super) mod tests {
         let mut h = harness(&[11, 13, 1, 2, 3], 1000.);
         click(&mut h, "Route tools");
         click(&mut h, "Add the stops it passes");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while h.state().busy() {
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::yield_now();
-            h.step();
-        }
-        h.run_steps(3);
+        wait(&mut h);
         assert_eq!(held(&h), "11 12 13 1 2 3");
         assert_eq!(h.state().route_editor.chosen.rows, BTreeSet::from([1]));
         assert!(h.state().message.starts_with("Stops added: 1."), "{}", h.state().message);

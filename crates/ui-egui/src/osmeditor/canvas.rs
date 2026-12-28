@@ -783,7 +783,7 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
                     ui.set_max_width(230.);
                     basic::menu(ui, &mut panel.basic, panel.profile);
                     let hint = ui.ctx().format_shortcut(&commands::CUSTOMIZE);
-                    if panel.why_not("customizeStop").is_none() && ui.button(tl!("Customize stop")).on_hover_text(hint).clicked() {
+                    if panel.why_not("customizeStop").is_none() && ui.button(tl!("Customize stop…")).on_hover_text(hint).clicked() {
                         if let Err(e) = panel.act("customizeStop", [0.; 4]) {
                             panel.message = crate::i18n::t(&e).to_owned();
                         }

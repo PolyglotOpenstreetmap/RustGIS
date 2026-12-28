@@ -3,7 +3,7 @@
 use crate::check::{Fix, Route, live, sources, stop_tags, tag};
 use crate::line::{metres, position};
 use rustgis_data::osm::model::{Element, Member, Object, ObjectId, Position};
-use rustgis_data::osm::pt::{Direction, Place, roads_near};
+use rustgis_data::osm::pt::{Access, Direction, Place, roads_near};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Roads no more than this much nearer to a stop than the route's own can't be told from it.
@@ -165,6 +165,9 @@ impl Route<'_> {
         found.sort_by(|a, b| a.metres.total_cmp(&b.metres).then(a.id.cmp(&b.id)));
         let mut new: Vec<New> = vec![];
         for stop in found {
+            if !go() {
+                return None;
+            }
             let double = |id: ObjectId, platform: bool| platform == stop.platform && near(id, stop.id);
             let known = mine.iter().any(|(id, o)| double(*id, !stop_position(o)));
             if !known && !new.iter().any(|n| double(n.id, n.platform) && (n.at - stop.at).abs() <= 2.) {
@@ -173,6 +176,9 @@ impl Route<'_> {
         }
         // The two halves of a stop go together, the stop position first.
         for i in 0..new.len() {
+            if !go() {
+                return None;
+            }
             let half = new.get(i).filter(|n| !n.platform).and_then(|n| new.iter().find(|p| p.platform && near(p.id, n.id))).map(|p| p.at);
             if let (Some(at), Some(n)) = (half, new.get_mut(i)) {
                 n.at = at;
@@ -180,25 +186,37 @@ impl Route<'_> {
         }
         new.sort_by(|a, b| a.at.total_cmp(&b.at).then(a.platform.cmp(&b.platform)).then(a.id.cmp(&b.id)));
 
-        // Where each goes in the member list as it is now.
+        // Where each goes in the member list as it is now, and what the role of its other half ends with.
         let spots = self.spots();
-        let place = |stop: &New| -> usize {
+        let place = |stop: &New| -> (usize, &str) {
             let slots = |visit: usize| self.stops.visits.get(visit).map(sources).unwrap_or_default();
             for visit in 0..self.stops.visits.len() {
                 if let Some((slot, _)) = slots(visit).into_iter().find(|(_, id)| near(*id, stop.id)) {
-                    return slot + usize::from(stop.platform);
+                    let suffix = match self.stops.visits.get(visit).map(|v| v.access) {
+                        Some(Access::EntryOnly) => "_entry_only",
+                        Some(Access::ExitOnly) => "_exit_only",
+                        _ => "",
+                    };
+                    return (slot + usize::from(stop.platform), suffix);
                 }
             }
             let at = |visit: usize| spots.get(visit).copied().flatten().map(|(way, part)| way as f64 + part);
             let before = (0..self.stops.visits.len()).rev().find(|v| at(*v).is_some_and(|at| at <= stop.at));
-            match before {
+            let slot = match before {
                 Some(visit) => slots(visit).last().map_or(0, |(slot, _)| slot + 1),
                 None => self.stops.visits.first().map(sources).and_then(|s| s.first().map(|(slot, _)| *slot)).unwrap_or(0),
-            }
+            };
+            (slot, "")
         };
-        let mut placed: Vec<(usize, Member)> = (new.iter())
-            .map(|n| (place(n), Member { target: n.id, role: Some(if n.platform { "platform" } else { "stop" }.into()) }))
-            .collect();
+        let mut placed: Vec<(usize, Member)> = vec![];
+        for n in &new {
+            if !go() {
+                return None;
+            }
+            let (slot, suffix) = place(n);
+            let role = format!("{}{suffix}", if n.platform { "platform" } else { "stop" });
+            placed.push((slot, Member { target: n.id, role: Some(role) }));
+        }
         placed.sort_by_key(|(at, _)| *at);
         let mut members = self.members.to_vec();
         for (at, member) in placed.into_iter().rev() {
@@ -215,7 +233,7 @@ mod tests {
     use crate::beside::missing_stops;
     use rustgis_data::osm::model::{Element, ObjectId};
     use rustgis_data::osm::xml;
-    use rustgis_osm_editor::edit::Editor;
+    use rustgis_osm_editor::edit::{Edit, Editor};
 
     /// Streets 1 to 5 east along one line and 6 off it to the north from its middle. Platforms 11 to
     /// 15 are right of the streets for who drives east, 21 to 25 left. 32 is the stop position of 12 and 22.
@@ -251,7 +269,7 @@ mod tests {
     /// The members after the stops were added, and how many of these are unsure.
     fn after(members: &str, more: &str) -> Result<(String, usize), String> {
         let mut e = town(members, more)?;
-        let found = missing_stops(&e.document().snapshot, 9, 20., &|| true).ok_or("no route")?;
+        let found = missing_stops(&e.document().snapshot, 9, 20., &|| true)?;
         assert_eq!(found.fix.is_none(), found.stops.is_empty());
         if let Some(fix) = found.fix {
             e.apply(fix.edits(&e.document().snapshot)?)?;
@@ -317,7 +335,46 @@ mod tests {
             assert_eq!(after(have, &more)?.0, all, "{more}");
         }
         let e = town("1 2 3", "")?;
-        assert!(missing_stops(&e.document().snapshot, 9, 20., &|| false).is_none(), "cancelled");
+        assert!(missing_stops(&e.document().snapshot, 9, 20., &|| false).is_err_and(|e| e == "Cancelled"));
+        // It can be stopped to the end.
+        let looks = std::cell::Cell::new(0);
+        let count = || looks.replace(looks.get() + 1) < i32::MAX;
+        missing_stops(&e.document().snapshot, 9, 20., &count)?;
+        for stop in 0..looks.get() {
+            let left = std::cell::Cell::new(stop);
+            let go = || left.replace(left.get() - 1) > 0;
+            assert!(missing_stops(&e.document().snapshot, 9, 20., &go).is_err(), "{stop} of {}", looks.get());
+        }
+        assert!(looks.get() > 9 + 2 * 3, "more than once for each stop: {}", looks.get());
+        Ok(())
+    }
+
+    #[test]
+    fn a_route_that_is_not_wholly_loaded_is_refused() -> Result<(), String> {
+        for members in ["99 15 1 2 3 4 5", "11 15 1 2 8 4 5"] {
+            assert!(after(members, "").is_err_and(|e| e.contains("Download its members")), "{members}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_other_half_of_a_stop_has_its_access() -> Result<(), String> {
+        // Stop position 42 is in the route, so that those are looked for too.
+        let more = "<node id='42' lat='0' lon='0.0011'><tag k='public_transport' v='stop_position'/><tag k='name' v='S0'/></node>";
+        for (have, base, new) in [("32", "stop", (12, "platform")), ("12", "platform", (32, "stop"))] {
+            for suffix in ["", "_entry_only", "_exit_only"] {
+                let mut e = town(&format!("42 11 {have} 13 1 2 3"), more)?;
+                let role = Some(format!("{base}{suffix}"));
+                e.apply([Edit::Role { relation: 9, at: 2, role }])?;
+                let fix = missing_stops(&e.document().snapshot, 9, 20., &|| true)?.fix.ok_or("nothing found")?;
+                e.apply(fix.edits(&e.document().snapshot)?)?;
+                let Some(Element::Relation { members, .. }) = e.document().snapshot.get(ObjectId::Relation(9)).map(|o| &o.element) else {
+                    return Err("gone".into());
+                };
+                let added = members.iter().find(|m| xml::identity(m.target) == ("node", new.0)).ok_or("not added")?;
+                assert_eq!(added.role, Some(format!("{}{suffix}", new.1)), "{have}");
+            }
+        }
         Ok(())
     }
 }

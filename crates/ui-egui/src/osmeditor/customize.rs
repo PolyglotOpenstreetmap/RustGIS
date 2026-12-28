@@ -63,8 +63,16 @@ impl Panel {
         let data = &self.editor.as_ref().ok_or("Open an OSM working copy first.")?.document().snapshot;
         let was = among(data, &picked).0.and_then(|id| stop::read(data, id));
         let stop = was.clone().ok_or("Select a stop, or a node or platform to make one")?;
-        self.stop_form = Some(Form { of: picked, was, stop, keep: false, fresh: true });
+        // Open for this already: what was typed stays.
+        if self.stop_form.as_ref().is_none_or(|form| form.of != picked) {
+            self.stop_form = Some(Form { of: picked, was, stop, keep: false, fresh: true });
+        }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn customizing(&self) -> bool {
+        self.stop_form.is_some()
     }
 
     pub(super) fn stop_window(&mut self, ctx: &egui::Context) {
@@ -80,11 +88,17 @@ impl Panel {
             form = Form { of: picked, was: now, stop, keep: form.keep, fresh: false };
         }
         let mut open = true;
+        // Below the tabs of the views, which it would cover.
+        let at = egui::pos2(70., 255.);
+        // Also after the main window shrinks.
+        let below = egui::Rect::from_min_max(egui::pos2(0., at.y), ctx.content_rect().max);
+        let room = (ctx.content_rect().max.y - at.y - 70.).max(120.);
         let (mut apply, mut transfer) = (false, false);
-        egui::Window::new(tl!("Customize stop")).id(egui::Id::unique("osm-customize-stop")).open(&mut open).default_pos([70., 215.]).default_size([340., 540.]).vscroll(true).show(
+        egui::Window::new(tl!("Customize stop")).id(egui::Id::unique("osm-customize-stop")).open(&mut open).default_pos(at).default_width(340.).default_height(540.0_f32.min(room)).max_height(room).constrain_to(below).vscroll(true).show(
             ctx,
             |ui| {
-                ui.add_enabled_ui(!self.busy(), |ui| {
+                // Not while a changeset is reviewed either: the upload is of what was reviewed.
+                ui.add_enabled_ui(!self.occupied(), |ui| {
                     ui.strong(names::short(data, id));
                     ui.horizontal(|ui| {
                         ui.radio_value(&mut form.stop.position, false, tl!("Platform")).on_hover_text(tl!("Where one waits, beside the road"));
@@ -142,16 +156,15 @@ impl Panel {
                 });
             },
         );
-        let (edits, plan) = (stop::write(data, id, &form.stop), transfer.then(|| stop::transfer(data, id, way, form.keep)));
+        let edits = stop::write(data, id, &form.stop);
         // What was typed and not applied would be lost by the transfer, which changes the same tags.
         let typed = form.was.as_ref() != Some(&form.stop);
+        let plan = (transfer && !typed).then(|| stop::transfer(data, id, way, form.keep));
         drop(editor);
-        if let Some(plan) = plan {
-            if typed {
-                self.message = tl!("Apply the tags first.").into();
-            } else {
-                self.line_made(plan, false);
-            }
+        if transfer && typed {
+            self.message = tl!("Apply the tags first.").into();
+        } else if let Some(plan) = plan {
+            self.line_made(plan, false);
         } else if apply {
             match edits {
                 Ok(edits) => {
@@ -181,7 +194,7 @@ mod tests {
     fn harness(object: &str) -> Harness<'static, Panel> {
         let mut p = Panel::default();
         p.select(&serde_json::json!({"object": object, "text": TOWN})).unwrap();
-        Harness::builder().with_size(egui::vec2(700., 700.)).allow_missing_glyphs().build_ui_state(
+        Harness::builder().with_size(egui::vec2(700., 1000.)).allow_missing_glyphs().build_ui_state(
             |ui, p: &mut Panel| {
                 let ctx = ui.ctx().clone();
                 p.show(&ctx);
@@ -207,6 +220,18 @@ mod tests {
         h.input_mut().events.push(egui::Event::Text("B".into()));
         h.run_steps(2);
         assert_eq!(h.state().stop_form.as_ref().unwrap().stop.texts[0], "AB");
+        // Asked for again, it keeps what was typed.
+        h.state_mut().act("customizeStop", [0.; 4]).unwrap();
+        h.run_steps(2);
+        assert_eq!(h.state().stop_form.as_ref().unwrap().stop.texts[0], "AB");
+        // While something else is asked, such as a changeset under review, nothing is applied.
+        h.state_mut().confirm = true;
+        h.run_steps(2);
+        h.get_by_label("Apply tags").click();
+        h.run_steps(3);
+        assert_eq!(tags(&h, node(3)), "highway=bus_stop|name=A");
+        h.state_mut().confirm = false;
+        h.run_steps(2);
         h.get_by_label("Transfer details to platform node").click();
         h.run_steps(3);
         assert_eq!(h.state().message, "Apply the tags first.");

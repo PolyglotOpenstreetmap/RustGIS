@@ -32,7 +32,9 @@ Rules for all of them:
   one is left out and counted; the first and the last stop are used for both directions then.
 - The ways in reverse. Oneway roads that can't be driven back are left out, so that the checks show a
   gap there.
-- Refused when a route of the line with these ends is loaded already.
+- A stop the route passes twice is passed twice the other way too.
+- Refused when a route with these ends is loaded already, of the same mode and `ref` and no different
+  `network` or `operator`.
 
 ## Put the line in a route master
 
@@ -50,6 +52,7 @@ Rules for all of them:
   added and counted.
 - An object with the name of a stop the route has within 60 m, or one without a name within 20 m, is
   taken for that stop.
+- The other half of a stop gets the `_entry_only` or `_exit_only` of the half the route has.
 - Those added are chosen in the list. A route may pass a stop without serving it, so they need a look.
 
 Measured on two De Lijn files: with all stops but the first and the last taken out of 90 complete
@@ -66,7 +69,7 @@ routes, 98% came back (2,960 of 3,026). It also added 229 that weren't in them.
 
 - Moves name, numbers, lines, network, operator, zone, `gtfs:*`, shelter, bench, bin, light and vehicles
   from the selected platform way and from the stop position to the platform node. The stop position is
-  that of the stop area, or the nearest within 60 m of the same name; when two are as near, none.
+  that of the stop area, or the nearest within 60 m of the same name; when several are as near, none, and they are counted.
 - The stop position keeps `public_transport=stop_position` and the vehicles; the way keeps surface,
   `tactile_paving` and `wheelchair`. A value the node has otherwise stays where it is and is counted.
 - In routes the node takes their place, once for each visit. In a stop area it is added.
