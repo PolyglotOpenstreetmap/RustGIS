@@ -1,7 +1,7 @@
 //! Adds the stops a route passes and doesn't have. See doc/PTTOOLS.md. Written from the public
 //! description of PT Assistant, not its code.
 use crate::check::{Fix, Route, live, sources, stop_tags, tag};
-use crate::line::{metres, position};
+use crate::line::{east, metres, position};
 use rustgis_data::osm::model::{Element, Member, Object, ObjectId, Position};
 use rustgis_data::osm::pt::{Access, Direction, Place, roads_near};
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,6 +15,8 @@ const TOUCHING: f64 = 20.;
 
 /// So many more platforms on one side than on the other tell on which side vehicles drive.
 const SURE: i64 = 5;
+/// How far from the ways of the route a platform still has a side: across a road with two carriageways.
+const WIDE: f64 = 60.;
 /// What is looked at around the box of the route, in 1e-7 degrees: about a kilometre.
 const MARGIN: i64 = 100_000;
 
@@ -58,9 +60,21 @@ impl Route<'_> {
         let of = |n: usize| position(self.data, ObjectId::Node(*at.nodes.get(n)?));
         let (a, b) = (of(from)?, of(from + 1)?);
         let wide = (a.lat_e7 as f64 * 1e-7).to_radians().cos();
-        let (east, north) = (|q: Position| (q.lon_e7 - a.lon_e7) as f64 * wide, |q: Position| (q.lat_e7 - a.lat_e7) as f64);
+        let (east, north) = (|q: Position| east(a, q) as f64 * wide, |q: Position| (q.lat_e7 - a.lat_e7) as f64);
         let cross = east(b) * north(p) - north(b) * east(p);
         Some(if drive.direction == Direction::Forward { cross } else { -cross })
+    }
+
+    /// Whether an object is left of the route; `None` when it is far from it, on it, or on another side
+    /// each time the route passes.
+    pub(crate) fn is_left(&self, id: ObjectId) -> Option<bool> {
+        let p = position(self.data, id)?;
+        let ways = |way: i64| self.travel.ways.iter().enumerate().filter(move |(_, w)| w.id == way).map(|(at, _)| at);
+        let near = roads_near(self.data, id, self.mode, WIDE);
+        let place = near.iter().find(|r| ways(r.way).next().is_some())?;
+        let sides: Option<Vec<f64>> = ways(place.way).map(|way| self.left(way, place, p)).collect();
+        let sides = sides?;
+        if sides.iter().all(|s| *s > 0.) { Some(true) } else { sides.iter().all(|s| *s < 0.).then_some(false) }
     }
 
     /// How many more platforms are left of the ways of the route than right of them.
@@ -72,7 +86,7 @@ impl Route<'_> {
             // One at several ways would count for each, and a bus station has many.
             let [place] = placed.places[..] else { continue };
             let way = self.travel.ways.iter().position(|w| Some(w.slot) == place.slot);
-            left += way.and_then(|way| self.left(way, &place, p)).map_or(0, |side| side.signum() as i64);
+            left += way.and_then(|way| self.left(way, &place, p)).map_or(0, |side| i64::from(side > 0.) - i64::from(side < 0.));
         }
         left
     }
@@ -187,7 +201,7 @@ impl Route<'_> {
         new.sort_by(|a, b| a.at.total_cmp(&b.at).then(a.platform.cmp(&b.platform)).then(a.id.cmp(&b.id)));
 
         // Where each goes in the member list as it is now, and what the role of its other half ends with.
-        let spots = self.spots();
+        let spots = self.spots_while(go)?;
         let place = |stop: &New| -> (usize, &str) {
             let slots = |visit: usize| self.stops.visits.get(visit).map(sources).unwrap_or_default();
             for visit in 0..self.stops.visits.len() {
@@ -218,10 +232,15 @@ impl Route<'_> {
             placed.push((slot, Member { target: n.id, role: Some(role) }));
         }
         placed.sort_by_key(|(at, _)| *at);
-        let mut members = self.members.to_vec();
-        for (at, member) in placed.into_iter().rev() {
-            members.insert(at.min(members.len()), member);
+        let mut members = Vec::with_capacity(self.members.len() + placed.len());
+        let mut placed = placed.into_iter().peekable();
+        for (at, member) in self.members.iter().enumerate() {
+            while let Some((_, new)) = placed.next_if(|(to, _)| *to <= at) {
+                members.push(new);
+            }
+            members.push(member.clone());
         }
+        members.extend(placed.map(|(_, new)| new));
         let (stops, unsure) = (new.iter().map(|n| n.id).collect(), new.iter().filter(|n| n.unsure).count());
         let fix = (!new.is_empty()).then(|| self.members_fix("Adds the stops the route passes", members, false)).flatten();
         Some(Missing { fix, stops, unsure })
@@ -346,6 +365,21 @@ mod tests {
             assert!(missing_stops(&e.document().snapshot, 9, 20., &go).is_err(), "{stop} of {}", looks.get());
         }
         assert!(looks.get() > 9 + 2 * 3, "more than once for each stop: {}", looks.get());
+        Ok(())
+    }
+
+    #[test]
+    fn a_platform_on_the_road_tells_no_side() -> Result<(), String> {
+        // Five on the middle of the street, of which none tells the side, and one stop on the right.
+        let middle: String = (1..=5)
+            .map(|n| {
+                format!("<node id='5{n}' lat='0' lon='0.00{n}3'><tag k='public_transport' v='platform'/><tag k='name' v='M{n}'/></node>")
+            })
+            .collect();
+        for (members, all) in [("51 52 53 54 55 11 1 2 3 4 5", "12 13 14 15"), ("51 52 53 54 55 21 1 2 3 4 5", "22 23 24 25")] {
+            let (after, _) = after(members, &middle)?;
+            assert!(all.split(' ').all(|n| after.split(' ').any(|m| m == n)), "{after}");
+        }
         Ok(())
     }
 

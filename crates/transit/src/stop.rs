@@ -3,6 +3,7 @@
 use crate::check::{is, is_platform, live, stop_tags, tag};
 use crate::line::{Notes, Plan, metres, position};
 use rustgis_data::osm::model::{Element, Member, Object, ObjectId, Snapshot};
+use rustgis_data::osm::pt::Mode;
 use rustgis_osm_editor::edit::Edit;
 use std::collections::BTreeSet;
 
@@ -54,7 +55,7 @@ pub fn read(data: &Snapshot, id: ObjectId) -> Option<Stop> {
     let text = |k: &str| tag(object, k).unwrap_or_default().to_owned();
     Some(Stop {
         position,
-        vehicles: VEHICLES.map(|v| tag(object, v) == Some("yes") || (!any && old == Some(v))),
+        vehicles: VEHICLES.map(|v| tag(object, v) == Some("yes") || (!any && old == Some(v) && tag(object, v).is_none())),
         texts: TEXTS.map(text),
         features: FEATURES.map(text),
     })
@@ -124,9 +125,19 @@ fn detail(key: &str) -> bool {
         || VEHICLES.contains(&key)
 }
 
-/// The stop position of a platform: the one of its stop area, or the nearest with its name. Else how
-/// many are too alike in distance to choose from, 0 when there is none.
-fn stop_position(data: &Snapshot, platforms: &[ObjectId]) -> Result<ObjectId, usize> {
+/// Why the stop position of a platform isn't known.
+#[derive(Clone, Copy, PartialEq)]
+enum No {
+    /// None is loaded.
+    Found,
+    /// So many are as near as each other.
+    Choice(usize),
+    /// A member of the stop area that may be it isn't loaded.
+    Loaded,
+}
+
+/// The stop position of a platform: the one of its stop area, or the nearest with its name.
+fn stop_position(data: &Snapshot, platforms: &[ObjectId]) -> Result<ObjectId, No> {
     let position_node = |id: ObjectId| live(data, id).is_some_and(|o| is(o, "public_transport", "stop_position"));
     let near = |id| platforms.iter().filter_map(|p| Some(metres(position(data, *p)?, position(data, id)?))).min_by(f64::total_cmp);
     let mut found = vec![];
@@ -136,9 +147,15 @@ fn stop_position(data: &Snapshot, platforms: &[ObjectId]) -> Result<ObjectId, us
         else {
             continue;
         };
+        let platform = |m: &Member| m.role.as_deref().is_some_and(|r| r.starts_with("platform"));
+        if members.iter().any(|m| matches!(m.target, ObjectId::Node(_)) && data.get(m.target).is_none() && !platform(m)) {
+            return Err(No::Loaded);
+        }
         found.extend(members.iter().map(|m| m.target).filter(|id| position_node(*id)));
     }
     let names: Vec<&str> = platforms.iter().filter_map(|p| tag(live(data, *p)?, "name")).filter(|n| !n.is_empty()).collect();
+    // Those of the stop area belong to it however far they are.
+    let within = if found.is_empty() { BESIDE } else { f64::INFINITY };
     if found.is_empty() {
         found = (data.objects())
             .filter(|o| {
@@ -148,16 +165,16 @@ fn stop_position(data: &Snapshot, platforms: &[ObjectId]) -> Result<ObjectId, us
             .collect();
     }
     let mut found: Vec<(f64, ObjectId)> =
-        found.into_iter().filter_map(|id| Some((near(id)?, id))).filter(|(far, _)| *far <= BESIDE).collect();
+        found.into_iter().filter_map(|id| Some((near(id)?, id))).filter(|(far, _)| *far <= within).collect();
     found.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     found.dedup_by_key(|(_, id)| *id);
     match found[..] {
-        [] => Err(0),
+        [] => Err(No::Found),
         [(_, id)] => Ok(id),
         // The stop of the other direction may be as near.
         [(a, _), ..] => match found.iter().filter(|(far, _)| far - a <= 5.).count() {
-            1 => found.first().map(|(_, id)| *id).ok_or(0),
-            n => Err(n),
+            1 => found.first().map(|(_, id)| *id).ok_or(No::Found),
+            n => Err(No::Choice(n)),
         },
     }
 }
@@ -181,7 +198,10 @@ pub fn transfer(data: &Snapshot, node: ObjectId, way: Option<ObjectId>, keep: bo
     let platforms: Vec<ObjectId> = way.iter().map(|(id, _)| *id).chain([node]).collect();
     let found = stop_position(data, &platforms);
     let stop = found.ok().and_then(|id| Some((id, live(data, id)?)));
-    if way.is_none() && matches!(found, Err(n) if n > 0) {
+    if found == Err(No::Loaded) {
+        return Err("Not all of the stop area is loaded. Download its members first.".into());
+    }
+    if way.is_none() && matches!(found, Err(No::Choice(_))) {
         return Err("Several stop positions are as near. Put the right one in a stop area with the platform first.".into());
     }
     if way.is_none() && stop.is_none() {
@@ -246,6 +266,10 @@ pub fn transfer(data: &Snapshot, node: ObjectId, way: Option<ObjectId>, keep: bo
         };
         let has = |id: ObjectId| members.iter().any(|m| m.target == id);
         if is(object, "type", "route") {
+            // In a walking route the way is part of the path.
+            if !tag(object, "route").and_then(Mode::of_route).is_some_and(Mode::public_transport) {
+                continue;
+            }
             // One place for each visit: of a platform and a stop position beside each other, one stays.
             // The same object once more is the next visit.
             let mut new: Vec<Member> = vec![];
@@ -282,7 +306,7 @@ pub fn transfer(data: &Snapshot, node: ObjectId, way: Option<ObjectId>, keep: bo
     let notes: Notes = vec![
         ("Routes that now have the platform node", routes),
         ("Tags left where they were, as the node has another value", differ),
-        ("Stop positions left as they are, as they are as near as each other", found.err().unwrap_or(0)),
+        ("Stop positions left as they are, as they are as near as each other", if let Err(No::Choice(n)) = found { n } else { 0 }),
     ];
     plan.notes = notes.into_iter().filter(|(_, n)| *n > 0).collect();
     Ok(plan)
@@ -404,6 +428,56 @@ mod tests {
         assert!(transfer(&e.document().snapshot, node(4), Some(WAY), false).is_err());
         let e = town(&[], "")?;
         assert!(transfer(&e.document().snapshot, node(4), None, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_vehicle_that_does_not_stop_is_not_filled_in() -> Result<(), String> {
+        let e = town(&[(node(4), "highway=bus_stop|bus=no|name=A")], "")?;
+        let stop = read(&e.document().snapshot, node(4)).ok_or("not read")?;
+        assert!(!stop.vehicles.contains(&true));
+        Ok(())
+    }
+
+    #[test]
+    fn a_stop_area_says_which_stop_position() -> Result<(), String> {
+        let area = |members: &str| {
+            format!(
+                "<relation id='8'><member type='node' ref='4' role='platform'/>{members}<tag k='type' v='public_transport'/><tag k='public_transport' v='stop_area'/></relation>"
+            )
+        };
+        let of = |id: i64, role: &str| format!("<member type='node' ref='{id}' role='{role}'/>");
+        // 1 is about 110 m away, 2 is near and has the name.
+        let on = [
+            (node(1), "public_transport=stop_position|name=A|zone=3"),
+            (node(2), "public_transport=stop_position|name=A|zone=4"),
+            (node(4), "highway=bus_stop|name=A"),
+        ];
+        let e = town(&on, &area(&of(1, "stop")))?;
+        let zone = Edit::Tag(node(4), "zone".into(), Some("3".into()));
+        assert!(transfer(&e.document().snapshot, node(4), None, false)?.edits.contains(&zone), "that of the area, however far");
+        for role in ["stop", ""] {
+            let e = town(&on, &area(&of(99, role)))?;
+            assert!(transfer(&e.document().snapshot, node(4), None, false).is_err_and(|e| e.contains("stop area is loaded")), "{role}");
+        }
+        // Another platform that isn't loaded can't be it.
+        let e = town(&on, &area(&of(99, "platform")))?;
+        assert!(transfer(&e.document().snapshot, node(4), None, false).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn a_walking_route_keeps_its_path() -> Result<(), String> {
+        let on = [(node(4), "highway=bus_stop|name=A"), (ObjectId::Way(2), "public_transport=platform|highway=footway|name=A")];
+        let route = |id, kind: &str| {
+            format!(
+                "<relation id='{id}'><member type='way' ref='2' role='forward'/><tag k='type' v='route'/><tag k='route' v='{kind}'/></relation>"
+            )
+        };
+        let e = town(&on, &format!("{}{}", route(8, "foot"), route(9, "bus")))?;
+        let plan = transfer(&e.document().snapshot, node(4), Some(ObjectId::Way(2)), false)?;
+        assert_eq!(plan.notes, [("Routes that now have the platform node", 1)]);
+        assert!(plan.edits.iter().all(|e| !matches!(e, Edit::RemoveMember { relation: 8, .. } | Edit::InsertMember { relation: 8, .. })));
         Ok(())
     }
 

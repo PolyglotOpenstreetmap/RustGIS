@@ -174,12 +174,20 @@ impl Route<'_> {
     /// For each visit, where in the ways it is: which one, and how far through it. A stop on two ways
     /// is at the one that keeps the stops in order.
     pub(crate) fn spots(&self) -> Vec<Option<(usize, f64)>> {
+        self.spots_while(&|| true).unwrap_or_default()
+    }
+
+    /// [`Self::spots`], asking `go` at each visit whether to carry on; `None` when it said no.
+    pub(crate) fn spots_while(&self, go: &dyn Fn() -> bool) -> Option<Vec<Option<(usize, f64)>>> {
         let ways = &self.travel.ways;
         let all: Vec<Vec<f64>> = (self.places.iter().enumerate())
             .map(|(visit, placed)| {
+                if !go() {
+                    return None;
+                }
                 // A road across the block isn't the stop's, as in test 10.
                 if !self.served(visit) {
-                    return vec![];
+                    return Some(vec![]);
                 }
                 let mut found: Vec<f64> = (placed.places.iter())
                     .filter_map(|p| {
@@ -190,19 +198,20 @@ impl Route<'_> {
                     })
                     .collect();
                 found.sort_by(f64::total_cmp);
-                found
+                Some(found)
             })
-            .collect();
-        let kept = in_order(&all, 0.);
+            .collect::<Option<_>>()?;
+        let kept = crate::order::in_order_while(&all, 0., go)?;
         let mut before = 0.;
-        (kept.into_iter().zip(&all))
+        let spots = (kept.into_iter().zip(&all))
             .map(|(kept, all)| {
                 let near = |a: &&f64, b: &&f64| (**a - before).abs().total_cmp(&(**b - before).abs());
                 let at = kept.or_else(|| all.iter().min_by(near).copied())?;
                 before = at;
                 Some((at.floor() as usize, at.fract()))
             })
-            .collect()
+            .collect();
+        Some(spots)
     }
 
     fn beside_ways(&self) -> Beside {

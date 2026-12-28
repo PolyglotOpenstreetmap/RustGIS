@@ -158,7 +158,8 @@ impl Panel {
         );
         let edits = stop::write(data, id, &form.stop);
         // What was typed and not applied would be lost by the transfer, which changes the same tags.
-        let typed = form.was.as_ref() != Some(&form.stop);
+        // A space at the end of a name isn't written.
+        let typed = form.was.as_ref() != Some(&form.stop) && !matches!(&edits, Ok(edits) if edits.is_empty());
         let plan = (transfer && !typed).then(|| stop::transfer(data, id, way, form.keep));
         drop(editor);
         if transfer && typed {
@@ -242,6 +243,10 @@ mod tests {
         h.state_mut().history(true);
         h.run_steps(3);
         assert_eq!(h.state().stop_form.as_ref().unwrap().stop.texts[0], "A");
+        // The tags as they are now, with a space that changes nothing, are not in the way of the transfer.
+        h.get_by_label("Apply tags").click();
+        h.run_steps(3);
+        h.state_mut().stop_form.as_mut().unwrap().stop.texts[0].push(' ');
         h.get_by_label("Transfer details to platform node").click();
         h.run_steps(3);
         assert_eq!(tags(&h, node(2)), "bus=yes|public_transport=stop_position");

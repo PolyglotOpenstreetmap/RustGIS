@@ -264,6 +264,9 @@ fn cells(row: Rect, wide: bool) -> [Rect; 6] {
     })
 }
 
+/// What a route tool makes of a route, asking whether to carry on.
+type Make = fn(&Snapshot, i64, &dyn Fn() -> bool) -> Result<line::Plan, String>;
+
 impl Panel {
     /// Opens the editor on a route. The selection is let go of, for the objects to add to it.
     pub(crate) fn edit_route(&mut self, route: i64) {
@@ -486,8 +489,7 @@ impl Panel {
                 return;
             }
             Ask::Line(tool) => {
-                // They go through all that is loaded, at most a few times: Cancel leaves the result out.
-                let make = match tool {
+                let make: Make = match tool {
                     Tool::Missing => {
                         drop(editor);
                         self.find_stops(ctx, route);
@@ -498,7 +500,10 @@ impl Panel {
                     Tool::Master => line::master,
                 };
                 let open = matches!(tool, Tool::Opposite);
-                self.start(ctx, false, move |_| make(&editor.document().snapshot, route).map(|plan| Done::Line(plan, open)));
+                self.start(ctx, false, move |cancel| {
+                    let go = || !cancel.load(Ordering::Relaxed);
+                    make(&editor.document().snapshot, route, &go).map(|plan| Done::Line(plan, open))
+                });
                 return;
             }
             Ask::Find => {

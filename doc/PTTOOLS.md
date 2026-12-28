@@ -28,12 +28,13 @@ Rules for all of them:
 
 - `from`, `to` and `via` are turned round, and the name with them. Tags about one direction (notes,
   `gtfs:*`, distance, names in other languages) aren't copied.
-- For each stop the nearest of the same name within 200 m that the route doesn't have. A stop without
+- For each stop the nearest of the same name within 200 m, on the other side of the route, that the route
+  doesn't have. Where the side isn't known, the name decides and the stop is counted. A stop without
   one is left out and counted; the first and the last stop are used for both directions then.
 - The ways in reverse. Oneway roads that can't be driven back are left out, so that the checks show a
   gap there.
 - A stop the route passes twice is passed twice the other way too.
-- Refused when a route with these ends is loaded already, of the same mode and `ref` and no different
+- Refused when a route with these ends, by its tags or its first and last stop, is loaded already, of the same mode and `ref` and no different
   `network` or `operator`.
 
 ## Put the line in a route master
@@ -69,7 +70,8 @@ routes, 98% came back (2,960 of 3,026). It also added 229 that weren't in them.
 
 - Moves name, numbers, lines, network, operator, zone, `gtfs:*`, shelter, bench, bin, light and vehicles
   from the selected platform way and from the stop position to the platform node. The stop position is
-  that of the stop area, or the nearest within 60 m of the same name; when several are as near, none, and they are counted.
+  that of the stop area, or the nearest within 60 m of the same name; when several are as near, none, and they are counted. Refused when a member of
+  the stop area that may be the stop position isn't loaded.
 - The stop position keeps `public_transport=stop_position` and the vehicles; the way keeps surface,
   `tactile_paving` and `wheelchair`. A value the node has otherwise stays where it is and is counted.
-- In routes the node takes their place, once for each visit. In a stop area it is added.
+- In public transport routes the node takes their place, once for each visit. In a stop area it is added.
