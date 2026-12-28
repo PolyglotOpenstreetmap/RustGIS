@@ -22,7 +22,7 @@ fn stop_area(o: &Object) -> bool {
 
 /// Whether the stop area checks look at an object: a stop area, a stop position or a platform.
 pub fn of_stop_areas(o: &Object) -> bool {
-    stop_area(o) || matches!(tag(o, "public_transport"), Some("stop_position" | "platform"))
+    stop_area(o) || stop_position(o) || is_platform(o)
 }
 
 /// What a member is to its stop area.
@@ -60,13 +60,15 @@ fn area(data: &Snapshot, id: ObjectId, members: &[Member], report: &mut Report) 
     let parts: Vec<Part> = members.iter().map(|m| part(data, m)).collect();
     let slots = |wanted: Part| parts.iter().enumerate().filter(move |(_, p)| **p == wanted).map(|(slot, _)| slot);
     let (no_stop, no_platform) = (slots(Part::Stop).next().is_none(), slots(Part::Platform).next().is_none());
-    if (no_stop || no_platform) && parts.contains(&Part::Unknown) {
+    let incomplete = |report: &mut Report| {
         if let ObjectId::Relation(id) = id {
             report.incomplete_areas.push(id);
         }
+    };
+    if (no_stop || no_platform) && parts.contains(&Part::Unknown) {
+        incomplete(report);
         return;
     }
-    report.areas += 1;
     if no_stop {
         report.findings.push(finding(14, id, vec![], "Stop area has no stop position"));
     }
@@ -77,11 +79,20 @@ fn area(data: &Snapshot, id: ObjectId, members: &[Member], report: &mut Report) 
         slots(wanted).filter_map(|slot| members.get(slot)).flat_map(|m| routes(data, m.target)).collect()
     };
     let (stops, platforms) = (of(Part::Stop), of(Part::Platform));
+    // A member that isn't loaded and doesn't say what it is adds its routes to one of the two.
+    let unsure = of(Part::Unknown);
     // Where routes have only the platforms, or only the stop positions, there is nothing to compare.
-    if stops.is_empty() || platforms.is_empty() || stops == platforms {
+    let compared = !stops.is_empty() && !platforms.is_empty();
+    let differing: Vec<ObjectId> = stops.symmetric_difference(&platforms).filter(|r| compared && !unsure.contains(r)).copied().collect();
+    if differing.is_empty() {
+        if unsure.iter().any(|r| !(stops.contains(r) && platforms.contains(r))) {
+            incomplete(report);
+        } else {
+            report.areas += 1;
+        }
         return;
     }
-    let differing: Vec<ObjectId> = stops.symmetric_difference(&platforms).copied().collect();
+    report.areas += 1;
     let names: BTreeSet<String> = (differing.iter())
         .filter_map(|r| {
             let ObjectId::Relation(id) = r else { return None };
@@ -121,27 +132,43 @@ pub(crate) fn stop_areas(data: &Snapshot, go: &dyn Fn() -> bool, report: &mut Re
     Some(())
 }
 
-/// The nodes of the ways of a member, those of a relation's members included; `None` when one isn't
-/// loaded.
-fn nodes_of(data: &Snapshot, member: ObjectId) -> Option<BTreeSet<ObjectId>> {
+/// Why the pieces of a route aren't known.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum No {
+    NotLoaded,
+    Stopped,
+}
+
+/// Whether a member is beside the main route, where the ways don't have to join each other.
+fn aside(member: &Member) -> bool {
+    let role = member.role.as_deref().unwrap_or_default();
+    matches!(role, "alternative" | "alternate" | "excursion" | "approach" | "connection" | "detour" | "link")
+}
+
+/// The nodes of the ways of a member, those on the main route of a relation included. Asks `go`
+/// before each object.
+fn nodes_of(data: &Snapshot, member: ObjectId, go: &dyn Fn() -> bool) -> Result<BTreeSet<ObjectId>, No> {
     let (mut nodes, mut seen, mut left) = (BTreeSet::new(), BTreeSet::new(), vec![member]);
     while let Some(id) = left.pop() {
         if !seen.insert(id) {
             continue;
         }
-        match &live(data, id)?.element {
+        if !go() {
+            return Err(No::Stopped);
+        }
+        match &live(data, id).ok_or(No::NotLoaded)?.element {
             Element::Node { .. } => {}
             Element::Way { nodes: way, .. } => nodes.extend(way.iter().map(|n| ObjectId::Node(*n))),
-            Element::Relation { members, .. } => left.extend(members.iter().map(|m| m.target)),
+            Element::Relation { members, .. } => left.extend(members.iter().filter(|m| !aside(m)).map(|m| m.target)),
         }
     }
-    Some(nodes)
+    Ok(nodes)
 }
 
 /// The slots where a bicycle, foot or horse route goes on without a way there: the first of each
 /// piece but the first piece. The order of the members doesn't matter, as many such routes
-/// aren't sorted and have branches. `None` when not all of it is loaded.
-pub(crate) fn pieces(data: &Snapshot, members: &[Member]) -> Option<Vec<usize>> {
+/// aren't sorted and have branches.
+pub(crate) fn pieces(data: &Snapshot, members: &[Member], go: &dyn Fn() -> bool) -> Result<Vec<usize>, No> {
     // Which slot stands for the piece of each.
     let mut piece: Vec<usize> = (0..members.len()).collect();
     fn root(piece: &mut [usize], mut slot: usize) -> usize {
@@ -156,12 +183,10 @@ pub(crate) fn pieces(data: &Snapshot, members: &[Member]) -> Option<Vec<usize>> 
     }
     let (mut at, mut on) = (BTreeMap::new(), vec![]);
     for (slot, member) in members.iter().enumerate() {
-        // The ways beside the main route don't have to join each other.
-        let role = member.role.as_deref().unwrap_or_default();
-        if matches!(role, "alternative" | "alternate" | "excursion" | "approach" | "connection" | "detour" | "link") {
+        if aside(member) {
             continue;
         }
-        let nodes = nodes_of(data, member.target)?;
+        let nodes = nodes_of(data, member.target, go)?;
         if nodes.is_empty() {
             continue;
         }
@@ -175,7 +200,7 @@ pub(crate) fn pieces(data: &Snapshot, members: &[Member]) -> Option<Vec<usize>> 
             }
         }
     }
-    Some(on.into_iter().filter(|slot| root(&mut piece, *slot) == *slot).skip(1).collect())
+    Ok(on.into_iter().filter(|slot| root(&mut piece, *slot) == *slot).skip(1).collect())
 }
 
 #[cfg(test)]
@@ -238,6 +263,9 @@ mod tests {
         // Without a role it could be the stop position.
         let unsure = report(&format!("{P}{}", area(&[platform, ("node", 99, "")])))?;
         assert_eq!((unsure.areas, &unsure.incomplete_areas[..], unsure.findings.len()), (0, &[9][..], 0));
+        // A platform by its older tag is one.
+        let old = P.replace("public_transport", "highway");
+        assert_eq!(tests(&report(&old)?), [(16, node(2), vec![])]);
         // A deleted stop area holds nothing.
         let gone = area(&[stop, platform]).replacen("<relation", "<relation action='delete'", 1);
         assert_eq!(tests(&report(&format!("{S}{P}{gone}"))?), [(16, node(1), vec![]), (16, node(2), vec![])]);
@@ -263,6 +291,15 @@ mod tests {
             let seventeen: Vec<_> = report.findings.iter().filter(|f| f.test == 17).map(|f| (f.about, &*f.detail)).collect();
             assert_eq!(seventeen, found.map(|d| (ObjectId::Relation(9), d)).into_iter().collect::<Vec<_>>(), "{first:?} {second:?}");
         }
+        // What isn't loaded may be the platform the second route has, but not the one of a third.
+        let open = area(&[stop, platform, ("node", 99, "")]);
+        let (both, late) = (&[stop, platform][..], &[stop, ("node", 99, "")][..]);
+        let unsure = report(&format!("{S}{P}{open}{}{}", bus(20, both, "42"), bus(21, late, "43")))?;
+        assert_eq!((unsure.areas, &unsure.incomplete_areas[..], unsure.findings.len()), (0, &[9][..], 0));
+        let third = report(&format!("{S}{P}{open}{}{}{}", bus(20, both, "42"), bus(21, late, "43"), bus(22, &[stop], "44")))?;
+        assert_eq!((third.areas, third.findings.iter().map(|f| (f.test, &*f.detail)).collect::<Vec<_>>()), (1, vec![(17, "44")]));
+        let same = report(&format!("{S}{P}{open}{}", bus(20, &[stop, platform, ("node", 99, "")], "42")))?;
+        assert_eq!((same.areas, same.findings.len()), (1, 0));
         // The road the stop is on may be in a bicycle route.
         let cycle = relation(22, &[platform], &[("type", "route"), ("route", "bicycle")]);
         let report = report(&format!("{S}{P}{whole}{}{cycle}", bus(20, &[stop, platform], "42")))?;
@@ -279,6 +316,9 @@ mod tests {
         // Ways 1 and 2 in a relation of their own, which has a gap inside in the second.
         land += &relation(30, &[("way", 1, ""), ("way", 2, "")], &[]);
         land += &relation(31, &[("way", 1, ""), ("way", 5, "")], &[]);
+        // Its main way is loaded, what is beside it isn't; and one where that would close a gap.
+        land += &relation(32, &[("way", 1, ""), ("way", 99, "alternative")], &[]);
+        land += &relation(33, &[("way", 1, ""), ("way", 2, "alternative")], &[]);
         let way = |id| ("way", id, "");
         for (members, found) in [
             (&[way(1), way(2), way(3)][..], Some(vec![])),
@@ -292,6 +332,8 @@ mod tests {
             (&[("relation", 30, ""), way(4)], Some(vec![1])),
             // A gap inside a stage is the stage's own.
             (&[("relation", 31, ""), way(2)], Some(vec![])),
+            (&[("relation", 32, ""), way(2)], Some(vec![])),
+            (&[("relation", 33, ""), way(3)], Some(vec![1])),
             (&[way(1), way(99)], None),
         ] {
             for kind in ["bicycle", "hiking", "horse"] {
@@ -300,6 +342,22 @@ mod tests {
                 assert_eq!(tests(&report), expected.collect::<Vec<_>>(), "{members:?}");
                 assert_eq!((report.leisure, report.incomplete.len()), if found.is_some() { (1, 0) } else { (0, 1) });
             }
+        }
+        // Within a route it can be stopped at each object, which isn't counted as a route.
+        let doc = xml::read(
+            format!(
+                "<osm version='0.6'>{land}{}</osm>",
+                relation(9, &[way(1), ("relation", 30, "")], &[("type", "route"), ("route", "foot")])
+            )
+            .as_bytes(),
+        );
+        let doc = doc.map_err(|e| e.to_string())?;
+        for stop in 0..=4 {
+            let (routes, looks) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+            let next = || routes.replace(routes.get() + 1) < 9;
+            let go = || looks.replace(looks.get() + 1) < stop;
+            let done = crate::check::check_with(&doc.snapshot, None, ALL, &next, &go);
+            assert_eq!((done.is_some(), routes.get()), (stop == 4, 1), "{stop}");
         }
         // A relation that holds itself.
         let own = relation(9, &[("relation", 9, ""), way(1)], &[("type", "route"), ("route", "foot")]);

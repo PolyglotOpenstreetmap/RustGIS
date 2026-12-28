@@ -123,6 +123,18 @@ pub(crate) fn complete(data: &Snapshot, members: &[Member]) -> bool {
 /// Checks `routes`, or every loaded one. `go` is asked before each whether to carry on; `None` when
 /// it said no.
 pub fn check(data: &Snapshot, routes: Option<&BTreeSet<i64>>, options: Options, go: &dyn Fn() -> bool) -> Option<Report> {
+    check_with(data, routes, options, go, go)
+}
+
+/// [`check`], asking `next` before each route, stop area and stop, and `go` within a long one, for a
+/// caller that counts them.
+pub fn check_with(
+    data: &Snapshot,
+    routes: Option<&BTreeSet<i64>>,
+    options: Options,
+    next: &dyn Fn() -> bool,
+    go: &dyn Fn() -> bool,
+) -> Option<Report> {
     let mut report = Report::default();
     let mut leisure: BTreeMap<(&str, Vec<ObjectId>), i64> = BTreeMap::new();
     // Named routes are looked up; else all objects are gone through.
@@ -154,12 +166,13 @@ pub fn check(data: &Snapshot, routes: Option<&BTreeSet<i64>>, options: Options, 
         let Some(mode) = tag(object, "route").and_then(Mode::of_route) else { continue };
         if !mode.public_transport() {
             if options.leisure {
-                if !go() {
+                if !next() {
                     return None;
                 }
-                match extra::pieces(data, members) {
-                    None => report.incomplete.push(*id),
-                    Some(slots) => {
+                match extra::pieces(data, members, go) {
+                    Err(extra::No::Stopped) => return None,
+                    Err(extra::No::NotLoaded) => report.incomplete.push(*id),
+                    Ok(slots) => {
                         report.leisure += 1;
                         if !slots.is_empty() {
                             let text = "There is a gap in the bicycle, foot or horse route";
@@ -184,7 +197,7 @@ pub fn check(data: &Snapshot, routes: Option<&BTreeSet<i64>>, options: Options, 
             report.on_demand.push(*id);
             continue;
         }
-        if !go() {
+        if !next() {
             return None;
         }
         if !is(object, "public_transport:version", "2") {
@@ -213,7 +226,7 @@ pub fn check(data: &Snapshot, routes: Option<&BTreeSet<i64>>, options: Options, 
         report.findings[start..].sort_by(|a, b| (a.test, &a.slots).cmp(&(b.test, &b.slots)));
     }
     if options.stop_areas && routes.is_none() {
-        extra::stop_areas(data, go, &mut report)?;
+        extra::stop_areas(data, next, &mut report)?;
     }
     Some(report)
 }
