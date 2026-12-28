@@ -642,7 +642,8 @@ the network permission. OpenStreetMap data is © OpenStreetMap contributors (ODb
 or Overpass saves it, by the numbers of JOSM's PT Assistant plugin: gaps, roads the vehicle may not
 use, stops without a way or out of order, roles and tags. It is for scripts and the command line; the
 OSM editor's Validation panel does the same checks and can put things right. The file is never
-changed and no layer is added.
+changed and no layer is added. A file whose objects need more memory than there is for them is
+refused: use a smaller extract.
 
 ```sh
 rustgis-cli run --cmd 'osm.checkRoutes={"path":"routes.osm"}'

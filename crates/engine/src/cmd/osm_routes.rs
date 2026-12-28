@@ -95,7 +95,7 @@ fn other_kind(path: &Path) -> Option<&'static str> {
     (is("gz") || is("bz2") || is("zip")).then_some("it is compressed: unpack it to an .osm file first")
 }
 
-fn load(path: &Path) -> Result<(xml::Document, xml::Lenient), String> {
+fn load(path: &Path) -> Result<(Snapshot, xml::Lenient), String> {
     let at = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
     if let Some(why) = other_kind(path) {
         return Err(at(&why));
@@ -107,7 +107,7 @@ fn load(path: &Path) -> Result<(xml::Document, xml::Lenient), String> {
     }
     let file = rustgis_data::provenance::open(path).map_err(|e| at(&e))?;
     progress::begin(file.metadata().map_or(0, |m| m.len() as usize));
-    let read = xml::read_lenient_from(BufReader::with_capacity(1 << 16, Counted(file)), &AtomicBool::new(false));
+    let read = xml::read_objects_from(BufReader::with_capacity(1 << 16, Counted(file)), &AtomicBool::new(false));
     progress::check().map_err(|e| e.to_string())?;
     read.map_err(|e| at(&e))
 }
@@ -161,8 +161,8 @@ fn few(ids: &[i64]) -> String {
 }
 
 fn work(job: &Job) -> Result<(Value, Vec<Note>), String> {
-    let (doc, lenient) = load(&job.path)?;
-    let data = &doc.snapshot;
+    let (data, lenient) = load(&job.path)?;
+    let data = &data;
     let is_route = |id: i64| data.get(ObjectId::Relation(id)).is_some_and(|o| o.tags.iter().any(|(k, v)| k == "type" && v == "route"));
     if let Some(ids) = &job.routes {
         let missing: Vec<i64> = ids.iter().copied().filter(|id| !is_route(*id)).collect();
