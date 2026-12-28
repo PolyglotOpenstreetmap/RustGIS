@@ -127,7 +127,9 @@ fn stop_areas_and_leisure_routes_are_checked_when_asked() {
     let more = format!(
         "<relation id='30'><member type='node' ref='11' role='platform'/>{area}</relation><relation id='31'><member type='node' ref='99' role=''/>{area}</relation><relation id='32'>{walk}</relation></osm>"
     );
-    let file = File::new("extra.osm", &town(&["11 13 1 2 3"]).replace("</osm>", &more));
+    // Stops with the tag of a route are still no routes.
+    let town = town(&["11 13 1 2 3"]).replace("v='platform'/>", "v='platform'/><tag k='type' v='route'/>");
+    let file = File::new("extra.osm", &town.replace("</osm>", &more));
     let (answer, said) = file.check(json!({"ends": false})).unwrap();
     assert_eq!((&answer["counts"], said.len()), (&json!({}), 0), "{said:?}");
     let (answer, said) = file.check(json!({"ends": false, "stopAreas": true, "leisure": true})).unwrap();
@@ -141,6 +143,8 @@ fn stop_areas_and_leisure_routes_are_checked_when_asked() {
     let find = |test: u8| answer["findings"].as_array().unwrap().iter().find(|f| f["check"] == json!(test)).unwrap();
     assert_eq!((&find(14)["object"], &find(14)["route"]), (&json!({"type": "relation", "id": 30}), &Value::Null));
     assert_eq!((&find(16)["object"]["type"], &find(16)["name"]), (&json!("node"), &json!("Stop 2")));
+    let stops = answer["findings"].as_array().unwrap().iter().filter(|f| f["check"] == json!(16));
+    assert!(stops.clone().all(|f| f["object"]["type"] == json!("node") && f["route"].is_null()), "{answer}");
     assert_eq!((&find(30)["route"], &find(30)["members"][0]["position"]), (&json!(32), &json!(2)));
 }
 

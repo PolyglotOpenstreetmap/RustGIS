@@ -152,7 +152,7 @@ fn told(data: &Snapshot, finding: &Finding) -> Value {
     });
     if let Some(told) = told.as_object_mut() {
         let (kind, id) = xml::identity(route);
-        let is_route = data.get(route).is_some_and(|o| o.tags.iter().any(|(k, v)| k == "type" && v == "route"));
+        let is_route = kind == "relation" && data.get(route).is_some_and(|o| o.tags.iter().any(|(k, v)| k == "type" && v == "route"));
         let more = [
             ("route", is_route.then(|| id.into())),
             ("object", (!is_route).then(|| json!({"type": kind, "id": id}))),
@@ -185,7 +185,8 @@ fn work(job: &Job) -> Result<(Value, Vec<Note>), String> {
     let routes = |o: &rustgis_data::osm::model::Object| matches!(o.element, Element::Relation { id, .. } if is_route(id));
     let extra = |o: &rustgis_data::osm::model::Object| job.options.stop_areas && rustgis_transit::extra::of_stop_areas(o);
     progress::begin(job.routes.as_ref().map_or_else(|| data.objects().filter(|o| routes(o) || extra(o)).count(), BTreeSet::len));
-    let report = check::check(data, job.routes.as_ref(), job.options, &|| progress::step(1).is_ok()).ok_or("cancelled")?;
+    let report = check::check_with(data, job.routes.as_ref(), job.options, &|| progress::step(1).is_ok(), &|| progress::check().is_ok())
+        .ok_or("cancelled")?;
     let mut counts: BTreeMap<u8, usize> = BTreeMap::new();
     for finding in &report.findings {
         *counts.entry(finding.test).or_default() += 1;
