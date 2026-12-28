@@ -46,7 +46,8 @@ pub struct Beside {
     pub gaps: Vec<usize>,
     /// Everything is loaded, so that every gap is known.
     pub complete: bool,
-    /// The ways from the first stop to the last. `None` while that isn't known.
+    /// The ways from the first stop to the last, or from or to the end of the list when that stop has
+    /// no way. `None` when neither has one.
     pub served: Option<Range<usize>>,
     /// Ways that are in the route more than once.
     pub repeated: BTreeSet<usize>,
@@ -271,12 +272,16 @@ impl Route<'_> {
         }
         result.repeated = seen.values().filter(|slots| slots.len() > 1).flatten().copied().collect();
         if spots.len() > 1
-            && let (Some(Some((first, _))), Some(Some((last, _)))) = (spots.first(), spots.last())
-            && first <= last
+            && let (Some(first), Some(last)) = (spots.first(), spots.last())
+            && (first.is_some() || last.is_some())
+            // Of all stops with a way, as either end can be without.
+            && spots.iter().flatten().next().map(|s| s.0) <= spots.iter().flatten().next_back().map(|s| s.0)
         {
             // A loop at the end can pass the stop twice: all of it belongs to the route.
-            let passes = |at: usize| ways.get(at).and_then(|w| seen.get(&w.id));
-            result.served = passes(*first).and_then(|s| s.first()).zip(passes(*last).and_then(|s| s.last())).map(|(a, b)| *a..*b + 1);
+            let passes = |spot: &Option<(usize, f64)>| spot.and_then(|(at, _)| ways.get(at)).and_then(|w| seen.get(&w.id));
+            let start = passes(first).and_then(|s| s.first()).copied().unwrap_or(0);
+            let end = passes(last).and_then(|s| s.last()).map_or(result.count, |slot| slot + 1);
+            result.served = Some(start..end);
         }
         result
     }
@@ -687,6 +692,13 @@ mod tests {
         assert_eq!(wrong("12 13 1 2 3")?, (true, false), "and at the start");
         assert_eq!(wrong("11 13 1 2")?, (false, true), "too few at the end");
         assert_eq!(wrong("11 13 2 3")?, (true, false), "and at the start");
+        // One end is judged without the other: a way too many here, and too few there.
+        assert_eq!(wrong("12 15 1 2 3 4")?, (true, true));
+        assert!(rows(&street("12 15 1 2 3 4", "")?)?.1.beyond(2));
+        assert_eq!(wrong("11 14 2 3 4 5")?, (true, true));
+        assert!(rows(&street("11 14 2 3 4 5", "")?)?.1.beyond(5));
+        // Nothing is beyond stops that are listed the other way round.
+        assert_eq!(wrong("16 13 12 1 2 3 4")?, (true, false));
         assert_eq!(wrong("11 16 13 1 2 3")?, (false, false), "another stop has none");
         assert_eq!(wrong("1 2")?, (false, false), "no stops");
         assert!(rows(&street("1 2", "")?)?.1.end_stop(true).is_empty());
