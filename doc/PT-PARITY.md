@@ -66,7 +66,8 @@ Status: **–** not started, **part** partly there, **done**.
 | 4 | Distance between stops | – |
 | 4 | Add stop position | done |
 | 4 | Edge selection | done |
-| 4 | Double split, split roundabout | – |
+| 4 | Double split | done |
+| 4 | Split roundabout | – |
 | 4 | Customize stop, transfer details to the platform node | done |
 | 4 | Stop areas, settings for an area, `mapping-areas.json` | – |
 | 5 | Download incomplete members, around stops, around gaps, along a track | – |

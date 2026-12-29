@@ -5,7 +5,7 @@ use crate::line::Notes;
 use crate::stop::VEHICLES;
 use rustgis_data::osm::model::{Element, Member, NodeId, Object, ObjectId, Snapshot};
 use rustgis_data::osm::pt::{Mode, Spot, along, passage, places};
-use rustgis_osm_editor::edit::{EdgeSnap, Edit, Editor, Operation};
+use rustgis_osm_editor::edit::{EdgeSnap, Edit, Editor, Operation, Visit};
 use std::collections::BTreeSet;
 
 /// How far along the road the last stop of a route may be from the new stop position, in metres. A
@@ -15,7 +15,7 @@ const END: f64 = 60.;
 const SAME: f64 = 30.;
 
 /// Where it goes.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum At {
     Node(NodeId),
     /// A new node on a road.
@@ -182,6 +182,30 @@ fn ends(data: &Snapshot, way: i64, index: usize) -> (Vec<End>, BTreeSet<i64>) {
     (found, unknown)
 }
 
+/// Says for each visit of a way that is split in which direction the route passes it, by the ways beside
+/// it. Gives the routes where that isn't plain.
+pub(crate) fn directions(data: &Snapshot, visits: &mut [Visit]) -> BTreeSet<i64> {
+    let mut unsure = BTreeSet::new();
+    let mut paths: Option<(i64, Vec<(usize, i64)>)> = None;
+    for visit in visits.iter_mut().filter(|v| v.backward.is_none()) {
+        if paths.as_ref().is_none_or(|(route, _)| *route != visit.relation) {
+            let Some(Element::Relation { members, .. }) = live(data, ObjectId::Relation(visit.relation)).map(|o| &o.element) else {
+                continue;
+            };
+            paths = Some((visit.relation, path(data, members)));
+        }
+        let known = paths.as_ref().and_then(|(_, path)| {
+            let at = path.iter().position(|(slot, _)| *slot == visit.index)?;
+            against(data, path, at)
+        });
+        if known.is_none() {
+            unsure.insert(visit.relation);
+        }
+        visit.backward = Some(known.unwrap_or(false));
+    }
+    unsure
+}
+
 /// Splits `way` at the node when a route ends there, and takes the part beyond it out of those routes.
 /// Other routes and relations keep both parts.
 fn split(editor: &mut Editor, way: i64, node: NodeId, count: &mut Count) -> Result<(), String> {
@@ -203,24 +227,7 @@ fn split(editor: &mut Editor, way: i64, node: NodeId, count: &mut Count) -> Resu
         count.refused += 1;
         return Ok(());
     };
-    let mut unsure = BTreeSet::new();
-    let mut paths: Option<(i64, Vec<(usize, i64)>)> = None;
-    for visit in visits.iter_mut().filter(|v| v.backward.is_none()) {
-        if paths.as_ref().is_none_or(|(route, _)| *route != visit.relation) {
-            let Some(Element::Relation { members, .. }) = live(data, ObjectId::Relation(visit.relation)).map(|o| &o.element) else {
-                continue;
-            };
-            paths = Some((visit.relation, path(data, members)));
-        }
-        let known = paths.as_ref().and_then(|(_, path)| {
-            let at = path.iter().position(|(slot, _)| *slot == visit.index)?;
-            against(data, path, at)
-        });
-        if known.is_none() {
-            unsure.insert(visit.relation);
-        }
-        visit.backward = Some(known.unwrap_or(false));
-    }
+    let unsure = directions(data, &mut visits);
     // Each visit before a member makes one more member of it.
     let before = |end: &End| visits.iter().filter(|v| v.relation == end.route && v.index < end.slot).count();
     let mut cuts: Vec<(i64, usize, bool)> =

@@ -224,6 +224,8 @@ pub(super) struct Panel {
     stop_form: Option<customize::Form>,
     /// Where the map was clicked for a stop position.
     stop_at: Option<rustgis_transit::position::At>,
+    /// Up to two points for a piece of a way.
+    cuts: Vec<rustgis_transit::position::At>,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -238,6 +240,8 @@ enum Tool {
     Stop,
     /// Selects the ways between two forks.
     Edge,
+    /// Cuts a piece out of a way.
+    Piece,
 }
 
 impl Panel {
@@ -380,6 +384,7 @@ impl Panel {
             return;
         }
         self.place_stop(ctx);
+        self.piece_window(ctx);
         self.stop_window(ctx);
         match self.queued.take() {
             Some(Queued::Open(path)) => self.start(ctx, false, move |cancel| files::open(Path::new(&path), cancel)),
@@ -980,6 +985,7 @@ mod mapcss;
 mod names;
 mod overview;
 mod picker;
+mod piece;
 mod position;
 mod publish;
 mod relation;

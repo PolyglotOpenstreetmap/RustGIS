@@ -28,6 +28,7 @@ const STANDARD: &[&str] = &[
     "stops",
     "stopPosition",
     "edgeSelection",
+    "doubleSplit",
 ];
 
 pub(super) struct Bar {
@@ -129,6 +130,13 @@ pub(super) fn catalogue(profile: interaction::Profile, ctx: &egui::Context) -> V
         ),
     );
     add(
+        "doubleSplit".into(),
+        "double_split",
+        tl!("Geometry"),
+        tl!("Double split"),
+        tl!("Click two places on a way to split it there, and say what is between them: a bus bay, a bridge or a tunnel.").into(),
+    );
+    add(
         "customizeStop".into(),
         "edit",
         tl!("Public transport"),
@@ -153,7 +161,7 @@ pub(super) fn catalogue(profile: interaction::Profile, ctx: &egui::Context) -> V
 fn known(id: &str) -> bool {
     use interaction::Profile::{Id, Josm};
     id == SEPARATOR
-        || matches!(id, "changeset" | "stops" | "stopPosition" | "edgeSelection" | "customizeStop")
+        || matches!(id, "changeset" | "stops" | "stopPosition" | "edgeSelection" | "doubleSplit" | "customizeStop")
         || commands::SAVE.iter().chain(commands::HISTORY).any(|c| c.id == id)
         || [Josm, Id].into_iter().any(|p| commands::tools(p).any(|t| t.action == id))
         || id.strip_prefix("geo.").is_some_and(|n| commands::commands(Id).iter().any(|c| c.name == n))

@@ -8,6 +8,7 @@ mod leg;
 pub mod line;
 mod missing;
 mod order;
+pub mod piece;
 pub mod position;
 pub mod stop;
 pub mod travel;

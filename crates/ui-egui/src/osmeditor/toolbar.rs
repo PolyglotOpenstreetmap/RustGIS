@@ -125,7 +125,7 @@ impl Panel {
                 }
             }
             "select" => self.tool = Tool::Select,
-            "point" | "polygon" | "draw" | "stopPosition" | "edgeSelection" => {
+            "point" | "polygon" | "draw" | "stopPosition" | "edgeSelection" | "doubleSplit" => {
                 // A context-menu pick can still be waiting for the Select inspector.
                 self.basic.request = None;
                 self.tool = match action {
@@ -133,6 +133,7 @@ impl Panel {
                     "polygon" => Tool::Area,
                     "stopPosition" => Tool::Stop,
                     "edgeSelection" => Tool::Edge,
+                    "doubleSplit" => Tool::Piece,
                     _ => Tool::Draw,
                 };
             }
@@ -190,8 +191,16 @@ impl Panel {
         self.resolve = false;
         self.proposed = None;
         self.message.clear();
+        // The places clicked may be on what is gone.
+        self.cuts.clear();
         if gone {
+            // These tools stay for the next click, also when the last one is taken back.
+            let stays = matches!(self.tool, Tool::Stop | Tool::Edge | Tool::Piece);
+            let tool = std::mem::replace(&mut self.tool, Tool::Select);
             self.deselect();
+            if stays {
+                self.tool = tool;
+            }
         }
     }
 }

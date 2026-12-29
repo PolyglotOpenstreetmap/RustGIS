@@ -1,8 +1,8 @@
 # Tools for routes and stops
 
-What the tools in **Route tools** of the route editor, **Add stop position**, **Edge selection** and **Customize stop** do. They come from the
+What the tools in **Route tools** of the route editor, **Add stop position**, **Edge selection**, **Double split** and **Customize stop** do. They come from the
 public description of the JOSM plugin PT Assistant and are written new; see
-[PT-ORIGIN.md](PT-ORIGIN.md). Code: `crates/transit/src/edge.rs`, `line.rs`, `missing.rs`, `position.rs` and `stop.rs`.
+[PT-ORIGIN.md](PT-ORIGIN.md). Code: `crates/transit/src/edge.rs`, `line.rs`, `missing.rs`, `piece.rs`, `position.rs` and `stop.rs`.
 
 Rules for all of them:
 - Each is one undo step, all of it or nothing, and changes only the working copy.
@@ -92,6 +92,20 @@ routes, 98% came back (2,960 of 3,026). It also added 229 that weren't in them.
   both directions can be driven, the run goes on from the way selected last when adding, else from the last way
   of the route, else it follows the way clicked.
 - Only what is loaded counts, so a road can be selected past a fork that isn't. At most 2,000 are selected.
+
+## Double split
+
+- A toolbar button. Click two places on a road, a track or a waterway, then choose what is between them:
+  a bridge, a tunnel, a bus bay or only the split. Z drops the first place, and so does Undo; Esc too, and a
+  second time goes back to selecting. Nothing changes before the choice, and all of it is one undo step.
+- A place is the nearest node, or a new one where there is none. An end of the way needs no split there, and
+  between both ends the whole way gets the tags.
+- A bridge gets `bridge=yes` and `layer=1`, a tunnel `tunnel=yes` and `layer=-1`. The one replaces the other.
+  `bridge=viaduct` and a layer on the right side of the ground stay. A bus bay gets `bus_bay=right`, `left` or
+  `both`, as seen along the direction of the way.
+- Routes keep all parts, in the order they pass them. Where the ways beside it don't tell the direction, the
+  route is counted, for a look. Relations that can't follow a split refuse it.
+- Of a closed way the shorter part is the piece. A closed way in a relation is refused.
 
 ## Customize stop
 

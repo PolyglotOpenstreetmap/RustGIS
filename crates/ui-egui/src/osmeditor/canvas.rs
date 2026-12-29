@@ -194,8 +194,20 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
     // The nearest road or track that a run can be of, and the stretch of it.
     let mut run_hit = None;
     let mut run_distance = 6.;
-    let fits = |n: NodeId| !stopping || rustgis_transit::position::suits_node(data, n);
-    let snapping = stopping || panel.snap && !edging && !(if josm { modifiers.command } else { modifiers.alt });
+    let cutting = panel.tool == Tool::Piece;
+    // The second place is on a way that the first one is on.
+    let cut = match panel.cuts.as_slice() {
+        [first] if cutting => Some(rustgis_transit::piece::ways(data, *first)),
+        _ => None,
+    };
+    let cuttable = |o: &rustgis_engine::data::osm::model::Object| {
+        rustgis_transit::piece::suits(o) && cut.as_ref().is_none_or(|ways| ways.iter().any(|way| o.id() == ObjectId::Way(*way)))
+    };
+    let fits = |n: NodeId| {
+        (!stopping || rustgis_transit::position::suits_node(data, n))
+            && (!cutting || data.parents(ObjectId::Node(n)).any(|p| data.get(p.parent).is_some_and(cuttable)))
+    };
+    let snapping = stopping || cutting || panel.snap && !edging && !(if josm { modifiers.command } else { modifiers.alt });
     let drawing = snapping && panel.tool != Tool::Select;
     let dragged = panel.basic.drag_node;
     let connecting = dragged.is_some() && snapping;
@@ -373,7 +385,7 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
                 if d < 6. && !hits.contains(&o.id()) {
                     hits.push(o.id());
                 }
-                if target && d < 6. && (!stopping || rustgis_transit::position::suits(o)) {
+                if target && d < 6. && (!stopping || rustgis_transit::position::suits(o)) && (!cutting || cuttable(o)) {
                     let v = b - a;
                     let fraction = (p - a).dot(v) / v.length_sq();
                     if fraction > 0. && fraction < 1. {
@@ -613,6 +625,17 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
             if outline.len() > 1 {
                 painter.add(egui::Shape::closed_line(outline.clone(), Stroke::new(2., accent)));
             }
+        }
+    }
+    for at in &panel.cuts {
+        use rustgis_transit::position::At;
+        let place = match at {
+            At::Node(n) => locate(*n),
+            At::Edge(edge) => project(edge.point()),
+        };
+        if let Some(p) = place {
+            painter.circle_filled(p, 6., accent);
+            painter.circle_stroke(p, 6., Stroke::new(2., Color32::WHITE));
         }
     }
     if let Some(p) = panel.basic.drop_point.and_then(project) {
@@ -865,6 +888,11 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
             if panel.stop_at.is_none() {
                 panel.message = tl!("Click on a road or a track, where the vehicle stops.").into();
             }
+        }
+        Tool::Piece => {
+            use rustgis_transit::position::At;
+            let at = snap.map(At::Node).or(edge.map(At::Edge));
+            panel.cut_at(data, at);
         }
         Tool::Edge => {
             if let Some((way, segment)) = run_hit {
@@ -1187,6 +1215,7 @@ mod tests {
         assert!(p.tool == Tool::Stop && p.message.contains("split"), "{}", p.message);
         key(&mut h, egui::Key::Z, egui::Modifiers::COMMAND);
         assert!(!h.state().osm_editor.dirty(), "one step");
+        assert!(h.state().osm_editor.tool == Tool::Stop, "for another try");
         key(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
         assert!(h.state().osm_editor.tool == Tool::Select);
     }
@@ -1229,6 +1258,53 @@ mod tests {
         let off = screen(&h, 40_005_000, 500_010_000);
         click(&mut h, off);
         assert!(selected(&h).len() == 3 && h.state().osm_editor.message.contains("road"), "a miss keeps what is selected");
+        key(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(h.state().osm_editor.tool == Tool::Select);
+    }
+
+    /// Two clicks and a choice cut a bridge out of the road, in one step. Z and Undo take back the first.
+    #[test]
+    fn two_clicks_with_the_split_tool_make_a_bridge() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = harness(
+            r#"<osm version="0.6"><node id="1" lat="50" lon="4"/><node id="2" lat="50" lon="4.003"/>
+            <node id="4" lat="50.00002" lon="4.0005"/><node id="5" lat="50.00002" lon="4.0015"/><node id="6" lat="50.002" lon="4"/>
+            <way id="1"><nd ref="1"/><nd ref="2"/><tag k="highway" v="primary"/></way>
+            <way id="3"><nd ref="4"/><nd ref="5"/><tag k="building" v="yes"/></way></osm>"#,
+        );
+        let screen = |h: &Harness<'static, crate::RustGisApp>, lon: i64, lat: i64| {
+            let (rect, _) = h.state().map.view_rect.expect("a view");
+            project(h.state(), rect, Position { lon_e7: lon, lat_e7: lat }).expect("on the map")
+        };
+        h.state_mut().osm_editor.act("doubleSplit", [0.; 4]).expect("the tool");
+        h.run_steps(2);
+        let (a, b) = (screen(&h, 40_010_000, 500_000_000), screen(&h, 40_020_000, 500_000_000));
+        for (back, modifiers) in [(egui::Key::Z, egui::Modifiers::NONE), (egui::Key::Z, egui::Modifiers::COMMAND)] {
+            click(&mut h, a);
+            assert_eq!(h.state().osm_editor.cuts.len(), 1, "{}", h.state().osm_editor.message);
+            key(&mut h, back, modifiers);
+            assert!(h.state().osm_editor.cuts.is_empty() && h.state().osm_editor.tool == Tool::Piece);
+        }
+        click(&mut h, a);
+        assert!(h.query_by_label("Bridge").is_none());
+        let off = screen(&h, 40_010_000, 500_015_000);
+        click(&mut h, off);
+        assert_eq!(h.state().osm_editor.cuts.len(), 1, "a miss keeps the first");
+        click(&mut h, b);
+        assert!(!h.state().osm_editor.dirty(), "nothing before the choice");
+        h.get_by_label("Bridge").click();
+        h.run_steps(4);
+        let p = &h.state().osm_editor;
+        let Some(ObjectId::Way(piece)) = p.id else { panic!("{}", p.message) };
+        let data = &p.editor.as_ref().expect("a copy").document().snapshot;
+        let tagged = |k: &str| data.get(ObjectId::Way(piece)).is_some_and(|o| o.tags.iter().any(|(key, _)| key == k));
+        assert!(piece != 1 && tagged("bridge") && tagged("layer") && tagged("highway"));
+        assert!(p.cuts.is_empty() && p.tool == Tool::Piece);
+        key(&mut h, egui::Key::Z, egui::Modifiers::COMMAND);
+        assert!(!h.state().osm_editor.dirty(), "one step");
+        click(&mut h, a);
+        key(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(h.state().osm_editor.cuts.is_empty() && h.state().osm_editor.tool == Tool::Piece);
         key(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
         assert!(h.state().osm_editor.tool == Tool::Select);
     }
