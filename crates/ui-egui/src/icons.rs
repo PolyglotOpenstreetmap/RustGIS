@@ -966,6 +966,12 @@ pub fn paint(painter: &Painter, r: Rect, name: &str, ink: Color32, accent: Color
             p.line(&[(8.0, 5.0), (8.0, 19.0)], 1.5, ink);
             p.line(&[(16.0, 5.0), (16.0, 19.0)], 1.5, ink);
         }
+        "split_roundabout" => {
+            // A ring with a cut on either side.
+            p.circle(12.0, 12.0, 7.0, None, Some((2.5, accent)));
+            p.line(&[(2.0, 12.0), (8.0, 12.0)], 2.0, ink);
+            p.line(&[(16.0, 12.0), (22.0, 12.0)], 2.0, ink);
+        }
         "edge_selection" => {
             // The road between two forks.
             p.line(&[(2.0, 5.0), (7.0, 12.0), (2.0, 19.0)], 2.0, ink);
@@ -1649,6 +1655,7 @@ pub const ALL: &[&str] = &[
     "ways_at_stops",
     "double_split",
     "edge_selection",
+    "split_roundabout",
     "stop_position",
     "add_at_start",
     "add_before",

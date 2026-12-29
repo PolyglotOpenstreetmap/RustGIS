@@ -75,12 +75,58 @@ impl Panel {
                 self.touched();
                 self.focus(id);
                 self.tool = Tool::Piece;
-                let notes = notes.iter().map(|(text, n)| fmt("{what}: {n}", &[("what", crate::i18n::t(text)), ("n", &n.to_string())]));
-                self.message = notes.collect::<Vec<_>>().join(". ");
+                self.message = told(&notes);
             }
             Err(e) => self.message = crate::i18n::t(&e).to_owned(),
         }
         self.cuts.clear();
         ctx.request_repaint();
+    }
+
+    /// Splits the selected roundabout for the routes that are loaded, and selects its parts.
+    pub(super) fn split_roundabout(&mut self) -> Result<(), String> {
+        let selection = self.selection();
+        let [ObjectId::Way(way)] = *selection.as_slice() else {
+            return Err("Select a roundabout that is one closed way".into());
+        };
+        let editor = self.editor.as_mut().and_then(Arc::get_mut).ok_or("The working copy is busy")?;
+        let (parts, notes) = rustgis_transit::roundabout::split(editor, way)?;
+        self.touched();
+        for (n, part) in parts.into_iter().enumerate() {
+            self.pick(part, n > 0, false);
+        }
+        self.message = told(&notes);
+        Ok(())
+    }
+}
+
+/// What was counted, in the interface language.
+fn told(notes: &[(&'static str, usize)]) -> String {
+    let notes = notes.iter().map(|(text, n)| fmt("{what}: {n}", &[("what", crate::i18n::t(text)), ("n", &n.to_string())]));
+    notes.collect::<Vec<_>>().join(". ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_selected_roundabout_is_split_and_its_parts_are_selected() -> Result<(), String> {
+        let text = r#"<osm version="0.6"><node id="1" lat="0" lon="0"/><node id="2" lat="0" lon="0.001"/><node id="3" lat="0.001" lon="0.001"/>
+            <node id="4" lat="-0.001" lon="0"/><node id="5" lat="0.002" lon="0.001"/>
+            <way id="1"><nd ref="1"/><nd ref="2"/><nd ref="3"/><nd ref="1"/><tag k="highway" v="primary"/><tag k="junction" v="roundabout"/></way>
+            <way id="2"><nd ref="4"/><nd ref="1"/><tag k="highway" v="primary"/></way><way id="3"><nd ref="3"/><nd ref="5"/><tag k="highway" v="primary"/></way>
+            <relation id="9"><member type="way" ref="2" role=""/><member type="way" ref="1" role=""/><member type="way" ref="3" role=""/>
+            <tag k="type" v="route"/><tag k="route" v="bus"/></relation></osm>"#;
+        let mut p = Panel::default();
+        p.select(&serde_json::json!({"object": "way 2", "text": text}))?;
+        assert!(p.act("splitRoundabout", [0.; 4]).is_err() && !p.dirty());
+        p.focus(ObjectId::Way(1));
+        p.act("splitRoundabout", [0.; 4])?;
+        assert_eq!(p.selection().len(), 2);
+        assert!(p.message.contains("only the parts they drive: 1"), "{}", p.message);
+        p.act("undo", [0.; 4])?;
+        assert!(!p.dirty());
+        Ok(())
     }
 }

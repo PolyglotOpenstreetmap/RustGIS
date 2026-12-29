@@ -1,8 +1,8 @@
 # Tools for routes and stops
 
-What the tools in **Route tools** of the route editor, **Add stop position**, **Edge selection**, **Double split** and **Customize stop** do. They come from the
+What the tools in **Route tools** of the route editor, **Add stop position**, **Edge selection**, **Double split**, **Split roundabout** and **Customize stop** do. They come from the
 public description of the JOSM plugin PT Assistant and are written new; see
-[PT-ORIGIN.md](PT-ORIGIN.md). Code: `crates/transit/src/edge.rs`, `line.rs`, `missing.rs`, `piece.rs`, `position.rs` and `stop.rs`.
+[PT-ORIGIN.md](PT-ORIGIN.md). Code: `crates/transit/src/edge.rs`, `line.rs`, `missing.rs`, `piece.rs`, `position.rs`, `roundabout.rs` and `stop.rs`.
 
 Rules for all of them:
 - Each is one undo step, all of it or nothing, and changes only the working copy.
@@ -106,6 +106,18 @@ routes, 98% came back (2,960 of 3,026). It also added 229 that weren't in them.
 - Routes keep all parts, in the order they pass them. Where the ways beside it don't tell the direction, the
   route is counted, for a look. Relations that can't follow a split refuse it.
 - Of a closed way the shorter part is the piece. A closed way in a relation is refused.
+
+## Split roundabout
+
+- A toolbar button, or the map's menu, for a selected roundabout or other closed oneway road.
+- It is split where the loaded routes enter and leave it, and each route keeps only the parts it drives, in
+  order. A route that goes round and out where it came in has all of them. It is one undo step, and the parts
+  are selected.
+- A route that starts or ends on the roundabout, has a gap there or a neighbouring way that isn't loaded
+  keeps all parts and is counted, for a look.
+- Routes that aren't loaded can't be put right: download the roundabout's relations first.
+- It is refused in a turn restriction or another relation that isn't a route, and where no route enters it at
+  one place and leaves at another.
 
 ## Customize stop
 

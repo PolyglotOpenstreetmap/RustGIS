@@ -10,5 +10,6 @@ mod missing;
 mod order;
 pub mod piece;
 pub mod position;
+pub mod roundabout;
 pub mod stop;
 pub mod travel;

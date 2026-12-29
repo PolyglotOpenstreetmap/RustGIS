@@ -102,6 +102,7 @@ impl Panel {
         }
         match action {
             "customizeStop" => self.customize_stop()?,
+            "splitRoundabout" => self.split_roundabout()?,
             "stops" => {
                 self.set_open(layout::Which::Transit, true);
                 self.queued = Some(Queued::Stops);

@@ -825,6 +825,13 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
                         }
                         ui.close();
                     }
+                    let ring = |id| data.get(id).is_some_and(rustgis_transit::roundabout::suits);
+                    if panel.id.is_some_and(ring) && ui.button(tl!("Split roundabout")).clicked() {
+                        if let Err(e) = panel.act("splitRoundabout", [0.; 4]) {
+                            panel.message = crate::i18n::t(&e).to_owned();
+                        }
+                        ui.close();
+                    }
                     if panel.basic.request == Some("Move") {
                         panel.basic.anchor = panel.basic.context.take();
                     }
