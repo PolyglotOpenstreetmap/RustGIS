@@ -22,8 +22,8 @@ pub enum At {
     Edge(EdgeSnap),
 }
 
-const MODES: [Mode; 8] =
-    [Mode::Bus, Mode::Coach, Mode::Trolleybus, Mode::ShareTaxi, Mode::Tram, Mode::LightRail, Mode::Subway, Mode::Train];
+const MODES: [Mode; 9] =
+    [Mode::Bus, Mode::Coach, Mode::Trolleybus, Mode::ShareTaxi, Mode::Tram, Mode::LightRail, Mode::Subway, Mode::Train, Mode::Monorail];
 
 pub(crate) fn vehicle(mode: Mode) -> Option<&'static str> {
     Some(match mode {
@@ -35,6 +35,7 @@ pub(crate) fn vehicle(mode: Mode) -> Option<&'static str> {
         Mode::LightRail => "light_rail",
         Mode::Subway => "subway",
         Mode::Train => "train",
+        Mode::Monorail => "monorail",
         _ => return None,
     })
 }

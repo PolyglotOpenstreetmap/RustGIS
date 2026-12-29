@@ -254,6 +254,10 @@ mod tests {
         assert_eq!(ways(&town(roads, &stop(""))?, 10, 0, None), [10]);
         assert_eq!(ways(&town(roads, &stop("<tag k='bus' v='yes'/>"))?, 10, 0, None), [10]);
         assert_eq!(ways(&town(roads, &stop("<tag k='tram' v='yes'/>"))?, 10, 0, None), [10, 11]);
+        let rail = "railway=monorail";
+        let rails: &[(i64, &[i64], &str)] = &[(10, &[1, 2], rail), (11, &[2, 3], rail)];
+        assert_eq!(ways(&town(rails, "")?, 10, 0, None), [10, 11]);
+        assert_eq!(ways(&town(rails, &stop("<tag k='monorail' v='yes'/>"))?, 10, 0, None), [10]);
         Ok(())
     }
 
