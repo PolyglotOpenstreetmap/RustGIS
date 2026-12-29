@@ -71,8 +71,9 @@ routes, 98% came back (2,960 of 3,026). It also added 229 that weren't in them.
   route keeps the part it uses. Routes that go on keep both parts, and so do other relations.
 - It isn't split where the route still needs the rest: its end stop is on another way or over 60 m along
   the road, or it has another stop over 30 m beyond.
-- Nor where it isn't known which part the route uses, because the next way doesn't join it. PT Assistant
-  splits it then too, and keeps both parts. Here those routes are counted.
+- Nor where it isn't known which part the route uses, because the next way doesn't join it or its end stop
+  isn't at any of its ways. PT Assistant splits it then too, and keeps both parts. Here those routes are
+  counted.
 - It isn't added to the route: it is selected, and the route editor adds what is selected.
 
 ## Customize stop

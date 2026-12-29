@@ -124,10 +124,10 @@ struct End {
     goes_on: NodeId,
 }
 
-/// The routes that end at the node at `index` of `way`, and how many end on the way without it being
+/// The routes that end at the node at `index` of `way`, and those that end on the way without it being
 /// known on which part.
-fn ends(data: &Snapshot, way: i64, index: usize) -> (Vec<End>, usize) {
-    let (mut found, mut unknown) = (vec![], 0);
+fn ends(data: &Snapshot, way: i64, index: usize) -> (Vec<End>, BTreeSet<i64>) {
+    let (mut found, mut unknown) = (vec![], BTreeSet::new());
     let own = nodes(data, way);
     let Some(far) = along(data, own) else { return (found, unknown) };
     let Some(here) = far.get(index).copied() else { return (found, unknown) };
@@ -158,14 +158,19 @@ fn ends(data: &Snapshot, way: i64, index: usize) -> (Vec<End>, usize) {
                 stop.places.iter().filter(|p| p.slot == Some(slot)).filter_map(|p| place(p.spot)).collect()
             };
             let end = if at == 0 { stops.first() } else { stops.last() };
-            if let Some(end) = end.filter(|s| !s.places.is_empty()) {
+            if let Some(end) = end {
+                if end.places.is_empty() {
+                    // It is on another road, or it can't be told where.
+                    unknown.insert(route);
+                    continue;
+                }
                 // Else this is a stop on the way there, or of another line.
                 if !spots(end).iter().any(|m| (m - here).abs() <= END) {
                     continue;
                 }
             }
             let Some(goes_on) = (path.len() > 1).then(|| joined(data, way, beside(&path, at, at == 0))).flatten() else {
-                unknown += 1;
+                unknown.insert(route);
                 continue;
             };
             let beyond = |m: f64| if own.first() == Some(&goes_on) { m > here + SAME } else { m < here - SAME };
@@ -190,7 +195,7 @@ fn split(editor: &mut Editor, way: i64, node: NodeId, count: &mut Count) -> Resu
     }
     let first = all.first().copied();
     let (ends, unknown) = ends(data, way, index);
-    count.unknown += unknown;
+    count.unknown.extend(unknown);
     if ends.is_empty() {
         return Ok(());
     }
@@ -242,7 +247,8 @@ fn split(editor: &mut Editor, way: i64, node: NodeId, count: &mut Count) -> Resu
 struct Count {
     split: usize,
     routes: usize,
-    unknown: usize,
+    /// The routes, as one can end on several of the roads.
+    unknown: BTreeSet<i64>,
     refused: usize,
     unsure: usize,
 }
@@ -263,7 +269,7 @@ pub fn add(editor: &mut Editor, at: At, route: Option<i64>) -> Result<(NodeId, N
         let data = &editor.document().snapshot;
         let id = ObjectId::Node(node);
         let object = live(data, id).ok_or("The node is gone. Click again.")?;
-        if is(object, "public_transport", "platform") {
+        if is_platform(object) {
             return Err("This node is a platform. Use Customize stop to change what it is.".into());
         }
         let ways = roads(data, node);
@@ -293,7 +299,7 @@ pub fn add(editor: &mut Editor, at: At, route: Option<i64>) -> Result<(NodeId, N
         let notes: Notes = vec![
             ("Roads split at the stop", count.split),
             ("Routes that now end at the stop, without the rest of the road", count.routes),
-            ("Routes that end on this road, not split as it isn't known which part they use", count.unknown),
+            ("Routes that end on this road, not split as it isn't known which part they use", count.unknown.len()),
             ("Routes that have both parts of the road, in an order that needs a look", count.unsure),
             ("Roads not split, as they are in a relation that can't follow", count.refused),
             ("Vehicle tags left as they are, as they have another value", refused),
@@ -433,12 +439,21 @@ mod tests {
     #[test]
     fn what_cannot_be_decided_is_told_and_left() -> Result<(), String> {
         // Alone, or next to a way that doesn't join it.
-        for members in [&[10][..], &[10, 12]] {
+        for members in [&[10][..], &[10, 12], &[10, 12, 10]] {
             let mut e = editor(&route(90, "bus", members))?;
             let (_, notes) = add(&mut e, TWO, None)?;
             assert_eq!(ways(&e, 90), members);
-            assert!(notes.iter().any(|(t, n)| t.contains("which part") && *n > 0), "{notes:?}");
+            assert!(notes.iter().any(|(t, n)| t.contains("which part") && *n == 1), "{notes:?}");
         }
+        // The last stop is on a road that isn't in the route.
+        let away =
+            "<node id='7' lat='0.01' lon='0'><tag k='public_transport' v='stop_position'/></node><node id='8' lat='0.01' lon='0.001'/>
+            <way id='14'><nd ref='7'/><nd ref='8'/><tag k='highway' v='primary'/></way>";
+        let stop = route(90, "bus", &[10, 11]).replacen("<member", "<member type='node' ref='7' role='stop'/><member", 1);
+        let mut e = editor(&[away, &stop].concat())?;
+        let (_, notes) = add(&mut e, TWO, None)?;
+        assert_eq!((ways(&e, 90), nodes(&e.document().snapshot, 10).len()), (vec![10, 11], 3));
+        assert!(matches!(notes[..], [(t, 1)] if t.contains("which part")), "{notes:?}");
         // A relation of a kind that isn't known.
         let odd = "<relation id='95'><member type='way' ref='10' role='x'/><tag k='type' v='odd'/></relation>";
         let mut e = editor(&[&route(90, "bus", &[10, 11]), odd].concat())?;
@@ -454,6 +469,17 @@ mod tests {
         let mut e = editor(&route(90, "bus", &[10, 11, 12, 11, 10]))?;
         add(&mut e, TWO, None)?;
         assert_eq!(ways(&e, 90), [-1, 11, 12, 11, -1]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_platform_is_refused_however_it_is_tagged() -> Result<(), String> {
+        for key in ["public_transport", "highway", "railway"] {
+            let mut e = editor("")?;
+            e.apply([Edit::Tag(ObjectId::Node(NodeId(2)), key.into(), Some("platform".into()))])?;
+            assert!(add(&mut e, TWO, None).is_err_and(|e| e.contains("platform")), "{key}");
+            assert_eq!(tags(&e, NodeId(2)), [format!("{key}=platform")]);
+        }
         Ok(())
     }
 

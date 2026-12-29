@@ -20,6 +20,28 @@ pub(super) fn size(app: &crate::RustGisApp, rect: Rect, area: Area) -> Option<f3
     Some(at(area.west, area.south)?.distance(at(area.east, area.north)?))
 }
 
+/// The nodes of a way that isn't deleted.
+fn nodes(data: &Snapshot, way: i64) -> Option<&[NodeId]> {
+    match data.get(ObjectId::Way(way)).filter(|o| changes::live(Some(o))).map(|o| &o.element) {
+        Some(Element::Way { nodes, .. }) => Some(nodes),
+        _ => None,
+    }
+}
+
+/// The parts of a line between the points that aren't there.
+fn parts(points: impl Iterator<Item = Option<Pos2>>) -> Vec<(f32, Vec<Pos2>)> {
+    let mut found = vec![(0., vec![])];
+    for point in points {
+        match (point, found.last_mut()) {
+            (Some(p), Some((_, part))) => part.push(p),
+            (None, Some((_, part))) if !part.is_empty() => found.push((0., vec![])),
+            _ => {}
+        }
+    }
+    found.retain(|(_, part)| part.len() > 1);
+    found
+}
+
 /// Every how many nodes of a way of `count` are drawn, when it is `size` on the screen.
 fn stride(count: usize, size: f32) -> usize {
     let wanted = (size * 2. / APART).ceil().max(1.) as usize;
@@ -33,7 +55,7 @@ fn choose(app: &crate::RustGisApp, rect: Rect, data: &Snapshot, view: Area) -> V
     for rank in 0..RANKS {
         let mut ways = vec![];
         for (id, area) in data.main_ways(view, rank) {
-            let Some(Element::Way { nodes, .. }) = data.get(ObjectId::Way(id)).map(|o| &o.element) else { continue };
+            let Some(nodes) = nodes(data, id) else { continue };
             let step = size(app, rect, area).map_or(1, |s| stride(nodes.len(), s));
             points += nodes.len().saturating_sub(1).div_ceil(step) + 1;
             if points > POINTS {
@@ -67,26 +89,27 @@ pub(super) fn paint(
     let map = app.session.map();
     let zoom = crate::mapmenu::web_zoom(map.ground_res(), map.center_lonlat().y).floor() as u8;
     let sheet = panel.styles.drawn();
-    let line = |id: i64, step: usize| -> Vec<Pos2> {
-        let Some(Element::Way { nodes, .. }) = data.get(ObjectId::Way(id)).map(|o| &o.element) else { return vec![] };
+    let line = |id: i64, step: usize| -> Vec<(f32, Vec<Pos2>)> {
+        let nodes = nodes(data, id).unwrap_or_default();
         let last = nodes.len().saturating_sub(1);
         let kept = nodes.iter().enumerate().filter(|(i, _)| i % step == 0 || *i == last);
-        kept.filter_map(|(_, n)| canvas::place(app, data, rect, *n)).collect()
+        // A node that is missing breaks the line. One left out hides less than can be seen.
+        parts(kept.map(|(_, n)| canvas::place(app, data, rect, *n)))
     };
     let mut lines = Lines::default();
     let chosen = choose(app, rect, data, view);
     for (order, &(id, step)) in chosen.iter().enumerate() {
         let Some(object) = data.get(ObjectId::Way(id)) else { continue };
         let stroke = style_paint::stroke(&sheet.style_in(data, object, zoom, false), ink);
-        lines.way(rect, order as f32, None, Stroke::new(stroke.width.min(WIDEST), stroke.color), None, vec![(0., line(id, step))]);
+        lines.way(rect, order as f32, None, Stroke::new(stroke.width.min(WIDEST), stroke.color), None, line(id, step));
     }
     let picked = selected.into_iter().chain(panel.basic.extra.iter().copied());
     for (at, id) in picked.enumerate() {
         match id {
             ObjectId::Way(way) => {
-                let count = data.get(id).map_or(0, |o| if let Element::Way { nodes, .. } = &o.element { nodes.len() } else { 0 });
+                let count = nodes(data, way).map_or(0, <[_]>::len);
                 let step = data.way_area(way).and_then(|a| size(app, rect, a)).map_or(1, |s| stride(count, s));
-                lines.way(rect, (chosen.len() + at) as f32, None, Stroke::new(WIDEST + 1., accent), None, vec![(0., line(way, step))]);
+                lines.way(rect, (chosen.len() + at) as f32, None, Stroke::new(WIDEST + 1., accent), None, line(way, step));
             }
             ObjectId::Node(node) => {
                 if let Some(p) = canvas::place(app, data, rect, node) {
@@ -123,6 +146,15 @@ fn blocks(app: &crate::RustGisApp, painter: &egui::Painter, rect: Rect, data: &S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_node_breaks_the_line() {
+        let at = |x: f32| Some(egui::pos2(x, 0.));
+        let sizes = |points: &[Option<Pos2>]| parts(points.iter().copied()).iter().map(|(_, p)| p.len()).collect::<Vec<_>>();
+        assert_eq!(sizes(&[at(0.), at(1.), None, None, at(2.), at(3.), at(4.)]), [2, 3]);
+        assert_eq!(sizes(&[None, at(0.), None, at(1.), at(2.), None]), [2]);
+        assert!(sizes(&[at(0.), None, at(1.)]).is_empty() && sizes(&[]).is_empty());
+    }
 
     #[test]
     fn a_way_keeps_as_many_points_as_can_be_seen() {

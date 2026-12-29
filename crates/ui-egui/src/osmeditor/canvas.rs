@@ -1190,10 +1190,13 @@ mod tests {
             write!(text, "{tag}</way>").unwrap();
         };
         way(10, 1500, 50.001, "<tag k='highway' v='primary'/>");
+        way(3000, 1500, 50.002, "<tag k='highway' v='primary'/>");
         for path in 1..=((LINES / 1900) as i64 + 1) {
             way(path * 10_000, 1900, 49.999, "<tag k='highway' v='footway'/>");
         }
         text += "</osm>";
+        // The other main road is deleted.
+        let text = text.replace("<way id='3000'>", "<way id='3000' action='delete'>");
         let mut h = harness(&text);
         let lines: Vec<usize> = (h.output().shapes.iter())
             .flat_map(|s| match &s.shape {
