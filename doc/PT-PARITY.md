@@ -64,7 +64,8 @@ Status: **–** not started, **part** partly there, **done**.
 | 4 | Extract into a new relation | – |
 | 4 | Entry-only and exit-only roles | – |
 | 4 | Distance between stops | – |
-| 4 | Add stop position, edge selection, double split, split roundabout | – |
+| 4 | Add stop position | done |
+| 4 | Edge selection, double split, split roundabout | – |
 | 4 | Customize stop, transfer details to the platform node | done |
 | 4 | Stop areas, settings for an area, `mapping-areas.json` | – |
 | 5 | Download incomplete members, around stops, around gaps, along a track | – |

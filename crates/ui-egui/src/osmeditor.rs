@@ -222,6 +222,8 @@ pub(super) struct Panel {
     route_editor: route::State,
     /// The dialog for the tags of a stop, while it is open.
     stop_form: Option<customize::Form>,
+    /// Where the map was clicked for a stop position.
+    stop_at: Option<rustgis_transit::position::At>,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -232,6 +234,8 @@ enum Tool {
     Draw,
     Area,
     Extend(bool),
+    /// Makes stop positions.
+    Stop,
 }
 
 impl Panel {
@@ -373,6 +377,7 @@ impl Panel {
         if !self.visible && self.job.is_none() {
             return;
         }
+        self.place_stop(ctx);
         self.stop_window(ctx);
         match self.queued.take() {
             Some(Queued::Open(path)) => self.start(ctx, false, move |cancel| files::open(Path::new(&path), cancel)),
@@ -972,6 +977,7 @@ mod mapcss;
 mod names;
 mod overview;
 mod picker;
+mod position;
 mod publish;
 mod relation;
 mod route;

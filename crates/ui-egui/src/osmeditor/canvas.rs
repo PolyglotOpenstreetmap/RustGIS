@@ -188,7 +188,10 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
     let josm = panel.profile == interaction::Profile::Josm;
     let mut insert = None;
     let mut edge_hit = None;
-    let snapping = panel.snap && !(if josm { modifiers.command } else { modifiers.alt });
+    // A stop position is always on a road, so there it doesn't depend on Snap.
+    let stopping = panel.tool == Tool::Stop;
+    let fits = |n: NodeId| !stopping || rustgis_transit::position::suits_node(data, n);
+    let snapping = stopping || panel.snap && !(if josm { modifiers.command } else { modifiers.alt });
     let drawing = snapping && panel.tool != Tool::Select;
     let dragged = panel.basic.drag_node;
     let connecting = dragged.is_some() && snapping;
@@ -362,7 +365,7 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
                 if d < 6. && !hits.contains(&o.id()) {
                     hits.push(o.id());
                 }
-                if target && d < 6. {
+                if target && d < 6. && (!stopping || rustgis_transit::position::suits(o)) {
                     let v = b - a;
                     let fraction = (p - a).dot(v) / v.length_sq();
                     if fraction > 0. && fraction < 1. {
@@ -435,7 +438,7 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
             if d < 10. {
                 hits.push(o.id());
             }
-            if d < nearest && panel.basic.drag_node != Some(id) {
+            if d < nearest && panel.basic.drag_node != Some(id) && fits(id) {
                 nearest = d;
                 node = Some(id);
             }
@@ -502,7 +505,7 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
         for id in data.nodes_in(around) {
             if let Some(p) = locate(id).filter(|p| rect.contains(*p)) {
                 let d = p.distance(mouse);
-                if d < nearest && panel.basic.drag_node != Some(id) {
+                if d < nearest && panel.basic.drag_node != Some(id) && fits(id) {
                     nearest = d;
                     node = Some(id);
                 }
@@ -848,6 +851,13 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
                 panel.operation = Some(Operation::Point(p));
             }
         }
+        Tool::Stop => {
+            use rustgis_transit::position::At;
+            panel.stop_at = snap.map(At::Node).or(edge.map(At::Edge));
+            if panel.stop_at.is_none() {
+                panel.message = tl!("Click on a road or a track, where the vehicle stops.").into();
+            }
+        }
         Tool::Draw | Tool::Area | Tool::Extend(_) => {
             if josm
                 && panel.tool == Tool::Draw
@@ -1123,6 +1133,47 @@ mod tests {
             assert!(p.vertices == [end] && p.tool == Tool::Extend(false), "{} left", p.vertices.len());
             assert!(p.dirty(), "the edit before stays");
         }
+    }
+
+    /// The tool finds the road under a building's edge, stays for the next stop, and each is one step.
+    #[test]
+    fn a_click_with_the_stop_tool_is_on_the_road() {
+        let mut h = harness(
+            r#"<osm version="0.6"><node id="1" lat="50" lon="4"/><node id="2" lat="50" lon="4.002"/><node id="3" lat="50" lon="4.003"/>
+            <node id="4" lat="50.00002" lon="4.0005"/><node id="5" lat="50.00002" lon="4.0015"/><node id="6" lat="50.002" lon="4"/>
+            <way id="1"><nd ref="1"/><nd ref="2"/><tag k="highway" v="primary"/></way>
+            <way id="2"><nd ref="2"/><nd ref="3"/><tag k="highway" v="primary"/></way>
+            <way id="3"><nd ref="4"/><nd ref="5"/><tag k="building" v="yes"/></way>
+            <relation id="9"><member type="way" ref="1" role=""/><member type="way" ref="2" role=""/>
+            <tag k="type" v="route"/><tag k="route" v="bus"/></relation></osm>"#,
+        );
+        let screen = |h: &Harness<'static, crate::RustGisApp>, lon: i64, lat: i64| {
+            let (rect, _) = h.state().map.view_rect.expect("a view");
+            project(h.state(), rect, Position { lon_e7: lon, lat_e7: lat }).expect("on the map")
+        };
+        h.state_mut().osm_editor.snap = false;
+        key(&mut h, egui::Key::K, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT);
+        assert!(h.state().osm_editor.tool == Tool::Stop);
+        // Nothing there to stop on.
+        let off = screen(&h, 40_000_000, 500_020_000);
+        click(&mut h, off);
+        assert!(!h.state().osm_editor.dirty() && h.state().osm_editor.message.contains("road"), "{}", h.state().osm_editor.message);
+
+        let on = screen(&h, 40_010_000, 500_000_000);
+        click(&mut h, on);
+        let p = &h.state().osm_editor;
+        let Some(ObjectId::Node(node)) = p.id else { panic!("{}", p.message) };
+        let data = &p.editor.as_ref().expect("a copy").document().snapshot;
+        assert!(
+            data.get(ObjectId::Node(node)).is_some_and(|o| o.tags.iter().any(|(k, v)| k == "public_transport" && v == "stop_position"))
+        );
+        let Some(Element::Way { nodes, .. }) = data.get(ObjectId::Way(1)).map(|o| &o.element) else { panic!("the road") };
+        assert_eq!(nodes[..], [NodeId(1), node], "split, as the route ends there");
+        assert!(p.tool == Tool::Stop && p.message.contains("split"), "{}", p.message);
+        key(&mut h, egui::Key::Z, egui::Modifiers::COMMAND);
+        assert!(!h.state().osm_editor.dirty(), "one step");
+        key(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(h.state().osm_editor.tool == Tool::Select);
     }
 
     /// Far away the main road is a line and the footpath is gone; nothing can be picked.

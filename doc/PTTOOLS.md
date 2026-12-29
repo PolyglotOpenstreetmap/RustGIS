@@ -1,8 +1,8 @@
 # Tools for routes and stops
 
-What the tools in **Route tools** of the route editor and in **Customize stop** do. They come from the
+What the tools in **Route tools** of the route editor, **Add stop position** and **Customize stop** do. They come from the
 public description of the JOSM plugin PT Assistant and are written new; see
-[PT-ORIGIN.md](PT-ORIGIN.md). Code: `crates/transit/src/line.rs`, `missing.rs` and `stop.rs`.
+[PT-ORIGIN.md](PT-ORIGIN.md). Code: `crates/transit/src/line.rs`, `missing.rs`, `position.rs` and `stop.rs`.
 
 Rules for all of them:
 - Each is one undo step, all of it or nothing, and changes only the working copy.
@@ -58,6 +58,22 @@ Rules for all of them:
 
 Measured on two De Lijn files: with all stops but the first and the last taken out of 90 complete
 routes, 98% came back (2,960 of 3,026). It also added 229 that weren't in them.
+
+## Add stop position
+
+- Ctrl+Shift+K or the toolbar. A click makes the nearest node of a road or a track a stop position, or adds
+  a node there. Other ways are passed over, whatever Snap is set to. The tool stays for the next stop;
+  Esc goes back to selecting.
+- It gets `public_transport=stop_position` and the vehicle of the route in the route editor when that
+  can use the road, else what runs on the road: `bus` or the kind of track. A node that says which
+  vehicles stop there keeps that when no route is open. A platform is refused.
+- Where a loaded public transport route starts or ends on that road, the road is split there and the
+  route keeps the part it uses. Routes that go on keep both parts, and so do other relations.
+- It isn't split where the route still needs the rest: its end stop is on another way or over 60 m along
+  the road, or it has another stop over 30 m beyond.
+- Nor where it isn't known which part the route uses, because the next way doesn't join it. PT Assistant
+  splits it then too, and keeps both parts. Here those routes are counted.
+- It isn't added to the route: it is selected, and the route editor adds what is selected.
 
 ## Customize stop
 

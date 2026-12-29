@@ -89,6 +89,7 @@ impl Panel {
             "draw" => matches!(self.tool, Tool::Draw | Tool::Extend(_)),
             "point" => self.tool == Tool::Point,
             "polygon" => self.tool == Tool::Area,
+            "stopPosition" => self.tool == Tool::Stop,
             "snap" => self.snap,
             "changes" => self.changes_open,
             "changeset" => self.publish.open,
