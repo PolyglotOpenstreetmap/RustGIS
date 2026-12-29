@@ -9,10 +9,10 @@ use rustgis_osm_editor::edit::EdgeSnap;
 /// Above this many nodes in the cells a view touches, node dots are left out: ways are drawn and
 /// picked, and the selected node keeps its handle.
 const DOTS: usize = 8_000;
-/// Above this many, nothing is drawn object by object: where the data lies is shown instead.
+/// Above this many, only the main roads and tracks are drawn, simplified, and nothing is picked.
 const LINES: usize = 80_000;
-/// The side, in screen points, of a block of the overview.
-const BLOCK: f32 = 12.;
+/// How small a way may be on the screen before it is left out, in points, with that many nodes.
+const SPECK: f32 = 10.;
 
 fn has_custom_symbol(style: &rustgis_osm_editor::mapcss::Style<'_, '_>) -> bool {
     style.symbol_shape.is_some()
@@ -34,7 +34,7 @@ fn distance(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     p.distance(a + t * v)
 }
 
-fn project(app: &crate::RustGisApp, rect: egui::Rect, p: Position) -> Option<Pos2> {
+pub(super) fn project(app: &crate::RustGisApp, rect: egui::Rect, p: Position) -> Option<Pos2> {
     lonlat_to_screen(app, rect, Coord::new(p.lon_e7 as f64 / 1e7, p.lat_e7 as f64 / 1e7)).filter(|p| p.is_finite())
 }
 
@@ -211,27 +211,18 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
     let view = visible(app, rect);
     let crowd: usize = data.crowd(view).map(|(_, n)| n).sum();
     if crowd > LINES {
-        // Too much to draw or pick an object at a time: blocks say where it is, darker where denser.
-        let mut blocks = std::collections::BTreeMap::<(i32, i32), usize>::new();
-        for (cell, n) in data.crowd(view) {
-            let mid = Position { lon_e7: (cell.west as i64 + cell.east as i64) / 2, lat_e7: (cell.south as i64 + cell.north as i64) / 2 };
-            if let Some(p) = project(mid).filter(|p| rect.contains(*p)) {
-                *blocks.entry(((p.x / BLOCK).floor() as i32, (p.y / BLOCK).floor() as i32)).or_default() += n;
-            }
-        }
-        let most = blocks.values().copied().max().unwrap_or(1).max(1) as f32;
-        for ((x, y), n) in blocks {
-            let shade = 40. + 160. * (n as f32 / most).sqrt();
-            let block = egui::Rect::from_min_size(egui::pos2(x as f32 * BLOCK, y as f32 * BLOCK), egui::vec2(BLOCK, BLOCK));
-            painter.rect_filled(block, 0., Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), shade as u8));
-        }
-        painter.text(
-            rect.center_top() + egui::vec2(0., 44.),
-            egui::Align2::CENTER_TOP,
-            crate::i18n::fmt("{n} nodes in view. Zoom in to see and edit them.", &[("n", &crowd.to_string())]),
-            egui::FontId::proportional(14.),
-            ui.visuals().strong_text_color(),
-        );
+        // Too much to draw or pick an object at a time.
+        let more = overview::paint(app, &painter, rect, data, view, selected_id);
+        let text = if more {
+            "{n} nodes in view. Only the main roads and tracks are shown. Zoom in to see and edit the rest."
+        } else {
+            "{n} nodes in view. Zoom in to see and edit them."
+        };
+        let text = crate::i18n::fmt(text, &[("n", &crowd.to_string())]);
+        let galley = painter.layout_no_wrap(text, egui::FontId::proportional(14.), ui.visuals().strong_text_color());
+        let place = egui::Align2::CENTER_TOP.anchor_size(rect.center_top() + egui::vec2(0., 44.), galley.size());
+        painter.rect_filled(place.expand(5.), 4., ui.visuals().panel_fill);
+        painter.galley(place.min, galley, ui.visuals().strong_text_color());
         // A drag begun before zooming out ends here too, or it would go on with no button held.
         if !resp.dragged_by(egui::PointerButton::Primary) && app.osm_editor.basic.release() {
             app.osm_editor.message = tl!("Nothing was changed. Zoom in to edit.").into();
@@ -245,6 +236,17 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
         _ => None,
     };
     let mut ways = data.ways_in(view);
+    if crowd > DOTS {
+        // The more there is, the larger something has to be to be seen. What is selected always is.
+        let speck = SPECK * (crowd - DOTS) as f32 / (LINES - DOTS) as f32;
+        ways.retain(|id| {
+            panel.id == Some(ObjectId::Way(*id))
+                || panel.basic.extra.contains(&ObjectId::Way(*id))
+                || selected_id == Some(ObjectId::Way(*id))
+                || data.way_area(*id).and_then(|a| overview::size(app, rect, a)).is_none_or(|size| size >= speck)
+                || data.is_main(*id)
+        });
+    }
     if !panel.basic.moves.is_empty() {
         let mut visible: std::collections::BTreeSet<_> = ways.iter().copied().collect();
         for n in panel.basic.moves.keys() {
@@ -1121,6 +1123,42 @@ mod tests {
             assert!(p.vertices == [end] && p.tool == Tool::Extend(false), "{} left", p.vertices.len());
             assert!(p.dirty(), "the edit before stays");
         }
+    }
+
+    /// Far away the main road is a line and the footpath is gone; nothing can be picked.
+    #[test]
+    fn a_crowded_view_shows_the_main_roads() {
+        use std::fmt::Write;
+        let mut text = String::from(r#"<osm version="0.6"><node id="1" lat="50" lon="4"/>"#);
+        let mut way = |first: i64, count: i64, lat: f64, tag: &str| {
+            for n in 0..count {
+                write!(text, "<node id='{}' lat='{lat}' lon='{:.7}'/>", first + n, 3.996 + 0.008 * n as f64 / count as f64).unwrap();
+            }
+            write!(text, "<way id='{first}'>").unwrap();
+            (0..count).for_each(|n| write!(text, "<nd ref='{}'/>", first + n).unwrap());
+            write!(text, "{tag}</way>").unwrap();
+        };
+        way(10, 1500, 50.001, "<tag k='highway' v='primary'/>");
+        for path in 1..=((LINES / 1900) as i64 + 1) {
+            way(path * 10_000, 1900, 49.999, "<tag k='highway' v='footway'/>");
+        }
+        text += "</osm>";
+        let mut h = harness(&text);
+        let lines: Vec<usize> = (h.output().shapes.iter())
+            .flat_map(|s| match &s.shape {
+                egui::Shape::Vec(all) => all.iter().collect::<Vec<_>>(),
+                one => vec![one],
+            })
+            .filter_map(|s| match s {
+                egui::Shape::Path(p) if p.points.len() > 50 => Some(p.points.len()),
+                _ => None,
+            })
+            .collect();
+        assert!(matches!(lines[..], [n] if n < 800), "one simplified line: {lines:?}");
+        let road = h.state().map.view_rect.map(|(rect, _)| rect).expect("a view");
+        let road = project(h.state(), road, Position { lon_e7: 40_000_000, lat_e7: 500_010_000 }).expect("on the map");
+        click(&mut h, road);
+        assert_ne!(h.state().osm_editor.id, Some(ObjectId::Way(10)));
     }
 
     /// Zoomed in on one end of a way, the arrow is on the part in view.

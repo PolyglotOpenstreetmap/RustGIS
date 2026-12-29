@@ -970,6 +970,7 @@ mod interaction;
 mod layout;
 mod mapcss;
 mod names;
+mod overview;
 mod picker;
 mod publish;
 mod relation;

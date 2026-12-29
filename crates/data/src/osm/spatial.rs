@@ -1,6 +1,6 @@
 //! Where nodes and ways are, so a view asks for what it shows and not for everything loaded.
 //! A grid over ten-millionths of a degree, kept in step with the snapshot's objects.
-use super::model::{Action, Element, NodeId, ObjectId, Position, Snapshot};
+use super::model::{Action, Element, NodeId, Object, ObjectId, Position, Snapshot};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Cells are 2^13 ten-millionths of a degree on a side: about 90 m north to south.
@@ -9,6 +9,22 @@ const SHIFT: u32 = 13;
 const WIDE: u64 = 256;
 
 type Cell = (i32, i32);
+
+/// How many ranks of main ways there are: see [`rank`].
+pub const RANKS: usize = 5;
+
+/// How much a way matters on a map of a whole region, 0 the most. `None` for what only shows close by.
+fn rank(object: &Object) -> Option<usize> {
+    let of = |key: &str, value: &str| match (key, value.strip_suffix("_link").unwrap_or(value)) {
+        ("highway", "motorway" | "trunk") => Some(0),
+        ("highway", "primary") | ("railway", "rail" | "light_rail" | "subway" | "tram" | "narrow_gauge") => Some(1),
+        ("highway", "secondary") => Some(2),
+        ("highway", "tertiary") | ("waterway", "river" | "canal") => Some(3),
+        ("highway", "unclassified" | "residential" | "living_street" | "busway" | "pedestrian") => Some(4),
+        _ => None,
+    };
+    object.tags.iter().filter_map(|(k, v)| of(k, v)).min()
+}
 
 /// A box in ten-millionths of a degree, edges included.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -123,6 +139,8 @@ pub(super) struct Spatial {
     wide: BTreeSet<i64>,
     /// The box of each way with at least one placed node.
     boxes: BTreeMap<i64, Area>,
+    /// The boxes of the main ways once more, by rank: a view of a region asks for these only.
+    main: [BTreeMap<i64, Area>; RANKS],
 }
 
 impl Spatial {
@@ -134,7 +152,13 @@ impl Spatial {
         take(&mut self.nodes, cell(p), id);
     }
 
-    fn set_way(&mut self, id: i64, area: Option<Area>) {
+    fn set_way(&mut self, id: i64, area: Option<Area>, rank: Option<usize>) {
+        for (at, main) in self.main.iter_mut().enumerate() {
+            match area.filter(|_| rank == Some(at)) {
+                Some(area) => main.insert(id, area),
+                None => main.remove(&id),
+            };
+        }
         if let Some(old) = self.boxes.remove(&id)
             && !self.wide.remove(&id)
         {
@@ -160,11 +184,11 @@ impl Spatial {
     }
 
     /// A node of the way has arrived: its box can only grow.
-    fn extend_way(&mut self, id: i64, p: (i32, i32)) {
+    fn extend_way(&mut self, id: i64, p: (i32, i32), rank: Option<usize>) {
         let old = self.boxes.get(&id).copied();
         let new = old.map_or(Area::point(p), |a| a.with(p));
         if old != Some(new) {
-            self.set_way(id, Some(new));
+            self.set_way(id, Some(new), rank);
         }
     }
 }
@@ -198,6 +222,10 @@ impl Snapshot {
         nodes.iter().filter_map(|n| self.node_place(*n)).fold(None, |area, p| Some(area.map_or(Area::point(p), |a: Area| a.with(p))))
     }
 
+    fn way_rank(&self, id: i64) -> Option<usize> {
+        rank(self.get(ObjectId::Way(id))?)
+    }
+
     fn parent_ways(&self, id: NodeId) -> BTreeSet<i64> {
         self.parents(ObjectId::Node(id)).filter_map(|p| if let ObjectId::Way(w) = p.parent { Some(w) } else { None }).collect()
     }
@@ -210,12 +238,12 @@ impl Snapshot {
                 self.spatial.add_node(node, p);
                 // Ways loaded before their nodes resolve here, a node at a time.
                 for way in self.parent_ways(node) {
-                    self.spatial.extend_way(way, p);
+                    self.spatial.extend_way(way, p, self.way_rank(way));
                 }
             }
             ObjectId::Way(way) => {
                 let area = self.way_box(way);
-                self.spatial.set_way(way, area);
+                self.spatial.set_way(way, area, self.way_rank(way));
             }
             ObjectId::Relation(_) => {}
         }
@@ -229,7 +257,7 @@ impl Snapshot {
                     self.spatial.remove_node(node, p);
                 }
             }
-            ObjectId::Way(way) => self.spatial.set_way(way, None),
+            ObjectId::Way(way) => self.spatial.set_way(way, None, None),
             ObjectId::Relation(_) => {}
         }
     }
@@ -238,7 +266,7 @@ impl Snapshot {
     pub(super) fn node_changed(&mut self, node: NodeId) {
         for way in self.parent_ways(node) {
             let area = self.way_box(way);
-            self.spatial.set_way(way, area);
+            self.spatial.set_way(way, area, self.way_rank(way));
         }
     }
 
@@ -257,7 +285,7 @@ impl Snapshot {
                         fresh.add_node(node, p);
                     }
                 }
-                ObjectId::Way(way) => fresh.set_way(way, self.way_box(way)),
+                ObjectId::Way(way) => fresh.set_way(way, self.way_box(way), rank(o)),
                 ObjectId::Relation(_) => {}
             }
         }
@@ -276,6 +304,22 @@ impl Snapshot {
         let mut ways: Vec<i64> = near.into_iter().chain(self.spatial.wide.iter().copied()).filter(meets).collect();
         ways.sort_unstable();
         ways
+    }
+
+    /// The main ways of one rank, 0 the most important, whose box meets `area`, with that box.
+    pub fn main_ways(&self, area: Area, rank: usize) -> impl Iterator<Item = (i64, Area)> + '_ {
+        let ways = self.spatial.main.get(rank).into_iter().flatten();
+        ways.filter(move |(_, b)| b.intersects(&area)).map(|(id, b)| (*id, *b))
+    }
+
+    /// Whether a way is one of the main ways.
+    pub fn is_main(&self, id: i64) -> bool {
+        self.way_rank(id).is_some()
+    }
+
+    /// The box around a way's placed nodes.
+    pub fn way_area(&self, id: i64) -> Option<Area> {
+        self.spatial.boxes.get(&id).copied()
     }
 
     /// Each occupied cell `area` touches, with the number of nodes in it.
@@ -320,6 +364,37 @@ mod tests {
         assert_eq!(data.ways_in(Area::WORLD), [1, 2, 3]);
         assert_eq!(data.crowd(brussels).map(|(_, n)| n).sum::<usize>(), 2);
         assert_eq!(data.nodes_in(area(10.0, 10.0, 9.0, 9.0)).count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn main_ways_follow_their_tags_and_nodes() -> Result<(), String> {
+        let way = |id: i64, key: &str, value: &str| format!("<way id='{id}'><nd ref='1'/><nd ref='2'/><tag k='{key}' v='{value}'/></way>");
+        let text = [
+            // Before its nodes, as a file may have it.
+            way(1, "highway", "trunk_link"),
+            "<node id='1' lat='50.0' lon='4.0'/><node id='2' lat='50.001' lon='4.001'/>".into(),
+            way(2, "railway", "tram"),
+            way(3, "highway", "residential"),
+            way(4, "building", "yes"),
+        ]
+        .concat();
+        let mut data = xml::read(format!("<osm version='0.6'>{text}</osm>").as_bytes()).map_err(|e| e.to_string())?.snapshot;
+        let main = |data: &Snapshot| -> Vec<Vec<i64>> {
+            (0..=RANKS).map(|r| data.main_ways(area(3.9, 49.9, 4.1, 50.1), r).map(|(id, _)| id).collect()).collect()
+        };
+        assert_eq!(main(&data), [vec![1], vec![2], vec![], vec![], vec![3], vec![]]);
+        assert_eq!(data.main_ways(area(5., 49., 6., 51.), 0).count(), 0);
+        assert_eq!(data.main_ways(Area::WORLD, 0).next().map(|(_, b)| b), data.way_area(1));
+
+        let id = ObjectId::Way(1);
+        let mut other = data.get(id).cloned();
+        other.iter_mut().for_each(|o| o.tags = vec![("highway".into(), "footway".into())]);
+        data.exchange(id, &mut other);
+        assert_eq!(main(&data)[0], [0; 0]);
+        assert!(data.spatial_index_is_current());
+        data.exchange(id, &mut other);
+        assert!(main(&data)[0] == [1] && data.spatial_index_is_current());
         Ok(())
     }
 }

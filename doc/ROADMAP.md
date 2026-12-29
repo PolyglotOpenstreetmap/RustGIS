@@ -297,8 +297,10 @@ that camera as the map's. The editor can show one
 reference image beneath the working geometry (see 6f). The canvas asks the snapshot's
 [spatial index](../crates/data/src/osm/spatial.rs) for what the view shows, so a frame costs
 what is on screen. With more than 8,000 nodes in view it draws and picks ways only, and the
-selected node keeps its handle. With more than 80,000 it shows where the data lies and asks
-you to zoom in. The index is updated with each edit, undo and redo.
+selected node keeps its handle. The more there are, the larger a building or a path has to be on
+the screen to be shown. With more than 80,000 it draws only the main roads and tracks, simplified:
+the motorways first, then as many lesser kinds as a frame has time for. Nothing can be picked
+there, and it asks you to zoom in. A copy without roads shows where its data lies. The index is updated with each edit, undo and redo.
 
 ### 6c. Creation
 
