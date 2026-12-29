@@ -26,6 +26,7 @@ const STANDARD: &[&str] = &[
     "geo.Distribute",
     SEPARATOR,
     "stops",
+    "stopPosition",
 ];
 
 pub(super) struct Bar {
@@ -105,6 +106,17 @@ pub(super) fn catalogue(profile: interaction::Profile, ctx: &egui::Context) -> V
         tl!("Read the stop visits and legs of the selected route.").into(),
     );
     add(
+        "stopPosition".into(),
+        "stop_position",
+        tl!("Public transport"),
+        tl!("Add stop position"),
+        format!(
+            "{}\n{}",
+            tl!("Click where a vehicle stops on the road or the track. The road is split there where a route ends."),
+            ctx.format_shortcut(&commands::STOP)
+        ),
+    );
+    add(
         "customizeStop".into(),
         "edit",
         tl!("Public transport"),
@@ -129,7 +141,7 @@ pub(super) fn catalogue(profile: interaction::Profile, ctx: &egui::Context) -> V
 fn known(id: &str) -> bool {
     use interaction::Profile::{Id, Josm};
     id == SEPARATOR
-        || matches!(id, "changeset" | "stops" | "customizeStop")
+        || matches!(id, "changeset" | "stops" | "stopPosition" | "customizeStop")
         || commands::SAVE.iter().chain(commands::HISTORY).any(|c| c.id == id)
         || [Josm, Id].into_iter().any(|p| commands::tools(p).any(|t| t.action == id))
         || id.strip_prefix("geo.").is_some_and(|n| commands::commands(Id).iter().any(|c| c.name == n))

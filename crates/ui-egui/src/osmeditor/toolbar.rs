@@ -125,12 +125,13 @@ impl Panel {
                 }
             }
             "select" => self.tool = Tool::Select,
-            "point" | "polygon" | "draw" => {
+            "point" | "polygon" | "draw" | "stopPosition" => {
                 // A context-menu pick can still be waiting for the Select inspector.
                 self.basic.request = None;
                 self.tool = match action {
                     "point" => Tool::Point,
                     "polygon" => Tool::Area,
+                    "stopPosition" => Tool::Stop,
                     _ => Tool::Draw,
                 };
             }

@@ -958,6 +958,12 @@ pub fn paint(painter: &Painter, r: Rect, name: &str, ink: Color32, accent: Color
                 p.circle(17.5, y, 2.7, Some(color), Some((1.0, ink)));
             }
         }
+        "stop_position" => {
+            // A stop on the road itself.
+            p.line(&[(3.0, 21.0), (21.0, 3.0)], 5.0, ink);
+            p.line(&[(3.0, 21.0), (21.0, 3.0)], 3.0, Color32::WHITE);
+            p.circle(12.0, 12.0, 4.5, Some(accent), Some((1.5, ink)));
+        }
         "add_at_start" | "add_before" | "add_after" | "add_at_end" => {
             // The list, and the new member's place in it.
             let new = match name {
@@ -1627,6 +1633,7 @@ pub const ALL: &[&str] = &[
     "sort_stops",
     "reverse_members",
     "ways_at_stops",
+    "stop_position",
     "add_at_start",
     "add_before",
     "add_after",

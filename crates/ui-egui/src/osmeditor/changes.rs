@@ -2,7 +2,7 @@
 use super::*;
 use rustgis_engine::data::osm::model::Object;
 
-fn live(object: Option<&Object>) -> bool {
+pub(super) fn live(object: Option<&Object>) -> bool {
     object.is_some_and(|o| o.metadata.action != Some(Action::Delete) && o.metadata.visible != Some(false))
 }
 

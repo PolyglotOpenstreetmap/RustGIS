@@ -119,11 +119,13 @@ impl Panel {
         if self.tool == Tool::Select && !matches!(self.id, Some(ObjectId::Relation(_))) && self.basic_shortcut(ctx) {
             return true;
         }
-        if ctx.input_mut(|i| i.consume_shortcut(&commands::CUSTOMIZE)) {
-            if let Err(e) = self.act("customizeStop", [0.; 4]) {
-                self.message = crate::i18n::t(&e).to_owned();
+        for (shortcut, action) in [(commands::STOP, "stopPosition"), (commands::CUSTOMIZE, "customizeStop")] {
+            if ctx.input_mut(|i| i.consume_shortcut(&shortcut)) {
+                if let Err(e) = self.act(action, [0.; 4]) {
+                    self.message = crate::i18n::t(&e).to_owned();
+                }
+                return true;
             }
-            return true;
         }
         let Some(tool) = commands::tools(self.profile).find(|tool| tool.key.is_some_and(pressed)) else {
             return false;
@@ -174,5 +176,7 @@ pub(super) fn draft(
         });
     } else if *tool == Tool::Point {
         ui.label(tl!("Click to place a node. Snap reuses nodes or inserts a vertex on an edge."));
+    } else if *tool == Tool::Stop {
+        ui.label(tl!("Click on a road or a track, where the vehicle stops. Esc goes back to selecting."));
     }
 }
