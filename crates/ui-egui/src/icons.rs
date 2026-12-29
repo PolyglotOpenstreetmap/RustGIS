@@ -958,6 +958,12 @@ pub fn paint(painter: &Painter, r: Rect, name: &str, ink: Color32, accent: Color
                 p.circle(17.5, y, 2.7, Some(color), Some((1.0, ink)));
             }
         }
+        "edge_selection" => {
+            // The road between two forks.
+            p.line(&[(2.0, 5.0), (7.0, 12.0), (2.0, 19.0)], 2.0, ink);
+            p.line(&[(22.0, 5.0), (17.0, 12.0), (22.0, 19.0)], 2.0, ink);
+            p.line(&[(7.0, 12.0), (17.0, 12.0)], 4.0, accent);
+        }
         "stop_position" => {
             // A stop on the road itself.
             p.line(&[(3.0, 21.0), (21.0, 3.0)], 5.0, ink);
@@ -1633,6 +1639,7 @@ pub const ALL: &[&str] = &[
     "sort_stops",
     "reverse_members",
     "ways_at_stops",
+    "edge_selection",
     "stop_position",
     "add_at_start",
     "add_before",

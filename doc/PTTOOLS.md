@@ -1,8 +1,8 @@
 # Tools for routes and stops
 
-What the tools in **Route tools** of the route editor, **Add stop position** and **Customize stop** do. They come from the
+What the tools in **Route tools** of the route editor, **Add stop position**, **Edge selection** and **Customize stop** do. They come from the
 public description of the JOSM plugin PT Assistant and are written new; see
-[PT-ORIGIN.md](PT-ORIGIN.md). Code: `crates/transit/src/line.rs`, `missing.rs`, `position.rs` and `stop.rs`.
+[PT-ORIGIN.md](PT-ORIGIN.md). Code: `crates/transit/src/edge.rs`, `line.rs`, `missing.rs`, `position.rs` and `stop.rs`.
 
 Rules for all of them:
 - Each is one undo step, all of it or nothing, and changes only the working copy.
@@ -75,6 +75,23 @@ routes, 98% came back (2,960 of 3,026). It also added 229 that weren't in them.
   isn't at any of its ways. PT Assistant splits it then too, and keeps both parts. Here those routes are
   counted.
 - It isn't added to the route: it is selected, and the route editor adds what is selected.
+
+## Edge selection
+
+- Ctrl+K or the toolbar. A click selects the whole ways from fork to fork around the place clicked, or up to
+  a stop position of the vehicle. Shift or Ctrl adds to the selection. The tool stays; Esc goes back to
+  selecting. While an OSM copy is edited, Ctrl+K is this tool and not Command Search, which stays in the title
+  bar.
+- It takes the roads or tracks for the vehicle of the route in the route editor, else for what runs on the way
+  clicked. A footpath is then no fork for a bus.
+- Tracks, private roads, driveways, parking aisles and the like are no forks either, unless one of them is
+  clicked. Without this most roads would end at every house.
+- A fork can be halfway along a way. The way is selected whole, and the run doesn't go on beyond.
+- Oneway roads that nothing can drive through one after the other are not in one run.
+- The ways are selected in the order a vehicle passes them, and the route editor adds them in that order. Where
+  both directions can be driven, the run goes on from the way selected last when adding, else from the last way
+  of the route, else it follows the way clicked.
+- Only what is loaded counts, so a road can be selected past a fork that isn't. At most 2,000 are selected.
 
 ## Customize stop
 

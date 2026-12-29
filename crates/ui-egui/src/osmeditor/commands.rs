@@ -47,6 +47,9 @@ pub(super) const CUSTOMIZE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::
 /// Takes the tool that makes stop positions, in either profile.
 pub(super) const STOP: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::K);
 
+/// Takes the tool that selects a run of ways, in either profile. Command Search has it elsewhere.
+pub(super) const EDGE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::K);
+
 pub(super) fn pressed(profile: Profile, ctx: &egui::Context) -> Option<&'static str> {
     ctx.input_mut(|input| {
         // egui accepts extra Alt and Shift modifiers, so try Alt+J before J.
@@ -125,7 +128,7 @@ mod tests {
     fn command_names_and_shortcuts_are_unique_in_each_profile() {
         for profile in [Profile::Josm, Profile::Id] {
             let list = commands(profile);
-            assert!(list.iter().all(|c| c.shortcut != Some(CUSTOMIZE) && c.shortcut != Some(STOP)));
+            assert!(list.iter().all(|c| ![CUSTOMIZE, STOP, EDGE].map(Some).contains(&c.shortcut)));
             for group in [Group::Geometry, Group::Shape] {
                 let count = list.iter().filter(|cmd| cmd.group == group).count();
                 assert!((1..=12).contains(&count), "keep ribbon menus short enough for a laptop");

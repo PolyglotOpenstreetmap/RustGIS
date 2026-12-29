@@ -236,6 +236,8 @@ enum Tool {
     Extend(bool),
     /// Makes stop positions.
     Stop,
+    /// Selects the ways between two forks.
+    Edge,
 }
 
 impl Panel {
@@ -969,6 +971,7 @@ mod commands;
 mod context;
 mod customize;
 mod download;
+mod edge;
 mod files;
 mod imagery;
 mod interaction;

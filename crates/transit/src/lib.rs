@@ -2,6 +2,7 @@
 //! It reads a snapshot and proposes ordinary edits. See doc/PTCHECKS.md.
 pub mod beside;
 pub mod check;
+pub mod edge;
 pub mod extra;
 mod leg;
 pub mod line;

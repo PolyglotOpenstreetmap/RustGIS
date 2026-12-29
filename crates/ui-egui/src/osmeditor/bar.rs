@@ -27,6 +27,7 @@ const STANDARD: &[&str] = &[
     SEPARATOR,
     "stops",
     "stopPosition",
+    "edgeSelection",
 ];
 
 pub(super) struct Bar {
@@ -117,6 +118,17 @@ pub(super) fn catalogue(profile: interaction::Profile, ctx: &egui::Context) -> V
         ),
     );
     add(
+        "edgeSelection".into(),
+        "edge_selection",
+        tl!("Public transport"),
+        tl!("Edge selection"),
+        format!(
+            "{}\n{}",
+            tl!("Click on a road or a track to select it from fork to fork, or up to a stop position."),
+            ctx.format_shortcut(&commands::EDGE)
+        ),
+    );
+    add(
         "customizeStop".into(),
         "edit",
         tl!("Public transport"),
@@ -141,7 +153,7 @@ pub(super) fn catalogue(profile: interaction::Profile, ctx: &egui::Context) -> V
 fn known(id: &str) -> bool {
     use interaction::Profile::{Id, Josm};
     id == SEPARATOR
-        || matches!(id, "changeset" | "stops" | "stopPosition" | "customizeStop")
+        || matches!(id, "changeset" | "stops" | "stopPosition" | "edgeSelection" | "customizeStop")
         || commands::SAVE.iter().chain(commands::HISTORY).any(|c| c.id == id)
         || [Josm, Id].into_iter().any(|p| commands::tools(p).any(|t| t.action == id))
         || id.strip_prefix("geo.").is_some_and(|n| commands::commands(Id).iter().any(|c| c.name == n))

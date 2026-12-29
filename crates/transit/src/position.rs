@@ -25,7 +25,7 @@ pub enum At {
 const MODES: [Mode; 8] =
     [Mode::Bus, Mode::Coach, Mode::Trolleybus, Mode::ShareTaxi, Mode::Tram, Mode::LightRail, Mode::Subway, Mode::Train];
 
-fn vehicle(mode: Mode) -> Option<&'static str> {
+pub(crate) fn vehicle(mode: Mode) -> Option<&'static str> {
     Some(match mode {
         Mode::Bus => "bus",
         Mode::Coach => "coach",
@@ -41,7 +41,7 @@ fn vehicle(mode: Mode) -> Option<&'static str> {
 
 /// What stops on a way, as far as the way tells: the first that may use it. `None` for what isn't a
 /// road or a track for public transport.
-fn runs_on(way: &Object) -> Option<Mode> {
+pub(crate) fn runs_on(way: &Object) -> Option<Mode> {
     MODES.into_iter().find(|mode| passage(way, *mode).any().open()).filter(|_| !is_platform(way))
 }
 
@@ -50,7 +50,7 @@ pub fn suits(way: &Object) -> bool {
     runs_on(way).is_some()
 }
 
-fn nodes(data: &Snapshot, way: i64) -> &[NodeId] {
+pub(crate) fn nodes(data: &Snapshot, way: i64) -> &[NodeId] {
     match live(data, ObjectId::Way(way)).map(|o| &o.element) {
         Some(Element::Way { nodes, .. }) => nodes,
         _ => &[],
@@ -73,7 +73,7 @@ pub fn suits_node(data: &Snapshot, node: NodeId) -> bool {
 }
 
 /// The members of a relation that are its path, by slot. Not the platforms.
-fn path(data: &Snapshot, members: &[Member]) -> Vec<(usize, i64)> {
+pub(crate) fn path(data: &Snapshot, members: &[Member]) -> Vec<(usize, i64)> {
     (members.iter().enumerate())
         .filter_map(|(slot, m)| match m.target {
             ObjectId::Way(way) => {
