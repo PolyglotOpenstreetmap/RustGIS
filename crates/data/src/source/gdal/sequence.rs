@@ -15,13 +15,15 @@ const MARK: &[u8] = b"7.301563248901277e-301";
 const DEEPEST: usize = 64;
 
 /// Whether a shape in the sequence at `src` has heights on some of its vertices and not on others.
-pub(super) fn some_vertices_lack_heights(src: &Path) -> Result<bool> {
-    let mut record = Record::default();
+/// `whole` says the file is one document, whose lines aren't records and which may be a collection
+/// of features: there, a shape with heights and another without count as well.
+pub(super) fn some_vertices_lack_heights(src: &Path, whole: bool) -> Result<bool> {
+    let mut record = Record::new(whole);
     let mut found = (false, false);
     let mut mixed = false;
-    each_byte(src, |byte, separator| {
+    each_byte(src, whole, |byte, separator| {
         if separator {
-            (record, found) = (Record::default(), (false, false));
+            (record, found) = (Record::new(whole), (false, false));
         } else if let Some((numbers, _)) = record.position_ends(byte) {
             found.0 |= numbers > 2;
             found.1 |= numbers == 2;
@@ -34,11 +36,12 @@ pub(super) fn some_vertices_lack_heights(src: &Path) -> Result<bool> {
 
 /// Copies the sequence at `src` to `to`, giving every position of two numbers the height
 /// [`MISSING`]. A shape without heights gets it on every vertex, and so has none once it is read.
-pub(super) fn copy_with_missing_heights(src: &Path, to: &Path) -> Result<()> {
+/// `whole` is as for [`some_vertices_lack_heights`].
+pub(super) fn copy_with_missing_heights(src: &Path, to: &Path, whole: bool) -> Result<()> {
     let mut out = std::io::BufWriter::new(std::fs::File::create_new(to)?);
-    let mut record = Record::default();
+    let mut record = Record::new(whole);
     let mut matched = 0;
-    each_byte(src, |byte, separator| {
+    each_byte(src, whole, |byte, separator| {
         // A number has one point, so a mark that starts within a failed one starts at this byte.
         matched = if MARK.get(matched) == Some(&byte) { matched + 1 } else { usize::from(MARK.first() == Some(&byte)) };
         if matched == MARK.len() {
@@ -49,7 +52,7 @@ pub(super) fn copy_with_missing_heights(src: &Path, to: &Path) -> Result<()> {
             )));
         }
         if separator {
-            record = Record::default();
+            record = Record::new(whole);
         } else if let Some((2, comma)) = record.position_ends(byte) {
             if !comma {
                 out.write_all(b",")?;
@@ -65,8 +68,9 @@ pub(super) fn copy_with_missing_heights(src: &Path, to: &Path) -> Result<()> {
 
 /// Gives `each` the bytes of the sequence at `src`, and whether each separates records, until it
 /// returns false. As GDAL does, a file starting with RFC 8142's separator is split at those, and
-/// any other at line ends, so a record that isn't JSON doesn't change how the next is read.
-fn each_byte(src: &Path, mut each: impl FnMut(u8, bool) -> Result<bool>) -> Result<()> {
+/// any other at line ends, so a record that isn't JSON doesn't change how the next is read. A
+/// `whole` file is one record.
+fn each_byte(src: &Path, whole: bool, mut each: impl FnMut(u8, bool) -> Result<bool>) -> Result<()> {
     const RS: u8 = 0x1E;
     let mut file = std::fs::File::open(src)?;
     let mut buffer = vec![0u8; 1 << 16];
@@ -81,7 +85,7 @@ fn each_byte(src: &Path, mut each: impl FnMut(u8, bool) -> Result<bool>) -> Resu
         };
         for &byte in buffer.iter().take(n) {
             let separator = *separator.get_or_insert(if byte == RS { RS } else { b'\n' });
-            if !each(byte, byte == separator)? {
+            if !each(byte, !whole && byte == separator)? {
                 return Ok(());
             }
         }
@@ -92,6 +96,8 @@ fn each_byte(src: &Path, mut each: impl FnMut(u8, bool) -> Result<bool>) -> Resu
 /// feature's properties may have a `coordinates` of their own.
 #[derive(Default)]
 struct Record {
+    /// Whether it may be a collection of features, which are followed then.
+    whole: bool,
     open: Vec<Open>,
     /// How many brackets deep it is in something that isn't followed.
     skipped: usize,
@@ -146,6 +152,10 @@ impl Word {
 }
 
 impl Record {
+    fn new(whole: bool) -> Self {
+        Self { whole, ..Self::default() }
+    }
+
     /// Reads the next byte; at the bracket that ends a position, how many numbers it holds and
     /// whether a comma follows the last.
     fn position_ends(&mut self, byte: u8) -> Option<(usize, bool)> {
@@ -212,6 +222,7 @@ impl Record {
             (Some(Open::Object), true) if self.word.is("geometry") => Some(Open::Object),
             (Some(Open::Object), false) if self.word.is("coordinates") => Some(coordinates),
             (Some(Open::Object), false) if self.word.is("geometries") => Some(Open::Geometries),
+            (Some(Open::Object), false) if self.whole && self.open.len() == 1 && self.word.is("features") => Some(Open::Geometries),
             (Some(Open::Coordinates { .. }), false) => Some(coordinates),
             _ => None,
         }
@@ -236,11 +247,15 @@ mod tests {
     use super::*;
 
     fn copied(text: &str) -> (bool, String) {
+        copied_as(text, false)
+    }
+
+    fn copied_as(text: &str, whole: bool) -> (bool, String) {
         let dir = tempfile::tempdir().unwrap();
         let (src, to) = (dir.path().join("a.geojsonl"), dir.path().join("b.geojsonl"));
         std::fs::write(&src, text).unwrap();
-        copy_with_missing_heights(&src, &to).unwrap();
-        (some_vertices_lack_heights(&src).unwrap(), std::fs::read_to_string(&to).unwrap())
+        copy_with_missing_heights(&src, &to, whole).unwrap();
+        (some_vertices_lack_heights(&src, whole).unwrap(), std::fs::read_to_string(&to).unwrap())
     }
 
     /// Only a geometry's own positions of two numbers get the mark: not a property's, a box's, or
@@ -263,12 +278,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let own = dir.path().join("own.geojsonl");
         std::fs::write(&own, format!(r#"{{"type":"LineString","coordinates":[[1,2],[77.3,4,7{MISSING:e}]]}}"#)).unwrap();
-        let refused = copy_with_missing_heights(&own, &dir.path().join("own.copy")).unwrap_err().to_string();
+        let refused = copy_with_missing_heights(&own, &dir.path().join("own.copy"), false).unwrap_err().to_string();
         assert!(refused.contains("change it in the file"), "{refused}");
         // Forms GDAL reads besides: a comma at the end, a key with escapes or capitals, single quotes.
         let (mixed, copy) = copied(r#"{"co\u006frdinates":[[1,1, ],[3,4,5]]}"#);
         assert_eq!((mixed, copy), (true, format!(r#"{{"co\u006frdinates":[[1,1, {MISSING:e}],[3,4,5]]}}"#)));
         assert!(copied(r#"{"GEOMETRY":{"Coordinates":[[1,1],[3,4,5]]}}"#).0 && copied("{'coordinates':[[1,1],[3,4,5]]}").0);
+    }
+
+    /// A file of one document is read across its lines, and through its features.
+    #[test]
+    fn one_document_is_read_across_lines_and_features() {
+        let mixed = "{\"type\":\"Feature\",\n\"properties\":{\"features\":[{\"coordinates\":[8,9]}]},\n\"geometry\":{\"type\":\"LineString\",\"coordinates\":[\n[1,\n2],\n[3,4,5]]}}";
+        let marked = mixed.replace("2]", &format!("2,{MISSING:e}]"));
+        assert_eq!(copied_as(mixed, true), (true, marked.clone()));
+        let collection = |feature: &str| format!("{{\"type\":\"FeatureCollection\",\"features\":[\n{feature},\n{feature}\n]}}\n");
+        assert_eq!(copied_as(&collection(mixed), true), (true, collection(&marked)));
+        assert!(!copied_as(&collection(&mixed.replace("2]", "2,0]")), true).0);
     }
 
     /// One shape with heights and another without isn't a mix, and what isn't JSON ends with its line,

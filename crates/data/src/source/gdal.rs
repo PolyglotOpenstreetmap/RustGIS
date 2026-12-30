@@ -89,13 +89,18 @@ fn one_json_document(src: &Path) -> bool {
 /// changed since it had the size and time in `before`, taken before the driver was chosen: a
 /// document added meanwhile would be left out without a word.
 fn still_one_document(src: &Path, drivers: &[&str], before: (u64, u128)) -> Result<()> {
-    if drivers == ["GeoJSONSeq", "GeoJSON"] && stamp(src)? != before {
+    if is_one_document(drivers) && stamp(src)? != before {
         return Err(DataError::Format(format!(
             "{}: the file changed while it was read; add it again once nothing is writing to it",
             src.display()
         )));
     }
     Ok(())
+}
+
+/// Whether `drivers` were chosen for a file that is [`one_json_document`].
+fn is_one_document(drivers: &[&str]) -> bool {
+    drivers == ["GeoJSONSeq", "GeoJSON"]
 }
 
 /// A GDAL program that may open its input with `drivers` only.
@@ -950,7 +955,7 @@ fn convert_one_in(dir: &Path, src: &Path, info: &LayerInfo, request: ConversionR
         Dims::Own { marked: true } => {
             let folder = external::reload_workspace(dir)?;
             let copy = folder.path().join(full.file_name().unwrap_or_default());
-            sequence::copy_with_missing_heights(&full, &copy)?;
+            sequence::copy_with_missing_heights(&full, &copy, is_one_document(drivers))?;
             // The copy, as GDAL's answers before it, must be of the file the key names.
             if stamp(&full)? != (len, modified) {
                 return Err(DataError::Format(format!("GDAL: '{layer}': the file changed while it was read; add it again")));
@@ -1226,9 +1231,10 @@ fn counted(src: &Path, layer: &str, c: Command) -> Result<u64> {
         .ok_or_else(|| DataError::Format("GDAL: could not count features of other geometry types".into()))
 }
 
-/// Whether a file is a GeoJSON sequence, whose shapes have no curves.
+/// Whether a file is a GeoJSON sequence, or one document named as one ([`one_json_document`]), whose
+/// shapes have no curves.
 fn is_sequence(drivers: &[&str]) -> bool {
-    drivers == ["GeoJSONSeq"]
+    drivers.first() == Some(&"GeoJSONSeq")
 }
 
 /// The heights and measures of the features of `layer` (of one `family` of it), counted in two
@@ -1242,7 +1248,8 @@ fn is_sequence(drivers: &[&str]) -> bool {
 fn dims(src: &Path, layer: &LayerInfo, family: Option<Family>) -> Result<(Dims, crate::loss::Notes)> {
     let none = crate::loss::Notes::new();
     // Before what the layer declares, which is by the first vertex of each shape.
-    if is_sequence(drivers(src)?) && sequence::some_vertices_lack_heights(src)? {
+    let drivers = drivers(src)?;
+    if is_sequence(drivers) && sequence::some_vertices_lack_heights(src, is_one_document(drivers))? {
         return Ok((Dims::Own { marked: true }, none));
     }
     if !layer.has_zm && layer.family.is_some() {
@@ -2064,6 +2071,31 @@ mod tests {
         assert_eq!(fresh.notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedZm)).count(), 1, "{:?}", fresh.notes);
         let source = crate::source::open_path(&fresh.path, None).unwrap();
         assert!(!source.info().fields.iter().any(|f| f.name.contains("rustgis")), "{:?}", source.info().fields);
+    }
+
+    /// A file that is one document, over several lines or a collection of features, has its missing
+    /// heights kept missing too. A GDAL that refuses such a file makes nothing up.
+    #[test]
+    fn heights_missing_in_a_file_of_one_document_are_not_made_up() {
+        if !test_runs().unwrap() {
+            return;
+        }
+        let feature = |name: &str, at: &str| {
+            format!(r#"{{"type":"Feature","properties":{{"name":"{name}"}},"geometry":{{"type":"LineString","coordinates":{at}}}}}"#)
+        };
+        let some = feature("some", "[[0,0,0],[1,1],[2,2,9]]");
+        let collection = format!(r#"{{"type":"FeatureCollection","features":[{some},{}]}}"#, feature("flat", "[[0,0],[1,1]]"));
+        for text in [some.replace(",[", ",\n["), some.replace(',', ",\n"), collection.replace(',', ",\n"), collection] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("survey.geojsonl");
+            std::fs::write(&path, &text).unwrap();
+            let Ok((parts, _)) = convert_in(&dir.path().join("cache"), &path, None, None) else { continue };
+            for part in &parts {
+                let rows = zm_by_name(&part.path);
+                assert_eq!(format!("{:?}", rows["some"]), "(Some([0.0, NaN, 9.0]), None)", "{text}");
+                assert!(rows.get("flat").is_none_or(|flat| *flat == (None, None)), "{rows:?} {text}");
+            }
+        }
     }
 
     /// GDAL reads 0 for the vertices of a GeoJSON sequence's shape that have no height where others do:
