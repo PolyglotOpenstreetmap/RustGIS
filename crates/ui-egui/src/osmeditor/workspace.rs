@@ -90,6 +90,8 @@ impl Panel {
             "point" => self.tool == Tool::Point,
             "polygon" => self.tool == Tool::Area,
             "stopPosition" => self.tool == Tool::Stop,
+            "edgeSelection" => self.tool == Tool::Edge,
+            "doubleSplit" => self.tool == Tool::Piece,
             "snap" => self.snap,
             "changes" => self.changes_open,
             "changeset" => self.publish.open,

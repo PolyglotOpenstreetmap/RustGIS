@@ -43,6 +43,8 @@ impl Panel {
         }
         if !redo && self.question().is_some() {
             self.decline();
+        } else if !redo && !self.cuts.is_empty() {
+            self.cuts.pop();
         } else if !redo && !self.vertices.is_empty() {
             self.pop_vertex();
         } else if let Err(why) = self.act(if redo { "redo" } else { "undo" }, [0.; 4]) {
@@ -88,6 +90,11 @@ impl Panel {
             }
             return false;
         }
+        if !self.cuts.is_empty() && (pressed(Key::Z) || pressed(Key::Escape)) {
+            self.cuts.clear();
+            self.message.clear();
+            return true;
+        }
         let cancellable = !self.vertices.is_empty() || self.proposed.is_some() || self.operation.is_some() || self.tool != Tool::Select;
         if cancellable && pressed(Key::Escape) {
             self.vertices.clear();
@@ -119,7 +126,10 @@ impl Panel {
         if self.tool == Tool::Select && !matches!(self.id, Some(ObjectId::Relation(_))) && self.basic_shortcut(ctx) {
             return true;
         }
-        for (shortcut, action) in [(commands::STOP, "stopPosition"), (commands::CUSTOMIZE, "customizeStop")] {
+        // egui accepts an extra Shift, so the one with Shift is first.
+        for (shortcut, action) in
+            [(commands::STOP, "stopPosition"), (commands::EDGE, "edgeSelection"), (commands::CUSTOMIZE, "customizeStop")]
+        {
             if ctx.input_mut(|i| i.consume_shortcut(&shortcut)) {
                 if let Err(e) = self.act(action, [0.; 4]) {
                     self.message = crate::i18n::t(&e).to_owned();
@@ -178,5 +188,9 @@ pub(super) fn draft(
         ui.label(tl!("Click to place a node. Snap reuses nodes or inserts a vertex on an edge."));
     } else if *tool == Tool::Stop {
         ui.label(tl!("Click on a road or a track, where the vehicle stops. Esc goes back to selecting."));
+    } else if *tool == Tool::Edge {
+        ui.label(tl!("Click on a road or a track to select it from fork to fork. Shift or Ctrl adds. Esc goes back to selecting."));
+    } else if *tool == Tool::Piece {
+        ui.label(tl!("Click two places on a way, then choose what is between them. Z starts again. Esc goes back to selecting."));
     }
 }

@@ -1,8 +1,8 @@
 # Tools for routes and stops
 
-What the tools in **Route tools** of the route editor, **Add stop position** and **Customize stop** do. They come from the
+What the tools in **Route tools** of the route editor, **Add stop position**, **Edge selection**, **Double split**, **Split roundabout** and **Customize stop** do. They come from the
 public description of the JOSM plugin PT Assistant and are written new; see
-[PT-ORIGIN.md](PT-ORIGIN.md). Code: `crates/transit/src/line.rs`, `missing.rs`, `position.rs` and `stop.rs`.
+[PT-ORIGIN.md](PT-ORIGIN.md). Code: `crates/transit/src/edge.rs`, `line.rs`, `missing.rs`, `piece.rs`, `position.rs`, `roundabout.rs` and `stop.rs`.
 
 Rules for all of them:
 - Each is one undo step, all of it or nothing, and changes only the working copy.
@@ -75,6 +75,49 @@ routes, 98% came back (2,960 of 3,026). It also added 229 that weren't in them.
   isn't at any of its ways. PT Assistant splits it then too, and keeps both parts. Here those routes are
   counted.
 - It isn't added to the route: it is selected, and the route editor adds what is selected.
+
+## Edge selection
+
+- Ctrl+K or the toolbar. A click selects the whole ways from fork to fork around the place clicked, or up to
+  a stop position of the vehicle. Shift or Ctrl adds to the selection. The tool stays; Esc goes back to
+  selecting. While an OSM copy is edited, Ctrl+K is this tool and not Command Search, which stays in the title
+  bar.
+- It takes the roads or tracks for the vehicle of the route in the route editor, else for what runs on the way
+  clicked. A footpath is then no fork for a bus.
+- Tracks, private roads, driveways, parking aisles and the like are no forks either, unless one of them is
+  clicked. Without this most roads would end at every house.
+- A fork can be halfway along a way. The way is selected whole, and the run doesn't go on beyond.
+- Oneway roads that nothing can drive through one after the other are not in one run.
+- The ways are selected in the order a vehicle passes them, and the route editor adds them in that order. Where
+  both directions can be driven, the run goes on from the way selected last when adding, else from the last way
+  of the route, else it follows the way clicked.
+- Only what is loaded counts, so a road can be selected past a fork that isn't. At most 2,000 are selected.
+
+## Double split
+
+- A toolbar button. Click two places on a road, a track or a waterway, then choose what is between them:
+  a bridge, a tunnel, a bus bay or only the split. Z drops the first place, and so does Undo; Esc too, and a
+  second time goes back to selecting. Nothing changes before the choice, and all of it is one undo step.
+- A place is the nearest node, or a new one where there is none. An end of the way needs no split there, and
+  between both ends the whole way gets the tags.
+- A bridge gets `bridge=yes` and `layer=1`, a tunnel `tunnel=yes` and `layer=-1`. The one replaces the other.
+  `bridge=viaduct` and a layer on the right side of the ground stay. A bus bay gets `bus_bay=right`, `left` or
+  `both`, as seen along the direction of the way.
+- Routes keep all parts, in the order they pass them. Where the ways beside it don't tell the direction, the
+  route is counted, for a look. Relations that can't follow a split refuse it.
+- Of a closed way the shorter part is the piece. A closed way in a relation is refused.
+
+## Split roundabout
+
+- A toolbar button, or the map's menu, for a selected roundabout or other closed oneway road.
+- It is split where the loaded routes enter and leave it, and each route keeps only the parts it drives, in
+  order. A route that goes round and out where it came in has all of them. It is one undo step, and the parts
+  are selected.
+- A route that starts or ends on the roundabout, has a gap there or a neighbouring way that isn't loaded
+  keeps all parts and is counted, for a look.
+- Routes that aren't loaded can't be put right: download the roundabout's relations first.
+- It is refused in a turn restriction or another relation that isn't a route, and where no route enters it at
+  one place and leaves at another.
 
 ## Customize stop
 

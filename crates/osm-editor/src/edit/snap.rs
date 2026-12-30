@@ -44,6 +44,10 @@ impl EdgeSnap {
     pub fn point(self) -> Position {
         self.point
     }
+    /// The index of the segment in the way, and how far along it.
+    pub fn segment(self) -> (usize, f64) {
+        (self.at.saturating_sub(1), f64::from_bits(self.fraction_bits))
+    }
     pub fn way(self) -> i64 {
         self.way
     }
