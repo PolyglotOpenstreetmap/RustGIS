@@ -34,27 +34,31 @@ fn on_a_way(data: &Snapshot, id: ObjectId) -> bool {
     matches!(id, ObjectId::Node(_)) && data.parents(id).any(|p| matches!(p.parent, ObjectId::Way(_)) && way(p.parent))
 }
 
-/// The vehicle that a tag from before version 2 tells, if any. `highway=bus_stop` and `railway=stop`
-/// are also used for other vehicles of the road or the rails, so one of those that is tagged says more;
-/// one of another kind stops there besides.
-fn implied(object: &Object) -> Option<&'static str> {
+/// The vehicle that a tag from before version 2 tells, and those of its kind. `highway=bus_stop` and
+/// `railway=stop` are also used for the others, so one of those that is tagged says more; one of
+/// another kind stops there besides.
+fn told(object: &Object, highway: bool) -> Option<(&'static str, &'static [&'static str])> {
     const ROAD: &[&str] = &["bus", "coach", "trolleybus", "share_taxi"];
     const RAIL: &[&str] = &["tram", "light_rail", "subway", "train", "monorail"];
-    let (vehicle, kind) = match (tag(object, "highway"), tag(object, "railway"), tag(object, "amenity")) {
+    Some(match (tag(object, "highway").filter(|_| highway), tag(object, "railway"), tag(object, "amenity")) {
         (Some("bus_stop"), _, _) => ("bus", ROAD),
         (_, Some("tram_stop"), _) => ("tram", RAIL),
         (_, Some("stop" | "halt"), _) => ("train", RAIL),
-        (_, _, Some("ferry_terminal")) => ("ferry", &["ferry"][..]),
+        (_, _, Some("ferry_terminal")) => ("ferry", &["ferry"]),
         _ => return None,
-    };
+    })
+}
+
+/// The vehicle that only such a tag tells, if any.
+fn implied(object: &Object) -> Option<&'static str> {
+    let (vehicle, kind) = told(object, true)?;
     (tag(object, vehicle).is_none() && !kind.iter().any(|v| is(object, v, "yes"))).then_some(vehicle)
 }
 
-/// Whether the vehicle stops there, as far as the tags say: it is named, or none is.
+/// Whether the vehicle stops there, as far as the tags say. Without a vehicle that is `yes` any may.
 pub(crate) fn serves(object: &Object, vehicle: &str) -> bool {
-    let old = implied(object);
-    let named = |v: &str| is(object, v, "yes") || old == Some(v);
-    tag(object, vehicle) != Some("no") && (named(vehicle) || !VEHICLES.into_iter().any(named))
+    let yes = |v: &str| is(object, v, "yes");
+    tag(object, vehicle) != Some("no") && (yes(vehicle) || implied(object) == Some(vehicle) || !VEHICLES.into_iter().any(yes))
 }
 
 /// Reads a node or a way for the dialog, the tags of before version 2 too. `None` for a relation and
@@ -79,7 +83,7 @@ pub fn read(data: &Snapshot, id: ObjectId) -> Option<Stop> {
 
 /// The edits that give the object the tags of `stop`. A platform for buses keeps or gets
 /// `highway=bus_stop` when it is a node, as most maps draw that. One without buses keeps the one it has
-/// while its vehicles stay the same.
+/// while its vehicles stay the same. A vehicle that isn't chosen but that another old tag tells gets `no`.
 pub fn write(data: &Snapshot, id: ObjectId, stop: &Stop) -> Result<Vec<Edit>, String> {
     let (object, was) = live(data, id).zip(read(data, id)).ok_or("Select a stop, or a node or platform to make one")?;
     if stop.position && !on_a_way(data, id) {
@@ -88,7 +92,11 @@ pub fn write(data: &Snapshot, id: ObjectId, stop: &Stop) -> Result<Vec<Edit>, St
     if !stop.vehicles.contains(&true) {
         return Err("Choose what stops there".into());
     }
-    let bus = VEHICLES.iter().zip(stop.vehicles).any(|(v, on)| on && *v == "bus");
+    let chosen = |vehicle: &str| VEHICLES.iter().zip(stop.vehicles).any(|(v, on)| on && *v == vehicle);
+    let bus = chosen("bus");
+    let drops = (stop.position || (!bus && stop.vehicles != was.vehicles)) && is(object, "highway", "bus_stop");
+    // Else it would be read as chosen again.
+    let denied = told(object, !drops).filter(|(_, kind)| !kind.iter().any(|v| chosen(v))).map(|(v, _)| v);
     let mut edits = vec![];
     let mut set = |key: &str, value: Option<&str>| {
         if tag(object, key) != value {
@@ -100,6 +108,7 @@ pub fn write(data: &Snapshot, id: ObjectId, stop: &Stop) -> Result<Vec<Edit>, St
         // A `no` that was mapped says more than nothing.
         match (on, tag(object, vehicle)) {
             (true, _) => set(vehicle, Some("yes")),
+            (false, None | Some("yes")) if denied == Some(*vehicle) => set(vehicle, Some("no")),
             (false, Some("yes")) => set(vehicle, None),
             _ => {}
         }
@@ -109,7 +118,7 @@ pub fn write(data: &Snapshot, id: ObjectId, stop: &Stop) -> Result<Vec<Edit>, St
     }
     if bus && !stop.position && matches!(id, ObjectId::Node(_)) && tag(object, "highway").is_none() {
         set("highway", Some("bus_stop"));
-    } else if (stop.position || (!bus && stop.vehicles != was.vehicles)) && is(object, "highway", "bus_stop") {
+    } else if drops {
         set("highway", None);
     }
     Ok(edits)
@@ -481,6 +490,40 @@ mod tests {
             e.apply(edits)?;
             let now = tags(&e, node(4));
             assert_eq!(now.split('|').filter(|t| *t != "public_transport=platform").collect::<Vec<_>>().join("|"), new, "{old}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn without_a_vehicle_an_old_stop_may_be_for_any() -> Result<(), String> {
+        for (old, all) in [("highway=bus_stop", true), ("railway=stop", true), ("highway=bus_stop|tram=yes", false)] {
+            let e = town(&[(node(4), old)], "")?;
+            let object = live(&e.document().snapshot, node(4)).ok_or("gone")?;
+            assert!(serves(object, "bus") && serves(object, "coach") == all && serves(object, "subway") == all, "{old}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_vehicles_that_are_chosen_are_read_again() -> Result<(), String> {
+        for (old, chosen, new) in [
+            ("railway=stop|subway=yes|coach=yes", "coach", "coach=yes|railway=stop|train=no"),
+            ("railway=tram_stop|coach=yes", "coach", "coach=yes|railway=tram_stop|tram=no"),
+            ("railway=tram_stop|tram=yes|coach=yes", "coach", "coach=yes|railway=tram_stop|tram=no"),
+            ("railway=stop", "subway", "railway=stop|subway=yes"),
+            ("highway=bus_stop|tram=yes", "tram", "tram=yes"),
+            ("highway=bus_stop|railway=tram_stop|coach=yes", "ferry", "ferry=yes|railway=tram_stop|tram=no"),
+            ("amenity=ferry_terminal", "tram", "amenity=ferry_terminal|ferry=no|tram=yes"),
+        ] {
+            let mut e = town(&[(node(4), &format!("{old}|public_transport=platform"))], "")?;
+            let mut stop = read(&e.document().snapshot, node(4)).ok_or("not read")?;
+            stop.vehicles = VEHICLES.map(|v| v == chosen);
+            let edits = write(&e.document().snapshot, node(4), &stop)?;
+            e.apply(edits)?;
+            let now = tags(&e, node(4));
+            assert_eq!(now.split('|').filter(|t| *t != "public_transport=platform").collect::<Vec<_>>().join("|"), new, "{old}");
+            assert_eq!(read(&e.document().snapshot, node(4)).map(|s| s.vehicles), Some(stop.vehicles), "{old}");
+            assert_eq!(write(&e.document().snapshot, node(4), &stop)?, [], "{old}");
         }
         Ok(())
     }

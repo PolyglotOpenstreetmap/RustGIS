@@ -126,6 +126,8 @@ routes, 98% came back (2,960 of 3,026). It also added 229 that weren't in them.
 - Key U, the map's menu or a toolbar button, for the selected node or platform. Reads old tags such as
   `highway=bus_stop` too, and writes `public_transport`, the vehicles, name, number, lines, network,
   operator and what the stop has. Other tags stay.
+- An old tag counts beside a vehicle of another kind: `highway=bus_stop` with `tram=yes` is for buses too, but
+  with `coach=yes` for coaches only. A vehicle that is cleared while such a tag stays gets `no`.
 - A platform node for buses gets `highway=bus_stop`. A stop position has to be on a road or a track.
 
 ## Transfer details to platform node
