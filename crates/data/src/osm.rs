@@ -14,6 +14,7 @@ pub mod model;
 pub mod pbf;
 pub mod pt;
 pub mod spatial;
+pub mod streets;
 pub mod tags;
 pub mod topology;
 pub mod xml;
@@ -292,7 +293,7 @@ fn append_repeated(out: &mut Vec<u64>, value: Wire<'_>) -> Result<()> {
         Wire::Bytes(b) => {
             let mut p = Pb::new(b);
             while p.i < b.len() {
-                push(p.varint().ok_or_else(|| bad("a packed relation value"))?)?;
+                push(p.varint().ok_or_else(|| bad("a packed value"))?)?;
             }
             Ok(())
         }
@@ -700,6 +701,40 @@ fn known_feature(feature: &str) -> bool {
     matches!(feature, "OsmSchema-V0.6" | "DenseNodes" | "Sort.Type_then_ID" | "LocationsOnWays" | "HistoricalInformation" | "Has_Metadata")
 }
 
+/// A blob's data, inflated.
+fn inflate(blob: &[u8]) -> Result<Vec<u8>> {
+    let mut data: Option<Vec<u8>> = None;
+    let mut b = Pb::new(blob);
+    while let Some((f, v)) = b.next()? {
+        match (f, v) {
+            (1, Wire::Bytes(raw)) => data = Some(raw.to_vec()),
+            (3, Wire::Bytes(z)) => {
+                data = Some(
+                    miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(z, MAX_BLOB)
+                        .map_err(|_| bad("a damaged or oversized compressed block"))?,
+                )
+            }
+            (4 | 6 | 7, _) => return Err(DataError::Unsupported("OSM PBF blocks compressed with LZMA, LZ4 or Zstandard".into())),
+            _ => {}
+        }
+    }
+    data.ok_or_else(|| bad("an empty block"))
+}
+
+/// Refuses a file whose header block asks for a feature this reader doesn't know ([`known_feature`]).
+fn check_header(data: &[u8]) -> Result<()> {
+    let mut p = Pb::new(data);
+    while let Some((f, v)) = p.next()? {
+        if let (4, Wire::Bytes(feat)) = (f, v) {
+            let feat = String::from_utf8_lossy(feat);
+            if !known_feature(&feat) {
+                return Err(DataError::Unsupported(format!("OSM PBF feature '{feat}'")));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Reads the file's blocks within a `text_limit`-byte retained tag/role budget.
 fn blocks_with_text_limit(bytes: &[u8], text_limit: usize) -> Result<Osm> {
     let mut osm = Osm::with_text_limit(text_limit);
@@ -727,35 +762,11 @@ fn blocks_with_text_limit(bytes: &[u8], text_limit: usize) -> Result<Osm> {
         }
         let blob = bytes.get(i..i.checked_add(size).ok_or_else(|| bad("a blob size"))?).ok_or_else(|| bad("a blob past the end"))?;
         i += size;
-        // The blob's data, inflated.
-        let mut data: Option<Vec<u8>> = None;
-        let mut b = Pb::new(blob);
-        while let Some((f, v)) = b.next()? {
-            match (f, v) {
-                (1, Wire::Bytes(raw)) => data = Some(raw.to_vec()),
-                (3, Wire::Bytes(z)) => {
-                    data = Some(
-                        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(z, MAX_BLOB)
-                            .map_err(|_| bad("a damaged or oversized compressed block"))?,
-                    )
-                }
-                (4 | 6 | 7, _) => return Err(DataError::Unsupported("OSM PBF blocks compressed with LZMA, LZ4 or Zstandard".into())),
-                _ => {}
-            }
-        }
-        let data = data.ok_or_else(|| bad("an empty block"))?;
+        let data = inflate(blob)?;
         match kind.as_str() {
             "OSMHeader" => {
                 saw_header = true;
-                let mut p = Pb::new(&data);
-                while let Some((f, v)) = p.next()? {
-                    if let (4, Wire::Bytes(feat)) = (f, v) {
-                        let feat = String::from_utf8_lossy(feat);
-                        if !known_feature(&feat) {
-                            return Err(DataError::Unsupported(format!("OSM PBF feature '{feat}'")));
-                        }
-                    }
-                }
+                check_header(&data)?;
             }
             "OSMData" => block(&mut osm, &data)?,
             _ => {}

@@ -741,7 +741,7 @@ fn typing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, state: &mut Chat) {
             }
         } else {
             // Enter sends; Shift+Enter starts a new line. Taken before the box sees it.
-            if !busy && ui.memory(|m| m.has_focus(id)) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+            if !busy && ui.memory(|m| m.has_focus(id)) && ui.input_mut(rustgis_ui_egui::take_send_key) {
                 send = true;
             }
             let input = egui::TextEdit::multiline(&mut app.assistant.input)
@@ -1162,6 +1162,28 @@ mod tests {
         held.app.typed.push(Typed::Closed { id: entry.id, failed: None });
         held.frame(Vec::new());
         assert_eq!(held.app.assistant.input, "");
+    }
+
+    /// Typed in egui's own box with a keyboard, Shift+Enter starts a new line and only Enter sends
+    /// (#6158).
+    #[test]
+    fn shift_enter_starts_a_new_line_and_enter_sends() {
+        let mut held = Held::new();
+        provider(&mut held, "custom", "test");
+        let sent = answering(&mut held, vec![say("Done.")]);
+        raise(&held.ctx, Height::Full);
+        held.frame(Vec::new());
+        let bar = held.find("Ask, or say what to do…").unwrap().center();
+        held.touch(&[bar]);
+        held.app.assistant.input = "one".into();
+        held.frame(Vec::new());
+        let enter = |modifiers| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers };
+        held.frame(vec![enter(egui::Modifiers::SHIFT)]);
+        assert_eq!(*sent.lock().unwrap(), 0, "nothing was sent");
+        assert!(held.app.assistant.input.contains('\n'), "{:?}", held.app.assistant.input);
+        held.frame(vec![enter(egui::Modifiers::NONE)]);
+        held.frame(Vec::new());
+        assert_eq!(*sent.lock().unwrap(), 1, "Enter sends");
     }
 
     #[test]
@@ -1885,7 +1907,13 @@ mod tests {
         held.touch(&[send]);
         held.frame(Vec::new());
         assert!(assistant::pending(&held.app).is_none(), "nothing asks");
-        assert!(held.find("Exported.").is_some());
+        // Its file is written on a thread of its own, and the reply goes on once it is there.
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while held.find("Exported.").is_none() {
+            assert!(std::time::Instant::now() < end, "the export never ended");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polls the export's worker
+            held.frame(Vec::new());
+        }
         assert!(path.is_file());
         std::fs::remove_file(&path).unwrap();
         let back = held.find("Back to Ask").expect("the way back").center();

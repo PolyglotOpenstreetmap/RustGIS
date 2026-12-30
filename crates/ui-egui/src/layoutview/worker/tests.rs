@@ -68,6 +68,24 @@ fn the_first_page_is_drawn_on_the_thread_and_then_shown() {
     assert_eq!(super::super::tests::busy_marks(&h), 0);
 }
 
+/// A frame that follows a map theme (#4887) is drawn on the thread from a copy of its map, kept
+/// for the next drawing with the page's: the project's own maps get none.
+#[test]
+fn a_themed_frame_s_map_is_copied_on_the_thread_and_kept() {
+    let mut app = app();
+    app.run("map.theme.add", json!({"name": "Dry"})).unwrap();
+    app.run("layout.update", json!({"element": 1, "theme": "Dry"})).unwrap();
+    let mut h = view(app);
+    for _ in 0..2 {
+        settle(&mut h);
+        assert!(current(&h));
+        let kept = h.state_mut().layout.worker.copy.as_mut().map(|copy| copy.maps_mut().len());
+        let own = h.state().session.project.maps.len();
+        assert_eq!((kept, own), (Some(2), 1));
+        h.state_mut().layout.zoom = 2.0;
+    }
+}
+
 #[test]
 fn an_edit_during_a_drawing_is_drawn_after_it() {
     let mut h = view(app());
@@ -610,12 +628,13 @@ fn landed_failure(flagged: bool, stopped: bool, crs_used: Vec<(String, String)>)
         stop: Arc::new(AtomicBool::new(flagged)),
         again: false,
         trimmed: false,
+        checks: Vec::new(),
         done,
     };
     h.state_mut().layout.worker.flight = Some(flight);
     let failed = rustgis_engine::cmd::layout::ViewFailed { error: "a failure".into(), text_losses: Vec::new(), text_note: None };
     let copy = Some(h.state().session.page_maps());
-    tx.send(super::Done { drawn: Err(failed), copy, crs_used, stopped }).unwrap();
+    tx.send(super::Done { drawn: Err(failed), said: None, copy, crs_used, stopped }).unwrap();
     let ctx = h.ctx.clone();
     super::land(h.state_mut(), &ctx, Some(id));
     h
@@ -854,4 +873,175 @@ fn a_frame_of_a_missing_map_makes_no_copy_of_the_maps() {
     h.state_mut().layout.drag = Some(super::super::Drag::PanFrame(id, (0.0, 0.0)));
     h.step();
     assert!(h.state().layout.worker.pan.is_none());
+}
+
+/// What a frame's shape loses is said by the page's thread, once, not by the command on the
+/// interface's (#6128); a drawing stopped under it leaves it to the next.
+#[test]
+fn what_a_command_reads_of_its_element_is_said_with_the_page() {
+    // As the check words it; the page's own notice of its frames names the layout first.
+    const UNSHAPED: &str = "Map Frame: the map frame is drawn as its rectangle";
+    let mut app = app();
+    let frame = app.session.project.layouts[app.session.active_layout.unwrap()].elements[0].id;
+    let nowhere = |layer: &str| json!({"element": frame, "shape": {"layer": layer}});
+    app.run("layout.update", nowhere("Nowhere")).unwrap();
+    let (mut h, go, stopped) = view_held(app);
+    assert_eq!(said(&h, UNSHAPED), 0, "left to the page");
+    // Zoomed under, that drawing is stopped.
+    h.state_mut().layout.zoom = 2.0;
+    h.step();
+    go.send(()).unwrap();
+    settle(&mut h);
+    assert!(stopped.load(Ordering::Relaxed));
+    assert_eq!(said(&h, UNSHAPED), 1);
+    h.state_mut().layout.redraw();
+    settle(&mut h);
+    assert_eq!(said(&h, UNSHAPED), 1, "once");
+    // Behind Project backstage no page is drawn: the command says it itself.
+    h.state_mut().ui.backstage = true;
+    h.state_mut().run("layout.update", nowhere("Cities")).unwrap();
+    assert_eq!(said(&h, UNSHAPED), 2);
+}
+
+/// Refused its thread, the page is drawn on the interface's and what waited is said there.
+#[test]
+fn what_waited_for_a_refused_thread_is_said_all_the_same() {
+    let mut app = app();
+    app.layout.worker.refuse = true;
+    let frame = app.session.project.layouts[app.session.active_layout.unwrap()].elements[0].id;
+    app.run("layout.update", json!({"element": frame, "shape": {"layer": "Nowhere"}})).unwrap();
+    let mut h = view(app);
+    settle(&mut h);
+    let all: Vec<_> = h.state().session.notices.iter().map(|n| n.text.to_string()).collect();
+    assert_eq!(said(&h, "Map Frame: the map frame is drawn as its rectangle"), 1, "{all:#?}");
+}
+
+/// A bug in drawing leaves what a command left to the page to the next drawing; one in a check is
+/// said, and costs neither the page nor the drawings after it.
+#[test]
+fn a_bug_beside_a_check_loses_neither_it_nor_the_page() {
+    const UNSHAPED: &str = "Map Frame: the map frame is drawn as its rectangle";
+    let nowhere = |app: &RustGisApp| {
+        let frame = app.session.project.layouts[app.session.active_layout.unwrap()].elements[0].id;
+        json!({"element": frame, "shape": {"layer": "Nowhere"}})
+    };
+    let mut drawing = app();
+    drawing.layout.worker.panic = true;
+    let p = nowhere(&drawing);
+    drawing.run("layout.update", p).unwrap();
+    let mut h = view(drawing);
+    settle(&mut h);
+    assert_eq!((said(&h, "failed unexpectedly"), said(&h, UNSHAPED)), (1, 0));
+    h.state_mut().layout.worker.panic = false;
+    h.state_mut().run("layout.addElement", json!({"kind": "rectangle"})).unwrap();
+    settle(&mut h);
+    assert_eq!(said(&h, UNSHAPED), 1);
+
+    let mut checking = app();
+    checking.layout.worker.panic_checks = true;
+    let p = nowhere(&checking);
+    checking.run("layout.update", p).unwrap();
+    let mut h = view(checking);
+    settle(&mut h);
+    assert!(h.state().layout.texture.is_some() && current(&h), "the page is shown");
+    h.state_mut().layout.redraw();
+    settle(&mut h);
+    assert_eq!((said(&h, "failed unexpectedly"), said(&h, UNSHAPED)), (1, 0), "said once, not made again");
+}
+
+/// An app whose layout has a profile it can't draw, its frame away from the raster.
+fn with_undrawn_profile() -> RustGisApp {
+    use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+    let mut app = app();
+    let gt = GeoTransform { origin_x: 0.0, origin_y: 4.0, pixel_width: 1.0, pixel_height: -1.0 };
+    let raster = Raster::new("DEM", 4, 4, vec![vec![1.0; 16]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    app.session.map_mut().add_raster("DEM", rustgis_engine::map::RasterLayer::from_path(raster, "dem.tif"));
+    let frame = app.session.project.layouts[app.session.active_layout.unwrap()].elements[0].id;
+    app.run("layout.update", json!({"element": frame, "center": [120, -40], "scale": 5e6})).unwrap();
+    app.run("layout.addElement", json!({"kind": "section", "at": [120, -40]})).unwrap();
+    app.run("layout.addElement", json!({"kind": "profile"})).unwrap();
+    app
+}
+
+/// What the Layout view says of a profile from the page it drew carries its loss code (#6163).
+#[test]
+fn the_views_own_profile_notice_has_its_loss_code() {
+    let mut app = with_undrawn_profile();
+    let frame = app.session.project.layouts[app.session.active_layout.unwrap()].elements[0].id;
+    // Over the raster, where the profile is drawn whole.
+    app.run("layout.update", json!({"element": frame, "center": [2, 2], "scale": 5e5})).unwrap();
+    app.run("layout.update", json!({"element": frame, "section": {"name": "A", "at": [2, 2]}})).unwrap();
+    let mut h = view(app);
+    settle(&mut h);
+    // Moving the frame reads no profile again: only the page drawn next says it.
+    h.state_mut().session.notices.clear();
+    h.state_mut().run("layout.update", json!({"element": frame, "center": [120, -40]})).unwrap();
+    assert_eq!(said(&h, "profile(s)"), 0, "the command says nothing of it");
+    settle(&mut h);
+    let notices = h.state().session.notices.iter().filter(|n| n.text.starts_with("1 profile(s) not drawn"));
+    let codes: Vec<_> = notices.map(|n| n.loss().map(|c| c.spec().id)).collect();
+    assert_eq!(codes, [Some("dropped.profile")]);
+}
+
+/// Why a profile isn't drawn is said once by the check its command left and the page beside it,
+/// drawn on the thread or, the thread refused, on the interface's; and said though Project is open
+/// when the drawing lands.
+#[test]
+fn a_command_and_its_page_say_once_that_a_profile_is_not_drawn() {
+    const UNDRAWN: &str = "1 profile(s) not drawn";
+    for refuse in [false, true] {
+        let mut app = with_undrawn_profile();
+        app.layout.worker.refuse = refuse;
+        let mut h = view(app);
+        settle(&mut h);
+        assert_eq!(said(&h, UNDRAWN), 1, "refused: {refuse}");
+    }
+    // Landed behind Project, where nothing shows the page.
+    let mut h = once_drawn(with_undrawn_profile(), |h| {
+        let ctx = h.ctx.clone();
+        h.state_mut().ui.backstage = true;
+        super::release(h.state_mut(), &ctx);
+        assert!(!h.state().page_drawing() && h.state().layout.texture.is_none());
+        assert_eq!(said(h, UNDRAWN), 1, "behind Project");
+        h.state_mut().ui.backstage = false;
+    });
+    settle(&mut h);
+    assert!(h.state().layout.texture.is_some());
+    assert_eq!(said(&h, UNDRAWN), 1, "not again with the page");
+}
+
+/// Runs `then` on the view once its first drawing is done, before a frame takes it.
+fn once_drawn(app: RustGisApp, then: impl FnOnce(&mut View)) -> View {
+    let (mut h, go, _) = view_held(app);
+    go.send(()).unwrap();
+    let flight = h.state_mut().layout.worker.flight.as_mut().unwrap();
+    let done = flight.done.recv().unwrap();
+    let (reply, landing) = mpsc::channel();
+    reply.send(done).unwrap();
+    flight.done = landing;
+    then(&mut h);
+    settle(&mut h);
+    h
+}
+
+/// A drawing let go after its checks were made: a bug in one is still said, and what one found on
+/// cells replaced since is left to the next drawing.
+#[test]
+fn checks_made_before_a_drawing_was_let_go_are_not_lost() {
+    const UNSHAPED: &str = "Map Frame: the map frame is drawn as its rectangle";
+    let asked = |panic: bool| {
+        let mut app = app();
+        app.layout.worker.panic_checks = panic;
+        let frame = app.session.project.layouts[app.session.active_layout.unwrap()].elements[0].id;
+        app.run("layout.update", json!({"element": frame, "shape": {"layer": "Nowhere"}})).unwrap();
+        app
+    };
+    let h = once_drawn(asked(true), |h| h.state().layout.worker.flight.as_ref().unwrap().stop.store(true, Ordering::Relaxed));
+    assert_eq!((said(&h, "failed unexpectedly"), said(&h, UNSHAPED)), (1, 0));
+    // Were the first drawing's taken, the second would have none to fail in.
+    let h = once_drawn(asked(false), |h| {
+        h.state_mut().layout.worker.panic_checks = true;
+        h.state_mut().layout.redraw();
+    });
+    assert_eq!((said(&h, "failed unexpectedly"), said(&h, UNSHAPED)), (1, 0));
 }

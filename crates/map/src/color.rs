@@ -56,6 +56,12 @@ impl Rgba {
     pub fn hex8(self) -> String {
         format!("#{:02X}{:02X}{:02X}{:02X}", self.r(), self.g(), self.b(), self.a())
     }
+    /// An opaque colour written `#RRGGBB`: six hex digits exactly, as [`Self::from_hex`] alone would
+    /// take a sign in a pair (`#+F0000`).
+    pub fn from_opaque_hex(s: &str) -> Option<Rgba> {
+        let digits = s.trim().strip_prefix('#')?;
+        (digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_hexdigit())).then(|| Rgba::from_hex(digits)).flatten()
+    }
     pub fn from_hex(s: &str) -> Option<Rgba> {
         let s = s.trim().trim_start_matches('#');
         let byte = |i: usize| s.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok());
@@ -337,10 +343,8 @@ impl Serialize for Colormap {
 impl<'de> Deserialize<'de> for Colormap {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let name = String::deserialize(d)?;
-        Ok(Colormap::find(&name, true)
-            .or_else(|| Colormap::find(&name, false))
-            .or_else(|| Colormap::find("gray", true))
-            .unwrap_or(Colormap(0)))
+        let known = Colormap::find(&name, true).or_else(|| Colormap::find(&name, false));
+        Ok(crate::fills::kept_or_unread(true, known).or_else(|| Colormap::find("gray", true)).unwrap_or(Colormap(0)))
     }
 }
 

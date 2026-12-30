@@ -1,5 +1,9 @@
 //! Budget for Undo/Redo snapshots and data retained by them, the live project and queued readers.
-use crate::{Project, Step, notice_text::NoticeText};
+use crate::{
+    Project, Step,
+    checkpoints::{Checkpoint, MAX_CHECKPOINTS},
+    notice_text::NoticeText,
+};
 use rustgis_data::{Features, Piece};
 use std::{
     collections::{HashMap, HashSet},
@@ -150,7 +154,7 @@ fn renderer_buffers(renderer: &rustgis_map::Renderer) -> usize {
         add(custom_ramp_buffers(ramp));
     }
     match renderer {
-        Renderer::Unique { classes, class_labels, class_strokes, class_fills, other_label, expression, off, .. } => {
+        Renderer::Unique { classes, class_labels, class_strokes, class_fills, other_label, expression, off, heading, .. } => {
             for text in classes
                 .iter()
                 .map(|(value, _)| value)
@@ -160,6 +164,7 @@ fn renderer_buffers(renderer: &rustgis_map::Renderer) -> usize {
                 .chain(class_fills.keys())
                 .chain(other_label)
                 .chain(expression)
+                .chain(heading)
             {
                 add(block(text.capacity()));
             }
@@ -191,6 +196,7 @@ fn shallow_buffer_bytes(project: &Project) -> usize {
     add(vec_bytes(&project.ramps));
     add(vec_bytes(&project.tasks));
     add(vec_bytes(&project.models));
+    add(vec_bytes(&project.model_revisions));
     add(vec_bytes(&project.workspaces));
     add(vec_bytes(&project.jobs));
     add(vec_bytes(&project.offline_areas));
@@ -199,7 +205,7 @@ fn shallow_buffer_bytes(project: &Project) -> usize {
     add(vec_bytes(&project.notebooks));
     add(vec_bytes(&project.dl_models));
     add(vec_bytes(&project.shared));
-    add(vec_bytes(&project.removed_shared_keys));
+    add(vec_bytes(&project.removed_shared));
     add(vec_bytes(&project.data_stores));
     add(vec_bytes(&project.read_notices));
     add(vec_bytes(&project.first_layer.pending));
@@ -262,21 +268,24 @@ fn shallow_buffer_bytes(project: &Project) -> usize {
             }
         }
     }
-    for item in &project.shared {
+    for item in project.shared.iter().chain(&project.removed_shared) {
         for text in [&item.kind, &item.name, &item.source, &item.path] {
             add(block(text.capacity()));
         }
         if let Some(remote) = &item.remote {
-            for text in [&remote.server, &remote.connection, &remote.dataset_key, &remote.project, &remote.map]
+            for text in [&remote.server, &remote.connection, &remote.dataset_key, &remote.project, &remote.map, &remote.analyzed]
                 .into_iter()
                 .chain(&remote.dataset_id)
             {
                 add(block(text.capacity()));
             }
+            add(vec_bytes(&remote.datasets));
+            for d in &remote.datasets {
+                for text in [&d.key, &d.reads, &d.layer, &d.project].into_iter().chain(&d.id) {
+                    add(block(text.capacity()));
+                }
+            }
         }
-    }
-    for key in &project.removed_shared_keys {
-        add(block(key.capacity()));
     }
     for store in &project.data_stores {
         add(block(store.name.capacity()));
@@ -312,6 +321,9 @@ fn shallow_buffer_bytes(project: &Project) -> usize {
             }
         }
     }
+    for (name, _) in &project.model_revisions {
+        add(block(name.capacity()));
+    }
     for model in &project.models {
         add(block(model.name.capacity()));
         add(vec_bytes(&model.steps));
@@ -341,6 +353,16 @@ fn shallow_buffer_bytes(project: &Project) -> usize {
         add(vec_bytes(&map.groups));
         add(vec_bytes(&map.tiles));
         add(vec_bytes(&map.bookmarks));
+        add(vec_bytes(&map.themes));
+        for theme in &map.themes {
+            add(block(theme.name.capacity()));
+            add(vec_bytes(&theme.layers));
+            add(vec_bytes(&theme.groups));
+            add(vec_bytes(&theme.tiles));
+            for tile in &theme.tiles {
+                add(block(tile.name.capacity()));
+            }
+        }
         add(vec_bytes(&map.animation));
         add(vec_bytes(&map.editing.relationships));
         add(vec_bytes(&map.editing.topology));
@@ -523,6 +545,11 @@ pub(crate) struct Budget {
     estimates: HashMap<usize, (Key, usize)>,
     readers: Readers,
     live_parameters: Option<(u64, usize)>,
+    /// The project's named checkpoints (#4884), oldest first: kept here to be counted with what
+    /// the session holds.
+    pub(crate) checkpoints: Vec<Checkpoint>,
+    /// Those dropped since the session last said so.
+    pub(crate) dropped_checkpoints: Vec<String>,
 }
 
 impl Default for Budget {
@@ -541,6 +568,8 @@ impl Default for Budget {
             estimates: HashMap::new(),
             readers: Readers::default(),
             live_parameters: None,
+            checkpoints: Vec::new(),
+            dropped_checkpoints: Vec::new(),
         }
     }
 }
@@ -597,6 +626,7 @@ impl Budget {
         let redo_drop = redo.len() - redo_keep;
         undo.drain(..undo_drop);
         redo.drain(..redo_drop);
+        seen.extend(self.checkpoints.iter().flat_map(|c| c.memory.rows.iter()).map(Piece::id));
         self.estimates.retain(|id, (key, _)| seen.contains(id) && key.is_held());
         if undo_drop + redo_drop == 0 {
             return None;
@@ -630,8 +660,65 @@ impl Budget {
             bytes = bytes.saturating_add(step_bytes(step)).saturating_add(self.private_bytes(&step.8.rows, &mut seen));
         }
         bytes = bytes.saturating_add(self.private_bytes(&self.readers.allocations(), &mut seen));
-        let projects = std::iter::once(live).chain(undo.iter().chain(redo).map(|step| &step.0));
-        (bytes as u64).saturating_add(raster_bytes(projects, &mut HashSet::new()))
+        let kept = std::mem::take(&mut self.checkpoints);
+        for checkpoint in &kept {
+            bytes = bytes.saturating_add(self.checkpoint_bytes(checkpoint, &mut seen));
+        }
+        let projects = std::iter::once(live).chain(undo.iter().chain(redo).map(|step| &step.0)).chain(kept.iter().map(|c| &c.project));
+        let total = (bytes as u64).saturating_add(raster_bytes(projects, &mut HashSet::new()));
+        self.checkpoints = kept;
+        total
+    }
+
+    /// A checkpoint's record and the rows not yet `seen`, rasters apart.
+    fn checkpoint_bytes(&mut self, checkpoint: &Checkpoint, seen: &mut HashSet<usize>) -> usize {
+        size_of::<Checkpoint>()
+            .saturating_add(key_buffer_bytes(&checkpoint.memory.rows))
+            .saturating_add(checkpoint.memory.owned_bytes)
+            .saturating_add(self.private_bytes(&checkpoint.memory.rows, seen))
+    }
+
+    /// What each checkpoint holds that the open project doesn't, in their order. Data two of them
+    /// share is charged to the newer one.
+    pub(crate) fn checkpoint_sizes(&mut self, live: &Project) -> Vec<u64> {
+        let mut seen: HashSet<_> = rows(live).flat_map(Features::pieces).map(|piece| piece.id()).collect();
+        let mut rasters = HashSet::new();
+        raster_bytes(std::iter::once(live), &mut rasters);
+        let kept = std::mem::take(&mut self.checkpoints);
+        let mut sizes: Vec<u64> = kept
+            .iter()
+            .rev()
+            .map(|c| {
+                let bytes = self.checkpoint_bytes(c, &mut seen) as u64;
+                bytes.saturating_add(raster_bytes(std::iter::once(&c.project), &mut rasters))
+            })
+            .collect();
+        sizes.reverse();
+        self.checkpoints = kept;
+        sizes
+    }
+
+    /// Drops the oldest checkpoints past [`MAX_CHECKPOINTS`] or the Undo budget, which they have
+    /// to themselves. The newest is always kept, as the newest Undo step is.
+    pub(crate) fn trim_checkpoints(&mut self, live: &Project) {
+        if self.checkpoints.is_empty() {
+            return;
+        }
+        let over = self.checkpoints.len().saturating_sub(MAX_CHECKPOINTS);
+        self.dropped_checkpoints.extend(self.checkpoints.drain(..over).map(|c| c.name));
+        let sizes = self.checkpoint_sizes(live);
+        let mut used = 0u64;
+        let keep = sizes
+            .iter()
+            .rev()
+            .enumerate()
+            .take_while(|(newer, bytes)| {
+                used = used.saturating_add(**bytes);
+                *newer == 0 || used <= self.limit as u64
+            })
+            .count();
+        let drop = self.checkpoints.len() - keep;
+        self.dropped_checkpoints.extend(self.checkpoints.drain(..drop).map(|c| c.name));
     }
 
     fn live_buffer_bytes(&mut self, live: &Project, state: u64) -> usize {
@@ -729,11 +816,24 @@ impl Budget {
         {
             return Ok((None, bytes.saturating_add(snapshot)));
         }
-        let open = self.held_with_live_buffers(live, &[], &[], live_buffers);
+        let mut open = self.held_with_live_buffers(live, &[], &[], live_buffers);
         if !fits(open, copy) {
-            let free = if planned(open, copy) { free } else { None };
-            return Err(RoomError::NoRoom { held: open.saturating_add(running), usable, free });
+            // Checkpoints go before an edit is refused, but only where that makes room for it.
+            let kept = std::mem::take(&mut self.checkpoints);
+            let without = self.held_with_live_buffers(live, &[], &[], live_buffers);
+            self.checkpoints = kept;
+            if !fits(without, copy) {
+                let free = if planned(without, copy) { free } else { None };
+                return Err(RoomError::NoRoom { held: without.saturating_add(running), usable, free });
+            }
+            while !fits(open, copy) && !self.checkpoints.is_empty() {
+                self.dropped_checkpoints.push(self.checkpoints.remove(0).name);
+                open = self.held_with_live_buffers(live, &[], &[], live_buffers);
+            }
         }
+        let history_before = self.held_with_live_buffers(live, undo, redo, live_buffers);
+        let room = usable.saturating_sub(history_before.saturating_add(running));
+        let room = free.map_or(room, |free| room.min(free.saturating_add(before.saturating_sub(history_before)).saturating_sub(margin)));
         let mut aside = Aside { room, ..Aside::default() };
         while !fits(self.held_with_live_buffers(live, undo, redo, live_buffers), copy) {
             if !redo.is_empty() {
@@ -745,7 +845,7 @@ impl Budget {
             }
         }
         let after = self.held_with_live_buffers(live, undo, redo, live_buffers);
-        aside.held = Some(self.reserve(before.saturating_sub(after)));
+        aside.held = Some(self.reserve(history_before.saturating_sub(after)));
         Ok((Some(aside).filter(|aside| aside.len() > 0), copy))
     }
 
@@ -766,7 +866,10 @@ impl Budget {
         if fits(before, copy) {
             return Ok(());
         }
+        // Checkpoints would be dropped for it ([`Self::make_room`]).
+        let kept = std::mem::take(&mut self.checkpoints);
         let open = self.held_with_live_buffers(live, &[], &[], live_buffers);
+        self.checkpoints = kept;
         if !fits(open, copy) {
             let free = if planned(open, copy) { free } else { None };
             return Err(RoomError::NoRoom { held: open.saturating_add(running), usable, free });
@@ -915,9 +1018,8 @@ fn raster_bytes<'a>(projects: impl Iterator<Item = &'a Project>, seen: &mut Hash
             bytes = bytes.saturating_add(exclusions.held_bytes() as u64);
         }
         let Some(raster) = layer.raster.as_ref() else { continue };
-        if let Some(data) =
-            raster.preview_ok("counting the resident allocation").filter(|data| seen.insert(std::sync::Arc::as_ptr(data) as usize))
-        {
+        // By the cells' allocation, not the raster's: a scan moved or renamed shares its cells with the raster Undo keeps.
+        if let Some(data) = raster.preview_ok("counting the resident allocation").filter(|data| seen.insert(data.bands.allocation())) {
             let pixels = data.bands.iter().fold(0usize, |n, band| n.saturating_add(band.data.capacity().saturating_mul(size_of::<f32>())));
             bytes = bytes.saturating_add(pixels as u64);
         }
@@ -1103,7 +1205,7 @@ mod tests {
     fn named_project_collections_charge_their_owned_members() {
         use crate::cmd::{
             imagery::Workspace,
-            sharing::{DataStore, SharedItem},
+            sharing::{DataStore, MapDataset, RemoteItem, SharedItem},
         };
         use crate::project::{Job, Model, ModelEdge, ModelGraph, ModelNode, ModelStep, StyleItem, Task, TaskStep};
         use rustgis_map::{
@@ -1181,8 +1283,9 @@ mod tests {
                     project.reports.push(report);
                     (18, 0)
                 }
-                "shared" => {
-                    project.shared.push(SharedItem {
+                "shared" | "removed" => {
+                    let items = if family == "shared" { &mut project.shared } else { &mut project.removed_shared };
+                    items.push(SharedItem {
                         id: 1,
                         kind: text(),
                         name: text(),
@@ -1192,13 +1295,32 @@ mod tests {
                         updated: 0.0,
                         bytes: 0,
                         this_session: false,
-                        remote: None,
+                        remote: Some(RemoteItem {
+                            server: text(),
+                            connection: text(),
+                            dataset_key: text(),
+                            dataset_id: Some(text()),
+                            project: text(),
+                            map: text(),
+                            layer_id: None,
+                            analyzed: text(),
+                            datasets: {
+                                let mut datasets = Vec::with_capacity(1024);
+                                datasets.push(MapDataset {
+                                    key: text(),
+                                    id: Some(text()),
+                                    layer_id: 1,
+                                    reads: text(),
+                                    layer: text(),
+                                    sent: true,
+                                    project: text(),
+                                    shown: true,
+                                });
+                                datasets
+                            },
+                        }),
                     });
-                    (4, 0)
-                }
-                "removed" => {
-                    project.removed_shared_keys.push(text());
-                    (1, 0)
+                    (16, 1024 * size_of::<MapDataset>())
                 }
                 "stores" => {
                     project.data_stores.push(DataStore { name: text(), path: text(), this_session: false });
@@ -1277,6 +1399,7 @@ mod tests {
                             keep_order: false,
                             off: Default::default(),
                             other_off: false,
+                            heading: Some(text()),
                         }
                     };
                     project.styles.push(StyleItem {
@@ -1286,9 +1409,9 @@ mod tests {
                         labels,
                         transparency: 0.0,
                         stroke_repairs: Default::default(),
-                        levels_unread: 0,
+                        levels_unread: Default::default(),
                     });
-                    (if family == "graduated" { 36 } else { 42 }, 256 * size_of::<(f64, Rgba)>())
+                    (if family == "graduated" { 36 } else { 43 }, 256 * size_of::<(f64, Rgba)>())
                 }
             };
             let added = super::owned_buffer_bytes(&project) - before;
@@ -1297,6 +1420,17 @@ mod tests {
             }
         }
         assert!(missing.is_empty(), "undercounted (family, charged, payload): {missing:?}");
+    }
+
+    /// A heading over Unique Values' classes (#2549) is charged with the renderer's other texts.
+    #[test]
+    fn a_unique_values_heading_is_counted() {
+        let mut s = Session::new(crate::sample::world_project());
+        s.run("layer.symbology", &json!({"layer": "Cities", "type": "unique", "field": "name"})).unwrap();
+        let bytes = |s: &Session| super::renderer_buffers(&s.map().layer_by_name("Cities").unwrap().renderer);
+        let before = bytes(&s);
+        s.run("layer.symbology", &json!({"layer": "Cities", "type": "unique", "heading": "x".repeat(200)})).unwrap();
+        assert!(bytes(&s) >= before + 200, "{} after {before}", bytes(&s));
     }
 
     #[test]
@@ -1711,6 +1845,28 @@ mod tests {
         }
         assert_eq!(session.undo_depth(), 5);
         assert!(!session.notices_since(mark).iter().any(|n| n.text.contains("older steps are dropped")));
+    }
+
+    /// #5876: a moved scan shares its cells with the step Undo keeps, so the step costs the budget no pixels.
+    #[test]
+    fn a_moved_scan_costs_the_undo_budget_no_pixels() {
+        let mut session = raster_session(1 << 30);
+        let id = session.map().layer_by_name("grid").unwrap().id;
+        let layer = session.map_mut().layer_mut(id).and_then(|l| l.raster.as_mut()).unwrap();
+        layer.placement = Some([0.0, 0.0, 4.0, 4.0]);
+        let mut scan = layer.preview_ok("test fixture").unwrap().as_ref().clone();
+        scan.georeferenced = false;
+        layer.data = Some(rustgis_data::raster::LayerPixels::new(std::sync::Arc::new(scan)));
+        let moved = |session: &mut Session, east: f64| {
+            session.run("raster.moveScan", &json!({"layer": "grid", "extent": [0.0, 0.0, east, 4.0]})).unwrap();
+        };
+        moved(&mut session, 5.0);
+        // Less than one copy of the 16 KiB of pixels above the steps' own records: four moves fit only if none is charged.
+        session.undo_memory.limit = (8 << 10) + 4 * super::step_bytes(session.undo.last().unwrap());
+        for east in 6..9 {
+            moved(&mut session, f64::from(east));
+        }
+        assert_eq!(session.undo_depth(), 4, "every move kept: the cells are held once");
     }
 
     /// Memory planned so the open rows and one copy of them fit with `spare` bytes over,
@@ -2757,11 +2913,66 @@ mod tests {
         assert_eq!(session.map().layer(big).unwrap().dataset.features.len(), 1);
         assert_eq!(session.map().layer(tiny).unwrap().dataset.features.len(), 1);
 
+        // Move copies both layers' rows too (#6053).
+        let err = session.run("edit.move", &json!({"dx": 10, "dy": 0})).unwrap_err();
+        assert!(err.contains("not enough memory to edit 2 layers: the edit copies their rows"), "{err}");
+
         // Selecting only `tiny` still fits under the same budget.
         session.map_mut().layer_mut(big).unwrap().selection.clear();
         assert_eq!(session.run("edit.delete", &json!({})), Ok(json!({"deleted": 1})));
         assert_eq!(session.map().layer(big).unwrap().dataset.features.len(), 1);
         assert!(session.map().layer(tiny).unwrap().dataset.features.is_empty());
+    }
+
+    /// Under one limit, Move of the larger layer alone fits and Move of both layers doesn't: their
+    /// bytes are summed (#6053).
+    #[test]
+    fn move_memory_gate_sums_both_layers_where_the_larger_alone_fits() {
+        use rustgis_data::{Coord, Geometry};
+        let mut session = session(4096);
+        session.undo_memory.memory = None;
+        let big = session.map().layer_by_name("rows").unwrap().id;
+        let mut other_ds = Dataset::new("other", GeometryType::Point, vec![Field::new("text", FieldType::Text)]);
+        other_ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![Value::Text("x".repeat(2048))]);
+        let other = session.map_mut().add_dataset(other_ds);
+        let big_bytes = session.undo_memory.rows_bytes(&session.map().layer(big).unwrap().dataset.features.clone());
+        let other_bytes = session.undo_memory.rows_bytes(&session.map().layer(other).unwrap().dataset.features.clone());
+        assert!(big_bytes > other_bytes && other_bytes > 128, "big={big_bytes}, other={other_bytes}");
+        let need_big = session.undo_memory.held(&session.project, &[], &[]) + big_bytes + 64;
+        session.undo_memory.memory = Some((need_big * 4).div_ceil(3) + 4);
+        session.active_layer = Some(big);
+        session.map_mut().layer_mut(big).unwrap().selection = vec![0];
+        session.map_mut().layer_mut(other).unwrap().selection = vec![0];
+        let err = session.run("edit.move", &json!({"dx": 10, "dy": 0})).unwrap_err();
+        assert!(err.contains("not enough memory to edit 2 layers: the edit copies their rows"), "{err}");
+
+        session.map_mut().layer_mut(other).unwrap().selection.clear();
+        let ran = session.run("edit.move", &json!({"dx": 10, "dy": 0}));
+        assert!(ran.is_ok(), "{ran:?}");
+    }
+
+    /// Move leaves a row without a geometry as it is, so its layer isn't counted (#6053).
+    #[test]
+    fn move_memory_gate_leaves_out_rows_without_a_geometry() {
+        use rustgis_data::{Coord, Geometry};
+        let mut session = session(4096);
+        session.undo_memory.memory = None;
+        let bare = session.map().layer_by_name("rows").unwrap().id;
+        let mut bare_ds = Dataset::new("bare", GeometryType::Point, vec![Field::new("text", FieldType::Text)]);
+        bare_ds.push(None, vec![Value::Text("x".repeat(1 << 16))]);
+        let big = session.map_mut().add_dataset(bare_ds);
+        let mut tiny_ds = Dataset::new("tiny", GeometryType::Point, vec![Field::new("text", FieldType::Text)]);
+        tiny_ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![Value::Text("x".into())]);
+        let tiny = session.map_mut().add_dataset(tiny_ds);
+        let tiny_bytes = session.undo_memory.rows_bytes(&session.map().layer(tiny).unwrap().dataset.features.clone());
+        let need_tiny = session.undo_memory.held(&session.project, &[], &[]) + tiny_bytes + 64;
+        session.undo_memory.memory = Some((need_tiny * 4).div_ceil(3) + 4);
+        session.active_layer = Some(tiny);
+        session.map_mut().layer_mut(bare).unwrap().selection.clear();
+        session.map_mut().layer_mut(big).unwrap().selection = vec![0];
+        session.map_mut().layer_mut(tiny).unwrap().selection = vec![0];
+        let ran = session.run("edit.move", &json!({"dx": 10, "dy": 0}));
+        assert!(ran.is_ok(), "{ran:?}");
     }
 
     /// Preflighting a single-layer delete refuses before narrowing selections when the layer does
@@ -2782,5 +2993,75 @@ mod tests {
         assert_eq!(session.state(), state_before);
         assert_eq!(session.undo_depth(), depth_before);
         assert!(session.can_redo(), "Redo history stays intact");
+    }
+
+    #[test]
+    fn trim_retains_cached_estimates_for_checkpoint_only_allocations() {
+        let mut session = session(4096);
+        session.undo_memory.memory = None;
+        session.run("project.checkpoint", &json!({"name": "a"})).unwrap();
+        let keys: Vec<_> = session.undo_memory.checkpoints[0].memory.rows.clone();
+        assert!(!keys.is_empty());
+        // Remove the layer and drop all Undo snapshots so every piece is held only by the checkpoint.
+        session.run("layer.remove", &json!({"layer": "rows"})).unwrap();
+        session.undo.clear();
+        let _ = session.undo_memory.checkpoint_sizes(&session.project);
+        assert!(keys.iter().all(|k| session.undo_memory.estimates.contains_key(&k.id())));
+        session.undo_memory.trim(&session.project, &mut session.undo, &mut session.redo);
+        assert!(keys.iter().all(|k| session.undo_memory.estimates.contains_key(&k.id())));
+    }
+
+    #[test]
+    fn make_room_reserves_only_set_aside_history_and_recomputes_room_after_checkpoint_eviction() {
+        let mut session = session(4096);
+        session.undo_memory.memory = None;
+        session.run("project.checkpoint", &json!({"name": "cp"})).unwrap();
+        edit(&mut session, "b");
+        edit(&mut session, "c");
+        let with_all = session.undo_memory.held(&session.project, &session.undo, &session.redo);
+        let open_with_cp = session.undo_memory.held(&session.project, &[], &[]);
+        let (live_only, with_history_no_cp) = {
+            let kept = std::mem::take(&mut session.undo_memory.checkpoints);
+            let live_only = session.undo_memory.held(&session.project, &[], &[]);
+            let with_history_no_cp = session.undo_memory.held(&session.project, &session.undo, &session.redo);
+            session.undo_memory.checkpoints = kept;
+            (live_only, with_history_no_cp)
+        };
+        assert!(open_with_cp > live_only);
+        assert!(with_all > with_history_no_cp);
+        assert!(with_history_no_cp > live_only);
+        // Choose `copy` and `usable` so `open_with_cp + copy > usable` (forces checkpoint eviction)
+        // and `with_history_no_cp + copy > usable` (also sets aside Undo history), while
+        // `live_only + copy <= usable` (succeeds after both).
+        let cp_bytes = open_with_cp - live_only;
+        let history_bytes = with_history_no_cp - live_only;
+        let copy = cp_bytes.max(history_bytes) + 64;
+        let target_usable = live_only + copy + history_bytes / 2;
+        assert!(target_usable < open_with_cp + copy);
+        assert!(target_usable < with_history_no_cp + copy);
+        // Binary-search physical memory whose `usable` equals `target_usable` (or just above).
+        let (mut low, mut high) = (0u64, 1u64 << 40);
+        while low < high {
+            let mid = (low + high) / 2;
+            if rustgis_data::memory::usable(Some(mid)).is_some_and(|u| u >= target_usable) {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        session.undo_memory.memory = Some(low);
+        let usable = rustgis_data::memory::usable(session.undo_memory.memory).unwrap();
+        assert!(usable < open_with_cp + copy && usable < with_history_no_cp + copy);
+        let (aside, _) = session
+            .undo_memory
+            .make_room(&session.project, &mut session.undo, &mut session.redo, copy, |_, _| Ok(None), session.state)
+            .ok()
+            .expect("make_room should succeed");
+        assert_eq!(session.undo_memory.dropped_checkpoints, ["cp"]);
+        let aside = aside.expect("undo history should also be set aside");
+        let reserved = session.undo_memory.in_flight.load(std::sync::atomic::Ordering::Relaxed);
+        let after = session.undo_memory.held(&session.project, &session.undo, &session.redo);
+        assert_eq!(reserved, with_history_no_cp.saturating_sub(after));
+        assert_eq!(aside.room, usable.saturating_sub(with_history_no_cp));
     }
 }

@@ -331,23 +331,79 @@ fn a_strict_run_stops_at_a_legend_that_cuts_a_shadow_off() {
 }
 
 /// A GeoPackage RustGIS writes in a compound system it writes as a `COMPD_CS` (EPSG:7400) reopens
-/// with `dropped.vertical-crs` (#4859), so a strict run stops on it: its heights' vertical system is
-/// named but not kept. The same layer written in a system without heights reopens clean.
+/// with the vertical system of its heights recorded in its layer (#726), so a strict run doesn't
+/// stop on it, as on one written in a system without heights.
 #[test]
-fn a_strict_run_stops_on_a_compound_system_rustgis_wrote() {
+fn a_strict_run_passes_a_compound_system_rustgis_wrote() {
     let dir = TempDir(std::env::temp_dir().join(format!("rustgis-cli-strict-compound-{}", std::process::id())));
     std::fs::create_dir_all(&dir.0).unwrap();
-    let point = serde_json::json!({"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[2.35,48.85]}}]});
+    let point = serde_json::json!({"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[2.35,48.85,35.0]}}]});
     let add = format!("layer.addDataText={}", serde_json::json!({"fileName":"site.geojson","text":point.to_string()}));
-    for (crs, stops) in [("EPSG:7400", true), ("EPSG:4326", false)] {
+    for (crs, recorded) in [("EPSG:7400", "NGF-IGN69 height"), ("EPSG:4326", "\"unknown\"")] {
         let path = dir.0.join(format!("site-{}.gpkg", crs.replace(':', "-")));
         let path = path.to_str().unwrap();
         let export = format!("share.exportLayer={}", serde_json::json!({"layer":"site","path":path,"crs":crs}));
         let out = cli(&["--cmd", &add, "--cmd", &export]);
         assert_eq!(out.status.code(), Some(0), "{crs}: {}", String::from_utf8_lossy(&out.stderr));
-        let out = cli(&["--strict", "--data", path]);
+        let project = dir.0.join(format!("site-{}.rgis", crs.replace(':', "-")));
+        let save = format!("project.saveAs={}", serde_json::json!({"path": project}));
+        let out = cli(&["--strict", "--data", path, "--cmd", &save]);
         let err = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(if stops { 3 } else { 0 }), "{crs}: {err}");
-        assert_eq!(err.contains("dropped.vertical-crs"), stops, "{crs}: {err}");
+        assert_eq!(out.status.code(), Some(0), "{crs}: {err}");
+        assert!(!err.contains("dropped.vertical-crs"), "{crs}: {err}");
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&project).unwrap()).unwrap();
+        let vertical = &saved["maps"][0]["layers"][0]["dataset"]["crs_block"]["vertical"];
+        assert!(vertical.to_string().contains(recorded), "{crs}: {vertical}");
     }
+}
+
+/// Analyze reports what a GeoLens upload changes, so a strict run stops before the publish.
+#[test]
+fn a_strict_geolens_analyze_stops_before_anything_is_sent() {
+    use std::io::{Read, Write};
+    let dir = super::TempDir::new("strict-geolens");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/api", listener.local_addr().unwrap());
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen = asked.clone();
+    let serve = move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut buf = [0u8; 16 << 10];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let line = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_string();
+            let capabilities = line.starts_with("GET /api/capabilities/");
+            seen.lock().unwrap().push(line);
+            let (status, body) = if capabilities {
+                let body = r#"{"publish_contract":2,"upload":{"max_file_size_bytes":1048576,"allowed_extensions":[".fgb"],"presigned":false},"status_order":["draft","published"],"flags":{"require_metadata_for_publish":false},"me":{"username":"p","permissions":["read","upload"],"key":{"scope":"publish"}}}"#;
+                (200, body)
+            } else {
+                (503, "{}")
+            };
+            let _ = write!(stream, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    };
+    std::thread::Builder::new().name("geolens stand-in".into()).spawn(serve).unwrap();
+    let run = |args: &[&str]| {
+        let out = super::command(&dir, &[&["run", "--no-plugins"], args].concat()).output().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    std::fs::write(
+        dir.0.join("sites.geojson"),
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"n":1},"geometry":{"type":"Point","coordinates":[1,1]}}]}"#,
+    )
+    .unwrap();
+    let new = format!(r#"connection.new={{"kind":"ogcapi","name":"GeoLens","address":"{address}","auth":"header","keyName":"X-Api-Key"}}"#);
+    let login = r#"connection.login={"id":"GeoLens","apiKey":"glk-synthetic-publish-key","allowInsecure":true}"#;
+    let field = r#"edit.addField={"layer":"sites","name":"built","type":"date"}"#;
+    let analyze = r#"share.analyzeGeoLens={"layer":"sites","connection":"GeoLens"}"#;
+    let publish = r#"share.publishGeoLens={"layer":"sites","connection":"GeoLens"}"#;
+    let steps = ["--data", "sites.geojson", "--cmd", &new, "--cmd", login, "--cmd", field, "--cmd", analyze];
+    let (code, err) = run(&[&["--strict"], &steps[..], &["--cmd", publish]].concat());
+    assert_eq!(code, Some(3), "{err}");
+    assert!(err.contains("changed.date-type (1 notice)"), "{err}");
+    let asked = std::mem::take(&mut *asked.lock().unwrap());
+    assert!(!asked.is_empty() && asked.iter().all(|line| line.starts_with("GET ")), "{asked:?}");
+    let (code, err) = run(&[&["--strict", "--allow", "changed.date-type"], &steps[..]].concat());
+    assert_eq!(code, Some(0), "{err}");
 }

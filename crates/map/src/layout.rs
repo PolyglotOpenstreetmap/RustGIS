@@ -22,6 +22,7 @@ mod frame;
 mod grid;
 mod legend;
 mod lines;
+mod markup;
 mod north;
 mod picture;
 mod profile;
@@ -38,6 +39,7 @@ pub use frame::*;
 pub use grid::*;
 pub use legend::*;
 pub use lines::*;
+pub use markup::*;
 pub use north::*;
 pub use picture::*;
 pub use profile::*;
@@ -301,6 +303,8 @@ pub struct Background {
 
 /// The widest a background's outline may be (points), as a rectangle's.
 pub const MAX_BACKGROUND_WIDTH: f64 = 50.0;
+/// The most a rectangle's corners are rounded by (mm).
+pub const MAX_CORNER_RADIUS: f64 = 50.0;
 /// The largest corner radius a background takes (mm), as a rectangle's.
 pub const MAX_BACKGROUND_RADIUS: f64 = 50.0;
 /// The farthest a background reaches past its element's box on each side (mm).
@@ -513,6 +517,37 @@ impl Element {
         let (w, h) = (self.w * cos.abs() + self.h * sin.abs(), self.w * sin.abs() + self.h * cos.abs());
         (self.x + (self.w - w) / 2.0, self.y + (self.h - h) / 2.0, w, h)
     }
+
+    /// The axis-aligned box (x, y, w, h in mm) covering what [`Element::contains`] hits:
+    /// its background box turned about its centre as it is drawn.
+    fn hit_bounds(&self) -> (f64, f64, f64, f64) {
+        let (bx, by, bw, bh) = self.background_box();
+        if self.rotation() == 0.0 {
+            return (bx, by, bw, bh);
+        }
+        let (sin, cos) = self.rotation().to_radians().sin_cos();
+        let (w, h) = (bw * cos.abs() + bh * sin.abs(), bw * sin.abs() + bh * cos.abs());
+        (bx + (bw - w) / 2.0, by + (bh - h) / 2.0, w, h)
+    }
+}
+
+/// Whether `e` is an unrotated rectangle with no fill of its own or on its background:
+/// a border such as a page neatline or frame.
+fn is_hollow_border(e: &Element) -> bool {
+    matches!(e.kind, ElementKind::Rectangle { fill, .. } if fill.a() == 0)
+        && e.background.is_none_or(|b| b.fill.a() == 0)
+        && e.rotation() == 0.0
+}
+
+/// Whether `outer` (an unrotated hollow border) encloses `inner`'s hit box with strictly more
+/// room on at least one side, so clicks inside `inner` pick `inner` while `outer` stays
+/// selectable along its own border.
+fn encloses(outer: &Element, inner: &Element) -> bool {
+    let (ox, oy, ow, oh) = outer.background_box();
+    let (ix, iy, iw, ih) = inner.hit_bounds();
+    let (ox1, oy1) = (ox + ow, oy + oh);
+    let (ix1, iy1) = (ix + iw, iy + ih);
+    ox <= ix && oy <= iy && ix1 <= ox1 && iy1 <= oy1 && (ox < ix || oy < iy || ix1 < ox1 || iy1 < oy1)
 }
 
 /// `base`, or `base 2`, `base 3`… while `taken`, kept to `max` characters.
@@ -610,7 +645,7 @@ pub fn series_plane(layer: &Layer, flat: &crate::projection::Flat, row: usize, m
     // Its places in longitude/latitude, converted one by one while there are few; past that, the
     // box round them in its own system converted as a box.
     let lonlat = || {
-        if few { layer.dataset.lonlat_extent_of(std::iter::once(g)) } else { layer.dataset.extent_to_lonlat(&own) }
+        if few { layer.dataset.lonlat_extent_of(std::iter::once(&*g)) } else { layer.dataset.extent_to_lonlat(&own) }
     };
     // A lone place (all of a feature's places at one point) converts exactly as a box, where the
     // map shows the place itself: its pad alone, past the map's edge, isn't it.
@@ -622,7 +657,7 @@ pub fn series_plane(layer: &Layer, flat: &crate::projection::Flat, row: usize, m
     // As the map draws it, every place converted: the places it shows. None shown is nothing to
     // fit (the frame stays, said by the caller), not the box round places it doesn't show.
     if let Some(held) = held.filter(|_| few) {
-        let (drawn, lost) = held.geometry(g);
+        let (drawn, lost) = held.geometry(&g);
         if !lost {
             let e = drawn.extent();
             return exact(if finite(&e) { e.padded(margin, 0.0) } else { rustgis_geom::Extent::EMPTY });
@@ -726,7 +761,9 @@ pub struct Layout {
     pub guides: Guides,
     /// Numbers its surrounds print (graticule, scale bar and colorbar labels, `{scale}`) take a
     /// decimal comma and a point between thousands (`0,05`, `1:6.300.000`), as maps in Portuguese,
-    /// Spanish, French or German do; off, the other way round.
+    /// Spanish, French or German do; off, the other way round. A legend's Graduated Colors,
+    /// Proportional Symbols and size-by numbers, written without thousands separators, take the
+    /// decimal comma only.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub decimal_comma: bool,
     /// Its texts' `{date}` reads day first, `04/12/2026`, as Portuguese and Spanish sheets write it
@@ -793,7 +830,7 @@ impl Layout {
         let find = || {
             let series = self.series.as_ref()?;
             let ElementKind::MapFrame { map, .. } = &self.element(series.frame)?.kind else { return None };
-            let layer = maps.iter().find(|m| m.name.eq_ignore_ascii_case(map))?.layer_by_name(&series.layer)?;
+            let layer = maps.iter().find(|m| m.is_called(map))?.layer_by_name(&series.layer)?;
             Some((layer, layer.dataset.field_index(&series.name_field)))
         };
         let Some((layer, field)) = find() else { return Ok(None) };
@@ -864,9 +901,21 @@ impl Layout {
         self.elements.iter().find(|e| matches!(e.kind, ElementKind::MapFrame { .. })).map(|e| e.id)
     }
 
-    /// The topmost element at a page point (mm).
+    /// The topmost element at a page point (mm). An unrotated, unfilled rectangle that encloses
+    /// what lies beneath it (such as a page frame or neatline) lets clicks through to that
+    /// enclosed element while remaining selectable along its own border (#5858).
     pub fn hit(&self, x: f64, y: f64) -> Option<u32> {
-        self.elements.iter().rev().find(|e| e.visible && e.contains(x, y)).map(|e| e.id)
+        let mut best: Option<&Element> = None;
+        for e in &self.elements {
+            if !e.visible || !e.contains(x, y) {
+                continue;
+            }
+            if is_hollow_border(e) && best.is_some_and(|under| encloses(e, under)) {
+                continue;
+            }
+            best = Some(e);
+        }
+        best.map(|e| e.id)
     }
 
     /// Where element `id` is drawn among the others, and how many there are: 0 is drawn first,
@@ -924,13 +973,65 @@ impl Layout {
         frames.map(|e| (e.id, (e.x, e.y, e.w, e.h))).collect()
     }
 
+    /// The sections over the ground (#5194), by frame and lowercased name: their profiles are
+    /// placed anywhere on the page.
+    fn free_sections(&self) -> std::collections::HashSet<(u32, String)> {
+        let frames = self.elements.iter().filter_map(|e| match &e.kind {
+            ElementKind::MapFrame { sections, .. } => Some((e.id, sections)),
+            _ => None,
+        });
+        let free = frames.flat_map(|(id, sections)| sections.iter().filter(|s| s.line.path().is_some()).map(move |s| (id, s)));
+        free.map(|(id, s)| (id, s.name.trim().to_lowercase())).collect()
+    }
+
+    /// Whether `p`'s section runs over the ground, so that its box is its own (#5194).
+    pub fn is_free_profile(&self, p: &Profile) -> bool {
+        let Some(ElementKind::MapFrame { sections, .. }) = self.element(p.frame).map(|e| &e.kind) else { return false };
+        Section::find(sections, &p.section).and_then(|i| sections.get(i)).is_some_and(|s| s.line.path().is_some())
+    }
+
+    /// The width (mm) a profile at its frame's scale takes (#5194), held to an element's limits,
+    /// and the width its section's ground length at 1:N is. `None` for any other profile.
+    pub fn frame_scale_width(&self, p: &Profile) -> Option<(f64, f64)> {
+        if !p.frame_scale {
+            return None;
+        }
+        let ElementKind::MapFrame { sections, scale, .. } = &self.element(p.frame)?.kind else { return None };
+        let section = Section::find(sections, &p.section).and_then(|i| sections.get(i))?;
+        let natural = section.line.ground_length_m()? / *scale * 1000.0;
+        natural.is_finite().then(|| (natural.clamp(MIN_ELEMENT_MM, 5000.0), natural))
+    }
+
+    /// The profiles at their frames' scales whose boxes aren't as wide as that is now, and the
+    /// width each takes.
+    pub fn stale_scale_widths(&self) -> Vec<(u32, f64)> {
+        let stale = self.elements.iter().filter_map(|e| match &e.kind {
+            ElementKind::Profile(p) => self.frame_scale_width(p).filter(|(w, _)| *w != e.w).map(|(w, _)| (e.id, w)),
+            _ => None,
+        });
+        stale.collect()
+    }
+
+    /// Makes each profile at its frame's scale as wide as that is now. How many changed.
+    pub fn fit_scale_widths(&mut self) -> usize {
+        let stale = self.stale_scale_widths();
+        for &(id, w) in &stale {
+            if let Some(e) = self.element_mut(id) {
+                e.w = w;
+            }
+        }
+        stale.len()
+    }
+
     /// Puts each profile beside its frame (#2863), as [`Profile::rect`] lays it, after the frame
     /// was moved or resized, or the profile's side, gap or thickness changed. How many moved.
     pub fn fit_profiles(&mut self) -> usize {
         let boxes = self.frame_boxes();
+        let free = self.free_sections();
         let mut moved = 0;
         for e in &mut self.elements {
             if let ElementKind::Profile(p) = &e.kind
+                && !free.contains(&(p.frame, p.section.trim().to_lowercase()))
                 && let Some(frame) = boxes.get(&p.frame)
             {
                 let (x, y, w, h) = p.rect(*frame);
@@ -940,7 +1041,7 @@ impl Layout {
                 }
             }
         }
-        moved
+        moved + self.fit_scale_widths()
     }
 
     /// Keeps the page and elements sane after loading or editing (layout files are untrusted):
@@ -968,6 +1069,7 @@ impl Layout {
         let mut next = self.elements.iter().map(|e| e.id).filter(|id| *id <= MAX_ID).max().unwrap_or(0).saturating_add(1);
         let mut changed = Vec::with_capacity(self.elements.len());
         let mut mgrs_off = 0usize;
+        let mut pictures_dropped = 0usize;
         let mut label_positions_unread = 0usize;
         let mut styles_unread = 0usize;
         let mut halos_unread = 0usize;
@@ -1029,6 +1131,13 @@ impl Layout {
                 e.h = finite_or(e.h, 20.0).clamp(MIN_ELEMENT_MM, 5000.0);
                 e.x = finite_or(e.x, 0.0).clamp(-5000.0, 5000.0);
                 e.y = finite_or(e.y, 0.0).clamp(-5000.0, 5000.0);
+            }
+            // (Titles are cut below, and said as cut: not adjusted elements too.)
+            match &mut before.kind {
+                ElementKind::Legend { title, .. } | ElementKind::Colorbar { title, .. } | ElementKind::Chart { title: Some(title), .. } => {
+                    cut_to(title, MAX_TITLE_CHARS);
+                }
+                _ => {}
             }
             // Counted by `styles_unread` and said as a loss: not an adjusted element too.
             if let ElementKind::Legend { styles, .. } = &mut before.kind {
@@ -1116,6 +1225,11 @@ impl Layout {
                                 // (Counted and said on its own: not an adjusted element too.)
                                 b.label_position = LabelPosition::Inside;
                             }
+                            // A system's text past what a command takes means nothing cut: dropped, so
+                            // the grid is drawn in the map's.
+                            if g.crs.as_deref().is_some_and(|c| c.trim().chars().count() > MAX_GRID_CRS) {
+                                g.crs = None;
+                            }
                             // MGRS labels name a WGS 84 UTM zone's squares, on a measured grid: on a
                             // graticule, or with another system named (only a hand-edited file has
                             // either), they are left off, and counted on their own.
@@ -1153,11 +1267,14 @@ impl Layout {
                     class_details,
                     patches,
                     show_counts,
+                    title,
                     subtitle,
                     sizes,
                     patch_width,
                     patch_height,
                     patch_shape,
+                    line_patch,
+                    scaling,
                     wrap_width,
                     styles,
                     ..
@@ -1168,12 +1285,13 @@ impl Layout {
                         .clamp(*LEGEND_PATCH_WIDTH_RANGE.start(), *LEGEND_PATCH_WIDTH_RANGE.end());
                     *patch_height = finite_or(*patch_height, LEGEND_PATCH_HEIGHT_PT)
                         .clamp(*LEGEND_PATCH_HEIGHT_RANGE.start(), *LEGEND_PATCH_HEIGHT_RANGE.end());
-                    let end = subtitle.char_indices().nth(MAX_LEGEND_SUBTITLE_CHARS).map_or(subtitle.len(), |(i, _)| i);
-                    cut |= end < subtitle.len();
-                    subtitle.truncate(end);
+                    cut |= cut_to(title, MAX_TITLE_CHARS);
+                    cut |= cut_to(subtitle, MAX_LEGEND_SUBTITLE_CHARS);
                     *show_counts = show_counts.kept();
                     *sizes = sizes.kept();
                     *patch_shape = patch_shape.kept();
+                    *line_patch = line_patch.kept();
+                    *scaling = scaling.kept();
                     *wrap_width = wrap_width
                         .filter(|w| w.is_finite() && *w > 0.0)
                         .map(|w| w.clamp(*LEGEND_WRAP_RANGE.start(), *LEGEND_WRAP_RANGE.end()));
@@ -1264,7 +1382,8 @@ impl Layout {
                     cut |= end < text.len();
                     text.truncate(end);
                 }
-                ElementKind::Colorbar { text_size, decimals, .. } => {
+                ElementKind::Colorbar { title, text_size, decimals, .. } => {
+                    cut |= cut_to(title, MAX_TITLE_CHARS);
                     *text_size = layout_text_in_range(*text_size, COLORBAR_TEXT_PT);
                     // A file's invalid count is read as a marker: back to automatic.
                     *decimals = match *decimals {
@@ -1282,7 +1401,8 @@ impl Layout {
                 // range's scale (#5314) ends at any number, kept too for bars with a second field,
                 // which may be a range again; the names of its ends are cut at the most characters a
                 // command gives them.
-                ElementKind::Chart { max, bar_outline, field2, end_names, .. } => {
+                ElementKind::Chart { title, max, bar_outline, field2, end_names, .. } => {
+                    cut |= title.as_mut().is_some_and(|title| cut_to(title, MAX_TITLE_CHARS));
                     if !range && field2.is_none() {
                         *max = chart_max(*max);
                     }
@@ -1328,16 +1448,52 @@ impl Layout {
                         label.truncate(end);
                     }
                 }
-                ElementKind::Rectangle { width, .. } | ElementKind::Ellipse { width, .. } => {
-                    *width = finite_or(*width, 1.0).clamp(0.0, 50.0)
+                ElementKind::Rectangle { width, radius, .. } => {
+                    *width = finite_or(*width, 1.0).clamp(0.0, 50.0);
+                    *radius = finite_or(*radius, 0.0).clamp(0.0, MAX_CORNER_RADIUS);
                 }
-                ElementKind::Line { width, .. } => *width = finite_or(*width, 1.0).clamp(0.1, 50.0),
+                ElementKind::Ellipse { width, .. } => *width = finite_or(*width, 1.0).clamp(0.0, 50.0),
+                ElementKind::Line { width, points, .. } => {
+                    *width = finite_or(*width, 1.0).clamp(0.1, 50.0);
+                    if clamp_line_points(points) {
+                        cut = true;
+                        // The box is what the curve through the points left takes, each where it
+                        // was on the page: a later size change then moves none of them.
+                        if !points.is_empty() {
+                            let placed: Vec<_> = points.iter().map(|(u, v)| (e.x + u * e.w, e.y + v * e.h)).collect();
+                            let ((x, y, w, h), _) = curve_box(&placed);
+                            let (cx, cy) = (x.clamp(-5000.0, 5000.0), y.clamp(-5000.0, 5000.0));
+                            let (need_w, need_h) = ((x + w - cx).max(w), (y + h - cy).max(h));
+                            if need_w <= 5000.0 && need_h <= 5000.0 {
+                                let (cw, ch) = (need_w.max(MIN_ELEMENT_MM), need_h.max(MIN_ELEMENT_MM));
+                                let mut rebased: Vec<_> = placed
+                                    .iter()
+                                    .map(|(px, py)| (((px - cx) / cw).clamp(0.0, 1.0), ((py - cy) / ch).clamp(0.0, 1.0)))
+                                    .collect();
+                                // Keep the original box if expanding it would collapse kept points together.
+                                if !clamp_line_points(&mut rebased) {
+                                    (e.x, e.y, e.w, e.h) = (cx, cy, cw, ch);
+                                    *points = rebased;
+                                }
+                            }
+                        }
+                    }
+                }
                 // A picture's file `picture_source_kept` doesn't keep (only a hand-edited one) is
                 // dropped.
                 ElementKind::Picture { source, .. } if source.as_deref().is_some_and(|s| !picture_source_kept(s)) => *source = None,
                 ElementKind::Profile(p) => cut |= p.clamp(),
                 ElementKind::Bivariate(key) => cut |= key.clamp(),
                 _ => {}
+            }
+            // An image larger than a presentation keeps, which is a little past what the commands
+            // accept (so only a hand-edited file has one), is dropped as a presentation's is: it
+            // would be copied and decoded to draw the page.
+            if let ElementKind::Picture { image, .. } = &mut e.kind
+                && image.len() > crate::presentation::MAX_IMAGE
+            {
+                *image = Default::default();
+                pictures_dropped = pictures_dropped.saturating_add(1);
             }
             // A map frame draws its map and its paper itself: a background on one (a hand-edited
             // file) is dropped.
@@ -1369,6 +1525,7 @@ impl Layout {
         // A profile's box is its frame's side (#2863): one saved elsewhere (a hand-edited file) is
         // put back beside it.
         let boxes = self.frame_boxes();
+        let free = self.free_sections();
         let (mut adjusted, mut cut_count) = (0usize, 0usize);
         let mut fonts_unread = 0usize;
         let elements = std::mem::take(&mut self.elements);
@@ -1401,12 +1558,22 @@ impl Layout {
                     changed = true;
                 }
             }
-            if let ElementKind::Profile(p) = &e.kind
-                && let Some(frame) = boxes.get(&p.frame)
-            {
-                let (x, y, w, h) = p.rect(*frame);
-                changed |= (e.x, e.y, e.w, e.h) != (x, y, w, h);
-                (e.x, e.y, e.w, e.h) = (x, y, w, h);
+            if let ElementKind::Profile(p) = &e.kind {
+                if free.contains(&(p.frame, p.section.trim().to_lowercase())) {
+                    // Its own box, held as any element's.
+                    let held = (
+                        finite_or(e.x, 0.0).clamp(-5000.0, 5000.0),
+                        finite_or(e.y, 0.0).clamp(-5000.0, 5000.0),
+                        finite_or(e.w, 20.0).clamp(MIN_ELEMENT_MM, 5000.0),
+                        finite_or(e.h, 20.0).clamp(MIN_ELEMENT_MM, 5000.0),
+                    );
+                    changed |= (e.x, e.y, e.w, e.h) != held;
+                    (e.x, e.y, e.w, e.h) = held;
+                } else if let Some(frame) = boxes.get(&p.frame) {
+                    let (x, y, w, h) = p.rect(*frame);
+                    changed |= (e.x, e.y, e.w, e.h) != (x, y, w, h);
+                    (e.x, e.y, e.w, e.h) = (x, y, w, h);
+                }
             }
             adjusted = adjusted.saturating_add(usize::from(changed));
             cut_count = cut_count.saturating_add(usize::from(cut));
@@ -1436,6 +1603,7 @@ impl Layout {
             halos_unread,
             turns_dropped,
             fonts_unread,
+            pictures_dropped,
         }
     }
 }
@@ -1443,11 +1611,11 @@ impl Layout {
 /// What [`Layout::clamp`] changed in a layout.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LayoutRepairs {
-    /// Elements kept with a value brought into range, a new id, a reference cleared, or a unit
-    /// label's line breaks replaced.
+    /// Elements kept with a value brought into range, a new id, a reference or a grid's coordinate
+    /// system cleared, or a unit label's line breaks replaced.
     pub elements_adjusted: usize,
-    /// Elements with a name, text, polygon points, section lines, extent indicators, legend
-    /// exclusions, scale bar unit labels or legend labels cut to their limits, or map frame grids
+    /// Elements with a name, title, text, polygon or curve points, section lines, extent indicators,
+    /// legend exclusions, scale bar unit labels or legend labels cut to their limits, or map frame grids
     /// past the fourth left undrawn (the same element may count as adjusted too).
     pub elements_cut: usize,
     /// Elements removed: beyond the 500 a layout holds, or tied to a map frame it doesn't have.
@@ -1472,6 +1640,8 @@ pub struct LayoutRepairs {
     pub label_positions_unread: usize,
     /// Elements whose font name couldn't be kept as the file had it, left without one.
     pub fonts_unread: usize,
+    /// Pictures whose image was larger than [`crate::presentation::MAX_IMAGE`], left without it.
+    pub pictures_dropped: usize,
 }
 
 impl LayoutRepairs {

@@ -5,6 +5,7 @@
 //! Field capture round-trips as a crew would run them: packages sent to phones, edited offline,
 //! and brought back to the home project, sometimes by more than one phone, sometimes more than once.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -62,6 +63,20 @@ fn try_bring_back(temp: &Temp, field: &mut Session, home: &mut Session, name: &s
 fn bring_back(temp: &Temp, field: &mut Session, home: &mut Session, name: &str) -> (Value, Vec<String>) {
     let (done, said) = try_bring_back(temp, field, home, name);
     (done.unwrap(), said)
+}
+
+/// Runs a command as a step of another (a plugin's, which may handle its error and go on), and gives
+/// its error and what it said. It must fail, leaving the project as it was.
+fn failed_step(s: &mut Session, command: &str, params: &Value) -> (String, Vec<String>) {
+    let before = serde_json::to_value(&s.project).unwrap();
+    let mark = s.notice_mark();
+    s.shared_steps = crate::StepTally::default();
+    let op = s.authorize(command, params).unwrap();
+    let err = s.invoke(op, crate::policy::Txn::Shared).unwrap_err();
+    // Not `assert_eq`, which would print both projects.
+    assert!(serde_json::to_value(&s.project).unwrap() == before, "a failed {command} is undone whole");
+    assert!(!s.shared_steps.edited, "so it is no edit of the plugin's");
+    (err, s.notices_since(mark).iter().map(|n| n.text.clone()).collect())
 }
 
 fn layer(s: &Session, name: &str) -> u32 {
@@ -943,9 +958,6 @@ fn a_displaced_shape_with_no_place_in_longitude_latitude_refuses_the_return() {
     let err = home.run("offline.bringBack", &json!({"path": path.display().to_string()})).unwrap_err();
     assert!(err.contains(&format!("feature {moved}: the version a conflict would keep")), "{err}");
     assert_eq!(serde_json::to_value(&home.project).unwrap(), before, "a refused return changes nothing");
-    // Nor does one run where nothing undoes it (by a plugin): home's shape isn't replaced unkept.
-    crate::cmd::field::bring_back(&mut home, &json!({"path": path.display().to_string()})).unwrap_err();
-    assert_eq!(serde_json::to_value(&home.project).unwrap(), before, "nor a refused one that isn't undone");
     // Placed at home: it comes back, the conflict kept, with no such refusal, and saves.
     set_home(&mut home, Coord::new(c.x - 10.0, c.y));
     let done = home.run("offline.bringBack", &json!({"path": path.display().to_string()})).unwrap();
@@ -1004,7 +1016,7 @@ fn raise(s: &mut Session, layer: u32, id: u64, z: f64, m: Option<f64>) {
     let ds = &mut s.map_mut().layer_mut(layer).unwrap().dataset;
     let r = ds.features.iter().position(|f| f.id == id).unwrap();
     let zm = rustgis_data::Zm::new(Some(vec![z]), m.map(|m| vec![m])).unwrap();
-    let shape = rustgis_data::Shape::with_zm(ds.features.geometry(r).unwrap().clone(), zm).unwrap();
+    let shape = rustgis_data::Shape::with_zm(ds.features.geometry(r).unwrap().into_owned(), zm).unwrap();
     ds.features.set_shape(r, Some(shape), &mut rustgis_data::ZmDrops::default());
 }
 
@@ -1013,6 +1025,7 @@ fn height(s: &Session, id: u64) -> (Option<f64>, Option<f64>) {
     let ds = &s.map().layer(layer(s, "Cities")).unwrap().dataset;
     let r = ds.features.iter().position(|f| f.id == id).unwrap();
     let zm = ds.features.zm(r);
+    let zm = zm.as_deref();
     (zm.and_then(|zm| zm.z()).map(|z| z[0]), zm.and_then(|zm| zm.m()).map(|m| m[0]))
 }
 
@@ -1131,7 +1144,7 @@ fn a_sync_compares_heights_and_keeps_those_that_lost() {
     assert_eq!(height(&home, corrected), (Some(0.0), Some(1.5)));
     assert_eq!((value_of(&home, hc, valued, &name).as_deref(), height(&home, valued)), (Some("Crew"), (Some(30.0), None)));
     let features = &home.map().layer(hc).unwrap().dataset.features;
-    let place = features.rows().find(|f| f.id() == valued).and_then(|f| f.geometry().cloned());
+    let place = features.rows().find(|f| f.id() == valued).and_then(|f| f.geometry().map(Cow::into_owned));
     assert_eq!(place, Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))));
     let listed = home.run("offline.conflicts", &json!({"name": "Day"})).unwrap();
     let mut lost: Vec<_> = listed["conflicts"]
@@ -1242,11 +1255,12 @@ fn a_sync_leaves_the_values_only_the_map_changed() {
     }
 }
 
-/// A sync that fails on a later layer, run where nothing undoes it (by a plugin), keeps the versions
-/// that lost in the layers it wrote before, once however often it is tried. And one that finds the map's values already the area's
-/// leaves the place the map gave the feature, and counts no update.
+/// A sync that fails on a later layer as a plugin's step takes back what it wrote to the layers
+/// before, and neither keeps a version that lost nor says a height went (#5820). And one that finds
+/// the map's values already the area's leaves the place the map gave the feature, and counts no
+/// update.
 #[test]
-fn a_failed_sync_keeps_what_lost_and_one_that_writes_nothing_counts_nothing() {
+fn a_failed_sync_is_undone_whole_and_one_that_writes_nothing_counts_nothing() {
     let temp = Temp::new("heights-sync-failed");
     let mut home = home(&temp);
     let source = home.map().name.clone();
@@ -1275,23 +1289,74 @@ fn a_failed_sync_keeps_what_lost_and_one_that_writes_nothing_counts_nothing() {
     edited.layers.swap(0, cities);
     for id in [raised, gone] {
         let r = edited.layers[0].dataset.features.iter().position(|f| f.id == id).unwrap();
-        let place = edited.layers[0].dataset.features.geometry(r).unwrap().clone();
+        let place = edited.layers[0].dataset.features.geometry(r).unwrap().into_owned();
         let zm = rustgis_data::Zm::new(Some(vec![20.0]), None).unwrap();
         let shape = rustgis_data::Shape::with_zm(place, zm).unwrap();
         edited.layers[0].dataset.features.set_shape(r, Some(shape), &mut rustgis_data::ZmDrops::default());
     }
+    // Redrawn in x and y offline: writing it drops the height it has in the map.
+    let r = edited.layers[0].dataset.features.iter().position(|f| f.id == valued).unwrap();
+    let flat = Some(rustgis_data::Geometry::Point(rustgis_data::Coord::new(3.0, 4.0)));
+    edited.layers[0].dataset.features.set_geometry(r, flat, &mut rustgis_data::ZmDrops::default());
     let other = edited.layers.iter_mut().skip(1).find(|l| !l.is_raster()).unwrap();
     other.dataset.ensure_field("only here", rustgis_data::FieldType::Text);
     raise(&mut home, hc, raised, 30.0, None);
     home.map_mut().layer_mut(hc).unwrap().dataset.features.retain_rows(|x| x.id() != gone);
-    for _ in 0..2 {
-        let e = crate::cmd::workspace::sync_area(&mut home, 0, &edited, "").unwrap_err();
-        assert!(e.contains("only here"), "{e}");
-    }
-    assert_eq!(height(&home, raised), (Some(20.0), None));
-    let kept = &home.project.offline_areas[0].conflicts;
-    let z: Vec<_> = kept.iter().map(|c| (c.feature, c.lost_shape().unwrap().unwrap().zm().unwrap().z().unwrap().to_vec())).collect();
-    assert_eq!(z, [(raised, vec![30.0]), (gone, vec![20.0])]);
+    let offline = home.project.maps.iter().position(|m| m.offline_area_id.is_some()).unwrap();
+    home.project.maps[offline] = edited;
+    let (err, said) = failed_step(&mut home, "offline.sync", &json!({"name": "Day"}));
+    assert!(err.contains("only here"), "{err}");
+    assert_eq!(said, [err], "nothing else is said");
+    assert_eq!(height(&home, raised), (Some(30.0), None));
+    assert!(home.project.offline_areas[0].conflicts.is_empty());
+}
+
+/// A return that fails on a later layer as a plugin's step takes back what it wrote to the layers
+/// before, and isn't recorded as brought back: once what refused it is put right, the same package
+/// comes back, each feature it added once (#5820).
+#[test]
+fn a_failed_bring_back_is_undone_whole_and_can_be_tried_again() {
+    use rustgis_data::{Coord, Geometry, raster::Crs};
+    let temp = Temp::new("step-failed");
+    let mut home = home(&temp);
+    let hc = layer(&home, "Cities");
+    let name = text_field(&home, hc);
+    // Two layers of points, the second held in a system where a point can have no place in
+    // longitude/latitude.
+    let mut copy = home.map().layer(hc).unwrap().clone();
+    copy.id = home.map().layers.iter().map(|l| l.id).max().unwrap() + 1;
+    copy.name = "Cities again".into();
+    // In the order a return writes them.
+    let (first, second) = (hc, copy.id);
+    home.map_mut().layers.push(copy);
+    home.map_mut().layer_mut(second).unwrap().dataset.hold_in(Crs::from_epsg(8857).unwrap()).unwrap();
+    let (_, out) = package(&mut home, &json!({"name": "Day", "extent": AREA})).unwrap();
+    let mut a = phone(&temp, &out, "a");
+    add_point(&mut a, first, &name, "Well", [11.0, 11.0]);
+    let moved = a.map().layer(second).unwrap().dataset.features[0].id;
+    let shift = |s: &mut Session, to: Coord| {
+        let ds = &mut s.map_mut().layer_mut(second).unwrap().dataset;
+        let row = ds.features.iter().position(|f| f.id == moved).unwrap();
+        ds.features.set_geometry(row, Some(Geometry::Point(to)), &mut rustgis_data::ZmDrops::default());
+    };
+    shift(&mut a, Coord::new(1000.0, 1000.0));
+    // Moved at home too, to where it can't be kept as the version that lost.
+    shift(&mut home, Coord::new(1e9, 0.0));
+    let (_, back) = package(&mut a, &Value::Null).unwrap();
+    let path = temp.0.join("back.rgisfield");
+    std::fs::write(&path, &back).unwrap();
+    let params = json!({"path": path.display().to_string()});
+    let features = count(&home, first);
+    let (err, said) = failed_step(&mut home, "offline.bringBack", &params);
+    assert!(err.contains("the version a conflict would keep"), "{err}");
+    assert_eq!(said, [err], "nothing else is said");
+    assert_eq!(count(&home, first), features);
+    assert!(home.project.offline_areas[0].returned.is_empty());
+
+    shift(&mut home, Coord::new(2000.0, 2000.0));
+    let done = home.run("offline.bringBack", &params).unwrap();
+    assert_eq!((done["added"].as_u64(), done["conflicts"].as_u64()), (Some(1), Some(1)), "{done}");
+    assert_eq!(with_label(&home, first, &name, "Well"), 1);
 }
 
 /// A shape redrawn in x and y in the field takes the place of one with a height: the height that
@@ -2576,4 +2641,135 @@ fn a_home_projects_offline_map_saved_with_a_table_link_opens_without_it() {
     opened.map_mut().editing.settings.enabled = true;
     assert!(opened.run("gpkg.saveEdits", &json!({"layer": "R"})).is_err());
     assert_eq!(roads(&gpkg), 10);
+}
+
+/// A row deleted and saved after a checkpoint comes back with its own id (#4884), and the restore
+/// names the layer whose file keeps the deletion.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_restored_checkpoint_keeps_row_ids_and_names_what_was_saved() {
+    let temp = Temp::new("checkpoint-save");
+    let gpkg = roads_gpkg(&temp.0);
+    let mut s = Session::new(crate::project::Project::default());
+    s.run("gpkg.addLayer", &json!({"path": gpkg, "table": "roads", "name": "R"})).unwrap();
+    let r = layer(&s, "R");
+    let ids = |s: &Session| s.map().layer(r).unwrap().dataset.features.iter().map(|f| f.id).collect::<Vec<_>>();
+    let before = ids(&s);
+    s.run("project.checkpoint", &json!({"name": "a"})).unwrap();
+    let delete = |s: &mut Session| {
+        s.run("select.rows", &json!({"layer": r, "rows": [0]})).unwrap();
+        s.run("edit.delete", &Value::Null).unwrap();
+    };
+    // Not saved yet: the row is still the file's, and mustn't come back as a new one.
+    delete(&mut s);
+    assert_eq!(s.run("project.restore", &json!({"name": "a"})).unwrap()["savedSince"], json!([]));
+    assert_eq!(ids(&s), before);
+    // Removing the layer and restoring in one script (shared transaction) still keeps row ids.
+    delete(&mut s);
+    let script = "layer.remove {\"layer\": \"R\"}\nproject.restore {\"name\": \"a\"}";
+    s.run("script.run", &json!({"script": script})).unwrap();
+    assert_eq!(ids(&s), before);
+    delete(&mut s);
+    s.run("gpkg.saveEdits", &json!({"layer": "R"})).unwrap();
+    let mark = s.notice_mark();
+    let out = s.run("project.restore", &json!({"name": "a"})).unwrap();
+    assert_eq!(out["savedSince"], json!(["R"]));
+    assert_eq!(ids(&s), before);
+    let said = s.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<_>>().join("\n");
+    assert!(said.contains("Saved or read again from their source since: R."), "{said}");
+    // A layer no longer there, or not yet there at the checkpoint, keeps what it saved too. The
+    // restored layer is from before a save, so it is added anew to save again.
+    s.run("layer.remove", &json!({"layer": "R"})).unwrap();
+    s.run("gpkg.addLayer", &json!({"path": gpkg, "table": "roads", "name": "R"})).unwrap();
+    let r = layer(&s, "R");
+    s.run("project.checkpoint", &json!({"name": "a"})).unwrap();
+    let delete = |s: &mut Session| {
+        s.run("select.rows", &json!({"layer": r, "rows": [0]})).unwrap();
+        s.run("edit.delete", &Value::Null).unwrap();
+    };
+    delete(&mut s);
+    s.run("gpkg.saveEdits", &json!({"layer": "R"})).unwrap();
+    s.run("layer.remove", &json!({"layer": "R"})).unwrap();
+    assert_eq!(s.run("project.restore", &json!({"name": "a"})).unwrap()["savedSince"], json!(["R"]));
+    s.run("layer.remove", &json!({"layer": "R"})).unwrap();
+    s.run("project.checkpoint", &json!({"name": "b"})).unwrap();
+    assert_eq!(s.run("project.restore", &json!({"name": "b"})).unwrap()["savedSince"], json!([]));
+    s.run("gpkg.addLayer", &json!({"path": gpkg, "table": "roads", "name": "Later"})).unwrap();
+    let later = layer(&s, "Later");
+    s.run("select.rows", &json!({"layer": later, "rows": [0]})).unwrap();
+    s.run("edit.delete", &Value::Null).unwrap();
+    s.run("gpkg.saveEdits", &json!({"layer": "Later"})).unwrap();
+    assert_eq!(s.run("project.restore", &json!({"name": "b"})).unwrap()["savedSince"], json!(["Later"]));
+}
+
+/// A home project whose map holds "areas" joined to the layer "census" by `code` (#4161).
+fn joined_home(temp: &Temp) -> Session {
+    let points = |key: &str, rows: [(i64, &str); 2]| {
+        let features: Vec<Value> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, (code, value))| {
+                json!({"type": "Feature", "properties": {"code": code, key: value}, "geometry": {"type": "Point", "coordinates": [i, 1]}})
+            })
+            .collect();
+        json!({"type": "FeatureCollection", "features": features}).to_string()
+    };
+    let mut s = Session::new(crate::Project::default());
+    s.path = Some(temp.0.join("home.rgis"));
+    for (name, text) in [("areas", points("kind", [(1, "a"), (2, "b")])), ("census", points("people", [(1, "120"), (2, "45")]))] {
+        s.run("layer.addDataText", &json!({"fileName": format!("{name}.geojson"), "text": text, "name": name})).unwrap();
+    }
+    s.run("layer.addJoin", &json!({"layer": "areas", "field": "code", "joinTable": "census"})).unwrap();
+    s
+}
+
+#[test]
+fn a_joined_field_is_no_edit_made_in_the_field() {
+    let temp = Temp::new("joined-unchanged");
+    let mut home = joined_home(&temp);
+    let (_, out) = package(&mut home, &json!({"name": "Crew", "extent": AREA})).unwrap();
+    let mut crew = phone(&temp, &out, "crew");
+    let areas = layer(&crew, "areas");
+    assert!(crew.map().layer(areas).unwrap().dataset.field_index("census.people").is_some(), "the join works on the phone");
+    let (done, said) = bring_back(&temp, &mut crew, &mut home, "crew");
+    for key in ["updated", "added", "deleted", "conflicts"] {
+        assert_eq!(done[key], 0, "{key}: {done} {said:?}");
+    }
+}
+
+#[test]
+fn a_joined_value_changed_at_home_leaves_a_field_deletion_to_apply() {
+    let temp = Temp::new("joined-delete");
+    let mut home = joined_home(&temp);
+    let (_, out) = package(&mut home, &json!({"name": "Crew", "extent": AREA})).unwrap();
+    let mut crew = phone(&temp, &out, "crew");
+    crew.run("select.rows", &json!({"layer": layer(&crew, "areas"), "rows": [0]})).unwrap();
+    crew.run("edit.delete", &Value::Null).unwrap();
+    let census = layer(&home, "census");
+    home.run("edit.enable", &json!({"on": true})).unwrap();
+    home.run("edit.setValue", &json!({"layer": census, "row": 0, "field": "people", "value": "500"})).unwrap();
+    let (done, said) = bring_back(&temp, &mut crew, &mut home, "crew");
+    assert_eq!((done["deleted"].as_u64(), done["conflicts"].as_u64()), (Some(1), Some(0)), "{done} {said:?}");
+    assert_eq!(home.map().layer(layer(&home, "areas")).unwrap().dataset.features.len(), 1);
+}
+
+#[test]
+fn an_offline_map_of_a_joined_layer_is_not_taken_for_unsynced() {
+    let temp = Temp::new("joined-offline");
+    let mut home = joined_home(&temp);
+    home.run("layer.addDataText", &json!({"fileName": "rates.csv", "text": "code,rate\n1,3\n2,4\n", "name": "rates"})).unwrap();
+    home.run("layer.addJoin", &json!({"layer": "areas", "field": "code", "joinTable": "rates"})).unwrap();
+    home.run("layer.addDataText", &json!({"fileName": "marks.csv", "text": "code,mark\n1,5\n", "name": "marks"})).unwrap();
+    home.run("layer.addJoin", &json!({"layer": "areas", "field": "code", "joinTable": "marks"})).unwrap();
+    let mark = home.notice_mark();
+    package(&mut home, &json!({"name": "Crew", "extent": AREA})).unwrap();
+    // One notice for every join left out, with how many.
+    let lost = "Fields of 2 join(s) aren't in the field package, as what they read isn't in it: areas (rates), areas (marks)";
+    let said: Vec<String> = home.notices_since(mark).iter().map(|n| n.text.to_string()).filter(|t| t.contains("join")).collect();
+    assert!(said.len() == 1 && said[0].contains(lost), "{said:?}");
+    home.run("offline.open", &json!({"name": "Crew"})).unwrap();
+    // The joined table changes after: the offline map's columns follow, the area's copy's don't.
+    home.run("edit.enable", &json!({"on": true})).unwrap();
+    home.run("edit.setValue", &json!({"table": "rates", "row": 0, "field": "rate", "value": 9})).unwrap();
+    package(&mut home, &Value::Null).unwrap();
 }

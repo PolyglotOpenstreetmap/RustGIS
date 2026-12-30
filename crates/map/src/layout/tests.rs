@@ -885,6 +885,7 @@ fn a_balanced_reliefs_colour_bar_is_its_flat_ground() {
             adapt: 0.0,
             z_adjust: None,
             tones: None,
+            rock_hachures: None,
         };
         let Some(ColorScale::Ramp { lo, hi, colors }) = color_scale(&rl) else { panic!("a ramp") };
         let colorizer = Colorizer::new(&rl.style, &r, None);
@@ -969,6 +970,7 @@ fn elements_add_hit_and_remove_with_surrounds() {
             more_extents: Vec::new(),
             extent_numbers: false,
             hide_graticule: false,
+            theme: None,
             border_color: FRAME_BORDER_COLOR,
             border_width: FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -1181,6 +1183,32 @@ fn scale_bar_and_grid_label_sizes_default_and_are_kept_in_range() {
     assert_eq!(layout_text_in_range(f64::INFINITY, GRID_LABEL_PT), GRID_LABEL_PT);
 }
 
+/// A picture's image past what the commands accept is dropped and counted, and a corner radius that
+/// is no size goes to square; what the commands give is kept (#2008).
+#[test]
+fn a_picture_too_large_and_a_radius_out_of_range_are_repaired() {
+    let most = crate::presentation::MAX_IMAGE;
+    for (length, dropped) in [(most, 0), (most + 1, 1)] {
+        let mut l = Layout::new("x", 100.0, 80.0);
+        l.add("p", (0.0, 0.0, 10.0, 10.0), ElementKind::picture("A".repeat(length), None));
+        let repairs = l.clamp();
+        assert_eq!(repairs, LayoutRepairs { pictures_dropped: dropped, ..LayoutRepairs::default() });
+        let ElementKind::Picture { image, .. } = &l.elements[0].kind else { panic!("a picture") };
+        assert_eq!(image.len(), if dropped > 0 { 0 } else { most });
+    }
+    for (radius, kept) in [(-5.0, 0.0), (f64::NAN, 0.0), (1e300, 50.0), (50.0, 50.0), (2.0, 2.0)] {
+        let mut l = Layout::new("x", 100.0, 80.0);
+        l.add(
+            "r",
+            (0.0, 0.0, 10.0, 10.0),
+            ElementKind::Rectangle { fill: Rgba::rgb(9, 9, 9), outline: Rgba::rgb(9, 9, 9), width: 1.0, radius, dash: Default::default() },
+        );
+        let adjusted = l.clamp().elements_adjusted;
+        let ElementKind::Rectangle { radius: now, .. } = &l.elements[0].kind else { panic!("a rectangle") };
+        assert_eq!((*now, adjusted), (kept, usize::from(radius != kept)));
+    }
+}
+
 #[test]
 fn hostile_layouts_are_repaired() {
     let text = r#"{"name":"x","width":1e300,"height":-5,"elements":[
@@ -1204,7 +1232,8 @@ fn hostile_layouts_are_repaired() {
             styles_unread: 0,
             halos_unread: 0,
             turns_dropped: 0,
-            fonts_unread: 0
+            fonts_unread: 0,
+            pictures_dropped: 0
         },
         "what changed is counted"
     );
@@ -1498,6 +1527,7 @@ fn mgrs_labels_need_a_wgs84_utm_zone() {
                 more_extents: Vec::new(),
                 extent_numbers: false,
                 hide_graticule: false,
+                theme: None,
                 border_color: FRAME_BORDER_COLOR,
                 border_width: FRAME_BORDER_WIDTH,
                 bearing: 0.0,
@@ -1714,7 +1744,7 @@ fn dashes_round_trip_and_old_layouts_keep_their_bytes() {
     let line = l.add(
         "Line",
         (10.0, 10.0, 60.0, 6.0),
-        ElementKind::Line { color: black, width: 1.0, dir: LineDir::Horizontal, head: LineHead::End, dash: None },
+        ElementKind::Line { color: black, width: 1.0, dir: LineDir::Horizontal, head: LineHead::End, dash: None, points: Vec::new() },
     );
     let rect =
         l.add("Box", (10.0, 30.0, 60.0, 30.0), ElementKind::Rectangle { fill: black, outline: black, width: 1.0, radius: 0.0, dash: None });
@@ -1890,6 +1920,116 @@ fn a_background_is_part_of_what_a_click_picks() {
     assert_eq!(l.hit(38.0, 45.0), Some(t));
     assert_eq!(l.hit(36.0, 45.0), None, "past the padding");
     assert_eq!(l.element(t).unwrap().background_box(), (37.0, 37.0, 26.0, 16.0));
+}
+
+/// An unrotated, unfilled rectangle that encloses elements beneath it (such as a page frame or
+/// neatline) lets clicks through to what lies inside while remaining selectable along its own
+/// border (#5858).
+#[test]
+fn unfilled_border_lets_clicks_through_to_enclosed_elements() {
+    let rect = |fill: Rgba| ElementKind::Rectangle { fill, outline: Rgba::rgb(0, 0, 0), width: 0.8, radius: 0.0, dash: None };
+    let hollow = || rect(Rgba::TRANSPARENT);
+    let map_frame = || ElementKind::MapFrame {
+        map: "Map".into(),
+        center: Coord::new(0.0, 0.0),
+        scale: 1e7,
+        shape: FrameShape::Rectangle,
+        grid: None,
+        grids: Vec::new(),
+        sections: Vec::new(),
+        extent_of: None,
+        extent_color: INDICATOR_COLOR,
+        extent_width: INDICATOR_WIDTH,
+        extent_fill: None,
+        more_extents: Vec::new(),
+        extent_numbers: false,
+        hide_graticule: false,
+        theme: None,
+        border_color: FRAME_BORDER_COLOR,
+        border_width: FRAME_BORDER_WIDTH,
+        bearing: 0.0,
+        pitch: 0.0,
+    };
+
+    // 1. Hollow border over a map frame and a surround lets clicks reach both, and stays pickable
+    // along its margin.
+    let mut l = Layout::new("Sheet", 200.0, 150.0);
+    let frame = l.add("Map Frame", (20.0, 20.0, 100.0, 80.0), map_frame());
+    let title = l.add("Title", (130.0, 25.0, 50.0, 12.0), ElementKind::text("World", 12.0, Rgba::rgb(0, 0, 0), true));
+    let border = l.add("Frame", (10.0, 10.0, 180.0, 130.0), hollow());
+    assert_eq!(l.hit(60.0, 60.0), Some(frame), "click inside map reaches map frame");
+    assert_eq!(l.hit(150.0, 30.0), Some(title), "click on enclosed surround reaches surround");
+    assert_eq!(l.hit(12.0, 60.0), Some(border), "click on border margin picks the border");
+
+    // 2. Filled rectangle, unfilled rectangle with a filled background, and rotated unfilled
+    // rectangle over a map frame still catch clicks.
+    let filled = l.add("Filled", (10.0, 10.0, 180.0, 130.0), rect(Rgba::new(255, 255, 255, 40)));
+    assert_eq!(l.hit(60.0, 60.0), Some(filled), "filled rectangle blocks clicks");
+    l.remove(filled);
+
+    let bg_border = l.add("BgBorder", (10.0, 10.0, 180.0, 130.0), hollow());
+    l.element_mut(bg_border).unwrap().background = Some(Background::filled(Rgba::new(255, 255, 255, 40)));
+    assert_eq!(l.hit(60.0, 60.0), Some(bg_border), "rectangle with filled background blocks clicks");
+    l.remove(bg_border);
+
+    let turned = l.add("Turned", (10.0, 10.0, 180.0, 130.0), hollow());
+    l.element_mut(turned).unwrap().set_rotation(15.0);
+    assert_eq!(l.hit(60.0, 60.0), Some(turned), "rotated unfilled rectangle blocks clicks");
+    l.remove(turned);
+
+    // 3. A small hollow rectangle inside a larger map frame still catches clicks.
+    let callout = l.add("Callout", (40.0, 40.0, 30.0, 20.0), hollow());
+    assert_eq!(l.hit(55.0, 50.0), Some(callout), "smaller hollow rectangle inside map catches clicks");
+    l.remove(callout);
+
+    // 4. Two identical-sized hollow rectangles keep top-element draw order.
+    let mut same = Layout::new("Same", 100.0, 100.0);
+    let r1 = same.add("R1", (10.0, 10.0, 50.0, 50.0), hollow());
+    let r2 = same.add("R2", (10.0, 10.0, 50.0, 50.0), hollow());
+    assert_eq!(same.hit(30.0, 30.0), Some(r2));
+    same.arrange(r1, Arrange::Front);
+    assert_eq!(same.hit(30.0, 30.0), Some(r1));
+
+    // 5. Full-page filled background [0] + map frame [1] + unfilled neatline [2].
+    let mut poster = Layout::new("Poster", 200.0, 150.0);
+    let bg = poster.add("Background", (0.0, 0.0, 200.0, 150.0), rect(Rgba::rgb(20, 30, 40)));
+    let pframe = poster.add("Map Frame", (20.0, 20.0, 160.0, 110.0), map_frame());
+    let neat = poster.add("Frame", (10.0, 10.0, 180.0, 130.0), hollow());
+    assert_eq!(poster.hit(100.0, 75.0), Some(pframe), "map over page background");
+    assert_eq!(poster.hit(15.0, 75.0), Some(neat), "neatline margin over page background");
+    assert_eq!(poster.hit(5.0, 75.0), Some(bg), "outside neatline hits page background");
+
+    // 6. A solid cover extending past the neatline still blocks the enclosed map beneath it.
+    let mut covered = Layout::new("Covered", 200.0, 150.0);
+    let cframe = covered.add("Map Frame", (20.0, 20.0, 100.0, 80.0), map_frame());
+    let _cover = covered.add("Cover", (50.0, 0.0, 150.0, 150.0), rect(Rgba::rgb(255, 0, 0)));
+    let cneat = covered.add("Frame", (10.0, 10.0, 180.0, 130.0), hollow());
+    assert_eq!(covered.hit(30.0, 60.0), Some(cframe), "uncovered part of map is reachable");
+    assert_eq!(covered.hit(80.0, 60.0), Some(cneat), "neatline does not click through non-enclosed solid cover to hidden map");
+
+    // 7. Nested double neatlines.
+    let mut nested = Layout::new("Nested", 200.0, 150.0);
+    let nframe = nested.add("Map Frame", (30.0, 30.0, 140.0, 90.0), map_frame());
+    let inner = nested.add("Inner", (20.0, 20.0, 160.0, 110.0), hollow());
+    let outer = nested.add("Outer", (10.0, 10.0, 180.0, 130.0), hollow());
+    assert_eq!(nested.hit(100.0, 75.0), Some(nframe));
+    assert_eq!(nested.hit(25.0, 75.0), Some(inner));
+    assert_eq!(nested.hit(15.0, 75.0), Some(outer));
+
+    // 8. Hidden map frame beneath an unfilled border is ignored.
+    let mut hidden = Layout::new("Hidden", 200.0, 150.0);
+    let hframe = hidden.add("Map Frame", (20.0, 20.0, 100.0, 80.0), map_frame());
+    hidden.element_mut(hframe).unwrap().visible = false;
+    let hborder = hidden.add("Frame", (10.0, 10.0, 180.0, 130.0), hollow());
+    assert_eq!(hidden.hit(60.0, 60.0), Some(hborder));
+
+    // 9. Padded or rotated inner element: enclosed only when its hit box fits inside the border.
+    let mut pad = Layout::new("Pad", 200.0, 150.0);
+    let t = pad.add("T", (15.0, 40.0, 20.0, 10.0), ElementKind::text("t", 12.0, Rgba::rgb(0, 0, 0), false));
+    let pborder = pad.add("Frame", (10.0, 10.0, 180.0, 130.0), hollow());
+    assert_eq!(pad.hit(20.0, 45.0), Some(t), "inner text inside border");
+    pad.element_mut(t).unwrap().background = Some(Background { padding: 8.0, ..Background::filled(Rgba::rgb(255, 255, 255)) });
+    assert_eq!(pad.hit(20.0, 45.0), Some(pborder), "padding extends past border so border stays on top");
 }
 
 /// A legend's, colorbar's, table's or chart's ink (#2257): none in a layout saved before it,
@@ -2384,9 +2524,9 @@ fn a_profile_keeps_to_its_frames_side() {
             assert!(!p.take_rect(odd, p.rect(odd)), "{side:?} at gap {gap}");
         }
     }
-    assert!(ProfileSide::Bottom.suits(SectionLine::Horizontal(Coord::new(0.0, 0.0))));
-    assert!(!ProfileSide::Left.suits(SectionLine::Horizontal(Coord::new(0.0, 0.0))));
-    assert_eq!(ProfileSide::default_for(SectionLine::Vertical(Coord::new(0.0, 0.0))), ProfileSide::Right);
+    assert!(ProfileSide::Bottom.suits(&SectionLine::Horizontal(Coord::new(0.0, 0.0))));
+    assert!(!ProfileSide::Left.suits(&SectionLine::Horizontal(Coord::new(0.0, 0.0))));
+    assert_eq!(ProfileSide::default_for(&SectionLine::Vertical(Coord::new(0.0, 0.0))), ProfileSide::Right);
     // On the page, it follows its frame.
     let mut l = Layout::new("L", 297.0, 210.0);
     let f = l.add(
@@ -2407,6 +2547,7 @@ fn a_profile_keeps_to_its_frames_side() {
             more_extents: Vec::new(),
             extent_numbers: false,
             hide_graticule: false,
+            theme: None,
             border_color: FRAME_BORDER_COLOR,
             border_width: FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -3376,12 +3517,12 @@ fn legend_class_details_save_only_when_set_and_load_into_range() {
     use serde_json::json;
     let plain = r#"{"Legend":{"frame":1,"title":"L","all_classes":false,"hide_other":false}}"#;
     let titled = r#"{"Legend":{"frame":1,"title":"L","all_classes":false,"hide_other":false,"class_details":{"a":{"x":{"title":"T"}}}}}"#;
-    let coded =
-        r#"{"Legend":{"frame":1,"title":"L","all_classes":false,"hide_other":false,"class_details":{"a":{"x":{"code":"Q","text":"t"}}}}}"#;
-    for (text, needs) in [(plain, (false, false)), (titled, (true, false)), (coded, (true, true))] {
+    let coded = titled.replace("title\":\"T", "code\":\"Q");
+    let texted = titled.replace("title\":\"T", "text\":\"t");
+    for (text, needs) in [(plain, false), (titled, true), (&coded, true), (&texted, true)] {
         let k: ElementKind = serde_json::from_str(text).unwrap();
         assert_eq!(serde_json::to_string(&k).unwrap(), text);
-        assert_eq!((k.legend_details_classes(), k.legend_has_class_texts()), needs);
+        assert_eq!(k.legend_details_classes(), needs);
     }
     let load = |given: &serde_json::Value| {
         let frame = json!({"id": 1, "name": "f", "x": 0, "y": 0, "w": 100, "h": 100,
@@ -3576,4 +3717,138 @@ fn placing_a_frame_notes_no_conversion() {
     assert_eq!(take_converted(), Vec::<String>::new());
     assert!(map.to_map(at).is_some());
     assert!(!take_converted().is_empty(), "a conversion that places data is noted");
+}
+
+/// How near `line` comes to `p`, at its corners.
+fn nearest(line: &[(f64, f64)], p: (f64, f64)) -> f64 {
+    line.iter().map(|q| (q.0 - p.0).hypot(q.1 - p.1)).fold(f64::INFINITY, f64::min)
+}
+
+/// A line's curve goes through each of its points, in the box it gives, and its heads point the way
+/// it runs at its ends (#5199).
+#[test]
+fn a_curve_goes_through_its_points_and_its_heads_follow_it() {
+    let points = [(20.0, 60.0), (45.0, 30.0), (80.0, 40.0)];
+    let (r, across) = curve_box(&points);
+    let c = curve_drawn(&across, r, 1.0, 1.0, LineHead::None);
+    for p in points {
+        assert!(nearest(&c.shaft, p) < 1e-6, "{p:?} is {} mm off", nearest(&c.shaft, p));
+    }
+    // The curve rises past the middle point's top, and the box holds all of it.
+    assert!(r.1 < 30.0 && r.1 > 25.0, "{r:?}");
+    assert!(c.shaft.iter().all(|p| p.0 >= r.0 - 1e-6 && p.0 <= r.0 + r.2 + 1e-6 && p.1 >= r.1 - 1e-6 && p.1 <= r.1 + r.3 + 1e-6));
+    assert!(c.heads.is_empty() && c.head_len == 0.0);
+
+    let both = curve_drawn(&across, r, 1.0, 1.0, LineHead::Both);
+    let whole = &c.shaft;
+    let ends = [(whole[0], whole[1]), (whole[whole.len() - 1], whole[whole.len() - 2])];
+    for ((tip, way), (end, before)) in both.heads.iter().zip(ends) {
+        assert!((tip.0 - end.0).hypot(tip.1 - end.1) < 1e-9, "a tip is on the curve's end");
+        let (dx, dy) = (end.0 - before.0, end.1 - before.1);
+        assert!((way.0 * dx + way.1 * dy) / dx.hypot(dy) > 0.999, "{way:?} runs along ({dx}, {dy})");
+        assert!(nearest(&both.shaft, end) > both.head_len * 0.7, "the shaft stops inside the head");
+    }
+    assert_eq!(both.heads.len(), 2);
+    // The end's head runs down the page, though the last two points rise less than that from the first.
+    assert!(both.heads[1].1.1 > 0.3, "{:?}", both.heads[1]);
+
+    // Two points are a straight line; a level one has a box to pick it up by.
+    let (r, across) = curve_box(&[(10.0, 20.0), (50.0, 20.0)]);
+    assert_eq!(r, (10.0, 17.0, 40.0, LINE_BOX_MM));
+    assert_eq!(across, [(0.0, 0.5), (1.0, 0.5)]);
+    assert!(curve_drawn(&across, r, 1.0, 1.0, LineHead::End).shaft.iter().all(|p| (p.1 - 20.0).abs() < 1e-9));
+}
+
+/// A file's points outside what a command gives are held to it, and said as cut (#5199).
+#[test]
+fn a_files_curve_points_are_held_to_their_limits() {
+    let read = |points: Vec<(f64, f64)>| {
+        let mut l = Layout::new("Layout", 100.0, 80.0);
+        let kind =
+            ElementKind::Line { color: Rgba::rgb(0, 0, 0), width: 1.0, dir: LineDir::Falling, head: LineHead::None, dash: None, points };
+        let id = l.add("Line", (10.0, 10.0, 40.0, 30.0), kind);
+        let cut = l.clamp().elements_cut;
+        let Some(ElementKind::Line { points, .. }) = l.element(id).map(|e| e.kind.clone()) else { panic!("a line") };
+        (points, cut)
+    };
+    let good = vec![(0.0, 1.0), (0.5, 0.0), (1.0, 1.0)];
+    assert_eq!(read(good.clone()), (good, 0));
+    assert_eq!(read(vec![(0.0, 0.0), (0.0, 0.0), (f64::NAN, 0.0), (3.0, 1.0)]), (vec![(0.0, 0.0), (1.0, 1.0)], 1));
+    assert_eq!(read(vec![(0.2, 0.2); 5]).0, [], "one place is no curve");
+    assert_eq!(read((0..40).map(|i| (f64::from(i) / 40.0, 0.5)).collect()).0.len(), LINE_POINTS.1);
+}
+
+/// Points a file's curve lost or had moved leave a box fitted to what is left, each kept point where
+/// it was on the page, so a later size change doesn't move them (#6011).
+#[test]
+fn a_cut_curve_gets_the_box_of_the_points_kept() {
+    let points: Vec<_> = (0..=LINE_POINTS.1).map(|i| (i as f64 / LINE_POINTS.1 as f64, 0.5)).collect();
+    let mut l = Layout::new("Layout", 100.0, 80.0);
+    let kind = ElementKind::Line { color: Rgba::rgb(0, 0, 0), width: 1.0, dir: LineDir::Falling, head: LineHead::None, dash: None, points };
+    let id = l.add("Line", (10.0, 10.0, 64.0, 30.0), kind);
+    assert_eq!(l.clamp().elements_cut, 1);
+    let e = l.element(id).unwrap();
+    let ElementKind::Line { points, .. } = &e.kind else { panic!("a line") };
+    let placed: Vec<_> = points.iter().map(|(u, v)| (e.x + u * e.w, e.y + v * e.h)).collect();
+    assert_eq!(placed.len(), LINE_POINTS.1);
+    for (i, p) in placed.iter().enumerate() {
+        assert!((p.0 - (10.0 + 2.0 * i as f64)).abs() < 1e-9 && (p.1 - 25.0).abs() < 1e-9, "{i}: {p:?}");
+    }
+    assert!((e.w - 62.0).abs() < 1e-9 && (e.h - LINE_BOX_MM).abs() < 1e-9, "{} x {}", e.w, e.h);
+    // Read again, nothing more changes.
+    assert_eq!(l.clamp().elements_cut, 0);
+}
+
+/// When the refitted box of a cut curve starts past +5000 mm, the box is clamped first and widened
+/// to still hold the kept points at their page positions, with fractions computed from that stored
+/// box (#6011).
+#[test]
+fn a_cut_curve_past_page_limit_keeps_its_points_on_the_clamped_box() {
+    for (rect, expected_w, expected_xs) in
+        [((4990.0, 10.0, 40.0, 30.0), 30.0, [5010.0, 5030.0]), ((4000.0, 10.0, 5000.0, 30.0), 4000.0, [6500.0, 9000.0])]
+    {
+        let mut l = Layout::new("Layout", 100.0, 80.0);
+        let kind = ElementKind::Line {
+            color: Rgba::rgb(0, 0, 0),
+            width: 1.0,
+            dir: LineDir::Falling,
+            head: LineHead::None,
+            dash: None,
+            points: vec![(0.5, 0.5), (0.5, 0.5), (1.0, 0.5)],
+        };
+        let id = l.add("Line", rect, kind);
+        assert_eq!(l.clamp().elements_cut, 1);
+        let e = l.element(id).unwrap();
+        let ElementKind::Line { points, .. } = &e.kind else { panic!("a line") };
+        assert!((e.x - 5000.0).abs() < 1e-9, "x = {}", e.x);
+        assert!((e.w - expected_w).abs() < 1e-9, "w = {} != {expected_w}", e.w);
+        assert_eq!(points.len(), 2);
+        let placed: Vec<_> = points.iter().map(|(u, v)| (e.x + u * e.w, e.y + v * e.h)).collect();
+        for (got, want_x) in placed.iter().zip(expected_xs) {
+            assert!((got.0 - want_x).abs() < 1e-9 && (got.1 - 25.0).abs() < 1e-9, "{got:?} != ({want_x}, 25.0)");
+        }
+        assert_eq!(l.clamp().elements_cut, 0);
+    }
+}
+
+/// If refitting a cut curve would expand the box so far that kept points collapse below the
+/// duplicate threshold, the original sanitized box and kept points stay intact (#6011).
+#[test]
+fn a_tiny_cut_curve_does_not_collapse_into_an_expanded_straight_line() {
+    let mut l = Layout::new("Layout", 100.0, 80.0);
+    let kind = ElementKind::Line {
+        color: Rgba::rgb(0, 0, 0),
+        width: 1.0,
+        dir: LineDir::Falling,
+        head: LineHead::None,
+        dash: None,
+        points: vec![(0.0, 0.0), (0.0, 0.0), (1e-8, 0.0)],
+    };
+    let id = l.add("Line", (10.0, 10.0, MIN_ELEMENT_MM, MIN_ELEMENT_MM), kind);
+    assert_eq!(l.clamp().elements_cut, 1);
+    let e = l.element(id).unwrap();
+    let ElementKind::Line { points, .. } = &e.kind else { panic!("a line") };
+    assert_eq!((e.x, e.y, e.w, e.h), (10.0, 10.0, MIN_ELEMENT_MM, MIN_ELEMENT_MM));
+    assert_eq!(points.as_slice(), [(0.0, 0.0), (1e-8, 0.0)]);
+    assert_eq!(l.clamp().elements_cut, 0);
 }

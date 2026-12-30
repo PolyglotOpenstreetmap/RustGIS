@@ -4,7 +4,7 @@
 //! Conforms to RustGIS zero-panic architecture: bounded allocations, typed error handling,
 //! preservation of target ordering, schema preservation, and deterministic collision handling.
 
-use rustgis_data::{Dataset, Field, FieldType, Value, ValueRef};
+use rustgis_data::{Dataset, Field, FieldType, Value, ValueRef, Zone};
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -42,6 +42,10 @@ pub enum JoinKey {
     FloatBits(u64),
     /// A date-time's instant, in microseconds since 1970 UTC, under [`KeyComparison::Instant`].
     Instant(i64),
+    /// A clock time that clocks in its field's zone skip, and the moment it is taken as (which tells
+    /// two zones apart), in microseconds since 1970. It equals only the same clock time in that
+    /// zone, never the hour after it.
+    Skipped(i64, i64),
 }
 
 impl JoinKey {
@@ -75,11 +79,16 @@ impl JoinKey {
 
     /// Extracts a [`JoinKey`] for the given comparison: under [`KeyComparison::NumberAsText`] a
     /// whole number is written out in full (`47157000100`, `-5`), so it equals the same digits as text.
-    pub(crate) fn from_value_compared<'a>(v: impl Into<ValueRef<'a>>, comparison: KeyComparison) -> Option<Self> {
+    /// Under [`KeyComparison::Instant`], a date-time without a zone is in `zone`, its field's; one
+    /// that clocks skip there is [`JoinKey::Skipped`].
+    pub(crate) fn from_value_compared<'a>(v: impl Into<ValueRef<'a>>, comparison: KeyComparison, zone: Option<Zone>) -> Option<Self> {
         let v = v.into();
         match (comparison, Self::from_value(v)?) {
             (KeyComparison::NumberAsText, JoinKey::Int(i)) => Some(JoinKey::Text(i.to_string())),
-            (KeyComparison::Instant, _) => v.temporal_key().map(JoinKey::Instant),
+            (KeyComparison::Instant, _) => v.same_moment_key(zone).map(|m| match m.skipped {
+                Some(wall) => JoinKey::Skipped(wall, m.at),
+                None => JoinKey::Instant(m.at),
+            }),
             (_, key) => Some(key),
         }
     }
@@ -92,6 +101,7 @@ impl JoinKey {
             JoinKey::Bool(b) => b.to_string(),
             JoinKey::FloatBits(bits) => f64::from_bits(*bits).to_string(),
             JoinKey::Instant(us) => rustgis_data::DateTime::with_offset(*us, 0).map_or_else(|| us.to_string(), |t| t.to_string()),
+            JoinKey::Skipped(us, _) => rustgis_data::DateTime::local(*us).map_or_else(|| us.to_string(), |t| t.to_string()),
         }
     }
 }
@@ -503,6 +513,30 @@ pub(crate) fn join_field_prepared(
     keys: ResolvedKeys,
     progress: JoinProgress,
 ) -> Result<(Dataset, JoinFieldReport), String> {
+    let joined = join_rows(target, source, opts, keys, progress, u64::MAX)?;
+    joined.map(|(out, report, _)| (out, report)).map_err(|bytes| format!("the joined text needs {bytes} bytes"))
+}
+
+/// What [`join_field_within`] gives: the joined data, its report and the bytes of text copied, or
+/// as `Err` the bytes of text the keys, or they and the matches, hold, more than the room for them.
+pub type Within = Result<(Dataset, JoinFieldReport, u64), u64>;
+
+/// [`join_field`] with at most `room` bytes of text to hold, in the index of the source's keys and
+/// copied to the matched rows: past that no column is made.
+pub fn join_field_within(target: &Dataset, source: &Dataset, opts: &JoinFieldOptions<'_>, room: u64) -> Result<Within, String> {
+    let keys = ResolvedKeys::resolve(target, source, opts.target_field, opts.join_field)?;
+    join_rows(target, source, opts, keys, JoinProgress::Start, room)
+}
+
+/// The join itself, for [`join_field_prepared`] and [`join_field_within`].
+fn join_rows(
+    target: &Dataset,
+    source: &Dataset,
+    opts: &JoinFieldOptions<'_>,
+    keys: ResolvedKeys,
+    progress: JoinProgress,
+    room: u64,
+) -> Result<Within, String> {
     let ResolvedKeys { target_key_idx, source_key_idx, comparison } = keys;
 
     // 1. Resolve which source fields to transfer
@@ -530,7 +564,7 @@ pub(crate) fn join_field_prepared(
     // 2. Build output schema with deterministic collision handling
     let mut out = Dataset::new(opts.output_name.clone(), target.geometry_type, target.fields.clone());
     out.crs = target.crs;
-    out.crs_incomplete = target.crs_incomplete;
+    (out.crs_incomplete, out.zm_dropped) = (target.crs_incomplete, target.zm_dropped);
     out.polygon_on_left = target.polygon_on_left;
     out.windowed = false;
 
@@ -549,11 +583,12 @@ pub(crate) fn join_field_prepared(
         let src_field = source.fields.get(src_idx).ok_or_else(|| "invalid source field index".to_string())?;
         let proposed = if opts.prefix.is_empty() { src_field.name.clone() } else { format!("{}{}", opts.prefix, src_field.name) };
         let unique_name = make_unique_field(&out.fields, &proposed);
+        // The rest of the field, a date-time's zone included, goes with its values.
         let alias = match &src_field.alias {
             Some(a) if unique_name == proposed => Some(a.clone()),
             _ => None,
         };
-        out.fields.push(Field { name: unique_name, ty: src_field.ty, alias });
+        out.fields.push(Field { name: unique_name, alias, ..src_field.clone() });
     }
 
     // 3. Index source records: Map JoinKey -> source feature index
@@ -561,13 +596,38 @@ pub(crate) fn join_field_prepared(
         crate::control::begin(keys.work(target.features.len(), source.features.len()));
     }
     crate::control::check()?;
+    let (target_zone, source_zone) = (target.zone_of(target_key_idx), source.zone_of(source_key_idx));
+    // The index holds each source key's text, that of a number matched as text among them, however
+    // few rows the target has: counted before it is built.
+    let mut key_text = 0u64;
+    if room < u64::MAX {
+        for (n, row) in source.features.rows().enumerate() {
+            if n % 4096 == 4095 {
+                crate::control::check()?;
+            }
+            key_text = key_text.saturating_add(match row.value(source_key_idx) {
+                // And again without its leading zeros, where numbers are matched as text.
+                ValueRef::Text(text) => {
+                    let again = (comparison == KeyComparison::NumberAsText).then(|| without_leading_zeros(text)).flatten();
+                    (text.len() + again.map_or(0, str::len)) as u64
+                }
+                value => match JoinKey::from_value_compared(value, comparison, source_zone) {
+                    Some(JoinKey::Text(text)) => text.len() as u64,
+                    _ => 0,
+                },
+            });
+        }
+        if key_text > room {
+            return Ok(Err(key_text));
+        }
+    }
     let mut source_index: HashMap<JoinKey, usize> = HashMap::with_capacity(source.features.len());
     let mut duplicate_count = 0usize;
 
     for (s_idx, s_feat) in source.features.rows().enumerate() {
         crate::control::check()?;
         let val = s_feat.value(source_key_idx);
-        if let Some(key) = JoinKey::from_value_compared(val, comparison) {
+        if let Some(key) = JoinKey::from_value_compared(val, comparison, source_zone) {
             match source_index.entry(key) {
                 std::collections::hash_map::Entry::Occupied(mut occ) => {
                     duplicate_count += 1;
@@ -621,9 +681,8 @@ pub(crate) fn join_field_prepared(
     // 6. Join records into target
     let target_len = target.features.len();
     let mut matched_records = 0usize;
-    // The joined fields as new columns beside the target's, which the output shares (#2431): only
-    // the new columns are new memory.
-    let mut joined: Vec<Vec<Value>> = transfer_indices.iter().map(|_| Vec::with_capacity(target_len)).collect();
+    // The source row each target row matched; no value is copied until all are.
+    let mut matches: Vec<Option<usize>> = Vec::with_capacity(target_len);
 
     let excess_columns = target.features.width() > target.fields.len();
     for (t_idx, t_feat) in target.features.rows().enumerate() {
@@ -638,7 +697,7 @@ pub(crate) fn join_field_prepared(
         }
 
         let t_val = t_feat.value(target_key_idx);
-        let t_key = JoinKey::from_value_compared(t_val, comparison);
+        let t_key = JoinKey::from_value_compared(t_val, comparison, target_zone);
         let matching_s_idx = t_key.as_ref().and_then(|k| source_index.get(k).copied());
         if matching_s_idx.is_none()
             && comparison == KeyComparison::NumberAsText
@@ -685,9 +744,7 @@ pub(crate) fn join_field_prepared(
                 }
             }
         }
-        for (column, &src_field_idx) in joined.iter_mut().zip(&transfer_indices) {
-            column.push(s_feat.map(|f| f.value(src_field_idx)).map_or(Value::Null, ValueRef::to_value));
-        }
+        matches.push(matching_s_idx.filter(|_| s_feat.is_some()));
         crate::control::advance(1);
     }
 
@@ -707,7 +764,7 @@ pub(crate) fn join_field_prepared(
         }
         crate::control::advance(1);
         let val = s_feat.value(source_key_idx);
-        let first = JoinKey::from_value_compared(val, comparison).and_then(|k| source_index.get(&k).copied());
+        let first = JoinKey::from_value_compared(val, comparison, source_zone).and_then(|k| source_index.get(&k).copied());
         if first.is_some_and(|first| source_matched.get(first).copied().unwrap_or(false)) {
             continue;
         }
@@ -747,6 +804,38 @@ pub(crate) fn join_field_prepared(
         }
     }
 
+    // Text is the value that takes more than its own place, and many rows can copy one long text:
+    // counted before any is copied.
+    let mut text = 0u64;
+    if room < u64::MAX {
+        for (n, matched) in matches.iter().enumerate() {
+            if n % 4096 == 4095 {
+                crate::control::check()?;
+            }
+            let Some(row) = matched.and_then(|s_idx| source.features.row(s_idx)) else { continue };
+            for &src_field_idx in &transfer_indices {
+                if let ValueRef::Text(s) = row.value(src_field_idx) {
+                    text = text.saturating_add(s.len() as u64);
+                }
+            }
+        }
+        if text > room - key_text {
+            return Ok(Err(key_text.saturating_add(text)));
+        }
+    }
+    // The joined fields as new columns beside the target's, which the output shares (#2431): only
+    // the new columns are new memory.
+    let mut joined: Vec<Vec<Value>> = transfer_indices.iter().map(|_| Vec::with_capacity(target_len)).collect();
+    for (n, matched) in matches.iter().enumerate() {
+        if n % 4096 == 4095 {
+            crate::control::check()?;
+        }
+        let row = matched.and_then(|s_idx| source.features.row(s_idx));
+        for (column, &src_field_idx) in joined.iter_mut().zip(&transfer_indices) {
+            column.push(row.map(|f| f.value(src_field_idx)).map_or(Value::Null, ValueRef::to_value));
+        }
+    }
+
     let mut features = target.features.clone();
     // Rows can hold fewer values than the schema has fields: pad so joined values line up.
     features.fit_values(target.fields.len());
@@ -774,7 +863,7 @@ pub(crate) fn join_field_prepared(
         near_miss_join_unexamined,
     };
 
-    Ok((out, report))
+    Ok(Ok((out, report, text)))
 }
 
 #[cfg(test)]
@@ -1077,6 +1166,27 @@ mod tests {
         assert_eq!(out.features[0].attrs[0], Value::Int(47157000200));
     }
 
+    /// The index holds each source key's text, numbers matched as text and a padded code's digits
+    /// among them: counted against the room, however few rows the target has.
+    #[test]
+    fn test_key_text_counts_against_the_room() {
+        let within = |target: Value, ty, keys: [Value; 2], key_ty, room| {
+            let target = make_table("target", vec![("GEOID", ty)], vec![vec![target]]);
+            let rows = keys.into_iter().map(|key| vec![key, Value::Int(1)]).collect();
+            let source = make_table("source", vec![("GEOID", key_ty), ("n", FieldType::Integer)], rows);
+            join_field_within(&target, &source, &key_opts(DuplicateStrategy::First), room).unwrap().map(|_| ())
+        };
+        // Numbers matched as text, 3 digits each.
+        let numbers = || [Value::Int(100), Value::Int(200)];
+        let none = || Value::Text("x".into());
+        assert_eq!(within(none(), FieldType::Text, numbers(), FieldType::Integer, 5), Err(6));
+        assert_eq!(within(none(), FieldType::Text, numbers(), FieldType::Integer, 6), Ok(()));
+        // Text codes, and again without their leading zeros.
+        let codes = || [Value::Text("007".into()), Value::Text("010".into())];
+        assert_eq!(within(Value::Int(1), FieldType::Integer, codes(), FieldType::Text, 8), Err(9));
+        assert_eq!(within(Value::Int(1), FieldType::Integer, codes(), FieldType::Text, 9), Ok(()));
+    }
+
     #[test]
     fn test_number_as_text_is_exact() {
         let target = make_table(
@@ -1279,6 +1389,51 @@ mod tests {
         assert_eq!(JoinKey::Instant(0).display(), "1970-01-01T00:00:00Z");
     }
 
+    /// Keys without a zone are in their own field's, and the fields a join adds keep theirs.
+    #[test]
+    fn date_time_keys_match_in_their_fields_zones() {
+        let t = |s: &str| Value::parse(s, FieldType::DateTime);
+        let matched = |(a, a_zone): (&str, Option<&str>), (b, b_zone): (&str, Option<&str>)| {
+            let mut target = make_table("target", vec![("GEOID", FieldType::DateTime)], vec![vec![t(a)]]);
+            target.fields[0].zone = a_zone.and_then(Zone::find);
+            let mut source =
+                make_table("source", vec![("GEOID", FieldType::DateTime), ("at", FieldType::DateTime)], vec![vec![t(b), t(b)]]);
+            for f in &mut source.fields {
+                f.zone = b_zone.and_then(Zone::find);
+            }
+            let (out, report) = join_field(&target, &source, &key_opts(DuplicateStrategy::First)).unwrap();
+            assert_eq!(out.fields[1].zone, b_zone.and_then(Zone::find));
+            report.matched_records == 1
+        };
+        let (chicago, tokyo) = (Some("America/Chicago"), Some("Asia/Tokyo"));
+        assert!(matched(("2026-03-05T14:30:00", chicago), ("2026-03-05T20:30:00Z", None)));
+        assert!(matched(("2026-03-05T20:30:00", None), ("2026-03-05T14:30:00", chicago)));
+        assert!(matched(("2026-03-05T14:30:00", chicago), ("2026-03-06T05:30:00", tokyo)));
+        assert!(!matched(("2026-03-05T14:30:00", chicago), ("2026-03-05T14:30:00Z", None)));
+        assert!(matched(("2026-03-05T14:30:00", None), ("2026-03-05T14:30:00Z", None)));
+        // Both in one zone, they match as they read: a skipped time isn't the hour after it.
+        assert!(matched(("2026-03-08T02:30:00", chicago), ("2026-03-08T02:30:00", chicago)));
+        assert!(!matched(("2026-03-08T02:30:00", chicago), ("2026-03-08T03:30:00", chicago)));
+        // Another name of the zone is the zone; another zone that skips the same time isn't.
+        assert!(matched(("2026-03-08T02:30:00", chicago), ("2026-03-08T02:30:00", Some("US/Central"))));
+        assert!(!matched(("2026-03-08T02:30:00", chicago), ("2026-03-08T02:30:00", Some("America/New_York"))));
+    }
+
+    /// A record with an offset doesn't change which of the others match: 02:00, which clocks skip
+    /// that day, isn't 03:00.
+    #[test]
+    fn a_time_with_an_offset_does_not_change_how_the_others_match() {
+        let t = |s: &str| Value::parse(s, FieldType::DateTime);
+        let mut target = make_table("target", vec![("GEOID", FieldType::DateTime)], vec![vec![t("2026-03-08T02:00:00")]]);
+        let rows = vec![vec![t("2026-03-08T03:00:00"), Value::Int(1)], vec![t("2026-03-09T00:00:00Z"), Value::Int(2)]];
+        let mut source = make_table("source", vec![("GEOID", FieldType::DateTime), ("n", FieldType::Integer)], rows);
+        for ds in [&mut target, &mut source] {
+            ds.fields[0].zone = Zone::find("America/Chicago");
+        }
+        let (_, report) = join_field(&target, &source, &key_opts(DuplicateStrategy::First)).unwrap();
+        assert_eq!(report.matched_records, 0);
+    }
+
     #[test]
     fn test_date_key_matches_its_iso_text() {
         let target = make_table("target", vec![("GEOID", FieldType::Date)], vec![vec![Value::parse("2026-03-05", FieldType::Date)]]);
@@ -1390,8 +1545,8 @@ mod tests {
         let (out, _) = join_field(&target, &source, &key_opts(DuplicateStrategy::First)).unwrap();
         assert_eq!(out.features[0].attrs[1], Value::Null);
         assert_eq!(out.features[1].attrs[1], Value::Text("hit".into()));
-        assert_eq!(JoinKey::from_value_compared(&Value::Int(5), KeyComparison::Exact), Some(JoinKey::Int(5)));
-        assert_eq!(JoinKey::from_value_compared(&Value::Null, KeyComparison::NumberAsText), None);
+        assert_eq!(JoinKey::from_value_compared(&Value::Int(5), KeyComparison::Exact, None), Some(JoinKey::Int(5)));
+        assert_eq!(JoinKey::from_value_compared(&Value::Null, KeyComparison::NumberAsText, None), None);
     }
 
     #[test]
@@ -1510,7 +1665,7 @@ mod tests {
             GeometryType::None,
             vec![
                 Field::new("id", FieldType::Integer),
-                Field { name: "cost".to_string(), ty: FieldType::Double, alias: Some("Estimated Cost ($)".to_string()) },
+                Field { name: "cost".to_string(), ty: FieldType::Double, alias: Some("Estimated Cost ($)".to_string()), zone: None },
             ],
         );
         source.push(None, vec![Value::Int(1), Value::Float(49.99)]);
@@ -1682,7 +1837,7 @@ mod tests {
             GeometryType::None,
             vec![
                 Field::new("id", FieldType::Integer),
-                Field { name: "cost".to_string(), ty: FieldType::Double, alias: Some("Existing Cost".to_string()) },
+                Field { name: "cost".to_string(), ty: FieldType::Double, alias: Some("Existing Cost".to_string()), zone: None },
             ],
         );
         target.push(None, vec![Value::Int(1), Value::Float(10.0)]);
@@ -1692,7 +1847,7 @@ mod tests {
             GeometryType::None,
             vec![
                 Field::new("id", FieldType::Integer),
-                Field { name: "cost".to_string(), ty: FieldType::Double, alias: Some("Source Cost".to_string()) },
+                Field { name: "cost".to_string(), ty: FieldType::Double, alias: Some("Source Cost".to_string()), zone: None },
             ],
         );
         source.push(None, vec![Value::Int(1), Value::Float(20.0)]);

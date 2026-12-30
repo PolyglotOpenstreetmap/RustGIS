@@ -35,9 +35,13 @@ pub struct ExportJob {
     writes: Option<String>,
     /// Export Table's replayable parameters and active layer, captured before it runs.
     table_step: Option<TableStep>,
+    /// The map that asked for the archive, and whether to add it as an overlay.
+    extract_after: Option<(crate::dialogs::MapOwner, bool)>,
     /// A Download as mosaic or as point cloud request, until the download lands. Kept here rather
     /// than in the replaceable STAC pane state.
     list_after: Option<(MosaicFor, crate::stacui::ListFor)>,
+    /// The PDF of a layout or map to print, opened once it is written ([`print_after_export`]).
+    print: Option<std::path::PathBuf>,
 }
 
 /// The project ([`rustgis_engine::Session::opened`]) and the map (`instance_id`) a Download as
@@ -228,8 +232,34 @@ pub fn start(app: &mut RustGisApp, command: &'static str, p: Value) -> Result<Va
             *out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ExportDone { wrote, write, list_hash });
         })
         .map_err(|e| e.to_string())?;
-    app.export_job = Some(ExportJob { started, command, name, control, slot, writes, table_step, list_after: None });
+    app.export_job =
+        Some(ExportJob { started, command, name, control, slot, writes, table_step, list_after: None, extract_after: None, print: None });
     Ok(json!({"started": name}))
+}
+
+/// Cancel may arrive after the write was committed, before the next frame.
+fn land_extract(app: &mut RustGisApp, owner: crate::dialogs::MapOwner, overlay: bool, answer: &Value, cancelled: bool) {
+    if cancelled {
+        app.session.notify(tl!("The extract was saved but not added because the operation was cancelled."), false);
+    } else {
+        add_extract_after(app, owner, overlay, answer);
+    }
+}
+
+/// A user choice in the dialog, not a side effect of the export command.
+/// The ordinary Add gives the file its own Undo step.
+pub(crate) fn add_extract_after(app: &mut RustGisApp, owner: crate::dialogs::MapOwner, overlay: bool, answer: &Value) {
+    if let Some(job) = &mut app.export_job
+        && job.command == "map.extractTiles"
+    {
+        job.extract_after = Some((owner, overlay));
+    } else if owner.in_view(&app.session) {
+        // The writer resolved a project-relative path or ~. Add its actual file, not the text the user entered.
+        // `run` already reports a refusal through `command_failed`.
+        let _ = app.run("map.addTiles", json!({"url":answer.get("path"),"kind":"pmtiles","overlay":overlay}));
+    } else {
+        app.session.notify(tl!("The extract was saved but not added because the map changed."), false);
+    }
 }
 
 /// Marks an admitted STAC download as Download as mosaic or as point cloud, asked for in `to`. An
@@ -248,6 +278,51 @@ pub(crate) fn add_list_after_download(app: &mut RustGisApp, answer: &Value, to: 
     } else {
         missing_list_notice(app, kind);
     }
+}
+
+/// Prints layout `li`, called `name`: its PDF is written on another thread, then opened in the
+/// system's viewer, which owns the printers.
+pub(crate) fn print_layout(app: &mut RustGisApp, li: usize, name: &str) -> Result<Value, String> {
+    let georeference = app.ui.pdf_georeference;
+    print(app, "layout.export", name, json!({"layout": li, "dpi": 300, "georeference": georeference}))
+}
+
+/// [`print_layout`] for the map view, called `name`.
+pub(crate) fn print_map(app: &mut RustGisApp, name: &str) -> Result<Value, String> {
+    print(app, "share.exportMap", name, json!({"dpi": 300}))
+}
+
+fn print(app: &mut RustGisApp, command: &'static str, name: &str, mut p: Value) -> Result<Value, String> {
+    // Before an earlier print's folder, which may still be written, is removed.
+    if let Err(e) = idle(app) {
+        app.session.notify(e.clone(), true);
+        return Err(e);
+    }
+    let safe: String = name.chars().map(|c| if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_') { c } else { '_' }).collect();
+    let path = crate::print_dir()?.join(format!("{safe}.pdf"));
+    // As text: a path that isn't can't be a command's parameter.
+    let text = path.to_str().ok_or_else(|| crate::i18n::fmt("Couldn't open {file}.", &[("file", &path.display().to_string())]))?;
+    p["path"] = json!(text);
+    app.run(command, p)?;
+    print_after_export(app, command, path)
+}
+
+/// Opens the PDF at `path`, which `command` was just run for, in the system's viewer to be
+/// printed: once it is written, or now when that command ran here.
+fn print_after_export(app: &mut RustGisApp, command: &str, path: std::path::PathBuf) -> Result<Value, String> {
+    match &mut app.export_job {
+        Some(job) if job.command == command => {
+            job.print = Some(path);
+            Ok(json!({"started": job.name}))
+        }
+        _ => open_to_print(app, &path).map(|()| Value::Null),
+    }
+}
+
+fn open_to_print(app: &mut RustGisApp, path: &std::path::Path) -> Result<(), String> {
+    crate::open_with_system(path)?;
+    app.session.notify(crate::i18n::fmt("Opened {name} for printing", &[("name", &path.display().to_string())]), false);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -285,6 +360,8 @@ fn land_export(app: &mut RustGisApp) -> bool {
     let cancelled = job.control.is_cancelled();
     let table_step = job.table_step.take();
     let list_after = job.list_after.take();
+    let extract_after = job.extract_after.take();
+    let print = job.print.take();
     // Read before delivery: replacing the project can refuse the answer after the worker has
     // already written the files and list.
     let saved_list = (command == "stac.download" && list_after.is_some())
@@ -297,11 +374,15 @@ fn land_export(app: &mut RustGisApp) -> bool {
     let on = started.started_on();
     let (landed, outcome) = exports::export_land_with_outcome(&mut app.session, started, done);
     if let Err(error) = &landed
+        && !error.starts_with(rustgis_engine::cmd::geolens::STOPPED_AT_WARNINGS)
         && !(cancelled
             && rustgis_engine::data::error::ErrorCode::from_message(error)
                 == Some(rustgis_engine::data::error::ErrorCode::OperationCancelled))
     {
         app.session.keep_background_failure(mark, command, error, on, outcome);
+    }
+    if crate::geolensui::COMMANDS.contains(&command) {
+        crate::geolensui::landed(app, command, &landed, mark);
     }
     if let Ok(answer) = &landed {
         if let Some(step) = table_step {
@@ -321,6 +402,11 @@ fn land_export(app: &mut RustGisApp) -> bool {
             crate::diskwatch::wrote(app, write, answer);
         }
     }
+    if let Ok(answer) = &landed
+        && let Some((owner, overlay)) = extract_after
+    {
+        land_extract(app, owner, overlay, answer, cancelled);
+    }
     // A download asked to add its files as a mosaic or a point cloud does so now, from the list it
     // saved: another background step, so the window isn't held for the tiles. A download that failed
     // or was cancelled adds nothing.
@@ -328,6 +414,11 @@ fn land_export(app: &mut RustGisApp) -> bool {
         && let Some((to, kind)) = list_after
     {
         finish_list_download(app, to, kind, saved_list.as_deref(), list_hash, cancelled || landed.is_err());
+    }
+    if let Some(path) = print.filter(|_| landed.is_ok() && !cancelled)
+        && let Err(e) = open_to_print(app, &path)
+    {
+        app.session.notify(e, true);
     }
     if matches!(command, "project.save" | "project.saveAs") {
         if landed.is_ok() {
@@ -555,6 +646,25 @@ pub fn stop(app: &mut RustGisApp, wait: std::time::Duration) {
     }
 }
 
+/// How far export `command` has come, when it is the one under way: its current step's progress
+/// when its work counts, and whether Cancel can still stop it.
+pub(crate) fn progress_of(app: &RustGisApp, command: &str) -> Option<(Option<(u64, u64)>, bool)> {
+    let job = app.export_job.as_ref().filter(|job| job.command == command)?;
+    Some((job.control.progress(), !job.control.is_cancelled()))
+}
+
+/// What the step of export `command` under way waits for, when it has nothing to count.
+pub(crate) fn waiting_of(app: &RustGisApp, command: &str) -> Option<&'static str> {
+    app.export_job.as_ref().filter(|job| job.command == command)?.control.waiting()
+}
+
+/// Cancels export `command` when it is the one under way, as the status bar's Cancel does.
+pub(crate) fn cancel(app: &RustGisApp, command: &str) {
+    if let Some(job) = app.export_job.as_ref().filter(|job| job.command == command) {
+        job.control.cancel();
+    }
+}
+
 /// The export under way in the status bar: its name, progress and Cancel.
 pub fn status(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
     let Some(job) = &app.export_job else { return };
@@ -596,6 +706,45 @@ mod tests {
 
         assert!(land(&mut app), "starting the mosaic must keep frame polling active");
         assert!(app.workflow.job.is_some());
+    }
+
+    #[test]
+    fn a_saved_extract_opens_as_requested_only_in_the_original_map() {
+        use rustgis_engine::render::rustgis_tiles::pmtiles::{self, NewArchive, TileType};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("region.pmtiles");
+        let archive = NewArchive { tile_type: TileType::Mvt, gzipped_tiles: false, bounds: [0.0, 0.0, 10.0, 10.0], metadata: json!({}) };
+        std::fs::write(&path, pmtiles::write(vec![(0, 0, 0, vec![1])], &archive).unwrap()).unwrap();
+        let mut app = RustGisApp::with_sample();
+        app.run("project.new", json!({})).unwrap();
+        let owner = crate::dialogs::MapOwner::of(&app.session);
+        for overlay in [true, false] {
+            add_extract_after(&mut app, owner.clone(), overlay, &json!({"path":path}));
+            assert_eq!(app.session.map().tiles[0].overlay, overlay);
+            assert_eq!(std::path::Path::new(&app.session.map().tiles[0].url), path);
+            app.run("edit.undo", Value::Null).unwrap();
+            assert!(app.session.map().tiles.is_empty());
+            assert!(path.is_file());
+        }
+        let mark = app.session.notice_mark();
+        land_extract(&mut app, owner.clone(), false, &json!({"path":path}), true);
+        assert!(app.session.map().tiles.is_empty() && path.is_file());
+        assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("saved but not added") && n.text.contains("cancelled")));
+        // A refused Add must still reach Messages, exactly once.
+        use rustgis_engine::map::tiles::{MAX_TILE_LAYERS, TileKind, TileLayer};
+        app.session
+            .map_mut()
+            .tiles
+            .resize_with(MAX_TILE_LAYERS, || TileLayer::new("Full", TileKind::Raster, "https://tiles.invalid/{z}/{x}/{y}"));
+        let mark = app.session.notice_mark();
+        land_extract(&mut app, owner.clone(), false, &json!({"path":path}), false);
+        assert_eq!(app.session.notices_since(mark).iter().filter(|n| n.error && n.text.contains("tile layers")).count(), 1);
+        assert_eq!(app.session.map().tiles.len(), MAX_TILE_LAYERS);
+        assert_eq!(pmtiles::read_info_local(path.to_str().unwrap()).unwrap().bounds, archive.bounds);
+        app.run("project.new", json!({})).unwrap();
+        add_extract_after(&mut app, owner, false, &json!({"path":path}));
+        assert!(app.session.map().tiles.is_empty());
+        assert!(app.session.notices.iter().any(|n| n.text.contains("not added because the map changed")));
     }
 
     /// A written list is named when delivery cannot add it.
@@ -667,6 +816,128 @@ mod tests {
         let path_str = path.display().to_string();
         assert!(list_contents_within(&path_str, 16).is_some());
         assert!(list_contents_within(&path_str, 15).is_none());
+    }
+
+    /// Save Item asks for the file first, then starts the command that writes a large item on the
+    /// export worker, of the layer that was active when it was asked for. A file not
+    /// chosen starts nothing, and an item that can't be made is refused before it is asked for.
+    #[test]
+    fn save_item_starts_the_export_worker_once_its_file_is_chosen() {
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        let dir = tempfile::tempdir().unwrap();
+        let choose = |to: Option<String>| crate::dialogs::PICKED.with(|p| *p.borrow_mut() = to);
+        choose(None);
+        assert_eq!(app.run("ui.saveItem", json!({"kind": "map"})).unwrap(), Value::Null);
+        assert!(app.export_job.is_none(), "no file, no export");
+        let e = app.run("ui.saveItem", json!({"kind": "gpPackage"})).unwrap_err();
+        assert!(e.contains("no geoprocessing has been run yet"), "{e}");
+        let countries = app.session.map().layer_by_name("Countries").unwrap().id;
+        app.session.active_layer = Some(countries);
+        // Refused before the file is asked for: one waiting to be chosen isn't taken.
+        choose(Some(dir.path().join("never.obj").display().to_string()));
+        let e = app.run("ui.saveItem", json!({"kind": "obj", "heightField": "nothing"})).unwrap_err();
+        assert!(e.contains("no field 'nothing'"), "{e}");
+        assert!(crate::dialogs::PICKED.with(|p| p.borrow().is_some()), "asked where to save a refused model");
+        for (kind, file, command, started) in [
+            ("map", "m.rgismap", "map.save", "Save Map File"),
+            ("layer", "l.rgislyr", "layer.save", "Save Layer File"),
+            ("projectPackage", "p.rgispkg", "project.package", "Package Project"),
+            ("mapPackage", "m.rgismpk", "map.package", "Package Map"),
+            ("mobilePackage", "phone.rgismpk", "map.package", "Package Map"),
+            ("obj", "c.stl", "share.export3d", "Export To 3D File"),
+        ] {
+            let path = dir.path().join(file);
+            choose(Some(path.display().to_string()));
+            app.session.active_layer = Some(countries);
+            assert_eq!(app.run("ui.saveItem", json!({"kind": kind})).unwrap()["started"], started, "{kind}");
+            assert!(app.export_job.is_some(), "{kind}");
+            app.session.active_layer = None;
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while land(&mut app) {
+                assert!(std::time::Instant::now() < end, "{kind} never landed");
+                std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the export worker publishes completion to its polled slot
+            }
+            assert!(path.is_file(), "{kind}: {:?}", app.session.notices);
+            if kind == "obj" {
+                assert!(std::fs::read(&path).unwrap().starts_with(b"#"), "an OBJ, whatever its name");
+            }
+            let ran = app.session.log.entries().last().unwrap();
+            assert_eq!((ran.command.as_str(), ran.ok), (command, true));
+            let given: Value = serde_json::from_str(&ran.params.to_string()).unwrap();
+            assert_eq!(given["mobile"] == true, kind == "mobilePackage", "{given}");
+            if kind == "obj" {
+                assert_eq!(given["layer"], countries, "{given}");
+            }
+        }
+    }
+
+    /// Export Mesh refuses what it can before it asks for a file, says a refusal once its pane shows
+    /// another section too, and doesn't use a file chosen for a layer that is another by then; a
+    /// layer elsewhere whose file is gone isn't said to be missing from the mesh.
+    #[test]
+    fn export_mesh_is_refused_before_its_file_is_asked_for() {
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dem.obj");
+        let choose = || crate::dialogs::PICKED.with(|p| *p.borrow_mut() = Some(path.display().to_string()));
+        let asked = || crate::dialogs::PICKED.with(|p| p.borrow().is_none());
+        choose();
+        crate::analysispane::export_mesh(&mut app, "mesh.obj", json!({"layer": ""}));
+        assert!(app.workflow.error.take().is_some() && !asked() && app.export_job.is_none());
+        let grid = "ncols 3\nnrows 3\nxllcorner 0\nyllcorner 0\ncellsize 1\n1 2 3\n4 5 6\n7 8 9\n";
+        app.session.run("layer.addDataText", &json!({"fileName": "dem.asc", "text": grid})).unwrap();
+        let dem = app.session.map().layers.iter().find(|l| l.raster.is_some()).unwrap().name.clone();
+        let points = dir.path().join("sites.shp");
+        app.session.run("share.exportLayer", &json!({"layer": "Cities", "path": points})).unwrap();
+        app.session.run("layer.addData", &json!({"path": points, "name": "gone", "stream": true})).unwrap();
+        app.session.map_mut().layers.iter_mut().find(|l| l.name == "gone").unwrap().source.as_mut().unwrap().error = Some("gone".into());
+        // Said once of the map itself.
+        app.session.notice_landed_rasters();
+        let mark = app.session.notice_mark();
+        crate::analysispane::export_mesh(&mut app, "mesh.obj", json!({"layer": dem}));
+        assert!(asked() && app.workflow.error.is_none() && app.export_job.is_some(), "{:?}", app.workflow.error);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while land(&mut app) {
+            assert!(std::time::Instant::now() < end, "the mesh never landed");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the export worker publishes completion to its polled slot
+        }
+        assert!(path.is_file());
+        let said: Vec<_> = app.session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert!(said.iter().any(|t| t.starts_with("Exported ")) && !said.iter().any(|t| t.contains("gone")), "{said:?}");
+    }
+
+    /// Print draws the page or the map on another thread and opens it once it is written; a second
+    /// one waits for the first, whose file it would remove.
+    #[test]
+    fn print_draws_its_page_off_the_window() {
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        app.run("layout.new", json!({"name": "Page", "template": "map"})).unwrap();
+        let map = app.session.map().name.clone();
+        for (print, file) in [("ui.printLayout", "Page.pdf".to_string()), ("ui.printMap", format!("{map}.pdf"))] {
+            crate::OPENED.with(|o| o.borrow_mut().clear());
+            let mark = app.session.notice_mark();
+            app.run(print, json!({})).unwrap();
+            let opened = || crate::OPENED.with(|o| o.borrow().clone());
+            assert!(app.export_job.is_some() && opened().is_empty(), "{print} is drawn on the window's thread");
+            for again in ["ui.printLayout", "ui.printMap"] {
+                let e = app.run(again, json!({})).unwrap_err();
+                assert!(e.contains("still running"), "{again}: {e}");
+            }
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            while land(&mut app) {
+                assert!(std::time::Instant::now() < end, "the page never landed");
+                std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the export worker publishes completion to its polled slot
+            }
+            let opened = opened();
+            assert!(
+                matches!(opened.as_slice(), [path] if path.ends_with(&file) && std::fs::read(path).unwrap().starts_with(b"%PDF")),
+                "{print}: {opened:?}"
+            );
+            assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("for printing")), "{print}");
+        }
     }
 
     /// The desktop command dispatch starts the table export worker, rather than sorting inline.
@@ -771,6 +1042,8 @@ mod tests {
                 writes: None,
                 table_step: Some(TableStep { params, active, recording_gen: app.ws.recording_gen }),
                 list_after: None,
+                extract_after: None,
+                print: None,
             });
             assert!(!land(&mut app));
             assert!(app.export_job.is_none());
@@ -1019,6 +1292,8 @@ mod tests {
             writes: None,
             table_step: None,
             list_after: None,
+            extract_after: None,
+            print: None,
         });
         let mark = app.session.notice_mark();
         assert!(!land(&mut app));

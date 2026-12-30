@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rustgis_analysis::{Inputs, Output, OutputLayer, ParamKind, ParamSpec, ToolResult, ToolSpec};
+use rustgis_data::exchange;
 use serde_json::{Map, Value, json};
 
 use crate::manifest::is_layer_kind;
@@ -209,17 +210,120 @@ impl Host for Messages<'_> {
 struct InputFields {
     counted: HashSet<*const rustgis_data::Dataset>,
     changes: rustgis_data::io::FieldRenames,
+    /// The layers whose polygons lie on the left of their rings, and how many of the rings sent
+    /// would be read as another side, or couldn't be checked.
+    left_rings: Vec<(String, usize)>,
+    unchecked_rings: Vec<(String, usize)>,
+    /// The datasets whose rings were looked at (not `counted`, which is the field names').
+    looked_at: HashSet<*const rustgis_data::Dataset>,
+}
+
+/// The rings among the `rows` of `ds` that would be read as another side once its source's
+/// statement that its polygons lie on the left of their rings is gone (#1354): GeoJSON doesn't say
+/// it. A layer held in a projected system is looked at in longitude/latitude, as its rings are read.
+/// The scan also counts the rings it couldn't check, with a place that can't be converted to
+/// longitude/latitude.
+///
+/// # Errors
+///
+/// When the run is cancelled ([`rustgis_data::progress`]), the layer's system can't be converted,
+/// or there isn't enough memory for a ring's longitude/latitude copy
+/// ([`rustgis_data::RingSideStop::OutOfMemory`]).
+pub fn rings_losing_side(ds: &rustgis_data::Dataset, rows: impl IntoIterator<Item = usize>) -> Result<rustgis_data::RingSideScan, String> {
+    // A local engineering drawing has no poles.
+    if !ds.ring_side_scan_applies() {
+        return Ok(rustgis_data::RingSideScan::default());
+    }
+    // Vertices between looks at Cancel; a ring counts as 4096 more, so small rings add up too.
+    const PACE: usize = 1 << 22;
+    let (mut work, mut buf) = (PACE, Vec::new());
+    let mut pace = |added: usize| {
+        work = work.saturating_add(added);
+        if work >= PACE {
+            work = 0;
+            rustgis_data::progress::check().is_err()
+        } else {
+            false
+        }
+    };
+    let scan = ds.ring_side_scan(rows, rustgis_data::RingSideRule::PerRing, &mut buf, &mut pace);
+    match scan.stop {
+        None => Ok(scan),
+        Some(rustgis_data::RingSideStop::Cancelled) => Err("cancelled".into()),
+        Some(rustgis_data::RingSideStop::OutOfMemory(e)) => Err(format!("{}: not enough memory to check the rings: {e}", ds.name)),
+        Some(rustgis_data::RingSideStop::Unconverted { held, why }) => {
+            Err(format!("{}: its system ({}) can't be converted: {why}", ds.name, held.label()))
+        }
+    }
+}
+
+impl InputFields {
+    /// Counts the rings among the `rows` of the layer `name` (all of them when empty) that would
+    /// be read as another side once its source's statement that its polygons lie on the left of
+    /// their rings is gone (#1354): the GeoJSON a tool is given doesn't say it. A layer held in a
+    /// projected system is looked at in longitude/latitude, as its rings are read.
+    fn count_left_rings(&mut self, name: &str, ds: &rustgis_data::Dataset, rows: &[usize]) -> Result<(), String> {
+        if !ds.ring_side_scan_applies() || !self.looked_at.insert(std::ptr::from_ref(ds)) {
+            return Ok(());
+        }
+        let all = 0..if rows.is_empty() { ds.features.len() } else { 0 };
+        let scan = rings_losing_side(ds, rows.iter().copied().chain(all))?;
+        if scan.changing > 0 {
+            self.left_rings.push((name.to_string(), scan.changing));
+        }
+        if scan.unchecked > 0 {
+            self.unchecked_rings.push((name.to_string(), scan.unchecked));
+        }
+        Ok(())
+    }
+
+    /// The one notice for all the layers counted, or `None` when no ring is affected.
+    fn ring_side_loss(&self) -> Option<rustgis_data::loss::LossMessage> {
+        let rings: usize = self.left_rings.iter().map(|(_, n)| n).sum();
+        let unchecked: usize = self.unchecked_rings.iter().map(|(_, n)| n).sum();
+        if rings == 0 && unchecked == 0 {
+            return None;
+        }
+        let listed = |list: &[(String, usize)]| list.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
+        let text = if rings > 0 {
+            let least = if unchecked > 0 { "at least " } else { "" };
+            let apart = if unchecked > 0 {
+                format!(
+                    "; {unchecked} ring(s) of {} couldn't be checked: a place of theirs can't be converted to longitude/latitude",
+                    listed(&self.unchecked_rings)
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "plugin tool input: the source of {} says its polygons lie on the left of their rings, which GeoJSON doesn't carry: {least}{rings} ring(s) going around a pole will be read as their smaller side in what the tool returns{apart}",
+                listed(&self.left_rings)
+            )
+        } else {
+            format!(
+                "plugin tool input: the rings of {} couldn't be checked: {unchecked} ring(s) have a place that can't be converted to longitude/latitude, so whether they read as their smaller side is unknown",
+                listed(&self.unchecked_rings)
+            )
+        };
+        Some(rustgis_data::loss::LossMessage { code: rustgis_data::loss::LossCode::DroppedRingSide, text })
+    }
 }
 
 /// The layer `name`, given as the parameter `key`, as a GeoJSON FeatureCollection: its selected
 /// features when it has a selection (tools honour a selection like the built-in ones do).
-fn layer_geojson(inputs: &dyn Inputs, key: &str, name: &str, fields: &mut InputFields) -> Result<Value, String> {
+fn layer_geojson(inputs: &dyn Inputs, key: &str, name: &str, zm: exchange::Asked, fields: &mut InputFields) -> Result<Value, String> {
     // A raster's layer holds no features: given, it would reach the tool as an empty collection.
     if inputs.is_raster(name) {
         return Err(format!("'{name}' is a raster layer, and '{key}' doesn't take rasters"));
     }
     let ds = inputs.dataset(name).ok_or_else(|| format!("no layer named '{name}'"))?;
     let sel = inputs.selection(name);
+    let empty = inputs.is_empty_selection(name);
+    if !empty {
+        fields.count_left_rings(name, ds, sel)?;
+    }
+    // What its heights are in, as the layer itself says it.
+    let own = inputs.own_dataset(name).and_then(Result::ok).unwrap_or(ds);
     // GeoJSON is longitude/latitude, whatever system the layer holds its coordinates in; a local
     // engineering drawing, with no place there, goes in its own metres, named so (#1971).
     let mut encode = |sent: &rustgis_data::Dataset| {
@@ -231,11 +335,15 @@ fn layer_geojson(inputs: &dyn Inputs, key: &str, name: &str, fields: &mut InputF
             if let Some(o) = gj.as_object_mut() {
                 o.insert("crs".into(), json!({"type": "name", "properties": {"name": "ENGINEERING"}}));
             }
+            exchange::add(&mut gj, sent, own, sent.coord_crs(), zm);
             return Ok(gj);
         }
-        Ok(rustgis_data::io::to_geojson(&*sent.in_lonlat()?))
+        let mut gj = rustgis_data::io::to_geojson(&*sent.in_lonlat()?);
+        // Converted row for row, each keeping its measures.
+        exchange::add(&mut gj, sent, own, rustgis_data::raster::Crs::LonLat, zm);
+        Ok(gj)
     };
-    if sel.is_empty() {
+    if sel.is_empty() && !empty {
         return encode(ds);
     }
     // The selected rows as columns, sharing the parts whose every row is selected, rather than a
@@ -257,7 +365,8 @@ fn layer_geojson(inputs: &dyn Inputs, key: &str, name: &str, fields: &mut InputF
         zm_dropped: false,
         windowed: false,
         held_in: ds.held_in,
-        crs_block: None,
+        // Heights above the ellipsoid are converted with x and y.
+        crs_block: ds.crs_block.clone(),
         shown_in: None,
         polygon_on_left: ds.polygon_on_left,
     };
@@ -302,17 +411,25 @@ fn layer_geojson_in(
     key: &str,
     name: &str,
     crs: rustgis_data::raster::Crs,
+    zm: exchange::Asked,
     fields: &mut InputFields,
 ) -> Result<Value, String> {
     let ds = inputs.dataset(name).ok_or_else(|| format!("no layer named '{name}'"))?;
     // The same rows as the run's copy, so a selection's rows name the same features.
-    let src = inputs
-        .own_dataset(name)
-        .and_then(Result::ok)
-        .filter(|o| o.features.len() == ds.features.len() && o.coord_crs().to(crs).is_ok_and(|to| to.is_identity()))
-        .unwrap_or(ds);
+    let own = inputs.own_dataset(name).and_then(Result::ok);
+    let src = own.filter(|o| o.features.len() == ds.features.len() && o.coord_crs().to(crs).is_ok_and(|to| to.is_identity())).unwrap_or(ds);
     let sel = inputs.selection(name);
-    let rows: Vec<usize> = if sel.is_empty() { (0..src.features.len()).collect() } else { sel.to_vec() };
+    let empty = inputs.is_empty_selection(name);
+    if !empty {
+        fields.count_left_rings(name, ds, sel)?;
+    }
+    let rows: Vec<usize> = if empty {
+        Vec::new()
+    } else if sel.is_empty() {
+        (0..src.features.len()).collect()
+    } else {
+        sel.to_vec()
+    };
     let (sent, member) = rustgis_data::asked_crs::features_in(src, &rows, Some(crs)).map_err(|e| format!("{key}: {e}"))?;
     if !sent.features.is_empty() && fields.counted.insert(std::ptr::from_ref(ds)) {
         fields.changes.add_geojson(&sent);
@@ -321,6 +438,7 @@ fn layer_geojson_in(
     if let (Some(m), Some(o)) = (member, gj.as_object_mut()) {
         o.insert("crs".into(), m);
     }
+    exchange::add(&mut gj, &sent, own.unwrap_or(ds), crs, zm);
     Ok(gj)
 }
 
@@ -334,7 +452,8 @@ pub struct Job {
     pub(crate) plugin: Arc<Plugin>,
     pub(crate) name: String,
     pub(crate) request: Value,
-    pub(crate) input_renames: Option<rustgis_data::loss::LossMessage>,
+    /// What the layers lost on their way into the request.
+    pub(crate) input_losses: Vec<rustgis_data::loss::LossMessage>,
 }
 
 impl Job {
@@ -351,7 +470,7 @@ impl Job {
         }
         let reply = reply.map_err(|e| format!("{}: {e}", self.name))?;
         let mut result = output(&reply, &self.name)?;
-        result.losses.extend(self.input_renames.clone());
+        result.losses.extend(self.input_losses.iter().cloned());
         log.lines.append(&mut result.messages);
         result.messages = log.lines;
         Ok(result)
@@ -415,16 +534,24 @@ pub fn prepare_pinned(plugin: &Arc<Plugin>, tid: &str, inputs: &dyn Inputs, para
         if layers.contains_key(name) {
             continue;
         }
+        // Sent once for all the parameters that name it: with what any of them asks for.
+        let mut zm = exchange::Asked::default();
+        for q in decl.params.iter().filter(|q| is_layer_kind(&q.kind) && params.get(&q.name).and_then(Value::as_str) == Some(name)) {
+            zm.measures |= q.measures;
+            zm.vertical |= q.vertical_crs;
+        }
         let gj = match target {
-            None => layer_geojson(inputs, &p.name, name, &mut fields)?,
-            Some(crs) => layer_geojson_in(inputs, &p.name, name, crs, &mut fields)?,
+            None => layer_geojson(inputs, &p.name, name, zm, &mut fields)?,
+            Some(crs) => layer_geojson_in(inputs, &p.name, name, crs, zm, &mut fields)?,
         };
         layers.insert(name.to_string(), gj);
     }
     let request = request(decl, params, layers)?;
-    let input_renames =
+    let ring_side = fields.ring_side_loss();
+    let renames =
         fields.changes.geojson_note(&decl.name).and_then(|n| n.loss.map(|code| rustgis_data::loss::LossMessage { code, text: n.text }));
-    Ok(Job { name: decl.name.clone(), plugin: plugin.clone(), request, input_renames })
+    let input_losses = renames.into_iter().chain(ring_side).collect();
+    Ok(Job { name: decl.name.clone(), plugin: plugin.clone(), request, input_losses })
 }
 
 /// The request running the tool `decl`: its parameters and layers, and its files beside them
@@ -614,7 +741,7 @@ fn dataset(v: &Value, fallback: &str) -> Result<(rustgis_data::Dataset, rustgis_
     if gj.get("features").and_then(Value::as_array).is_some_and(|f| f.len() > MAX_FEATURES) {
         return Err(format!("{name}: too many features"));
     }
-    rustgis_data::io::read_geojson(&gj.to_string(), name).map_err(|e| format!("{name}: {e}"))
+    exchange::read(gj, name).map_err(|e| format!("{name}: {e}"))
 }
 
 /// Formats a group of notices collected across one or more outputs (identified by output index)
@@ -724,6 +851,83 @@ mod tests {
     use rustgis_data::raster::Crs;
     use rustgis_data::{Coord, Dataset, Geometry, GeometryType};
 
+    /// A tool is given a layer's measures and vertical system when a parameter asks for them (#1969),
+    /// in either way its features are given, and what it returns is read with both.
+    #[test]
+    fn a_tool_is_given_measures_and_the_vertical_system_it_asks_for() {
+        use rustgis_data::crs_block::CrsBlock;
+        use rustgis_data::{Shape, Zm, ZmDrops};
+        struct Wells(Dataset, Vec<usize>);
+        impl Inputs for Wells {
+            fn dataset(&self, _: &str) -> Option<&Dataset> {
+                Some(&self.0)
+            }
+            fn selection(&self, _: &str) -> &[usize] {
+                &self.1
+            }
+        }
+        let mut ds = Dataset::new("Wells", GeometryType::Point, vec![]);
+        for m in [7.0, 8.0] {
+            let point = Geometry::Point(Coord::new(11.5, 48.7));
+            ds.push(Some(point.clone()), vec![]);
+            let shape = Shape::with_zm(point, Zm::new(Some(vec![100.0]), Some(vec![m])).unwrap()).unwrap();
+            ds.features.set_shape(ds.features.len() - 1, Some(shape), &mut ZmDrops::default());
+        }
+        ds.record_vertical(CrsBlock::of_epsg(5773));
+        let both = exchange::Asked { measures: true, vertical: true };
+        for (picked, first) in [(vec![], 7.0), (vec![1], 8.0)] {
+            let wells = Wells(ds.clone(), picked);
+            let whole = layer_geojson(&wells, "input", "Wells", both, &mut Default::default()).unwrap();
+            let moved = layer_geojson_in(&wells, "input", "Wells", Crs::Epsg(32632), both, &mut Default::default()).unwrap();
+            for gj in [whole, moved] {
+                assert_eq!((&gj["features"][0]["measures"], &gj["verticalCrs"]["code"]), (&json!([first]), &json!("EPSG:5773")));
+                let result = output(&json!({"layers": [{"name": "out", "geojson": gj}]}), "Tool").unwrap();
+                assert!(result.losses.is_empty(), "{:?}", result.losses);
+                let Output::Layers(layers) = result.output else { panic!("a layer") };
+                let [OutputLayer::Vector(out)] = layers.as_slice() else { panic!("one layer") };
+                assert_eq!(out.crs_block, ds.crs_block);
+                assert_eq!(out.features.zm(0).as_deref().and_then(Zm::m), Some([first].as_slice()));
+            }
+            let plain = layer_geojson(&wells, "input", "Wells", Default::default(), &mut Default::default()).unwrap();
+            assert!(plain.get("verticalCrs").is_none() && plain["features"][0].get("measures").is_none());
+        }
+    }
+
+    /// Heights above the ellipsoid of another datum reach a tool above WGS 84's with the longitude/latitude
+    /// they are given in, whole or as a selection: 550.378 m above CH1903+'s are 600 m in Bern.
+    #[test]
+    fn heights_above_the_ellipsoid_reach_a_tool_converted() {
+        use rustgis_data::crs_block::CrsBlock;
+        use rustgis_data::{Shape, Zm, ZmDrops};
+        struct Gps(Dataset, Vec<usize>);
+        impl Inputs for Gps {
+            fn dataset(&self, _: &str) -> Option<&Dataset> {
+                Some(&self.0)
+            }
+            fn selection(&self, _: &str) -> &[usize] {
+                &self.1
+            }
+        }
+        let mut ds = Dataset::new("gps", GeometryType::Point, vec![]);
+        let bern = Geometry::Point(Coord::new(7.438_632_495, 46.951_082_877));
+        ds.push(Some(bern.clone()), vec![]);
+        let shape = Shape::with_zm(bern, Zm::new(Some(vec![600.0]), None).unwrap()).unwrap();
+        ds.features.set_shape(0, Some(shape), &mut ZmDrops::default());
+        ds.record_vertical(Some(CrsBlock::ellipsoidal()));
+        ds.hold_in(Crs::Epsg(2056)).unwrap();
+        let asked = exchange::Asked { measures: false, vertical: true };
+        for picked in [vec![], vec![0]] {
+            let gps = Gps(ds.clone(), picked);
+            let whole = layer_geojson(&gps, "input", "gps", asked, &mut Default::default()).unwrap();
+            let own = layer_geojson_in(&gps, "input", "gps", Crs::Epsg(2056), asked, &mut Default::default()).unwrap();
+            for (gj, height) in [(whole, 600.0), (own, 550.377863)] {
+                assert_eq!(gj["verticalCrs"], "ellipsoidal");
+                let z = gj["features"][0]["geometry"]["coordinates"][2].as_f64().unwrap();
+                assert!((z - height).abs() < 1e-5, "{z}");
+            }
+        }
+    }
+
     /// A plugin tool is given a layer held in another system in longitude/latitude, as GeoJSON is,
     /// whole or as its selection.
     #[test]
@@ -745,11 +949,11 @@ mod tests {
             let c = &v["geometry"]["coordinates"];
             (c[0].as_f64().unwrap() - lon).abs() < 1e-9 && (c[1].as_f64().unwrap() - lat).abs() < 1e-9
         };
-        let whole = layer_geojson(&Held(ds.clone(), vec![]), "input", "Wells", &mut Default::default()).unwrap();
+        let whole = layer_geojson(&Held(ds.clone(), vec![]), "input", "Wells", Default::default(), &mut Default::default()).unwrap();
         let f = whole["features"].as_array().unwrap();
         assert_eq!(f.len(), 2);
         assert!(near(&f[0], 11.5, 48.7) && near(&f[1], 11.6, 48.8), "{whole}");
-        let picked = layer_geojson(&Held(ds, vec![1]), "input", "Wells", &mut Default::default()).unwrap();
+        let picked = layer_geojson(&Held(ds, vec![1]), "input", "Wells", Default::default(), &mut Default::default()).unwrap();
         let f = picked["features"].as_array().unwrap();
         assert_eq!(f.len(), 1);
         assert!(near(&f[0], 11.6, 48.8), "{picked}");
@@ -773,7 +977,7 @@ mod tests {
         }
         // As the map holds a raster's layer: no rows, no geometry.
         let inputs = Raster(Dataset::new("dem", GeometryType::None, vec![]));
-        let refused = layer_geojson(&inputs, "zones", "dem", &mut Default::default()).unwrap_err();
+        let refused = layer_geojson(&inputs, "zones", "dem", Default::default(), &mut Default::default()).unwrap_err();
         assert_eq!(refused, "'dem' is a raster layer, and 'zones' doesn't take rasters");
     }
 
@@ -787,7 +991,10 @@ mod tests {
                 "name": "Clean",
                 "geojson": {
                     "type": "FeatureCollection",
-                    "features": [{"type": "Feature", "properties": {"a": 1}, "geometry": {"type": "Point", "coordinates": [10.0, 50.0]}}]
+                    "features": [
+                        {"type": "Feature", "properties": {"a": 1}, "geometry": {"type": "Point", "coordinates": [10.0, 50.0]}},
+                        {"type": "Feature", "properties": {"a": 2}, "geometry": {"type": "Point", "coordinates": [11.0, 51.0, 30.0]}}
+                    ]
                 }
             }],
             "tables": [{
@@ -808,7 +1015,7 @@ mod tests {
                 "name": "Solo",
                 "geojson": {
                     "type": "FeatureCollection",
-                    "features": [{"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [10.0, 50.0, 100.0]}}]
+                    "features": [{"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [10.0, 50.0, 100.0, 7.0]}}]
                 }
             }]
         });
@@ -822,7 +1029,7 @@ mod tests {
         let point_3d = |name: &str, crs: Option<&str>| {
             let mut fc = json!({
                 "type": "FeatureCollection",
-                "features": [{"type": "Feature", "properties": {"name": name}, "geometry": {"type": "Point", "coordinates": [10.0, 50.0, 1200.0]}}]
+                "features": [{"type": "Feature", "properties": {"name": name}, "geometry": {"type": "Point", "coordinates": [10.0, 50.0, 1200.0, 7.0]}}]
             });
             if let Some(crs) = crs {
                 fc["crs"] = json!({"type": "name", "properties": {"name": crs}});
@@ -864,8 +1071,8 @@ mod tests {
         // Unnamed outputs share the fallback tool name, but each output is still counted accurately.
         let unnamed = json!({
             "layers": [
-                {"geojson": {"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [10.0, 50.0, 1.0]}}]}},
-                {"geojson": {"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [11.0, 51.0, 2.0]}}]}},
+                {"geojson": {"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [10.0, 50.0, 1.0, 7.0]}}]}},
+                {"geojson": {"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [11.0, 51.0, 2.0, 7.0]}}]}},
                 point_3d("Peaks", None),
             ]
         });
@@ -899,5 +1106,78 @@ mod tests {
             "expected grouped plain note with count and output names, got: {}",
             res.messages[0]
         );
+    }
+
+    #[test]
+    fn layer_geojson_honors_explicitly_empty_selection() {
+        struct EmptyScopeInputs {
+            ds: rustgis_data::Dataset,
+            empty: bool,
+        }
+        impl Inputs for EmptyScopeInputs {
+            fn dataset(&self, layer: &str) -> Option<&rustgis_data::Dataset> {
+                (layer == "A").then_some(&self.ds)
+            }
+            fn selection(&self, _layer: &str) -> &[usize] {
+                &[]
+            }
+            fn is_empty_selection(&self, layer: &str) -> bool {
+                self.empty && layer == "A"
+            }
+        }
+        let mut ds = rustgis_data::Dataset::new("A", rustgis_data::GeometryType::Polygon, vec![]);
+        // A polygon ring looping around the north pole with polygon_on_left=true.
+        ds.polygon_on_left = true;
+        ds.push_next(
+            Some(rustgis_data::Geometry::Polygon(vec![vec![vec![
+                rustgis_data::Coord::new(0.0, 80.0),
+                rustgis_data::Coord::new(120.0, 80.0),
+                rustgis_data::Coord::new(-120.0, 80.0),
+                rustgis_data::Coord::new(0.0, 80.0),
+            ]]])),
+            vec![],
+        );
+
+        let inputs = EmptyScopeInputs { ds, empty: true };
+        let mut fields = InputFields::default();
+        let gj = layer_geojson(&inputs, "layer", "A", Default::default(), &mut fields).unwrap();
+        assert_eq!(gj["features"].as_array().map(Vec::len), Some(0));
+        assert!(fields.ring_side_loss().is_none());
+
+        let mut fields_in = InputFields::default();
+        let gj_in = layer_geojson_in(&inputs, "layer", "A", rustgis_data::raster::Crs::LonLat, Default::default(), &mut fields_in).unwrap();
+        assert_eq!(gj_in["features"].as_array().map(Vec::len), Some(0));
+        assert!(fields_in.ring_side_loss().is_none());
+    }
+
+    /// A ring with a place that can't be converted is counted apart, and a layer in a system that
+    /// can't be converted is refused rather than read as longitude/latitude (#5990).
+    #[test]
+    fn rings_losing_side_counts_unchecked_rings_and_refuses_a_system_it_cant_convert() {
+        let cap: Vec<Coord> = [0.0, -90.0, 180.0, 90.0, 0.0].iter().map(|x| Coord::new(*x, 80.0)).collect();
+        let bad: Vec<Coord> =
+            [(10.0, 10.0), (1000.0, 10.0), (1000.0, 1000.0), (10.0, 10.0)].iter().map(|(x, y)| Coord::new(*x, *y)).collect();
+        let mut ds = Dataset::new("caps", GeometryType::Polygon, vec![]);
+        ds.push(Some(Geometry::Polygon(vec![vec![cap, bad]])), vec![]);
+        ds.polygon_on_left = true;
+        ds.held_in = Crs::Epsg(4269);
+        let scan = rings_losing_side(&ds, 0..ds.features.len()).unwrap();
+        assert_eq!((scan.changing, scan.unchecked), (1, 1));
+        let mut fields = InputFields::default();
+        fields.count_left_rings("caps", &ds, &[]).unwrap();
+        let loss = fields.ring_side_loss().unwrap();
+        assert!(loss.code == rustgis_data::loss::LossCode::DroppedRingSide, "{loss:?}");
+        assert!(loss.text.contains("at least 1 ring(s)") && loss.text.contains("1 ring(s) of caps couldn't be checked"), "{}", loss.text);
+        ds.held_in = Crs::Epsg(65535);
+        let err = rings_losing_side(&ds, 0..ds.features.len()).unwrap_err();
+        assert!(err.contains("its system (EPSG:65535) can't be converted"), "{err}");
+        // A layer with no rings in an unconvertible system has nothing to check and does not fail.
+        let mut empty = Dataset::new("empty", GeometryType::Polygon, vec![]);
+        empty.push(None, vec![]);
+        empty.push(Some(Geometry::Polygon(vec![])), vec![]);
+        empty.polygon_on_left = true;
+        empty.held_in = Crs::Epsg(65535);
+        let empty_scan = rings_losing_side(&empty, 0..empty.features.len()).unwrap();
+        assert_eq!((empty_scan.changing, empty_scan.unchecked), (0, 0));
     }
 }

@@ -38,7 +38,7 @@ metadata declares version `1.0.0`, primary column `geometry`, encoding `WKB` and
 geometry type `Point` or `Point Z`. CRS is omitted, meaning the format's default
 OGC:CRS84. This is not a fixture for an unknown CRS or for CRS fallback behavior.
 
-The independently encoded [Shapefile pairs](SHAPEFILE.md) cover point and line Z/M loss.
+The independently encoded [Shapefile pairs](SHAPEFILE.md) cover point and line Z/M.
 
 ## XLSX
 
@@ -56,15 +56,14 @@ exercise coordinate-system assumptions.
 | File | A2 (WKT) | C2 | Current loss classification |
 | --- | --- | --- | --- |
 | `book-clean.xlsx` | `POINT(1 2)` | absent | None; no command notice |
-| `book-z.xlsx` | `POINT Z(1 2 3)` | absent | Imports with a Z/M-loss notice |
-| `book-collection.xlsx` | `GEOMETRYCOLLECTION(POINT(1 2),POINT(3 4))` | absent | Imported: one WKT value loses later non-empty members; the first remains |
+| `book-z.xlsx` | `POINT Z(1 2 3)` | absent | Kept: the point's height is 3 |
+| `book-collection.xlsx` | `GEOMETRYCOLLECTION(POINT(1 2),POINT(3 4))` | absent | Kept: both points are read as one multipoint |
 | `book-error.xlsx` | `POINT(1 2)` | error cell (`t="e"`, value `#DIV/0!`) | Imports with a counted notice naming `note`; the error becomes Null |
 
-The clean workbook is shared by all three pairs. All four must retain exactly one point
-at (1, 2), integer `id=7` and text `note=Null`, through both `sheets::read` and
-`layer.addData`. Thus refusal, losing the whole geometry, retaining the second member or
-dropping an attribute cannot pass. The error cell is valid spreadsheet content, not a
-malformed archive; formulas, date conversion and ODS nesting are outside these fixtures.
+The clean workbook is shared by all three pairs. Each retains its geometry, integer
+`id=7`, and text `note=Null` through `sheets::read` and `layer.addData`. The error
+cell is valid spreadsheet content. Formulas, date conversion and ODS nesting are
+outside these fixtures.
 
 ## ODS
 
@@ -81,15 +80,12 @@ numeric `id=7` and an empty note cell. The WKT is ordinary string content:
 | File | WKT | Current loss classification |
 | --- | --- | --- |
 | `book-clean.ods` | `POINT(1 2)` | None; no native or command notice |
-| `book-z.ods` | `POINT Z(1 2 3)` | Imports with a Z/M-loss notice |
-| `book-collection.ods` | `GEOMETRYCOLLECTION(POINT(1 2),POINT(3 4))` | Imported: one WKT value loses later non-empty members; the first remains |
+| `book-z.ods` | `POINT Z(1 2 3)` | Kept: the point's height is 3 |
+| `book-collection.ods` | `GEOMETRYCOLLECTION(POINT(1 2),POINT(3 4))` | Kept: both points are read as one multipoint |
 
-The clean workbook serves both pairs. The same retained-data assertions as XLSX require
-exactly one point at (1, 2), integer `id=7` and text `note=Null` through the native
-reader and `layer.addData`; native reports must also have zero skipped rows and the
-expected height-loss flag and notice. Valid lossy files must import. WKT uses the
-existing reader convention without testing or changing CRS assumptions. This slice does
-not certify ODS completeness or cover malformed archives, formulas, dates or error cells.
+The clean workbook serves both pairs. The XLSX retained-data assertions apply here
+through the native reader and `layer.addData`. Native reports have zero skipped rows.
+These fixtures use the existing coordinate-system convention.
 
 ## XLS and XLSB
 
@@ -122,14 +118,13 @@ message to save it as XLSX. The full-record `book-clean.xlsb` still imports with
 | Files (`.xls` and `.xlsb` unless stated) | WKT | Current loss classification |
 | --- | --- | --- |
 | `book-clean` | `POINT(1 2)` | None; no native or command notice |
-| `book-z` | `POINT Z(1 2 3)` | Imports with a Z/M-loss notice |
-| `book-collection` | `GEOMETRYCOLLECTION(POINT(1 2),POINT(3 4))` | Imported: one WKT value loses later non-empty members; the first remains |
+| `book-z` | `POINT Z(1 2 3)` | Kept: the point's height is 3 |
+| `book-collection` | `GEOMETRYCOLLECTION(POINT(1 2),POINT(3 4))` | Kept: both points are read as one multipoint |
 | `book-short.xlsb` (paired with `book-clean.xlsb`) | `POINT(1 2)` | Refused: unsupported XLSB short-cell records |
 
-The height/member pairs must retain exactly one point at (1, 2), integer `id=7`,
-text `note=Null` and both field names/types, through `sheets::read` and `layer.addData`.
-Native checks require zero skipped rows, the expected height flag and exactly one
-Z/M message for the height variant (none otherwise). Valid lossy fixtures must import.
+The height and collection pairs retain their geometry and field types, integer
+`id=7` and text `note=Null`, through both read paths. The native report has zero
+skipped rows and no notices.
 Dates, error cells, other sheets and broader type/encoding fidelity are not certified.
 Rich inline strings (`BrtCellRString`) are refused too, as the reader would skip them, and a
 cached formula error (`BrtFmlaError`) is counted as an error cell read as empty. Both are
@@ -157,8 +152,8 @@ The clean file serves both pairs. This tests separate dimension flags, not renam
 | `feature-xym.pbf` | 121 | `bf2bb92583b29a78993694e108260d86b9bebcb00b474c4a175e8a8524fe437e` |
 
 The corpus checks exact geometry, feature ID, field names/types and attributes through
-`esripbf::read` and `layer.addData`, with no skipped features. The native and command
-messages must be exactly the one-feature Z/M drop message for XYZ/XYM and absent for XY.
+`esripbf::read` and `layer.addData`, with no skipped features. XYZ and XYM
+keep the 37 as the point's height and as its measure, and none of the three says anything.
 Other geometry and attribute losses and network paging are outside these fixtures.
 
 ## XML partial-geometry notices
@@ -209,7 +204,7 @@ but not covered here, not necessarily a known bug. CRS assumptions remain separa
 | GML | Z, M (4-D, with Z) | members/holes/curves, attributes |
 | CityGML / CityJSON (distinct parsers) | Varying line Z in each | Other dimensions, surfaces/members/holes, attributes |
 | DXF | Varying line Z, unreadable entity/vertex | Other entities/curves/parts, attributes |
-| MapInfo MIF/MID | Unreadable object, arc, short part/ring, a character set that is missing or unknown, a byte outside it | Other geometry and attribute conversion |
+| MapInfo MIF/MID | Unreadable object, arc with equal angles, short part/ring, a character set that is missing or unknown, a byte outside it | Other geometry and attribute conversion |
 | OSM PBF | Missing member/node, unclosed/outside inner ring | Other relations, attributes; native coordinates are XY |
 | Feature-service PBF (distinct sniffed PBF parser) | Point Z and M, separately | Other geometries/dimensions, geometry members, attributes |
 | GeoPackage / FlatGeobuf / GeoParquet / FileGDB (distinct readers) | Z in each | M, members/parts/curves where supported, attributes |

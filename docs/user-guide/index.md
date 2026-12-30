@@ -49,6 +49,8 @@ This guide walks through RustGIS by task. Each page covers one part of the app:
   reorders layers. A layer that isn't selectable is skipped by the Select tool's clicks and boxes
   on the map; Select By Attributes, Select Layer By Location and the attribute table still select
   in it, since they name the layer.
+  Right-click one layer for its menu: among its items, **Transparency** (0 to 100 %) sets how
+  see-through it is, one Undo step per change, as the Symbology pane's does.
   **Pick several layers** with ++ctrl++ (++cmd++ on a Mac) and click to add or drop one, or
   ++shift++ and click to take the rows from the last one clicked; the layer clicked last,
   outlined, is the one the Style and Data tabs act on. Right-click one of them to zoom to them
@@ -88,7 +90,7 @@ This guide walks through RustGIS by task. Each page covers one part of the app:
   its layers), the copies go in it at the top, copied groups too. Scripts use `layer.copy` and
   `layer.paste`.
   **Copy Symbology** in a layer's menu keeps how the layer is drawn (its symbology, labels,
-  transparency, blend, drop shadow and glow, stacked strokes and fills, symbol levels, marker
+  transparency, layer and feature blend, drop shadow and glow, stacked strokes and fills, symbol levels, marker
   rotation, chart, symbol-by expressions and reference scale; for a raster, its style,
   transparency and blend), and **Paste Symbology** puts it on that layer, or on every layer picked
   in the list at once, as one Undo step. A layer keeps its name, data, visibility, scale range,
@@ -302,7 +304,7 @@ version and system; the diagnostics go when you paste them and submit.
 | **View** | Display (Graticule, GPU Rendering), View (Globe, Projection, Global; Local on the desktop), Effects, Scene, Windows, Navigation, Link, Workspace, Animation, Time (Time Slider), Profile (Profile; Time Series on the desktop) |
 | **Publish** | While a layout is open, its groups first (Page, Map Frames, Map Surrounds, Shapes, Text, Export); then Report, Presentation, Output (Export Map, Export Features, Print Map, Capture To Clipboard, Report, Presentation, Export To 3D), Package, Share As, Layout, Save As, Thumbnail |
 | **Plugins** | Plugins (Plugin Manager, Install From File, Browse Plugins), Extensions (the [Extensions](#extensions) window), plus a group for each enabled [plugin](../plugins.md) with commands or tools; a plugin with its own tab adds that tab instead |
-| **Settings** | Theme (the theme list, Follow the System, Interface Scale), Customize (Ribbon, Quick Access), Language (interface language and worldview), Start-up (Start With, Projection, Extent), Autosave on the desktop |
+| **Settings** | Theme (the theme list, Follow the System, Interface Scale), Customize (Ribbon, Quick Access), Language (interface language and worldview), Start-up (Start With, Projection, Extent, Basemap), Autosave on the desktop |
 | **Help** | Performance (Diagnostic Monitor), Learn (Learning Resources), Help (About, Report a Problem, Check for Updates on the desktop, Command Search, Shortcuts) |
 | **Imagery** | The [Imagery extension](#extensions)'s tab, after Help, while it is on (it is off until you turn it on): Ortho Mapping, Reality Mapping, Alignment, Image Analysis, Image Classification, Imagery Sharing, Mensuration, Imagery Tools |
 
@@ -352,6 +354,15 @@ Graticule ▾**, **Publish › Page Size** and **Settings › Language › World
 settings, so picking one leaves them open too; **Use System**, or a system taken from its list,
 still closes the Graticule menu. Click outside a menu, or press ++esc++, to dismiss it. The time
 slider's Layers menu likewise stays open while binding layers.
+
+**Settings › Customize › Ribbon** also hides single groups: open the arrow beside a tab and clear the
+groups you don't use. Style and Data list the groups of both vector and raster layers. Hiding only
+clears the ribbon: every command still runs, and Command Search finds it. Settings and Help always
+show whole. From a notebook showing the app ([Python](../python.md)),
+`m.run_in_app("ui.customizeRibbon", tab="Style", group="Effects")` hides a group, or shows it again;
+the Script pane doesn't run commands of the interface. A group's name there is the English one,
+whatever the interface language; a plugin's group on the Plugins tab is `plugin:` and the plugin's id,
+and on a tab of the plugin's own it is the label in its `plugin.json`.
 
 ## Projects
 
@@ -576,12 +587,19 @@ refuses, with nothing written, when:
   `both`): writing would overwrite that change;
 - the layer was read otherwise than the file reads now (by an older RustGIS), so rows that
   weren't edited could change;
-- the file, read and written again, wouldn't be the same file: shapes with Z or M values, records
-  without a shape, multipatches, records marked deleted, text with spaces before it, numbers with
-  more digits than RustGIS holds exactly, columns of a type RustGIS doesn't write (memo, binary),
-  text in a code page RustGIS can't write. The message names what would change and where;
+- the file, read and written again, wouldn't be the same file: shapes of a kind with heights or
+  measures (such as PolylineZ) when none has a value, records without a shape, multipatches,
+  records marked deleted, text with spaces before it, numbers with more digits than RustGIS holds
+  exactly, columns of a type RustGIS doesn't write (memo, binary), text in a code page RustGIS
+  can't write. The message names what would change and where;
 - the file can't hold the layer as it is: a feature without a shape, a field name longer than 10
-  bytes, text in characters the file's code page lacks.
+  bytes, text in characters the file's code page lacks;
+- the layer's coordinate system was defined anew, and the new `.prj` would no longer name the
+  vertical system of its heights.
+
+Heights (Z) and measures (M) are written back with their vertices. A Shapefile has one kind of
+shape, so when a layer gets its first height, or loses its last, the file's kind changes (Point to
+PointZ, for example), and the publish says so.
 
 The file keeps its code page (its `.cpg` and the language driver in its `.dbf`), each column's
 width, decimals and type where the values still fit, and its `.prj`. A float (`F`) column holds
@@ -704,11 +722,12 @@ written as it is, as its winding says which side is inside. It refuses, with not
 - a column has a type RustGIS doesn't write back as it was (decimals, unsigned integers, INT96
   and time-of-day values), or its geometry column is Parquet's `GEOGRAPHY` type or holds geometry
   collections;
-- reading it says anything (a value rounded, Z values dropped), or it splits into layers of
+- reading it says anything (a value rounded, for example), or it splits into layers of
   several geometry types;
 - the layer's fields aren't the file's (one added, removed, renamed or of another type), or its
   coordinate system was changed since it was read;
 - a column is compressed differently in different row groups;
+- the layer has measures (M) and the file is a GeoParquet 1, which has a place only for heights (Z);
 - a value doesn't fit its column (a whole number past a 32-bit column, a number a single-precision
   column rounds, no value in a column that takes none, text that isn't JSON in a JSON column): the
   message names each column and how many values;

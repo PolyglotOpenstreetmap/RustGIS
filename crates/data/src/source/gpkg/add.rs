@@ -1,9 +1,9 @@
 //! Exports into an existing GeoPackage: one table added, or one of its feature or attribute
 //! tables replaced, in a single transaction that leaves the file's other tables as they were.
 
-use super::{FEATURE_METADATA, GpkgWritten, Redo, WGS84_WKT, create_table, err, fill, plan, quote, register};
+use super::{FEATURE_METADATA, GpkgWritten, MAX_KEY_FIELDS, Redo, WGS84_WKT, create_table, err, fill, key_fields, plan, quote, register};
+use crate::file_crs::FileCrs;
 use crate::io::GpkgDropped;
-use crate::raster::Crs;
 use crate::{DataError, Field, GeometryType, Result};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
@@ -21,7 +21,7 @@ pub(super) fn write_features(
     name: &str,
     geometry_type: GeometryType,
     fields: &[Field],
-    crs: Crs,
+    crs: &FileCrs,
     replace: bool,
     pinned: Option<i64>,
     feed: &mut dyn FnMut(&mut dyn FnMut(&[crate::Feature]) -> Result<()>) -> Result<()>,
@@ -44,8 +44,9 @@ pub(super) fn write_features(
     conn.execute_batch("PRAGMA foreign_keys = OFF").map_err(err)?;
     conn.busy_timeout(Duration::from_secs(5)).map_err(err)?;
     let (mut multi_points, mut mixed, mut keep_ids) = (None, false, true);
+    let mut keys = key_fields(geometry_type, fields);
     // Each choice changes at most once; an export starting again rolls back what it wrote.
-    for _ in 0..4 {
+    for _ in 0..4 + MAX_KEY_FIELDS {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(err)?;
         check_geopackage(&tx, &file)?;
         // An attribute table has no spatial reference system.
@@ -55,7 +56,7 @@ pub(super) fn write_features(
         // The replaced table's `last_change`, which the new one's moves past.
         let replaced_stamp = Cell::new(None);
         let mut make = |multi, mixed, _: &[crate::Feature]| {
-            let layout = plan(name, geometry_type, fields, multi, mixed, srs_id);
+            let layout = plan(name, geometry_type, fields, keys.first().copied(), multi, mixed, srs_id);
             if let Some(t) = stamp(&tx, &layout.table)? {
                 replaced_stamp.set(Some(t));
             }
@@ -77,8 +78,9 @@ pub(super) fn write_features(
             Err(Redo::MultiPoints) => multi_points = Some(true),
             Err(Redo::Mixed) => mixed = true,
             Err(Redo::Renumber) => keep_ids = false,
-            Ok((layout, extent)) => {
-                register(&tx, &layout, extent, pinned, replaced_stamp.take().as_deref())?;
+            Err(Redo::OwnKey) => drop(keys.drain(..1)),
+            Ok((layout, held)) => {
+                register(&tx, &layout, &held, pinned, replaced_stamp.take().as_deref())?;
                 let previous = replaced.take();
                 let declaration_changes = previous.as_ref().map_or_else(Default::default, |previous| match &previous.declarations {
                     Some(before) => changed_declarations(&tx, &layout.table, before),
@@ -129,10 +131,16 @@ fn object(conn: &Connection, name: &str) -> Result<Option<String>> {
 
 /// The GeoPackage's id for `crs`: an entry it has for the EPSG code, or with the same definition
 /// for a system without one; else one added, numbered by its EPSG code where that is free and
-/// otherwise from 100000 up, as a new file's custom system is.
-fn srs_id(conn: &Connection, crs: Crs) -> Result<i32> {
+/// otherwise from 100000 up, as a new file's custom system is. An entry that gives a definition as
+/// WKT2 too isn't taken for a system without a code: the two may differ, and readers go by that one.
+fn srs_id(conn: &Connection, crs: &FileCrs) -> Result<i32> {
     let epsg = crs.epsg();
-    let wkt = if epsg == 4326 { Some(WGS84_WKT.to_string()) } else { crate::raster::wkt::to_wkt(crs) };
+    let wkt = if epsg == 4326 { Some(WGS84_WKT.to_string()) } else { crs.wkt() };
+    // The `gpkg_crs_wkt` extension's column, which readers go by, and which a file may want filled.
+    // Looked up by the pragma, which a table named `pragma_table_info` can't stand in for.
+    let mut st = conn.prepare("PRAGMA main.table_info(gpkg_spatial_ref_sys)").map_err(err)?;
+    let named = |r: &rusqlite::Row<'_>| Ok(r.get_ref(1)?.as_bytes().is_ok_and(|name| name.eq_ignore_ascii_case(b"definition_12_063")));
+    let wkt2 = st.query_map([], named).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?.contains(&true);
     let found: Option<i64> = if epsg > 0 {
         conn.query_row(
             "SELECT srs_id FROM gpkg_spatial_ref_sys WHERE upper(organization) = 'EPSG' AND organization_coordsys_id = ?1 ORDER BY srs_id LIMIT 1",
@@ -150,7 +158,8 @@ fn srs_id(conn: &Connection, crs: Crs) -> Result<i32> {
                 crs.label(),
             ),
         };
-        conn.query_row(sql, [key], |r| r.get(0)).optional().map_err(err)?
+        let alone = if wkt2 { "coalesce(definition_12_063, '') IN ('', 'undefined') AND " } else { "" };
+        conn.query_row(&sql.replacen("WHERE ", &format!("WHERE {alone}"), 1), [key], |r| r.get(0)).optional().map_err(err)?
     };
     let id = match found {
         Some(id) => id,
@@ -165,9 +174,12 @@ fn srs_id(conn: &Connection, crs: Crs) -> Result<i32> {
                 preferred
             };
             let (org, code) = if epsg > 0 { ("EPSG", i64::from(epsg)) } else { ("NONE", id) };
+            let (column, undefined) = if wkt2 { (", definition_12_063", ", 'undefined'") } else { ("", "") };
             conn.execute(
-                "INSERT INTO gpkg_spatial_ref_sys (srs_name, srs_id, organization, organization_coordsys_id, definition, description)
-                    VALUES (?1, ?2, ?3, ?4, ?5, '')",
+                &format!(
+                    "INSERT INTO gpkg_spatial_ref_sys (srs_name, srs_id, organization, organization_coordsys_id, definition, description{column})
+                    VALUES (?1, ?2, ?3, ?4, ?5, ''{undefined})"
+                ),
                 rusqlite::params![crs.label(), id, org, code, wkt.as_deref().unwrap_or("undefined")],
             )
             .map_err(err)?;

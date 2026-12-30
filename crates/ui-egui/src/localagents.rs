@@ -20,7 +20,7 @@ use rustgis_assistant::{AssistantAccess, acp};
 
 /// Windows' flag for a console program started without a console window.
 #[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// The most of an agent's error output kept, for a report when it fails without one.
 const MAX_STDERR: usize = 4096;
@@ -111,11 +111,15 @@ fn stamp() -> String {
     format!("{year:04}-{month:02}-{day:02}-{:02}{:02}{:02}", rest / 3600, rest / 60 % 60, rest % 60)
 }
 
+/// The user's Documents folder, or their home folder without one.
+pub(crate) fn documents() -> Result<PathBuf, String> {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from).ok_or("no home folder")?;
+    Ok(Some(home.join("Documents")).filter(|d| d.is_dir()).unwrap_or(home))
+}
+
 /// A new folder for a task: `Documents/RustGIS/Agent work/<time>-<agent>`.
 pub fn work_folder(agent: &str) -> Result<PathBuf, String> {
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from).ok_or("no home folder")?;
-    let docs = Some(home.join("Documents")).filter(|d| d.is_dir()).unwrap_or(home);
-    work_folder_in(&docs.join("RustGIS").join("Agent work"), agent)
+    work_folder_in(&documents()?.join("RustGIS").join("Agent work"), agent)
 }
 
 /// A new folder in `base` for a task: `<time>-<agent>`, numbered when another task of the same
@@ -669,6 +673,48 @@ mod tests {
             Event::Done { report, error } => Some((report.clone(), *error)),
             _ => None,
         })
+    }
+
+    /// An agent thread at work keeps its line in view over the settings.
+    #[test]
+    fn a_thread_at_work_is_listed_over_the_settings() {
+        use egui_kittest::kittest::Queryable;
+        let relay = rustgis_assistant::relay::Relay::start(0).unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let command: Vec<String> = [
+            &exe.display().to_string(),
+            "localagents::tests::fake_acp_agent",
+            CHILD_MARK,
+            HELD_MODES,
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ]
+        .map(String::from)
+        .into();
+        let spec = AgentSpec::from_id("goose").unwrap();
+        let ctx = egui::Context::default();
+        let run =
+            Run::start(spec, &command, "Map the cities", &relay, &exe, work.path().to_path_buf(), AssistantAccess::Full, ctx).unwrap();
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1400.0, 860.0)).build_ui_state(
+            |ui, app: &mut crate::RustGisApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            crate::RustGisApp::with_sample(),
+        );
+        h.state_mut().run("ui.pane.assistant", serde_json::Value::Null).unwrap();
+        h.run_steps(4);
+        let app = h.state_mut();
+        app.assistant.start = Default::default();
+        crate::assistantstart::gear(app);
+        h.run_steps(4);
+        assert!(h.query_by_label("Agent threads").is_none());
+        crate::agentthreads::insert_test_run(h.state_mut(), run);
+        h.run_steps(4);
+        assert!(h.state().assistant.settings);
+        h.get_by_label("Agent threads");
     }
 
     /// The actual checkbox must reach a held ACP upgrade before the next thread poll. The

@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use rustgis_data::loss::Note;
 use rustgis_map::{Layer, LayerGroup, MAX_GROUP_DEPTH, MAX_GROUPS};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -63,8 +64,11 @@ pub(crate) fn layers_for_styles(s: &mut Session, text: &str) -> Result<Vec<Layer
 /// `"group"`, or at its position `"to"` (the top by default), with the addresses it names held
 /// within `reach` ([`Session::file_reach`]).
 pub(crate) fn add_within(s: &mut Session, text: &str, reach: Reach, p: &Value) -> CmdResult {
-    crate::project::check_format(text, "layer file")?;
+    let names_columns = crate::project::requires(text, "layer file", crate::project::PARQUET_GEOMETRY_COLUMN)?;
     let mut file = read(text)?;
+    if !names_columns {
+        crate::project::clear_legacy_parquet_tables(&mut file.layers);
+    }
     let label_notices = crate::project::label_losses::group_file_notices(text, &file.layers, outermost(&file), true, false);
     let effect_notices = crate::project::label_losses::effect_notices(file.layers.iter());
     let picture_notices = crate::project::picture_notices(&file.layers, []);
@@ -130,12 +134,19 @@ pub(crate) fn saves_group(p: &Value) -> bool {
     p.get("group").is_some_and(|v| !v.is_null())
 }
 
-/// The groups `p` names with their subgroups, outermost first, and their layers in drawing
-/// order, as Copy Group takes them: copied without their selection, the outermost groups at the
-/// top level. An outermost saved group drops both its external `parent` and any `before` anchor
-/// naming a sibling outside the saved file, since those describe its place in the source map
-/// rather than the saved group subtree itself.
-fn saved_group(s: &Session, p: &Value) -> Result<(Vec<LayerGroup>, Vec<Layer>), String> {
+/// The name of the group a layer file of `p` is of.
+pub(crate) fn saved_name(s: &Session, p: &Value) -> Result<String, String> {
+    Ok(named_groups(s, p)?.1.first().map(|g| g.name.clone()).unwrap_or_default())
+}
+
+/// The layers and groups a layer file of the group `p` names holds, by id.
+pub(crate) fn saved_ids(s: &Session, p: &Value) -> Result<(Vec<u32>, Vec<u32>), String> {
+    let (layers, groups) = named_groups(s, p)?;
+    Ok((layers, groups.iter().map(|g| g.id).collect()))
+}
+
+/// The groups `p` names with their subgroups, and the ids of their layers ([`saved_group`]).
+fn named_groups(s: &Session, p: &Value) -> Result<(Vec<u32>, Vec<LayerGroup>), String> {
     if p.get("layer").is_some_and(|v| !v.is_null()) {
         return Err("give a layer or a group to save, not both".into());
     }
@@ -143,7 +154,16 @@ fn saved_group(s: &Session, p: &Value) -> Result<(Vec<LayerGroup>, Vec<Layer>), 
     if p.get("group").and_then(Value::as_array).is_some_and(Vec::is_empty) {
         return Err("name the group to save".into());
     }
-    let (ids, mut groups) = super::layer_copy::copy_selection(s, &json!({"group": p["group"]}))?;
+    super::layer_copy::copy_selection(s, &json!({"group": p["group"]}))
+}
+
+/// The groups `p` names with their subgroups, outermost first, and their layers in drawing
+/// order, as Copy Group takes them: copied without their selection, the outermost groups at the
+/// top level. An outermost saved group drops both its external `parent` and any `before` anchor
+/// naming a sibling outside the saved file, since those describe its place in the source map
+/// rather than the saved group subtree itself.
+fn saved_group(s: &Session, p: &Value) -> Result<(Vec<LayerGroup>, Vec<Layer>), String> {
+    let (ids, mut groups) = named_groups(s, p)?;
     let m = s.map();
     let layers = ids
         .iter()
@@ -191,7 +211,7 @@ pub(crate) fn construction_notes(s: &Session, p: &Value) -> Result<Vec<rustgis_d
 /// The layer file of the group `p` names, for the file `out` describes: its name (the outermost
 /// group's), its bytes, and what it says of the layers left linked to files outside it. Local
 /// rasters are embedded within one budget for the whole file, as a map file's are.
-pub(crate) fn output_within(s: &mut Session, p: &Value, out: Output<'_>) -> Result<(String, Vec<u8>, Option<String>), String> {
+pub(crate) fn output_within(s: &mut Session, p: &Value, out: Output<'_>) -> Result<(String, Vec<u8>, Vec<Note>), String> {
     let (groups, layers) = saved_group(s, p)?;
     if layers.iter().any(|l| l.dataset.source.as_deref().is_some_and(|source| source.starts_with("geolibre-pending:"))) {
         return Err("a layer of the group is still downloading; wait for it to finish before saving".into());
@@ -201,6 +221,11 @@ pub(crate) fn output_within(s: &mut Session, p: &Value, out: Output<'_>) -> Resu
     let linked: Vec<&str> = layers.iter().filter(|l| l.linked_file().is_some()).map(|l| l.name.as_str()).collect();
     let edited: Vec<&str> = layers.iter().filter(|l| l.edits_saved_outside()).map(|l| l.name.as_str()).collect();
     let linked = super::items::linked_said("Save Layer File", "the layer file", &linked, &edited);
+    let m = s.map();
+    let unsaved = super::items::unsaved_joins(layers.iter(), |l, join| {
+        super::join::reads_from(&m.layers, &s.project.tables, l, join).flatten().is_some_and(|id| layers.iter().any(|x| x.id == id))
+    });
+    let linked: Vec<Note> = linked.into_iter().map(Note::plain).chain(unsaved).collect();
     let name = groups.first().map(|g| g.name.clone()).unwrap_or_default();
     let bytes = super::items::durable_bytes_with(s, layers, |layers| crate::project::group_file_within(&groups, layers, out))?;
     Ok((name, bytes, linked))

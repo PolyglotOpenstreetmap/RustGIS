@@ -97,6 +97,7 @@ pub fn export_within(
     let count = if rows.is_empty() { dataset.features.len() } else { rows.len() };
     // Keep row selection borrowed: do not copy all features or synthesize an index vector.
     for at in 0..count {
+        cancelled()?;
         let row = if rows.is_empty() { at } else { *rows.get(at).ok_or_else(|| format!("selected row index {at} is out of range"))? };
         let feature = dataset.features.row(row).ok_or_else(|| format!("feature row {row} is out of range"))?;
         let Some(geometry) = feature.geometry() else {
@@ -111,12 +112,12 @@ pub fn export_within(
         budget.add(property_reserve)?;
         let props = properties(dataset, feature.values())?;
         let mut local: BTreeMap<TileKey, Parts> = BTreeMap::new();
-        let kind = match geometry {
+        let kind = match &*geometry {
             Geometry::Point(_) | Geometry::MultiPoint(_) => mvt::GeomKind::Point,
             Geometry::Line(_) => mvt::GeomKind::LineString,
             Geometry::Polygon(_) => mvt::GeomKind::Polygon,
         };
-        match geometry {
+        match &*geometry {
             Geometry::Point(c) => {
                 let p = project(*c, &mut notices, &mut bounds)?;
                 emit(&[vec![p]], kind, min_zoom, max_zoom, &mut local, &mut budget, &mut notices)?;
@@ -206,6 +207,7 @@ pub fn export_within(
     let mut sizes = Vec::with_capacity(order.len());
     let (mut encoded_size, mut reserved) = (0usize, 0usize);
     for (_, key @ (z, x, y)) in order {
+        cancelled()?;
         let Some(features) = tiles.remove(&key) else { continue };
         let tile = mvt::Tile { layers: vec![mvt::Layer { name: source_layer.into(), extent: EXTENT, features }] };
         let estimate = tile_size(&tile)?;
@@ -402,6 +404,11 @@ fn path_centre(path: &[GC<f64>]) -> Option<f64> {
     Some((lo + hi) * 0.5)
 }
 
+/// Stops the export once its run was asked to.
+fn cancelled() -> Result<(), String> {
+    rustgis_data::progress::check().map_err(|e| e.to_string())
+}
+
 fn emit(
     rings: &[Vec<GC<f64>>],
     kind: mvt::GeomKind,
@@ -456,6 +463,7 @@ fn emit(
         let n = 1i64 << z;
         let scale = n as f64;
         for x in x0..=x1 {
+            cancelled()?;
             for y in y0..=y1 {
                 let rect = [
                     (x as f64 - BUFFER) / scale,
@@ -741,7 +749,7 @@ mod tests {
         let b = export(&ds, &[], 0, 0, "source_id")?;
         assert_eq!(a.bytes, b.bytes);
         assert_eq!(&a.bytes[..8], b"PMTiles\x03");
-        assert_eq!(&a.bytes[97..102], &[1, 1, 1, 0, 0]);
+        assert_eq!(&a.bytes[97..102], &[2, 1, 1, 0, 0]);
         let tile = only_tile(&a.bytes)?;
         let layer = &tile.layers[0];
         assert_eq!(layer.name, "source_id");
@@ -753,7 +761,7 @@ mod tests {
         assert_eq!(f.prop("ratio"), Some(&mvt::Value::Number(1.25)));
         assert_eq!(f.prop("active"), Some(&mvt::Value::Bool(true)));
         assert_eq!(f.prop("empty"), None);
-        let meta: serde_json::Value = serde_json::from_slice(section(&a.bytes, 24)?).map_err(|e| e.to_string())?;
+        let meta: serde_json::Value = serde_json::from_slice(&mvt::inflate(section(&a.bytes, 24)?)?).map_err(|e| e.to_string())?;
         assert_eq!(meta["vector_layers"][0]["id"], "source_id");
         assert_eq!(meta["vector_layers"][0]["fields"]["active"], "Boolean");
         assert_eq!(meta["bounds"], serde_json::json!([20.0, 30.0, 20.0, 30.0]));

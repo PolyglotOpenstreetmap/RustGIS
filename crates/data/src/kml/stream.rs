@@ -101,6 +101,9 @@ pub fn with_reads_from_file_above<T>(len: u64, f: impl FnOnce() -> T) -> T {
 pub struct FileRead {
     pub layers: Vec<Layer>,
     pub overlays: std::result::Result<Overlays, String>,
+    /// What to say of the links to other KML files left unread, when there is no layer to say it
+    /// with: a loss beside drawn overlays, else why nothing is drawn.
+    pub unread_links: Option<String>,
     /// The file's version as it was read.
     pub stamp: Stamp,
     /// The bytes the whole-read budget leaves beside the layers and a KMZ's pictures, for the
@@ -237,6 +240,7 @@ fn read_file_with(path: &Path, pictures: bool) -> Result<FileRead> {
     walk(&mut doc, opts.again(), Pass::Build, &scan.folders, &|| kept.get(), |found, node, folders| {
         let (Found::Placemark, Some(element)) = (found, node.first_element_child()) else { return Ok(()) };
         again.placemark(&element, &strings, folders);
+        crate::progress::check()?;
         let held = besides(&again);
         for row in again.rows.drain(..) {
             let Some(k) = KINDS.iter().position(|(t, _)| *t == row.geometry.kind()) else { continue };
@@ -246,7 +250,11 @@ fn read_file_with(path: &Path, pictures: bool) -> Result<FileRead> {
             let left = budget.saturating_sub(held).saturating_sub(others);
             let attrs = row_values(row.clone_fixed(has_ids), &row.data, &column_of, fixed_fields, types);
             let Some(Some(builder)) = builders.get_mut(k) else { continue };
-            builder.push_next(Some(row.geometry), attrs, left, refusal)?;
+            let shape = match row.heights {
+                Some(heights) => heights.shape(row.geometry)?,
+                None => crate::Shape::flat(row.geometry),
+            };
+            builder.push_next_shape(Some(shape), attrs, left, refusal)?;
         }
         built.set(builders.iter().flatten().map(ReadBuilder::held_bytes).sum());
         keep(held.saturating_add(built.get()))
@@ -257,7 +265,9 @@ fn read_file_with(path: &Path, pictures: bool) -> Result<FileRead> {
     let mut room = budget.saturating_sub(kept.get());
 
     let mut layers = Vec::new();
-    for (i, &k) in present.iter().enumerate() {
+    let mut given = Vec::new();
+    let mut heights = Vec::new();
+    for &k in &present {
         let (Some((kind, label)), Some(Some(builder)), Some(types)) = (KINDS.get(k), builders.get_mut(k).map(Option::take), typed.get(k))
         else {
             continue;
@@ -269,24 +279,25 @@ fn read_file_with(path: &Path, pictures: bool) -> Result<FileRead> {
         }
         let mut dataset = Dataset::new(title, *kind, fields);
         dataset.features = builder.finish();
-        let mut report = ReadReport::default();
-        if i == 0 {
-            reader.notes(&name, &renamed, has_ids, &mut report);
-        }
-        let zm_rows = tally.zm.get(k).copied().unwrap_or_default();
-        if zm_rows > 0 {
-            dataset.zm_dropped = true;
-            report.messages.push(crate::loss::Note::loss(
-                crate::loss::LossCode::DroppedZm,
-                format!("{}: {}", dataset.name, crate::zm_note(Some(zm_rows as u64))),
-            ));
-        }
+        heights.push(tally.zm.get(k).copied().unwrap_or_default().record(&mut dataset));
         let styles = tally.used.get(k).into_iter().flatten().filter_map(|id| reader.styles.get(id).map(|s| (id.clone(), *s))).collect();
-        layers.push(Layer { dataset, report, styles });
+        layers.push(Layer { dataset, report: ReadReport::default(), styles });
+        given.extend(super::BITS.get(k));
     }
+    reader.say(&name, &renamed, has_ids, &given, &mut layers, heights);
     let overlays = if pictures { doc.pictures(scan.overlays, scan.all_overlays, &mut room)? } else { Ok((Vec::new(), 0, 0)) };
+    // With no layer to say them with: refused here for layers only, else left to the caller, which
+    // knows once the overlays are drawn whether anything is.
+    let mut unread_links = None;
+    if layers.is_empty() && reader.network_links > 0 {
+        let said = super::links_said(reader.network_links);
+        if !pictures {
+            return Err(DataError::Format(format!("{file_name}: nothing to draw: {said}")));
+        }
+        unread_links = Some(said);
+    }
     doc.version.check(&doc.file, &file_name)?;
-    Ok(FileRead { layers, overlays, room, _reserved: reserved, stamp: Stamp(doc.version) })
+    Ok(FileRead { layers, overlays, unread_links, room, _reserved: reserved, stamp: Stamp(doc.version) })
 }
 
 /// Moves what the passes share (styles, style maps, extended data keys, inline styles, and the
@@ -393,9 +404,9 @@ impl Scan {
 /// What the second pass counts of the rows, which the third needs before it reads them again.
 #[derive(Default)]
 struct Tally {
-    /// Rows and rows with altitudes dropped, by kind ([`KINDS`]).
+    /// Rows and altitude counts, by kind ([`KINDS`]).
     rows: [usize; 3],
-    zm: [usize; 3],
+    zm: [super::HeightCounts; 3],
     has_ids: bool,
     /// Each kind's extended data values, typed as they come, by key.
     types: [HashMap<String, TextColumn>; 3],
@@ -417,7 +428,9 @@ impl Tally {
             return;
         };
         *rows += 1;
-        *zm += usize::from(row.zm);
+        if let Some(heights) = &row.heights {
+            zm.add_feature(heights.counts);
+        }
         self.has_ids |= row.id.is_some();
         for (key, text) in &row.data {
             match types.get_mut(key) {
@@ -1085,8 +1098,14 @@ mod tests {
                     assert_eq!(a.dataset.fields, b.dataset.fields, "{}", a.dataset.name);
                     assert_eq!(a.dataset.features, b.dataset.features, "{}", a.dataset.name);
                     assert_eq!(a.dataset.zm_dropped, b.dataset.zm_dropped);
+                    assert_eq!(a.dataset.crs_block, b.dataset.crs_block);
+                    for (a, b) in a.dataset.features.rows().zip(b.dataset.features.rows()) {
+                        assert_eq!(a.zm(), b.zm());
+                    }
                     assert_eq!(a.report.messages, b.report.messages, "{}", a.dataset.name);
                     assert_eq!(a.report.skipped, b.report.skipped);
+                    let alone = |l: &Layer| l.report.alone.as_deref().map(|r| (r.messages.clone(), r.skipped));
+                    assert_eq!(alone(a), alone(b), "{}", a.dataset.name);
                     assert_eq!(a.styles, b.styles, "{}", a.dataset.name);
                 }
             }

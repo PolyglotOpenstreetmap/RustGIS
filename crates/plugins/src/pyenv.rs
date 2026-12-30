@@ -114,11 +114,11 @@ pub fn status(id: &str) -> Option<bool> {
 }
 
 fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(600)))
         .tls_config(rustgis_data::http::tls_config())
-        .build()
-        .into()
+        .build();
+    rustgis_data::http::agent(config)
 }
 
 fn get(agent: &ureq::Agent, url: &str) -> Result<ureq::http::Response<ureq::Body>, String> {
@@ -129,13 +129,23 @@ fn get(agent: &ureq::Agent, url: &str) -> Result<ureq::http::Response<ureq::Body
         .map_err(|e| rustgis_data::diagnostics::message_with_address(url, &e.to_string()))
 }
 
+fn whole(path: &Path) -> Result<PathBuf, String> {
+    std::path::absolute(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// A program as the user named it, to run from any folder.
+fn named(program: PathBuf) -> Result<PathBuf, String> {
+    if program.components().count() > 1 { whole(&program) } else { Ok(program) }
+}
+
 /// uv: the one [`UV_ENV`] names, else the one downloaded before, else a fresh download.
-/// `progress` hears what's happening.
+/// `progress` hears what's happening. A path relative to this process's folder is given whole, as
+/// uv may be run in another; a bare name is looked up on the `PATH`.
 pub fn uv(progress: &mut dyn FnMut(&str)) -> Result<PathBuf, String> {
     if let Some(p) = std::env::var_os(UV_ENV).filter(|p| !p.is_empty()) {
-        return Ok(PathBuf::from(p));
+        return named(PathBuf::from(p));
     }
-    let dir = plugins_dir()?.join("tools").join(format!("uv-{UV_VERSION}"));
+    let dir = whole(&plugins_dir()?)?.join("tools").join(format!("uv-{UV_VERSION}"));
     let exe = dir.join(if cfg!(windows) { "uv.exe" } else { "uv" });
     if exe.is_file() {
         return Ok(exe);
@@ -160,12 +170,20 @@ pub fn uv(progress: &mut dyn FnMut(&str)) -> Result<PathBuf, String> {
         .ok_or_else(|| format!("PyPI has no uv {UV_VERSION} for {tag}"))?
         .to_string();
     let mut bytes = Vec::new();
-    get(&agent, &url)?
-        .body_mut()
-        .as_reader()
-        .take(MAX_WHEEL + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| rustgis_data::diagnostics::message_with_address(&url, &e.to_string()))?;
+    let mut response = get(&agent, &url)?;
+    let mut body = response.body_mut().as_reader().take(MAX_WHEEL + 1);
+    // In pieces, looking at Cancel between them.
+    loop {
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        let read = body
+            .by_ref()
+            .take(256 * 1024)
+            .read_to_end(&mut bytes)
+            .map_err(|e| rustgis_data::diagnostics::message_with_address(&url, &e.to_string()))?;
+        if read == 0 {
+            break;
+        }
+    }
     if bytes.len() as u64 > MAX_WHEEL {
         return Err(rustgis_data::diagnostics::message_with_address(&url, "is unexpectedly large"));
     }
@@ -191,15 +209,38 @@ pub fn uv(progress: &mut dyn FnMut(&str)) -> Result<PathBuf, String> {
     Ok(exe)
 }
 
+/// Where RustGIS's uv keeps the Pythons it installs and its downloads, as the environment variables
+/// that say so.
+pub fn uv_folders() -> Result<[(&'static str, PathBuf); 2], String> {
+    Ok(folders_in(&whole(&plugins_dir()?)?.join("tools")))
+}
+
+fn folders_in(tools: &Path) -> [(&'static str, PathBuf); 2] {
+    [("UV_PYTHON_INSTALL_DIR", tools.join("python")), ("UV_CACHE_DIR", tools.join("cache"))]
+}
+
 /// Runs uv with `args`, passing what it reports to `progress`; its last lines name a failure.
 fn run_uv(uv: &Path, args: &[&std::ffi::OsStr], progress: &mut dyn FnMut(&str)) -> Result<(), String> {
-    let tools = plugins_dir()?.join("tools");
+    run_uv_in(&plugins_dir()?.join("tools"), uv, args, progress)
+}
+
+/// Once the run was cancelled, stops `child` and what it started, and says it was.
+fn stop_if_cancelled(child: &mut std::process::Child) -> Result<(), String> {
+    rustgis_data::progress::check().map_err(|e| {
+        crate::process::kill_tree(child);
+        let _ = child.kill();
+        let _ = child.wait();
+        e.to_string()
+    })
+}
+
+/// [`run_uv`], with its Pythons and cache in the folder `tools`.
+fn run_uv_in(tools: &Path, uv: &Path, args: &[&std::ffi::OsStr], progress: &mut dyn FnMut(&str)) -> Result<(), String> {
     let mut c = Command::new(uv);
     c.args(args)
         // uv's Pythons and cache in RustGIS's folder, and only Pythons uv installed: a plugin
         // gets the same Python on every computer, whatever else is installed.
-        .env("UV_PYTHON_INSTALL_DIR", tools.join("python"))
-        .env("UV_CACHE_DIR", tools.join("cache"))
+        .envs(folders_in(tools))
         .env("UV_PYTHON_PREFERENCE", "only-managed")
         .env("UV_NO_PROGRESS", "1")
         .stdin(Stdio::null())
@@ -210,6 +251,13 @@ fn run_uv(uv: &Path, args: &[&std::ffi::OsStr], progress: &mut dyn FnMut(&str)) 
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         c.creation_flags(CREATE_NO_WINDOW);
+    }
+    // A run with a Cancel has a group of its own, so that Cancel stops what uv started too. Without
+    // one (`rustgis-cli`) it stays in the terminal's, whose Ctrl+C reaches it.
+    #[cfg(unix)]
+    if rustgis_data::progress::current().is_some() {
+        use std::os::unix::process::CommandExt;
+        c.process_group(0);
     }
     let mut child = c.spawn().map_err(|e| format!("couldn't start uv ({e})"))?;
     // Standard output is drained on a thread, so a full pipe can't stall uv.
@@ -227,21 +275,54 @@ fn run_uv(uv: &Path, args: &[&std::ffi::OsStr], progress: &mut dyn FnMut(&str)) 
             return Err(format!("couldn't run uv: the system refused a thread to read its output on ({e})"));
         }
     };
-    let mut last = std::collections::VecDeque::new();
-    if let Some(err) = child.stderr.take() {
-        for line in BufReader::new(err).lines().map_while(Result::ok) {
-            let line = line.trim().chars().take(500).collect::<String>();
-            if line.is_empty() {
-                continue;
-            }
-            progress(&line);
-            last.push_back(line);
-            if last.len() > 5 {
-                last.pop_front();
+    // What it reports is read on a thread of its own, so Cancel stops a uv that says nothing for a
+    // while (a long download).
+    let (said, lines) = std::sync::mpsc::channel();
+    let report = std::sync::Arc::new(std::sync::Mutex::new(child.stderr.take()));
+    let take = |report: &std::sync::Mutex<Option<std::process::ChildStderr>>| {
+        report.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    };
+    let theirs = report.clone();
+    let reader = std::thread::Builder::new().name("rustgis-uv-report".into()).spawn(move || {
+        for line in take(&theirs).into_iter().flat_map(|err| BufReader::new(err).lines().map_while(Result::ok)) {
+            if said.send(line).is_err() {
+                break;
             }
         }
+    });
+    let mut last = std::collections::VecDeque::new();
+    let mut heard = |line: String| {
+        let line = line.trim().chars().take(500).collect::<String>();
+        if line.is_empty() {
+            return;
+        }
+        progress(&line);
+        last.push_back(line);
+        if last.len() > 5 {
+            last.pop_front();
+        }
+    };
+    if reader.is_err() {
+        // The system refused the thread: read here instead, looking at Cancel only when uv says
+        // something, as waiting for its next line can't be interrupted.
+        for line in take(&report).into_iter().flat_map(|err| BufReader::new(err).lines().map_while(Result::ok)) {
+            stop_if_cancelled(&mut child)?;
+            heard(line);
+        }
     }
-    let status = child.wait().map_err(|e| e.to_string())?;
+    let status = loop {
+        stop_if_cancelled(&mut child)?;
+        use std::sync::mpsc::RecvTimeoutError;
+        match lines.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(line) => heard(line),
+            Err(RecvTimeoutError::Timeout) => {}
+            // It says no more, but may still run: a wrapper that closed its report.
+            Err(RecvTimeoutError::Disconnected) => match child.try_wait().map_err(|e| e.to_string())? {
+                Some(status) => break status,
+                None => std::thread::sleep(std::time::Duration::from_millis(20)),
+            },
+        }
+    };
     if let Some(t) = out {
         let _ = t.join();
     }
@@ -271,7 +352,16 @@ pub fn prepare(id: &str, progress: &mut dyn FnMut(&str)) -> Result<PathBuf, Stri
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
             progress("Waiting for another preparation of this environment to finish");
-            lock.lock().map_err(|e| format!("{}: {e}", lock_path.display()))?;
+            // Asked again and again rather than waited for in one call, which Cancel couldn't end.
+            loop {
+                rustgis_data::progress::check().map_err(|e| e.to_string())?;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                match lock.try_lock() {
+                    Ok(()) => break,
+                    Err(std::fs::TryLockError::WouldBlock) => {}
+                    Err(std::fs::TryLockError::Error(e)) => return Err(format!("{}: {e}", lock_path.display())),
+                }
+            }
         }
         // A folder whose file system can't lock (some network mounts): prepared unlocked, as
         // before there was a lock, rather than not at all.
@@ -331,5 +421,65 @@ pub fn remove(id: &str) -> Result<(), String> {
     match env_dir(id).filter(|d| d.is_dir()) {
         Some(d) => std::fs::remove_dir_all(&d).map_err(|e| format!("{}: {e}", d.display())),
         None => Ok(()),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// Cancel stops a uv that reports nothing, as during a long download, one that closed its
+    /// report, and what it started (#2008).
+    /// A uv named by a path from this process's folder runs from any other; a bare name is left to
+    /// the `PATH`.
+    #[test]
+    fn a_relative_uv_is_given_whole() {
+        assert_eq!(named("uv".into()), Ok(PathBuf::from("uv")));
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(named(Path::new("bin").join("uv")), Ok(here.join("bin").join("uv")));
+        assert_eq!(named(here.join("uv")), Ok(here.join("uv")));
+    }
+
+    #[test]
+    fn cancel_stops_a_silent_uv_and_what_it_started() {
+        // Runs `script` as uv, with Cancel pressed once it wrote the file `started`: how it ended.
+        let cancelled = |name: &str, script: &str| {
+            let dir = std::env::temp_dir().join(format!("rustgis-uv-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let _probe = rustgis_data::progress::also_stop_when(stop.clone());
+            let started = dir.join("started");
+            let pressed = std::thread::Builder::new()
+                .spawn(move || {
+                    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                    while !started.exists() && std::time::Instant::now() < end {
+                        std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the program says it runs by a file
+                    }
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                })
+                .unwrap();
+            let script = format!("cd '{}'; {script}", dir.display());
+            let ended = run_uv_in(&dir, Path::new("/bin/sh"), &["-c".as_ref(), script.as_ref()], &mut |_| {});
+            pressed.join().unwrap();
+            (dir, ended)
+        };
+        let began = std::time::Instant::now();
+        for (name, script) in [
+            ("silent", "sleep 60 & echo $! > pid; mv pid started; wait"),
+            ("closed", "exec 2>&-; sleep 60 & echo $! > pid; mv pid started; wait"),
+        ] {
+            let (dir, ended) = cancelled(name, script);
+            assert_eq!(ended.unwrap_err(), rustgis_data::DataError::Cancelled.to_string(), "{name}");
+            let pid = std::fs::read_to_string(dir.join("started")).unwrap();
+            let runs = || Command::new("/bin/kill").args(["-0", pid.trim()]).stderr(Stdio::null()).status().unwrap().success();
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while runs() && std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the system reaps the stopped child
+            }
+            assert!(!runs(), "{name}: what it started still runs");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        assert!(began.elapsed() < std::time::Duration::from_secs(50), "it didn't wait for the programs");
     }
 }

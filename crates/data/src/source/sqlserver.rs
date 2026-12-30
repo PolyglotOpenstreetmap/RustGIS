@@ -151,7 +151,8 @@ fn config(address: &str) -> Result<Config> {
 
 type Client = tiberius::Client<tokio_util::compat::Compat<tokio::net::TcpStream>>;
 
-/// A shared connection; statements run one at a time on its private runtime.
+/// A shared connection; statements run one at a time on its private runtime, but for a walk's,
+/// which has a client of its own ([`Conn::walk`]).
 pub struct Conn {
     config: Config,
     password: Option<String>,
@@ -428,16 +429,14 @@ fn check_ca(config: &Config) -> Result<()> {
 }
 
 /// The deadline includes TCP, TLS, authentication and session setup, also after a dropped client.
+/// Cancel is looked at every 100 ms meanwhile.
 fn open_on(rt: &tokio::runtime::Runtime, config: &Config, password: Option<&str>) -> Result<(Client, u32, String, u32)> {
     check_ca(config)?;
-    rt.block_on(async {
-        tokio::time::timeout(config.connect_timeout, async {
-            let mut client = open_client(config, password).await?;
-            let (major, schema, compatibility) = session(&mut client).await?;
-            Ok((client, major, schema, compatibility))
-        })
-        .await
-    })
+    rt.block_on(within(config.connect_timeout, async {
+        let mut client = open_client(config, password).await?;
+        let (major, schema, compatibility) = session(&mut client).await?;
+        Ok((client, major, schema, compatibility))
+    }))?
     .map_err(|_| DataError::Format(format!("couldn't connect within {} s", config.connect_timeout.as_secs())))?
     .map_err(|e| err(e).redact_secret(password.unwrap_or("")))
 }
@@ -447,11 +446,27 @@ fn connect_blocking(config: &Config, password: Option<&str>) -> Result<(tokio::r
     super::tls_provider();
     let rt =
         tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build().map_err(|e| DataError::Format(e.to_string()))?;
-    let (client, major, schema, compatibility) = open_on(&rt, config, password)?;
+    let opened = open_on(&rt, config, password);
+    let (rt, (client, major, schema, compatibility)) = or_let_go(rt, opened)?;
     Ok((rt, client, major, schema, compatibility))
 }
 
+/// `rt` with what it opened. After a failure it is let go without waiting: a name lookup runs on a
+/// thread of its own that nothing can stop, and dropping the runtime would wait for its answer.
+fn or_let_go<T>(rt: tokio::runtime::Runtime, opened: Result<T>) -> Result<(tokio::runtime::Runtime, T)> {
+    match opened {
+        Ok(opened) => Ok((rt, opened)),
+        Err(e) => {
+            rt.shutdown_background();
+            Err(e)
+        }
+    }
+}
+
 impl Conn {
+    /// `sql`'s rows, or `None` when they take longer than `secs`. Cancel is looked at every 100 ms
+    /// of the wait. A statement given up either way closes its connection, as a walk's does
+    /// ([`Conn::walk`]), and the next one opens another.
     fn query_within(&self, sql: &str, params: &[&str], secs: u64) -> Result<Option<Vec<Row>>> {
         let mut guard = self.client.lock().unwrap_or_else(|e| e.into_inner());
         for attempt in 0..2 {
@@ -459,16 +474,20 @@ impl Conn {
                 *guard = Some(open_on(&self.rt, &self.config, self.password.as_deref())?.0);
             }
             let client = guard.as_mut().ok_or_else(|| DataError::Format("not connected".into()))?;
-            let result = self.rt.block_on(async {
-                tokio::time::timeout(Duration::from_secs(secs), async {
-                    let mut q = tiberius::Query::new(sql);
-                    for p in params {
-                        q.bind(*p);
-                    }
-                    q.query(client).await?.into_first_result().await
-                })
-                .await
-            });
+            let result = self.rt.block_on(within(Duration::from_secs(secs), async {
+                let mut q = tiberius::Query::new(sql);
+                for p in params {
+                    q.bind(*p);
+                }
+                q.query(client).await?.into_first_result().await
+            }));
+            let result = match result {
+                Ok(result) => result,
+                Err(cancelled) => {
+                    *guard = None;
+                    return Err(cancelled);
+                }
+            };
             match result {
                 Err(_) => {
                     *guard = None;
@@ -491,16 +510,32 @@ impl Conn {
         self.query_within(sql, params, STATEMENT_TIMEOUT)?.ok_or_else(|| timed_out(STATEMENT_TIMEOUT))
     }
 
-    /// Runs `sql`, binding `params`, and hands `row` each row as the server sends it, holding the
-    /// connection's one client throughout (reads of other layers on it wait). The statement runs
-    /// without the statement timeout: it fails instead once the server has sent nothing for
-    /// `idle` while the walk waits for it, and only that waiting counts, not the work `row` does.
+    /// Runs `sql`, binding `params`, and hands `row` each row as the server sends it, on a client
+    /// of its own, opened for it and closed after, so reads of other layers go on meanwhile. When
+    /// none opens (the server at its connection limit, say), it runs on the shared client, which
+    /// those reads then wait for. The statement runs without the statement timeout: it fails
+    /// instead once the server has sent nothing for `idle` while the walk waits for it, and only
+    /// that waiting counts, not the work `row` does.
     /// Cancel is looked at every 100 ms of that waiting, and between rows by `row`. A walk that
     /// fails or is cancelled closes its connection, the client being dropped: TDS's own cancel
     /// isn't available, and the rest of the result would otherwise be read before the client's
     /// next statement. The server stops the statement once it finds the connection closed.
     fn walk(&self, sql: &str, params: &[&str], idle: Duration, mut row: impl FnMut(Row) -> Result<()>) -> Result<()> {
         let secret = self.password.as_deref().unwrap_or("");
+        // Tokio lets threads `block_on` one current-thread runtime at once, so a shared client's
+        // statements run beside this one. `progress::check()` runs right after the sign-in, so no
+        // statement is sent if Cancel was pressed as it ended.
+        if let Ok((mut own, ..)) = open_on(&self.rt, &self.config, self.password.as_deref()) {
+            crate::progress::check()?;
+            return self.walk_on(&mut own, sql, params, idle, &mut row).map_err(|failed| {
+                match failed {
+                    Walked::Dropped(e) => err(e),
+                    Walked::Failed(e) => e,
+                }
+                .redact_secret(secret)
+            });
+        }
+        crate::progress::check()?;
         let mut guard = self.client.lock().unwrap_or_else(|e| e.into_inner());
         for attempt in 0..2 {
             if guard.is_none() {
@@ -563,8 +598,18 @@ enum Walked {
     Failed(DataError),
 }
 
+/// Awaits `work` for at most `limit` (an elapsed error past it), looking at Cancel every 100 ms
+/// meanwhile, which fails it.
+async fn within<T>(
+    limit: Duration,
+    work: impl std::future::Future<Output = T>,
+) -> Result<std::result::Result<T, tokio::time::error::Elapsed>> {
+    awaited(tokio::time::timeout(limit, work), Duration::MAX).await
+}
+
 /// Awaits `work`, looking at Cancel every 100 ms meanwhile, and fails once it has waited `idle`.
 async fn awaited<T>(work: impl std::future::Future<Output = T>, idle: Duration) -> Result<T> {
+    crate::progress::check()?;
     let mut work = std::pin::pin!(work);
     let started = tokio::time::Instant::now();
     loop {
@@ -595,9 +640,32 @@ fn integrated_ok() -> &'static Mutex<HashSet<String>> {
 /// Shares a live connection. Project reopening sends only credentials supplied this session,
 /// never SQLCMDPASSWORD or the Windows identity to an address not explicitly added this session.
 pub fn connect(address: &str, ask: bool) -> Result<Arc<Conn>> {
+    let conn = connect_with(address, ask, None)?;
+    if ask {
+        allow_integrated(address);
+    }
+    Ok(conn)
+}
+
+/// Lets projects opened later this session sign in to `address` as the Windows user, when that is
+/// how it signs in: the user has added the database.
+pub fn allow_integrated(address: &str) {
+    if config(address).is_ok_and(|c| c.login == Login::Integrated) {
+        integrated_ok().lock().unwrap_or_else(|e| e.into_inner()).insert(address.to_string());
+    }
+}
+
+/// Connects to a database as the user adding it ([`connect`] with `ask`), with `password` when
+/// given: one typed for this add, not whatever was remembered for the address since (another
+/// add of it may have been asked for meanwhile). The add can still be cancelled, so signing in as
+/// the Windows user isn't allowed for later opens until it lands ([`allow_integrated`]).
+pub fn connect_given(address: &str, password: Option<&str>) -> Result<Arc<Conn>> {
+    connect_with(address, true, password)
+}
+
+fn connect_with(address: &str, ask: bool, given: Option<&str>) -> Result<Arc<Conn>> {
     let config = config(address)?;
-    let password =
-        super::duckdb::remembered_password(address).or_else(|| if ask { super::duckdb::ambient_password("sqlserver") } else { None });
+    let password = super::duckdb::password_for("sqlserver", address, ask, given);
     let _ = auth_method(&config.login, password.as_deref())?;
     if config.login == Login::Integrated && !ask && !integrated_ok().lock().unwrap_or_else(|e| e.into_inner()).contains(address) {
         return Err(DataError::Format("signing in as the Windows user needs the database added this session".into()));
@@ -610,9 +678,6 @@ pub fn connect(address: &str, ask: bool) -> Result<Arc<Conn>> {
         return Ok(c);
     }
     let (rt, client, major, schema, compatibility) = connect_blocking(&config, password.as_deref())?;
-    if config.login == Login::Integrated && ask {
-        integrated_ok().lock().unwrap_or_else(|e| e.into_inner()).insert(address.to_string());
-    }
     let mut live = live().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(c) = find(&mut live) {
         return Ok(c);
@@ -638,7 +703,8 @@ pub fn connect(address: &str, ask: bool) -> Result<Arc<Conn>> {
 /// The geodatabase the connection's database holds, read once per connection; None when it holds
 /// none or the catalog isn't readable (the reason is kept for [`geodatabase_problem`], not
 /// returned: the database then browses as plain SQL Server). A failure to tell whether there is
-/// one at all is kept as the problem but not cached, so the next call asks again.
+/// one at all is kept as the problem but not cached, so the next call asks again; Cancel is
+/// neither kept nor cached.
 pub fn geodatabase(conn: &Conn) -> Option<Arc<super::geodatabase::Catalog>> {
     if let Some(cached) = conn.geodatabase.get() {
         return cached.clone();
@@ -651,6 +717,7 @@ pub fn geodatabase(conn: &Conn) -> Option<Arc<super::geodatabase::Catalog>> {
     }
     // The error texts come from `Conn::query`, which redacts the password.
     let (catalog, problem) = match gdb::detect_owner(conn) {
+        Err(DataError::Cancelled) => return None,
         Err(e) => {
             *held = Some(e.to_string());
             return None;
@@ -658,6 +725,7 @@ pub fn geodatabase(conn: &Conn) -> Option<Arc<super::geodatabase::Catalog>> {
         Ok(None) => (None, None),
         Ok(Some(owner)) => match gdb::read_catalog(conn, &owner) {
             Ok(c) => (Some(Arc::new(c)), None),
+            Err(DataError::Cancelled) => return None,
             Err(e) => (None, Some(e.to_string())),
         },
     };
@@ -945,6 +1013,16 @@ struct Projection {
     /// How each field is compared on the server by a definition query, `None` for one that isn't:
     /// as the layer reads it ([`field_cast`]), but from the table's own column.
     columns: Vec<Option<pg_where::Column>>,
+    /// The columns of a type RustGIS has no field for, with it.
+    left_out: Vec<(String, String)>,
+}
+
+/// The WKB a row's shape is read from: curves made straight, any other shape as it is, since
+/// `STCurveToLine` drops the heights and measures even of a shape without curves (seen on SQL
+/// Server 2022). `MinDbCompatibilityLevel` is 100 for what SQL Server 2008 could hold, so with no
+/// curve in it; it is higher for a curve, and for a geography larger than a hemisphere.
+fn shape_sql(g: &str) -> String {
+    format!("CASE WHEN {g}.MinDbCompatibilityLevel() = 100 THEN {g}.AsBinaryZM() ELSE {g}.STCurveToLine().AsBinaryZM() END")
 }
 
 /// Gives every source column a positional name before adding row-number and count columns.
@@ -954,6 +1032,7 @@ fn projection(geometry: &str, columns: impl IntoIterator<Item = (String, String)
     let mut fields = Vec::new();
     let mut casts = Vec::new();
     let mut compared = Vec::new();
+    let mut left_out = Vec::new();
     let mut raw = vec![format!("t.{} AS i0", ident(geometry))];
     for (name, ty) in columns {
         if name == geometry {
@@ -976,14 +1055,16 @@ fn projection(geometry: &str, columns: impl IntoIterator<Item = (String, String)
             }));
             raw.push(format!("t.{} AS {alias}", ident(&name)));
             fields.push(Field::new(name, ft));
+        } else {
+            left_out.push((name, ty));
         }
     }
     let numbered = pk.is_none();
     let order = pk.as_ref().map(|(name, _)| format!("ORDER BY t.{name}")).unwrap_or_else(|| "ORDER BY (SELECT NULL)".into());
     let id = pk.map(|(_, alias)| format!("CAST({alias} AS BIGINT)")).unwrap_or_else(|| "[rustgis rn]".into());
-    let mut select = vec![id, "i0.STCurveToLine().STAsBinary()".into()];
+    let mut select = vec![id, shape_sql("i0")];
     select.extend(casts);
-    (fields, Projection { select, numbered, order, raw: raw.join(", "), columns: compared })
+    (fields, Projection { select, numbered, order, raw: raw.join(", "), columns: compared, left_out })
 }
 
 /// How many rows [`fine_times_note`] looks at.
@@ -1145,6 +1226,7 @@ impl SqlServerSource {
             }
         }
         let (mut fields, projection) = projection(&table.column, columns, key.as_deref());
+        notes.extend(super::columns_note(&projection.left_out, super::NO_FIELD_FOR));
         let mut name = table.label();
         if let Some(r) = reading {
             for f in &mut fields {
@@ -1172,6 +1254,8 @@ impl SqlServerSource {
                 indexed: false,
                 notes,
                 zm_dropped: false,
+                // A table says what its heights are in by its SRID alone, as in PostGIS.
+                crs_block: crate::raster::heights::said_by_code(reproject.crs),
             },
             conn,
             table,
@@ -1194,11 +1278,13 @@ impl SqlServerSource {
             }
             src.check_zm();
         }
+        crate::progress::check()?;
         Ok(src)
     }
 
-    /// Notes the Z and M values reading drops: `STAsBinary` writes x and y only. Counts the rows
-    /// with them within the probe timeout, and says so when that count fails or runs out of time.
+    /// Notes the Z and M values reading drops: those of curves, which the server makes straight
+    /// without them. Counts the rows within the probe timeout, and says so when that count fails or
+    /// runs out of time.
     fn check_zm(&mut self) {
         // Through what the rows are read from: a versioned class's edits aren't in its own table.
         let sql = zm_probe(&self.from, &ident(&self.table.column), &self.filter(None));
@@ -1326,14 +1412,21 @@ impl SqlServerSource {
     /// A row read as a feature: the id, the geometry (as the table holds it, in its own system)
     /// and the fields, in the order of the select, with the geometry's box in longitude/latitude
     /// (`None` for one with no place there, [`Reproject::read`]). `None` without an id or a
-    /// geometry RustGIS reads. A value of a date field that isn't a date RustGIS holds is null, counted in `unread` ([`Batch::unread_dates`]).
-    /// Last, whether the geometry kept only some of its parts ([`wkb::decode_parts`]).
-    fn row_feature(&self, r: &Row, unread: &mut Vec<usize>) -> Option<(Feature, Option<Extent>, bool)> {
-        let id = id_of(at(r, 0))?;
-        let (geometry, part) = wkb::decode_parts(bytes_of(at(r, 1))?)?;
-        let super::Placed { geometry, lonlat } = self.reproject.read(geometry)?;
-        let attrs = self.info.fields.iter().enumerate().map(|(k, f)| attr_of(f.ty, at(r, k + 2), unread, k)).collect();
-        Some((Feature::new(id, Some(geometry), attrs), lonlat, part))
+    /// geometry RustGIS reads; no memory for its heights is an error, not a row to skip. A value of
+    /// a date field that isn't a date RustGIS holds is null, counted in `unread`
+    /// ([`Batch::unread_dates`]).
+    fn row_feature(&self, r: &Row, unread: &mut Vec<usize>) -> Result<Option<Decoded>> {
+        let (Some(id), Some(body)) = (id_of(at(r, 0)), bytes_of(at(r, 1))) else { return Ok(None) };
+        let Some((geometry, part)) = wkb::decode_parts(body) else { return Ok(None) };
+        let (shape, infinite) = wkb::shape(geometry, body)?;
+        let mut feature = Feature::with_shape(id, Some(shape), Vec::new());
+        // Its vertices stay as they are, so its heights and measures do.
+        let Some(super::Placed { geometry, lonlat }) = feature.geometry.take().and_then(|g| self.reproject.read(g)) else {
+            return Ok(None);
+        };
+        feature.geometry = Some(geometry);
+        feature.attrs = self.info.fields.iter().enumerate().map(|(k, f)| attr_of(f.ty, at(r, k + 2), unread, k)).collect();
+        Ok(Some(Decoded { feature, lonlat, part, infinite }))
     }
 
     /// Reads what a request asks for, each statement timing out after `timeout` seconds (else the
@@ -1388,15 +1481,16 @@ impl SqlServerSource {
         for r in &rows {
             // Dates that aren't ones are counted in the rows kept.
             let mut unread = Vec::new();
-            let Some((f, lonlat, part)) = self.row_feature(r, &mut unread) else {
+            let Some(row) = self.row_feature(r, &mut unread)? else {
                 out.skipped += 1;
                 continue;
             };
             // Kept as the table holds it, placed in longitude/latitude to compare with the view.
-            if Reproject::within(lonlat.as_ref(), req.extent.as_ref()) {
+            if Reproject::within(row.lonlat.as_ref(), req.extent.as_ref()) {
                 super::add_unread_dates(&mut out.unread_dates, &unread);
-                part_kept += usize::from(part);
-                out.features.push(f);
+                out.notes.count_infinite_zm(row.infinite.into());
+                part_kept += usize::from(row.part);
+                out.features.push(row.feature);
             }
         }
         out.complete = stride(matched, limit) <= 1 && rows.len() as u64 >= matched;
@@ -1437,13 +1531,14 @@ impl SqlServerSource {
             let body = bytes_of(at(&r, 1));
             let held = super::split::check_server_wkb(&sink, body)?;
             let mut unread = Vec::new();
-            match self.row_feature(&r, &mut unread) {
+            match self.row_feature(&r, &mut unread)? {
                 None => out.skipped += 1,
                 // Kept as the table holds it, placed in longitude/latitude to compare with the box.
-                Some((f, lonlat, part)) => {
-                    if Reproject::within(lonlat.as_ref(), req.extent.as_ref()) {
+                Some(row) => {
+                    if Reproject::within(row.lonlat.as_ref(), req.extent.as_ref()) {
                         super::add_unread_dates(&mut out.unread_dates, &unread);
-                        part_kept += usize::from(super::split::push(&mut sink, f, part, body, held)?);
+                        out.notes.count_infinite_zm(row.infinite.into());
+                        part_kept += usize::from(super::split::push(&mut sink, row.feature, row.part, body, held, true)?);
                     }
                 }
             }
@@ -1455,13 +1550,23 @@ impl SqlServerSource {
     }
 }
 
-/// The query that counts the rows of `from` matching `filter` whose geometry column `g` has Z or M
-/// values.
-fn zm_probe(from: &str, g: &str, filter: &str) -> String {
-    format!("SELECT COUNT_BIG(*) FROM {from} t WHERE {filter} AND ({g}.HasZ = 1 OR {g}.HasM = 1)")
+/// A row read as a feature ([`SqlServerSource::row_feature`]), with its geometry's box in
+/// longitude/latitude, whether it kept only some of its parts ([`wkb::decode_parts`]) and whether
+/// it had an infinite height or measure ([`wkb::shape`]).
+struct Decoded {
+    feature: Feature,
+    lonlat: Option<Extent>,
+    part: bool,
+    infinite: bool,
 }
 
-/// Records what the Z/M count found: rows with Z or M values mark the source (with the count when
+/// The query that counts the rows of `from` matching `filter` whose geometry column `g` has Z or M
+/// values that reading leaves out: those `STCurveToLine` is asked for ([`shape_sql`]).
+fn zm_probe(from: &str, g: &str, filter: &str) -> String {
+    format!("SELECT COUNT_BIG(*) FROM {from} t WHERE {filter} AND {g}.MinDbCompatibilityLevel() > 100 AND ({g}.HasZ = 1 OR {g}.HasM = 1)")
+}
+
+/// Records what the Z/M count found: rows losing Z or M values mark the source (with the count when
 /// the server gave one), none says nothing, and a count that failed (`Err`) or ran out of time
 /// (`Ok(None)`) gets a note saying the table wasn't checked and why.
 fn note_zm(info: &mut SourceInfo, probe: Result<Option<Option<u64>>>) {
@@ -1469,10 +1574,10 @@ fn note_zm(info: &mut SourceInfo, probe: Result<Option<Option<u64>>>) {
         Ok(Some(Some(0))) => {}
         Ok(Some(n)) => info.drop_zm(n),
         Ok(None) => info.notes.push(format!(
-            "the table couldn't be checked for Z or M values (heights or measures) within {PROBE_TIMEOUT} s: any it has are dropped, as RustGIS keeps x and y only"
+            "the table couldn't be checked for curves with Z or M values (heights or measures) within {PROBE_TIMEOUT} s: any theirs are dropped as the server makes them straight"
         )),
         Err(e) => info.notes.push(format!(
-            "the table couldn't be checked for Z or M values (heights or measures): {e}; any it has are dropped, as RustGIS keeps x and y only"
+            "the table couldn't be checked for curves with Z or M values (heights or measures): {e}; any theirs are dropped as the server makes them straight"
         )),
     }
 }
@@ -1670,6 +1775,224 @@ mod tests {
     }
 
     #[test]
+    fn a_walk_connects_on_its_own_while_the_shared_client_is_busy() {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let conn = Conn {
+            config: config(&format!("mssql://sa@127.0.0.1:{port}/gis?encrypt=false&connect-timeout=5")).unwrap(),
+            password: Some("secret".into()),
+            major: 16,
+            schema: "dbo".into(),
+            compatibility: 160,
+            rt: tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build().unwrap(),
+            client: Mutex::new(None),
+            geodatabase: OnceLock::new(),
+            geodatabase_problem: Mutex::new(None),
+        };
+        std::thread::scope(|s| {
+            // The closure's own, so a panic drops it and the walk isn't left connecting.
+            let listener = listener;
+            let conn = &conn;
+            // Drive `self.rt.block_on` on the shared client while it waits for the server to
+            // reply, proving the walk's own `open_on(&self.rt, ...)` runs concurrently rather
+            // than blocking behind the shared client's `block_on`.
+            let shared = std::thread::Builder::new().spawn_scoped(s, move || conn.query_within("SELECT 1", &[], 10)).unwrap();
+            let mut shared_stream =
+                super::super::client_pool::accepted_within(&listener, Duration::from_secs(10)).expect("shared client didn't connect");
+            // Wait until the shared client has sent TDS prelogin and is parked inside `rt.block_on`.
+            let mut prelogin = [0u8; 1];
+            let _ = shared_stream.read(&mut prelogin);
+
+            let walk = std::thread::Builder::new()
+                .spawn_scoped(s, move || conn.walk("SELECT 1", &[], Duration::from_secs(5), |_| Ok(())))
+                .unwrap();
+            // Each walk connection is closed as it comes, which refuses it.
+            let next = || super::super::client_pool::accepted_within(&listener, Duration::from_secs(10)).map(drop).is_some();
+            let own = next();
+            // Unblock the shared client before anything can panic: the scope waits for both threads.
+            drop(shared_stream);
+            let shared_res = shared.join().unwrap();
+            let fallback = next();
+            drop(listener);
+            let walked = walk.join().unwrap();
+            assert!(own, "the walk waited for the shared client without connecting on its own");
+            assert!(fallback, "refused a client of its own, the walk didn't go on to the shared one");
+            assert!(shared_res.is_err());
+            assert!(walked.is_err());
+        });
+    }
+
+    /// The next message sent, a packet of at most a few KB, whatever it holds.
+    fn read_message(stream: &mut std::net::TcpStream) {
+        use std::io::Read;
+        let mut header = [0u8; 8];
+        stream.read_exact(&mut header).unwrap();
+        let mut rest = vec![0; usize::from(u16::from_be_bytes([header[2], header[3]])) - header.len()];
+        stream.read_exact(&mut rest).unwrap();
+    }
+
+    /// Sends `payload` as a whole TDS response.
+    fn send_response(stream: &mut std::net::TcpStream, payload: &[u8]) {
+        use std::io::Write;
+        let len = u16::try_from(payload.len() + 8).unwrap().to_be_bytes();
+        stream.write_all(&[&[4, 1, len[0], len[1], 0, 0, 1, 0], payload].concat()).unwrap();
+    }
+
+    /// Cancel ends a wait for the server within a moment, while it signs in and while it runs a
+    /// statement, and the connection it was waiting on is let go (#6214).
+    #[test]
+    fn cancel_ends_a_wait_for_the_server() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let conn = Conn {
+            config: config(&format!("mssql://sa@127.0.0.1:{port}/gis?encrypt=false&connect-timeout=30")).unwrap(),
+            password: Some("secret".into()),
+            major: 16,
+            schema: "dbo".into(),
+            compatibility: 160,
+            rt: tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build().unwrap(),
+            client: Mutex::new(None),
+            geodatabase: OnceLock::new(),
+            geodatabase_problem: Mutex::new(None),
+        };
+        for signed_in in [false, true] {
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            std::thread::scope(|s| {
+                let (conn, stop) = (&conn, cancel.clone());
+                let asked = std::thread::Builder::new()
+                    .spawn_scoped(s, move || {
+                        if signed_in {
+                            // Without the encryption a sign-in of the app's asks for at least once.
+                            let mut cfg = tiberius::Config::new();
+                            cfg.encryption(tiberius::EncryptionLevel::NotSupported);
+                            cfg.authentication(tiberius::AuthMethod::sql_server("sa", "secret"));
+                            let client = conn.rt.block_on(async {
+                                let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                                Client::connect(cfg, tcp.compat_write()).await
+                            });
+                            *conn.client.lock().unwrap() = Some(client.unwrap());
+                        }
+                        let _run = crate::progress::also_stop_when(stop);
+                        let started = std::time::Instant::now();
+                        (conn.query_within("SELECT 1", &[], 60), started.elapsed())
+                    })
+                    .unwrap();
+                let mut server = super::super::client_pool::accepted_within(&listener, Duration::from_secs(10)).unwrap();
+                server.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                read_message(&mut server);
+                if signed_in {
+                    // The version, and no encryption offered.
+                    send_response(&mut server, &[0, 0, 11, 0, 6, 1, 0, 17, 0, 1, 0xff, 16, 0, 0, 0, 0, 0, 2]);
+                    read_message(&mut server);
+                    // The login taken (TDS 7.4), and the response done.
+                    send_response(&mut server, &[0xad, 10, 0, 1, 0x74, 0, 0, 4, 0, 16, 0, 0, 0, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+                    // The statement, never answered.
+                    read_message(&mut server);
+                }
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                let (answer, took) = asked.join().unwrap();
+                let why = answer.err().map(|e| e.to_string()).unwrap_or_default();
+                assert!(why.contains("cancelled"), "signed in: {signed_in}: {why}");
+                assert!(took < Duration::from_secs(20), "{took:?}");
+                assert!(conn.client.lock().unwrap().is_none(), "the client is let go");
+            });
+        }
+    }
+
+    /// A sign-in given up doesn't wait for a name lookup still running (#6214).
+    #[test]
+    fn a_failed_sign_in_does_not_wait_for_a_name_lookup() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build().unwrap();
+        let (running, started) = std::sync::mpsc::channel();
+        let (answer, lookup) = std::sync::mpsc::channel::<()>();
+        // What a lookup is to the runtime: a blocking task, already on its thread.
+        let _looking = rt.spawn_blocking(move || {
+            running.send(()).unwrap();
+            let _ = lookup.recv_timeout(Duration::from_secs(20));
+        });
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        let began = std::time::Instant::now();
+        assert!(matches!(or_let_go::<()>(rt, Err(DataError::Cancelled)), Err(DataError::Cancelled)));
+        assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+        drop(answer);
+    }
+
+    /// Cancelling while the enterprise geodatabase catalog is being read does not permanently cache
+    /// `None` or record `"cancelled"` as the geodatabase problem (#6214).
+    #[test]
+    fn cancel_during_geodatabase_catalog_is_not_cached() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let conn = Conn {
+            config: config(&format!("mssql://sa@127.0.0.1:{port}/gis?encrypt=false&connect-timeout=30")).unwrap(),
+            password: Some("secret".into()),
+            major: 16,
+            schema: "dbo".into(),
+            compatibility: 160,
+            rt: tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build().unwrap(),
+            client: Mutex::new(None),
+            geodatabase: OnceLock::new(),
+            geodatabase_problem: Mutex::new(None),
+        };
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        std::thread::scope(|s| {
+            let (conn, stop) = (&conn, cancel.clone());
+            let asked = std::thread::Builder::new()
+                .spawn_scoped(s, move || {
+                    let mut cfg = tiberius::Config::new();
+                    cfg.encryption(tiberius::EncryptionLevel::NotSupported);
+                    cfg.authentication(tiberius::AuthMethod::sql_server("sa", "secret"));
+                    let client = conn.rt.block_on(async {
+                        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                        Client::connect(cfg, tcp.compat_write()).await
+                    });
+                    *conn.client.lock().unwrap() = Some(client.unwrap());
+                    let _run = crate::progress::also_stop_when(stop);
+                    geodatabase_tables(conn).map(|_| ())
+                })
+                .unwrap();
+            let mut server = super::super::client_pool::accepted_within(&listener, Duration::from_secs(10)).unwrap();
+            server.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            read_message(&mut server);
+            send_response(&mut server, &[0, 0, 11, 0, 6, 1, 0, 17, 0, 1, 0xff, 16, 0, 0, 0, 0, 0, 2]);
+            read_message(&mut server);
+            send_response(&mut server, &[0xad, 10, 0, 1, 0x74, 0, 0, 4, 0, 16, 0, 0, 0, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            // Answer `detect_owner` with one NVARCHAR row: "sde".
+            read_message(&mut server);
+            send_response(
+                &mut server,
+                &[
+                    0x81, 1, 0, 0, 0, 0, 0, 1, 0, 0xe7, 6, 0, 0x09, 0x04, 0xd0, 0, 0x34, 0, // COLMETADATA
+                    0xd1, 6, 0, b's', 0, b'd', 0, b'e', 0, // ROW "sde"
+                    0xfd, 0, 0, 0xc1, 0, 1, 0, 0, 0, 0, 0, 0, 0, // DONE
+                ],
+            );
+            // `read_catalog`'s first query arrives, never answered; Cancel fires.
+            read_message(&mut server);
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(matches!(asked.join().unwrap(), Err(DataError::Cancelled)), "not a database without a geodatabase");
+        });
+        assert!(conn.geodatabase.get().is_none(), "cancelled catalog read must not poison the OnceLock");
+        assert!(current_problem(&conn).is_none(), "cancelled catalog read must not record a problem");
+    }
+
+    /// Only an address that signs in as the Windows user is kept as one projects may sign in to,
+    /// and connecting for an add that hasn't landed doesn't keep it.
+    #[test]
+    fn only_a_windows_sign_in_is_allowed_for_the_session() {
+        let allowed = |address: &str| integrated_ok().lock().unwrap_or_else(|e| e.into_inner()).contains(address);
+        let (windows, login) = ("mssql://allowed.test/gis", "mssql://sa@allowed.test/gis");
+        // Nothing listens on port 1.
+        let unlanded = "mssql://127.0.0.1:1/gis?connect-timeout=2";
+        assert!(connect_given(unlanded, None).is_err() && !allowed(unlanded));
+        assert!(!allowed(windows));
+        allow_integrated(windows);
+        allow_integrated(login);
+        assert!(allowed(windows) && !allowed(login));
+    }
+
+    #[test]
     fn connection_deadlines_are_bounded() {
         for (given, expected) in [("1", 1), ("300", 300), ("301", 300), ("18446744073709551615", 300), ("0", 10), ("invalid", 10)] {
             let c = config(&format!("mssql://sa@h/gis?connect-timeout={given}")).unwrap();
@@ -1763,6 +2086,18 @@ mod tests {
         assert_eq!(to_micros("2026-03-05T14:30:00.1234567"), "2026-03-05T14:30:00.123456");
         assert_eq!(to_micros("2026-03-05T14:30:00.997"), "2026-03-05T14:30:00.997");
         assert_eq!(to_micros("2026-03-05"), "2026-03-05");
+    }
+
+    #[test]
+    fn columns_without_a_field_are_said() {
+        let col = |n: &str, t: &str| (n.to_string(), t.to_string());
+        let (fields, p) = projection("g", [col("g", "geometry"), col("n", "int"), col("photo", "varbinary")], None);
+        assert_eq!(fields.len(), 1);
+        let note = super::super::columns_note(&p.left_out, super::super::NO_FIELD_FOR).unwrap();
+        assert_eq!(note.loss, Some(crate::loss::LossCode::DroppedColumn));
+        assert!(note.contains("1 column of a type RustGIS has no field for was left out: photo (varbinary)"), "{note:?}");
+        let (_, p) = projection("g", [col("g", "geometry"), col("n", "int")], None);
+        assert!(super::super::columns_note(&p.left_out, super::super::NO_FIELD_FOR).is_none());
     }
 
     #[test]
@@ -1864,11 +2199,21 @@ mod tests {
         assert_eq!(box_text(&Extent::new(0.0, 0.0, f64::INFINITY, 1.0), false), None);
     }
 
+    /// The geometry is asked for with its heights and measures, and only a curve is made straight.
     #[test]
-    fn zm_probe_counts_heights_and_measures() {
+    fn rows_are_read_with_heights_and_measures() {
+        let (_, p) = projection("g", [("id".to_string(), "int".to_string()), ("g".to_string(), "geometry".to_string())], Some("id"));
+        assert_eq!(
+            p.select[1],
+            "CASE WHEN i0.MinDbCompatibilityLevel() = 100 THEN i0.AsBinaryZM() ELSE i0.STCurveToLine().AsBinaryZM() END"
+        );
+    }
+
+    #[test]
+    fn zm_probe_counts_curves_with_heights_or_measures() {
         assert_eq!(
             zm_probe("[dbo].[t]", "[g]", "[g] IS NOT NULL AND [g].STSrid = 4326"),
-            "SELECT COUNT_BIG(*) FROM [dbo].[t] t WHERE [g] IS NOT NULL AND [g].STSrid = 4326 AND ([g].HasZ = 1 OR [g].HasM = 1)"
+            "SELECT COUNT_BIG(*) FROM [dbo].[t] t WHERE [g] IS NOT NULL AND [g].STSrid = 4326 AND [g].MinDbCompatibilityLevel() > 100 AND ([g].HasZ = 1 OR [g].HasM = 1)"
         );
     }
 
@@ -1886,6 +2231,7 @@ mod tests {
                 indexed: false,
                 notes: Default::default(),
                 zm_dropped: false,
+                crs_block: None,
             };
             note_zm(&mut info, probe);
             info
@@ -2104,22 +2450,49 @@ mod tests {
         // Names of their own, so the test never touches an existing table: CREATE TABLE fails on one.
         let tag = std::process::id();
         let (zm_name, flat_name) = (format!("rustgis_zm_test_{tag}"), format!("rustgis_flat_test_{tag}"));
-        for (name, rows) in
-            [(&zm_name, &["POINT (1 2 3)", "POINT (1 2 NULL 4)", "POINT (5 6)"][..]), (&flat_name, &["POINT (1 2)", "POINT (5 6)"])]
-        {
+        for (name, rows) in [
+            (
+                &zm_name,
+                &[
+                    "POINT (1 2 3)",
+                    "POINT (1 2 NULL 4)",
+                    "POINT (5 6)",
+                    "LINESTRING (0 0 1 7, 1 0 NULL 8, 1 1 3 9)",
+                    "CIRCULARSTRING (0 0 5 7, 1 1 5 8, 2 0 5 9)",
+                ][..],
+            ),
+            (&flat_name, &["POINT (1 2)", "POINT (5 6)"]),
+        ] {
             run(&format!("CREATE TABLE dbo.{name} (id INT PRIMARY KEY IDENTITY, g geometry)"));
             let values = rows.iter().map(|w| format!("(geometry::STGeomFromText('{w}', 4326))")).collect::<Vec<_>>().join(", ");
             run(&format!("INSERT INTO dbo.{name} (g) VALUES {values}"));
         }
-        let open = |name: &str| {
+        let open = |name: &str, family: Family| {
             let t = find_table(&conn, name).unwrap_or_else(|e| panic!("{e}"));
-            SqlServerSource::open(conn.clone(), t, Some(Family::Points), None).unwrap_or_else(|e| panic!("{e}")).info
+            let src = SqlServerSource::open(conn.clone(), t, Some(family), None).unwrap_or_else(|e| panic!("{e}"));
+            let (ds, report) = crate::source::materialize(&src).unwrap_or_else(|e| panic!("{e}"));
+            let zm: Vec<_> = (0..ds.features.len())
+                .map(|k| {
+                    let zm = ds.features.zm(k);
+                    (zm.as_deref().and_then(crate::Zm::z).map(<[f64]>::to_vec), zm.as_deref().and_then(crate::Zm::m).map(<[f64]>::to_vec))
+                })
+                .collect();
+            (src.info, report, zm)
         };
-        let zm = open(&zm_name);
-        let flat = open(&flat_name);
+        let (points, points_report, points_zm) = open(&zm_name, Family::Points);
+        let (lines, lines_report, lines_zm) = open(&zm_name, Family::Lines);
+        let (flat, flat_report, flat_zm) = open(&flat_name, Family::Points);
         run(&format!("DROP TABLE dbo.{zm_name}; DROP TABLE dbo.{flat_name}"));
-        assert!(zm.zm_dropped && zm.notes.says(&crate::zm_note(Some(2))), "{:?}", zm.notes);
-        assert!(!flat.zm_dropped && !flat.notes.iter().any(|n| n.contains("Z or M")), "{:?}", flat.notes);
+        let said = |r: &crate::ReadReport| r.messages.iter().any(|n| n.loss == Some(crate::loss::LossCode::DroppedZm));
+        assert_eq!(points_zm, [(Some(vec![3.0]), None), (None, Some(vec![4.0])), (None, None)]);
+        assert!(!points.zm_dropped && !said(&points_report), "{:?}", points.notes);
+        assert_eq!(lines_zm[0].0.as_deref().map(|z| (z[0], z[1].is_nan(), z[2])), Some((1.0, true, 3.0)));
+        assert_eq!(lines_zm[0].1.as_deref(), Some(&[7.0, 8.0, 9.0][..]));
+        // The server drops an arc's values as it makes it straight, which is said.
+        assert_eq!(lines_zm[1], (None, None));
+        assert!(lines.zm_dropped && lines.notes.says(&crate::zm_note(Some(1))) && said(&lines_report), "{:?}", lines.notes);
+        assert_eq!(flat_zm, [(None, None), (None, None)]);
+        assert!(!flat.zm_dropped && !said(&flat_report), "{:?}", flat.notes);
     }
 
     /// A walk hands on every row a complete read gives, with the same ids, for a table with a key
@@ -2142,8 +2515,14 @@ mod tests {
                 let Self(rt, client, _) = self;
                 rt.block_on(async { client.simple_query(sql).await?.into_first_result().await }).unwrap_or_else(|e| panic!("{sql}: {e}"))
             }
-            fn requests(&mut self, spid: i64) -> u64 {
-                first_count(&self.run(&format!("SELECT COUNT_BIG(*) FROM sys.dm_exec_requests WHERE session_id = {spid}"))).unwrap_or(0)
+            /// The other sessions' running statements that name the test's tables.
+            fn requests(&mut self) -> u64 {
+                let sql = format!(
+                    "SELECT COUNT_BIG(*) FROM sys.dm_exec_requests r CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) t \
+                     WHERE r.session_id <> @@SPID AND t.text LIKE '%{}%'",
+                    self.2
+                );
+                first_count(&self.run(&sql)).unwrap_or(0)
             }
         }
         impl Drop for Writer {
@@ -2192,6 +2571,11 @@ mod tests {
             let (mut ids, mut chunks) = (Vec::new(), 0);
             let batch = src
                 .visit_chunks(None, 64 * 1024, &mut |chunk| {
+                    // The walk has a client of its own: the connection reads beside it. Check
+                    // non-blockingly first so a fallback to the shared client fails instead of
+                    // deadlocking inside the callback.
+                    assert!(conn.client.try_lock().is_ok(), "{relation}: walk fell back to the shared client");
+                    conn.query("SELECT 1", &[])?;
                     chunks += 1;
                     ids.extend(chunk.iter().map(|f| f.id));
                     Ok(())
@@ -2211,16 +2595,13 @@ mod tests {
             let (ds, _) = crate::source::materialize(&src).unwrap_or_else(|e| panic!("{e}"));
             assert_eq!(ds.features.len(), 5000, "{relation}");
         }
-        // The walk's session, which its client holds from the read before.
-        let spid =
-            || conn.query("SELECT CAST(@@SPID AS BIGINT)", &[]).ok().and_then(|r| r.first().and_then(|r| int_of(at(r, 0)))).unwrap_or(0);
-        // Whether the server ended what session `spid` was running within ten seconds.
-        let ended = |writer: &mut Writer, spid: i64| {
+        // Whether the server ended the walk's statement within ten seconds.
+        let ended = |writer: &mut Writer| {
             let until = std::time::Instant::now() + Duration::from_secs(10);
-            while writer.requests(spid) > 0 && std::time::Instant::now() < until {
+            while writer.requests() > 0 && std::time::Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(100)); // test-wait: the server notices a closed connection on its own time
             }
-            writer.requests(spid) == 0
+            writer.requests() == 0
         };
         // The large table walked whole, then cancelled after its first rows, which stops the walk
         // there and the statement on the server.
@@ -2234,8 +2615,6 @@ mod tests {
         .unwrap_or_else(|e| panic!("{e}"));
         let whole = started.elapsed();
         assert_eq!(rows, 500_000);
-        let walker = spid();
-        assert!(walker > 0);
         let probe = Arc::new(crate::progress::tests::Counted { after: Some(1000), ..Default::default() });
         let (started, mut handed) = (std::time::Instant::now(), 0);
         let cancelled = {
@@ -2251,15 +2630,14 @@ mod tests {
         let read = probe.done.load(std::sync::atomic::Ordering::Relaxed);
         assert!(read <= 1001 && handed <= 1001, "read {read} rows, handed on {handed}");
         assert!(handed > 0, "no chunk was handed on before Cancel");
-        assert!(ended(&mut writer, walker), "session {walker} still runs the cancelled walk");
+        assert!(ended(&mut writer), "the cancelled walk still runs");
         // How soon the walk stopped: timed, which a busy machine varies.
         eprintln!("cancelled in {stopped:?}, whole in {whole:?}");
-        // The connection reads on, on a new client.
+        // The connection reads on.
         assert_eq!(open(&name).read(&Request { extent: None, limit: 250_000, own: None }).map(|b| b.features.len()).ok(), Some(5000));
 
         // A walk waiting on a lock another session holds: Cancel ends it, and its statement.
         let src = open(&name);
-        let walker = spid();
         writer.run(&format!("BEGIN TRANSACTION; SELECT TOP (1) id FROM dbo.{name} WITH (TABLOCKX, HOLDLOCK)"));
         let probe = Arc::new(crate::progress::tests::Counted::default());
         let started = std::time::Instant::now();
@@ -2274,14 +2652,13 @@ mod tests {
         });
         assert!(matches!(cancelled, Err(DataError::Cancelled)), "{cancelled:?}");
         assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
-        assert!(ended(&mut writer, walker), "session {walker} still waits on the lock");
+        assert!(ended(&mut writer), "the cancelled walk still waits on the lock");
         // With nothing to cancel it, a walk fails once the server has sent nothing for its bound.
-        let walker = spid();
         let mut discard = |_| Ok(());
         let chunks = super::super::chunk_memory::Chunker::new(64 * 1024, &mut discard).unwrap();
         let idle = src.walk_rows(None, super::super::chunk_memory::ReadRows::Chunks(chunks), Duration::from_secs(2));
         assert!(matches!(&idle, Err(DataError::Format(m)) if m.contains("sent nothing for 2 seconds")), "{idle:?}");
-        assert!(ended(&mut writer, walker), "session {walker} still waits on the lock");
+        assert!(ended(&mut writer), "the walk still waits on the lock");
         writer.run("ROLLBACK");
     }
 

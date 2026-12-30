@@ -75,6 +75,9 @@ pub struct ArcgisSource {
     /// The code they are asked for by (`outSR`): the one the layer's description gave, or none for
     /// longitude/latitude (4326).
     out_sr: Option<u32>,
+    /// Unsupported vertical system from the description when `hasZ` was omitted and the first page
+    /// had no heights; reported once a read encounters heights.
+    unrecorded_vertical: Option<crate::loss::Note>,
 }
 
 impl std::fmt::Debug for ArcgisSource {
@@ -191,6 +194,9 @@ pub fn open_now(remote: Arc<Remote>) -> Result<ArcgisSource> {
     if oid_at.is_none() && first.as_ref().is_some_and(|p| !p.dataset.features.is_empty()) {
         return Err(refuse("its answers hold no object ids"));
     }
+    // The answers name no vertical system; `features_query` is what every page asks for (it forces
+    // `returnGeometry=true` and sets `outSR` to a horizontal code only).
+    let vertical = crate::ogc::arcgis_vertical(&d, &features_query(&query, out_sr));
     let mut info = SourceInfo {
         name,
         format: FORMAT,
@@ -202,17 +208,40 @@ pub fn open_now(remote: Arc<Remote>) -> Result<ArcgisSource> {
         indexed: true,
         notes: Default::default(),
         zm_dropped: false,
+        crs_block: vertical.as_ref().map(|v| v.block.clone()),
     };
-    if first.as_ref().is_some_and(|p| p.losses.with_zm > 0) {
-        info.drop_zm(None);
+    // One that can't be recorded: said at open when the description or first page shows heights,
+    // otherwise kept on the source to report when a read encounters heights.
+    let first_has_z = first.as_ref().is_some_and(|p| p.dataset.features.rows().any(crate::has_height));
+    let mut unrecorded_vertical = None;
+    if let Some(vertical) = vertical
+        && let Some(dropped) = vertical.dropped
+    {
+        if vertical.has_z || first_has_z {
+            info.notes.push(dropped);
+        } else {
+            unrecorded_vertical = Some(dropped);
+        }
     }
-    // What the first answer left out of the layer's fields; Z values are said once here, as for
-    // the other sources, and each read says what its own features lost ([`Batch::notes`]).
+    // What the first answer left out of the layer's fields; each read says what its own features
+    // lost ([`Batch::notes`]).
     info.notes.extend(first.iter().flat_map(|p| p.report.messages.iter().cloned()));
     if !sample {
         info.notes.push("its queries don't take standardized SQL, so a view holding more features than are drawn shows the first ones by object id rather than a sample of all of them");
     }
-    Ok(ArcgisSource { remote, query, info, oid, oid_at, page: std::sync::atomic::AtomicUsize::new(page), sample, held, to_lonlat, out_sr })
+    Ok(ArcgisSource {
+        remote,
+        query,
+        info,
+        oid,
+        oid_at,
+        page: std::sync::atomic::AtomicUsize::new(page),
+        sample,
+        held,
+        to_lonlat,
+        out_sr,
+        unrecorded_vertical,
+    })
 }
 
 /// The layer's own coordinate system, from its description's extent (`latestWkid`, else `wkid`),
@@ -254,12 +283,15 @@ fn with(query: &str, values: &[(&str, &str)]) -> String {
 }
 
 /// The layer's query asking for features in protocol buffers, in the system `out_sr` codes (none
-/// for longitude/latitude), with every field unless it names its own.
+/// for longitude/latitude), with every field unless it names its own, and with the heights and
+/// measures the layer has unless it says not to ([`crate::ogc::with_heights`]).
 fn features_query(query: &str, out_sr: Option<u32>) -> String {
     // By the code the layer's description gave its own system, or 4326.
     let out_sr = out_sr.unwrap_or(4326).to_string();
     // With geometry, whatever the query said: a view is chosen by it.
     let q = with(query, &[("outSR", &out_sr), ("f", "pbf"), ("returnGeometry", "true")]);
+    // A layer without them answers as it would unasked.
+    let q = crate::ogc::with_heights(&q, true, true);
     if crate::ogc::query_value(&q, "outFields").is_some_and(|f| !f.is_empty()) { q } else { with(&q, &[("outFields", "*")]) }
 }
 
@@ -377,13 +409,9 @@ impl ArcgisSource {
         )
     }
 
-    /// What a read's pages lost, said: Z values only when the layer didn't say it has them, and,
-    /// for a view, as counted in the pages read for it, which hold features around it (and those
-    /// crossing its cells twice).
+    /// What a read's pages lost, said, and, for a view, as counted in the pages read for it, which
+    /// hold features around it (and those crossing its cells twice).
     fn notes(&self, mut losses: crate::esripbf::Losses, view: bool) -> crate::loss::Notes {
-        if self.info.zm_dropped {
-            losses.with_zm = 0;
-        }
         if !view {
             return losses.messages();
         }
@@ -604,6 +632,11 @@ impl ArcgisSource {
         }
         let matched = if complete { features.len() as u64 } else { matched };
         let mut notes = self.notes(losses, view.is_some());
+        if let Some(dropped) = &self.unrecorded_vertical
+            && features.iter().any(|f| crate::has_height(f.as_row()))
+        {
+            notes.push(dropped.clone());
+        }
         notes.extend(shortfall(short));
         Ok(Batch { features, matched, complete, skipped, notes, ..Batch::default() })
     }
@@ -736,6 +769,7 @@ impl FeatureSource for ArcgisSource {
             crate::progress::begin(usize::try_from(total).unwrap_or(usize::MAX));
             let (mut offset, mut skipped, mut visited, mut received) = (0usize, 0usize, 0u64, 0u64);
             let mut losses = crate::esripbf::Losses::default();
+            let mut any_z = false;
             // Pages asked for together, then read in order: each next offset is known once the
             // page before it is full, as pages are.
             const WINDOW: usize = remote::ROUND_ANSWERS / 2;
@@ -792,6 +826,9 @@ impl FeatureSource for ArcgisSource {
                     drop(answer);
                     for f in got {
                         if view.as_ref().is_none_or(|v| f.geometry.as_ref().is_some_and(|g| self.meets(g, v))) {
+                            if !any_z && self.unrecorded_vertical.is_some() && crate::has_height(f.as_row()) {
+                                any_z = true;
+                            }
                             visited += 1;
                             chunks.push(f).inspect_err(|_| forget(&urls))?;
                         }
@@ -832,6 +869,9 @@ impl FeatureSource for ArcgisSource {
             }
             chunks.flush()?;
             let mut notes = self.notes(losses, view.is_some());
+            if any_z && let Some(dropped) = &self.unrecorded_vertical {
+                notes.push(dropped.clone());
+            }
             let short = total.saturating_sub(received);
             notes.extend(shortfall(short));
             Ok(Batch { matched: visited, complete: short == 0, skipped, notes, ..Batch::default() })

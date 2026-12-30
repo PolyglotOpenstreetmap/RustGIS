@@ -86,6 +86,10 @@ pub struct RasterLayer {
     /// was laid over when added, so it is laid there again when the project opens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<[f64; 4]>,
+    /// For a scan with a `placement`: the degrees clockwise, as seen on the map, it is turned about the centre of that box
+    /// (#5932). The box stays the unturned one; the pixels are the file's, turned and laid over it again as the project opens.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "stored_turn")]
+    pub turn: Option<f64>,
     /// The scan was laid out with its JPEG orientation applied. Older projects placed
     /// the stored pixels, even when a mirror or square turn left the size unchanged.
     /// An extent placement embeds the turned pixels and keeps their file grid here.
@@ -155,9 +159,9 @@ pub struct RasterLayer {
     /// What reading its pixels lost has been said (see [`RasterLayer::pixels_unsaid`]).
     #[serde(skip)]
     pixels_said: bool,
-    /// Why it couldn't be read in place has been said (see [`RasterLayer::error_unsaid`]).
+    /// Why it couldn't be read in place, as last said (see [`RasterLayer::error_unsaid`]).
     #[serde(skip)]
-    error_said: bool,
+    error_said: Option<String>,
     /// Its last read was started without waiting ([`RasterLayer::begin_reload`]) and lands later:
     /// its failure is said as one read in place is ([`RasterLayer::error_unsaid`]). Cleared as
     /// another read starts.
@@ -687,7 +691,7 @@ impl RasterLayer {
         self.new_rgb = NewRgb::Inactive;
         self.look = None;
         self.pixels_said = false;
-        self.error_said = false;
+        self.error_said = None;
         self.background = false;
         self.whole_fallback = None;
         self.read_inputs = None;
@@ -764,6 +768,7 @@ impl RasterLayer {
             crs: self.crs.clone().filter(|_| !elevation && !set_aside),
             time_zarr: None,
             placement: self.placement,
+            turn: self.placement.and(self.turn),
             scan_exif: self.placement.and(self.scan_exif),
             // Its read applied the fit, so the layer keeps it.
             georef: self.georef.clone(),
@@ -789,7 +794,7 @@ impl RasterLayer {
             restyle: false,
             look: None,
             pixels_said: false,
-            error_said: false,
+            error_said: None,
             background: false,
             read_inputs: None,
             landed_inputs: None,
@@ -847,6 +852,7 @@ impl RasterLayer {
             crs: None,
             time_zarr: None,
             placement: None,
+            turn: None,
             scan_exif: None,
             georef: None,
             rows: None,
@@ -867,7 +873,7 @@ impl RasterLayer {
             restyle: false,
             look: None,
             pixels_said: false,
-            error_said: false,
+            error_said: None,
             background: false,
             read_inputs: None,
             landed_inputs: None,
@@ -928,6 +934,7 @@ impl RasterLayer {
             crs: None,
             time_zarr: None,
             placement: None,
+            turn: None,
             scan_exif: None,
             georef: None,
             rows: None,
@@ -948,7 +955,7 @@ impl RasterLayer {
             restyle: false,
             look: None,
             pixels_said: false,
-            error_said: false,
+            error_said: None,
             background: false,
             read_inputs: None,
             landed_inputs: None,
@@ -1013,6 +1020,7 @@ impl RasterLayer {
             crs: None,
             time_zarr: None,
             placement: None,
+            turn: None,
             scan_exif: None,
             georef: None,
             rows: None,
@@ -1033,7 +1041,7 @@ impl RasterLayer {
             restyle: true,
             look: None,
             pixels_said: false,
-            error_said: false,
+            error_said: None,
             background: false,
             read_inputs: None,
             landed_inputs: None,
@@ -1103,7 +1111,7 @@ impl RasterLayer {
             self.landed_inputs.get_or_insert((inputs.id, Err(why.clone())));
         }
         self.error = Some(why);
-        self.error_said = false;
+        self.error_said = None;
         self.failed_at = None;
     }
 
@@ -1421,7 +1429,7 @@ impl RasterLayer {
                 }
                 Err(e) => {
                     self.error = Some(e.clone());
-                    self.error_said = false;
+                    self.error_said = None;
                     return Err(e);
                 }
                 Ok(()) => return Ok(()),
@@ -1566,6 +1574,10 @@ impl RasterLayer {
                 self.fail(e.clone());
                 return Err((e, false));
             }
+            if self.cancelled_from_status_row() {
+                self.settle_cancelled_read();
+                return self.error.clone().map_or(Ok(()), |e| Err((e, true)));
+            }
             if let Some(result) = slot.lock().unwrap_or_else(|e| e.into_inner()).clone() {
                 self.opening = None;
                 // A project replaced since the look above ends the wait, not the read: its read
@@ -1656,6 +1668,39 @@ impl RasterLayer {
         matches!(self.style.renderer, RasterRenderer::Rgb { red: r, green: g, blue: b } if (r, g, b) == (red, green, blue))
     }
 
+    /// Whether what reading its pixels lost, or why it failed, has been said ([`Self::lost_unsaid`],
+    /// [`Self::error_unsaid`]).
+    pub fn has_said_reading(&self) -> bool {
+        self.lost_said || self.said_its_error()
+    }
+
+    /// Whether the failure it has now was said, not only one before it.
+    fn said_its_error(&self) -> bool {
+        self.error.is_some() && self.error_said == self.error
+    }
+
+    /// `copy`, made of this layer, has said what reading its pixels lost or why it failed: not said
+    /// again here, unless it was read again since.
+    pub fn reading_said_by(&mut self, copy: &RasterLayer) {
+        // One whose read ended meanwhile takes its pixels now: they are said unread until then.
+        self.poll_reload();
+        let same = match (&self.data, &copy.data) {
+            (Some(own), Some(copied)) => {
+                let of = "telling whether two layers hold one read";
+                Arc::ptr_eq(own.preview_ok(of), copied.preview_ok(of))
+            }
+            _ => false,
+        };
+        if same && copy.lost_said {
+            self.lost_said = true;
+            self.look_lost = None;
+            self.palette_lost = false;
+        }
+        if copy.said_its_error() && self.error == copy.error {
+            self.error_said.clone_from(&copy.error_said);
+        }
+    }
+
     /// What reading its pixels left out (`Raster::lost`) or repairing its style changed, the
     /// first time it is asked for after they landed, so it is said once: as the layer is added,
     /// as its project opens, or when they land later (the browser).
@@ -1699,12 +1744,23 @@ impl RasterLayer {
     /// the first time it is asked for after the read failed or was cancelled, so it is said once (a
     /// project, an import or the browser read it after adding it). A read waited for says its own.
     pub fn error_unsaid(&mut self) -> Option<String> {
-        if !(self.reads_in_place() || self.background) || self.error_said {
+        // Without a failure now, one said before is kept, to compare with that of the read it waits
+        // for.
+        let error = self.error.as_ref().filter(|_| self.reads_in_place() || self.background)?;
+        if self.error_said.as_ref() == Some(error) {
             return None;
         }
-        let e = self.error.clone()?;
-        self.error_said = true;
-        Some(e)
+        self.error_said = Some(error.clone());
+        self.error_said.clone()
+    }
+
+    /// Keeps the failure `live`, this layer as it was until Undo or a rollback brought this one
+    /// back, has said, so the read this one still waits for, or gave up on, isn't said again for
+    /// failing the same way.
+    pub fn keep_error_said(&mut self, live: &RasterLayer) {
+        if self.error_said.is_none() && self.path == live.path && self.subdataset == live.subdataset {
+            self.error_said.clone_from(&live.error_said);
+        }
     }
 
     /// Installs a completed remote read; each render copy can observe the same shared result.
@@ -1716,12 +1772,29 @@ impl RasterLayer {
             crate::source::another_frame();
             return false;
         }
+        if self.cancelled_from_status_row() {
+            self.settle_cancelled_read();
+            crate::source::another_frame();
+            return false;
+        }
         let Some(result) = slot.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return true };
         self.opening = None;
         self.land_read(result);
         // Installed while the map draws: a frame after it says what reading them lost.
         crate::source::another_frame();
         false
+    }
+
+    /// Whether the status row's Cancel ([`RasterLayer::cancel_overview`]) asked its read to stop.
+    fn cancelled_from_status_row(&self) -> bool {
+        self.overview_progress.as_ref().is_some_and(|p| p.cancelled.load(Ordering::Relaxed))
+    }
+
+    /// Ends a cancelled read without waiting for its worker, which may be in a decoder that looks
+    /// at no Cancel (#4777). The worker keeps its flag set, and what it answers with is dropped.
+    fn settle_cancelled_read(&mut self) {
+        self.opening = None;
+        self.land_read(Err(rustgis_data::DataError::Cancelled.to_string()));
     }
 
     fn land_read(&mut self, result: Result<OpenedRaster, String>) {
@@ -1802,14 +1875,15 @@ impl RasterLayer {
                     self.overview_display = Some(OverviewDisplay::Opened);
                 }
                 self.error = None;
+                self.error_said = None;
                 self.kind_refused = false;
                 self.failed_at = None;
                 self.failures = 0;
             }
             Err(error) => {
                 self.keep_preview_tiles();
-                // A read made again that fails as before (see `read_again`) isn't said again.
-                self.error_said = self.error_said && self.error.as_deref() == Some(error.as_str());
+                // A read made again that fails as before (see `read_again`) isn't said again: what
+                // was said is kept to compare with.
                 self.error = Some(error);
                 self.failed_at = Some(Instant::now());
                 self.failures = self.failures.saturating_add(1);
@@ -1867,6 +1941,8 @@ impl RasterLayer {
             crs,
             time_zarr,
             placement,
+            // Applied to the pixels in data.
+            turn: _,
             scan_exif: _, // Applied to the pixels in data.
             // Made again from the file as the layer is read, not what draws.
             georef: _,
@@ -1946,6 +2022,8 @@ impl RasterLayer {
     fn read_source_here(&self) -> Result<Raster, String> {
         let mut source = self.clone();
         source.georef = None;
+        // The pixels the control points (and a turn) start from are the file's, not turned.
+        source.turn = None;
         let read = if let Some(bytes) = &source.embedded {
             read_held(
                 source.file_name.as_deref().unwrap_or("raster.tif"),
@@ -2687,6 +2765,8 @@ fn read_error(e: &rustgis_data::DataError, file: Option<&str>) -> String {
 #[derive(Clone)]
 struct ScanPlacement {
     bbox: [f64; 4],
+    /// Degrees clockwise it is turned about the centre of `bbox` ([`RasterLayer::turn`]).
+    turn: Option<f64>,
     exif: Option<rustgis_data::raster::ScanExif>,
     /// The fit the scan is warped by once placed ([`RasterLayer::georef`]).
     georef: Option<Arc<serde_json::Value>>,
@@ -2698,6 +2778,7 @@ impl RasterLayer {
     fn scan_placement(&self) -> Option<ScanPlacement> {
         self.placement.map(|bbox| ScanPlacement {
             bbox,
+            turn: self.turn,
             exif: self.scan_exif,
             georef: self.georef.clone().map(Arc::new),
             scaled: self.scaled,
@@ -3257,11 +3338,39 @@ pub fn physical_units(raster: &mut Raster, scaled: bool) -> rustgis_data::raster
     counts
 }
 
+/// An angle kept from 0 up to 360 (370 is 10, -90 is 270). `rem_euclid` of a tiny negative number is 360 after rounding, which is
+/// no turn, so it is 0 here, as is a number that isn't one. The one place a scan's turn is normalised: the command, the saved file,
+/// the open-time turn, the capability checks and the Move Scan field all read an angle through it, so a whole round is no turn for
+/// every one of them (#5932).
+pub fn turn_degrees(degrees: f64) -> f64 {
+    // `+ 0.0` makes a `-0.0` a `0.0`, which `rem_euclid` leaves as it is.
+    let turn = degrees.rem_euclid(360.0) + 0.0;
+    if turn < 360.0 { turn } else { 0.0 }
+}
+
+/// A turn read from a project file is hostile input: kept from 0 up to 360, and none for a whole round (0, 360, -720, a tiny
+/// negative number that rounds to 360) or a number that isn't one, as the command and the Move Scan field read it (#5932).
+fn stored_turn<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    Ok(<Option<f64> as serde::Deserialize>::deserialize(d)?.map(turn_degrees).filter(|t| *t != 0.0))
+}
+
 /// Reapplies a scan's placement to pixels read again, without copying their bands.
 fn placed(raster: Raster, placement: Option<ScanPlacement>) -> rustgis_data::Result<Raster> {
     match placement {
-        Some(ScanPlacement { bbox, exif, georef, scaled }) => {
+        Some(ScanPlacement { bbox, turn, exif, georef, scaled }) => {
+            // The fit's points are in the file's pixels and the turn is made from them too: a project holding both (only a
+            // hand-edited one can) has no one picture to say which comes first.
+            if turn.is_some() && georef.is_some() {
+                return Err(rustgis_data::DataError::of_conversion(
+                    "this scan is both turned and fitted to control points: a scan has one or the other".to_string(),
+                ));
+            }
             let laid = raster.into_saved_scan(bbox, exif)?;
+            let laid = match turn {
+                // A whole round is no turn, as the command and the capability read it.
+                Some(turn) if turn_degrees(turn) != 0.0 => laid.turn_scan(bbox, turn, rustgis_data::raster::max_samples())?,
+                _ => laid,
+            };
             match georef {
                 // Its file's scale and offset come after the read, so the fit would be made on stored values: not
                 // what the Apply (which refuses such a file) warped.
@@ -3359,6 +3468,77 @@ impl Rock {
         }
         let t = ((degrees - self.from) / (self.to - self.from)).clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
+    }
+}
+
+/// Shaded Relief's rock hachures (#5195): short strokes run downhill from seeds on a jittered grid,
+/// on ground steeper than `from` degrees (the ground's own slope, see [`slope`]), as the Swiss
+/// draw rock and cliffs. The seeds are `spacing` mm apart on the page at any scale; a stroke ends
+/// after `length` mm, or where the slope falls below `from`; `width` is in points, as a symbol's.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, try_from = "HachuresFile")]
+pub struct RockHachures {
+    /// None follows the rock's `to`, or else [`RockHachures::DEFAULT_FROM`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<f64>,
+    pub spacing: f64,
+    pub length: f64,
+    pub width: f64,
+    pub color: Rgba,
+}
+
+/// [`RockHachures`] as a file holds it, before its values are checked.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HachuresFile {
+    #[serde(default)]
+    from: Option<f64>,
+    spacing: f64,
+    length: f64,
+    width: f64,
+    color: Rgba,
+}
+
+impl TryFrom<HachuresFile> for RockHachures {
+    type Error = String;
+
+    fn try_from(h: HachuresFile) -> Result<Self, String> {
+        let h = RockHachures { from: h.from, spacing: h.spacing, length: h.length, width: h.width, color: h.color };
+        h.check().map(|()| h)
+    }
+}
+
+impl RockHachures {
+    pub const DEFAULT: RockHachures =
+        RockHachures { from: None, spacing: 1.2, length: 3.0, width: 0.25, color: Rgba::rgb(0x4A, 0x44, 0x40) };
+    /// The slope strokes start from without `from` or a rock colour.
+    pub const DEFAULT_FROM: f64 = 40.0;
+    /// The ranges taken, each with its key: degrees, millimetres, millimetres, points.
+    pub const FROM: (f64, f64) = (0.0, 89.0);
+    pub const SPACING: (f64, f64) = (0.5, 50.0);
+    pub const LENGTH: (f64, f64) = (0.2, 50.0);
+    pub const WIDTH: (f64, f64) = (0.05, 10.0);
+
+    /// The slope, in degrees, strokes are drawn from, with the relief's `rock`.
+    pub fn from_degrees(&self, rock: Option<Rock>) -> f64 {
+        self.from.unwrap_or_else(|| rock.map_or(Self::DEFAULT_FROM, |r| r.to.min(Self::FROM.1)))
+    }
+
+    /// Refuses a value out of its range, by its key.
+    pub fn check(&self) -> Result<(), String> {
+        let out = |key: &str, v: f64, (lo, hi): (f64, f64)| {
+            (!(lo..=hi).contains(&v)).then(|| format!("rockHachures' {key} must be from {lo} to {hi}"))
+        };
+        [
+            self.from.and_then(|v| out("from", v, Self::FROM)),
+            out("spacing", self.spacing, Self::SPACING),
+            out("length", self.length, Self::LENGTH),
+            out("width", self.width, Self::WIDTH),
+        ]
+        .into_iter()
+        .flatten()
+        .next()
+        .map_or(Ok(()), Err)
     }
 }
 
@@ -3932,6 +4112,10 @@ pub enum RasterRenderer {
         /// white as before.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tones: Option<ReliefTones>,
+        /// Short downhill strokes on rock and cliffs, drawn over the relief (#5195, see
+        /// [`RockHachures`]); none, the default, draws none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rock_hachures: Option<RockHachures>,
     },
 }
 
@@ -5799,6 +5983,7 @@ impl RasterLayer {
             crs: _,
             time_zarr,
             placement: _,
+            turn: _,
             scan_exif: _,
             georef: _,
             rows,
@@ -5912,6 +6097,26 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     fn stop(now: bool) -> Arc<Stop> {
         Arc::new(Stop(std::sync::atomic::AtomicBool::new(now)))
+    }
+
+    /// A failure said before Undo is kept while the restored layer waits for its read, so the
+    /// read's failing the same way isn't said again; failing otherwise is.
+    #[test]
+    fn a_failure_said_before_undo_is_kept_while_the_read_is_pending() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let pixels = Raster::new("dem", 1, 1, vec![vec![1.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let mut live = RasterLayer::from_path(pixels, "dem.tif");
+        live.in_place = true;
+        let mut restored = live.clone();
+        live.error = Some("gone".into());
+        assert_eq!(live.error_unsaid().as_deref(), Some("gone"));
+        assert_eq!(live.error_unsaid(), None);
+        restored.keep_error_said(&live);
+        assert_eq!(restored.error_unsaid(), None, "nothing failed yet");
+        restored.error = Some("gone".into());
+        assert_eq!(restored.error_unsaid(), None, "said before Undo");
+        restored.error = Some("refused".into());
+        assert_eq!(restored.error_unsaid().as_deref(), Some("refused"));
     }
 
     /// Files are read whole off the window one at a time: another waits its turn, let go by
@@ -6448,6 +6653,44 @@ mod tests {
         assert!(layer.read_failure().is_none(), "a cancelled read isn't read again by itself");
     }
 
+    /// A Cancel from the status row ends a read whose decoder looks at none, for a frame's poll
+    /// and a blocking wait alike, without waiting for it; what it answers with later is dropped,
+    /// by copies of the opening too, and Reload Data reads again (#4777).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_cancelled_read_ends_before_its_decoder_returns() {
+        let _reader = READER.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = in_place_reader().lock().unwrap().take();
+        let held: Arc<Mutex<Vec<InPlaceRead>>> = Arc::default();
+        let keep = held.clone();
+        set_in_place_reader(move |_, done| keep.lock().unwrap().push(done));
+        let mut polled = RasterLayer::from_path(dem(), "held-decode.tif");
+        polled.tiled = true;
+        polled.begin_reload().unwrap();
+        let mut waited = polled.clone();
+        let mut late = polled.clone();
+        assert!(polled.is_reading());
+        polled.cancel_overview();
+        polled.poll_preview_hold();
+        let waiting = waited.wait_for_read_ending(Instant::now() + web_time::Duration::from_millis(200));
+        let ended = !polled.is_reading();
+        // The decoder returns now, its pixels too late for every copy.
+        let decode = held.lock().unwrap().pop().unwrap();
+        decode(Ok(dem()));
+        assert!(!late.poll_reload());
+        polled.begin_reload().unwrap();
+        *in_place_reader().lock().unwrap() = previous;
+        let cancelled = |l: &RasterLayer| l.error.as_deref().is_some_and(|e| e.contains("cancelled. Use Reload Data"));
+        assert!(ended, "still loading after Cancel");
+        assert!(matches!(&waiting, Err((e, true)) if e.contains("cancelled")), "{waiting:?}");
+        assert!(cancelled(&waited) && cancelled(&late), "{:?} {:?}", waited.error, late.error);
+        assert!(late.data.is_none() && !late.is_reading());
+        let decode = held.lock().unwrap().pop().unwrap();
+        assert!(polled.is_reading() && polled.overview_progress().is_some(), "Reload Data starts another read");
+        decode(Ok(dem()));
+        assert!(!polled.poll_reload() && polled.data.is_some(), "{:?}", polled.error);
+    }
+
     /// A completed read can wait for a render copy or the blocking consumer. Revocation
     /// between callback and application must refuse both consumers of the shared slot.
     #[test]
@@ -6670,6 +6913,7 @@ mod tests {
             adapt: 0.0,
             z_adjust: None,
             tones: None,
+            rock_hachures: None,
         }
     }
 
@@ -7841,6 +8085,7 @@ mod tests {
             adapt: 0.0,
             z_adjust: None,
             tones: None,
+            rock_hachures: None,
         };
         let (mut rocky, mut plain) = (RasterStyle::default_for(&r), RasterStyle::default_for(&r));
         (rocky.renderer, plain.renderer) = (relief(Some(rock)), relief(None));
@@ -7907,6 +8152,7 @@ mod tests {
             adapt: 0.0,
             z_adjust: None,
             tones: None,
+            rock_hachures: None,
         };
         let relief = |altitude, ambient, balanced| tinted_relief(None, altitude, ambient, balanced);
         // Grey relief: white shaded, so a channel is 255 times the light.
@@ -8004,6 +8250,7 @@ mod tests {
             adapt: 0.0,
             z_adjust: None,
             tones: None,
+            rock_hachures: None,
         }
     }
 
@@ -9290,5 +9537,61 @@ mod tests {
         let clean = RasterStyle::default_for(rl_dem.preview_ok("checking resident pixels").unwrap());
         let clean_json = serde_json::to_string(&clean).unwrap();
         assert!(!clean_json.contains("class_labels") && !clean_json.contains("class_colors"), "{clean_json}");
+    }
+    /// #5932: a scan saved both turned and fitted (a hand-edited project) is refused on open, not fitted on the turned picture.
+    #[test]
+    fn a_scan_both_turned_and_fitted_is_refused() {
+        use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let make = || {
+            let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.1, pixel_height: -0.1 };
+            let mut r = Raster::new("page", 4, 4, vec![vec![1.0; 16]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+            r.georeferenced = false;
+            r
+        };
+        let placement = |turn, georef: Option<serde_json::Value>| {
+            Some(super::ScanPlacement { bbox: [10.0, 50.0, 14.0, 52.0], turn, exif: None, georef: georef.map(Arc::new), scaled: false })
+        };
+        assert!(super::placed(make(), placement(Some(30.0), None)).is_ok(), "turned alone");
+        let both = super::placed(make(), placement(Some(30.0), Some(serde_json::json!({"transform": "affine"}))));
+        assert!(both.err().is_some_and(|e| e.to_string().contains("both turned and fitted")));
+    }
+
+    /// #5932: a turn of a whole round (a hand-edited project holding 0, 360 or -720) is no turn: the scan opens as laid, not
+    /// resampled onto a new grid.
+    #[test]
+    fn a_stored_whole_round_is_no_turn() {
+        use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.1, pixel_height: -0.1 };
+        for turn in [0.0, 360.0, -720.0] {
+            let mut r = Raster::new("page", 4, 4, vec![vec![1.0; 16]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+            r.georeferenced = false;
+            let placement =
+                Some(super::ScanPlacement { bbox: [10.0, 50.0, 14.0, 52.0], turn: Some(turn), exif: None, georef: None, scaled: false });
+            let opened = super::placed(r, placement).unwrap();
+            assert_eq!(opened.turned_from(), None, "{turn}");
+        }
+    }
+
+    /// #5932: a turn a project file holds is read as the angle it means: a whole round is no turn, so the scan isn't left
+    /// half-turned (nothing to pick or mark on it), and an angle outside 0-360 is brought in.
+    #[test]
+    fn a_stored_turn_is_read_as_its_angle() {
+        use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.25, pixel_height: -0.25 };
+        let r = Raster::new("page", 4, 4, vec![vec![1.0; 16]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let mut layer = RasterLayer::from_path(r, "page.tif");
+        layer.placement = Some([0.0, 0.0, 1.0, 1.0]);
+        let saved = serde_json::to_value(&layer).unwrap();
+        let read = |turn: &str| -> Option<f64> {
+            let mut value = saved.clone();
+            value["turn"] = serde_json::from_str(turn).unwrap();
+            serde_json::from_value::<RasterLayer>(value).unwrap().turn
+        };
+        for none in ["0", "360", "-720", "-1e-16", "null"] {
+            assert_eq!(read(none), None, "{none}");
+        }
+        assert_eq!(read("400"), Some(40.0));
+        assert_eq!(read("-90"), Some(270.0));
+        assert!(read("1e300").is_none_or(|t| (0.0..360.0).contains(&t)), "finite and within a round");
     }
 }

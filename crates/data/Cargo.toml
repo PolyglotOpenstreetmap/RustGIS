@@ -23,6 +23,9 @@ shapefile = { workspace = true }
 encoding_rs = { workspace = true }
 # Coordinate column names compared in one Unicode form (NFC), whatever form a file saved them in.
 unicode-normalization = "0.1"
+# The time zone a field's date-times without one are in (`zone`, #1994).
+jiff = { workspace = true }
+jiff-tzdb = { workspace = true }
 # Zstandard, the usual compression of COGs, is C code that compiles to WebAssembly with clang
 # (on the CI runners), so the browser decodes it too.
 tiff = { workspace = true, features = ["webp", "zstd"] }
@@ -88,7 +91,7 @@ tempfile = "3"
 sysinfo = { version = "0.40", default-features = false, features = ["system", "disk"] }
 # ArcGIS packages (.ppkx, .mpkx, .lpkx) are 7z archives, unpacked beside the package (#4159).
 # Decoding only: LZMA, LZMA2 and the BCJ filters; no encryption and no other codecs.
-sevenz-rust2 = { version = "0.28", default-features = false }
+sevenz-rust2 = { version = "0.30", default-features = false }
 
 # Whether a Linux or BSD system has any CA certificates (see `http`); the platform verifier reads
 # the same.
@@ -135,6 +138,6 @@ zlib-rs = { version = "0.6", default-features = false, features = ["rust-allocat
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 # Writing the 7z packages the unpack tests read (#4159).
-sevenz-rust2 = { version = "0.28", default-features = false, features = ["compress"] }
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["compress"] }
 # Writing Zstandard-compressed GeoTIFFs.
 zstd = { workspace = true }

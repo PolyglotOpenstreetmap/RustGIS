@@ -72,7 +72,41 @@ pub struct SharedItem {
     pub remote: Option<RemoteItem>,
 }
 
-/// A shared item's dataset on a server. It never holds a key or a token.
+impl SharedItem {
+    /// Whether it was shared: an item of a server holds its keys from the Analyze before its first
+    /// publish.
+    pub fn published(&self) -> bool {
+        self.remote.as_ref().is_none_or(|r| !r.project.is_empty() || r.dataset_id.is_some())
+    }
+
+    /// Whether `other` is this item, in another state of the project.
+    pub(crate) fn is_same(&self, other: &SharedItem) -> bool {
+        let key = |i: &SharedItem| i.remote.as_ref().map(|r| r.dataset_key.clone());
+        self.id == other.id && key(self) == key(other)
+    }
+
+    /// Takes what the server has from `last`, a later state of this item, and keeps its name, map
+    /// and layer.
+    pub(crate) fn keep_published(&mut self, last: &SharedItem) {
+        let was = std::mem::replace(self, last.clone());
+        (self.name, self.source) = (was.name, was.source);
+        if let Some((r, was)) = self.remote.as_mut().zip(was.remote) {
+            (r.map, r.layer_id) = (was.map, was.layer_id);
+        }
+    }
+
+    /// Binds a published map's item to the map named `map`; empty: to none, keeping its name.
+    pub(crate) fn bind_map(&mut self, map: &str) {
+        if let Some(r) = self.remote.as_mut() {
+            r.map = map.to_string();
+        }
+        if !map.is_empty() {
+            (self.source, self.name) = (map.to_string(), map.to_string());
+        }
+    }
+}
+
+/// A shared item's dataset, or a map, on a server. It never holds a key or a token.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RemoteItem {
     /// The server's address, without credentials.
@@ -93,12 +127,48 @@ pub struct RemoteItem {
     pub map: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layer_id: Option<u32>,
+    /// A map's datasets: the key each uploaded layer is sent to, set by Analyze, those a later
+    /// publish left off the map included, as they stay on the server. A layer read from the server
+    /// has no key, only its dataset's id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub datasets: Vec<MapDataset>,
+    /// A digest of the layers, fields and definition queries a map's last Analyze listed: Publish
+    /// sends only what was listed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub analyzed: String,
 }
 
-/// Error returned when the project already holds `MAX_ITEMS` shared items and all are remote.
+/// One layer's dataset a map's publish sent ([`RemoteItem::datasets`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MapDataset {
+    pub key: String,
+    /// Set once the server has said it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// The layer's id in the map.
+    pub layer_id: u32,
+    /// What it reads (its kind and file), which a rename leaves alone: another layer that takes
+    /// the same id has another.
+    pub reads: String,
+    /// The layer's name when it was last sent, or listed for its first publish.
+    pub layer: String,
+    /// Whether the server may hold it: a publish got as far as sending its manifest.
+    #[serde(default)]
+    pub sent: bool,
+    /// The project that sent this dataset, when different from the map's last publish.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project: String,
+    /// Whether the last map published shows it.
+    #[serde(default)]
+    pub shown: bool,
+}
+
+/// Error returned when the project already holds `MAX_ITEMS` shared items and all are remote. An
+/// analyzed one counts: its key may be on the server, sent by a copy of the project or before the
+/// project was closed without saving.
 fn shared_room_error() -> String {
     format!(
-        "the project already lists {MAX_ITEMS} shared items, all of them published to a server; the key of each is what its next publish updates by, so none is removed for this one: take one out with share.removeItem"
+        "the project already lists {MAX_ITEMS} shared items, each published to a server or analyzed for one; the key of each is what its next publish updates by, so none is removed for this one: take one out with share.removeItem. share.jobs lists them all with their ids, also those not published yet (\"published\": false), which the Shared Items pane doesn't show"
     )
 }
 
@@ -295,7 +365,19 @@ pub fn commands() -> Vec<C> {
         share_as("share.webScene", "Web Scene", web_scene, r#"{"map"?: name, "path"?: "*.gltf" (polygons extruded by their layer's extrusion)}"#),
         share_as("share.linkChart", "Web Link Chart", web_link_chart, r#"{"relationship"?: name (default: every relationship), "path"?: "*.html"}"#),
         C::new("share.jobs", "Jobs", "Publish › Share As", |s, _| {
-            let items: Vec<Value> = s.project.shared.iter().rev().map(|i| serde_json::to_value(i).unwrap_or(Value::Null)).collect();
+            let items: Vec<Value> = s
+                .project
+                .shared
+                .iter()
+                .rev()
+                .map(|i| {
+                    let mut v = serde_json::to_value(i).unwrap_or(Value::Null);
+                    if i.remote.is_some() {
+                        v["published"] = json!(i.published());
+                    }
+                    v
+                })
+                .collect();
             Ok(json!({"items": items, "stores": s.project.data_stores}))
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .view(),
@@ -305,7 +387,7 @@ pub fn commands() -> Vec<C> {
             .roles(&[])
             .effects(crate::policy::Effects::NONE)
             .when(need_items)
-            .params(r#"{"item": id} → takes the item out of the project's list. Its file, or its dataset on a server, stays; a layer published to GeoLens again makes a new dataset"#),
+            .params(r#"{"item": id} → takes the item out of the project's list. Its file, or its dataset on a server, stays; a layer published to GeoLens again makes a new dataset, or goes on with the one its map was published with (share.analyzeGeoLens with "asNew": true makes a new one)"#),
         C::new("share.dataStore", "Data Stores", "Publish › Manage", data_store).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(r#"{"name"?, "path"?: folder, "remove"?: name (no parameters: list them)}"#),
         upload_cmd,
         save_web_scene,
@@ -410,6 +492,31 @@ impl Unplaced {
     }
 }
 
+/// Says which of `layers` `what` (a web item) draws without the blend mode set on the map.
+pub(super) fn say_unblended<'a>(s: &mut Session, what: &str, layers: impl IntoIterator<Item = &'a Layer>) {
+    let blended = |l: &&Layer| !l.blend.is_normal() || !l.feature_blend.is_normal();
+    let names: Vec<&str> = layers.into_iter().filter(blended).map(|l| l.name.as_str()).collect();
+    if !names.is_empty() {
+        let text = format!("{}: drawn in {what} without the blend mode set on the map", names.join(", "));
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedWebBlend, text.into());
+    }
+}
+
+/// The names of those of `layers` that a mask hides part of on `m`, or whose tone one limits (#5200):
+/// what draws the layer alone shows it, or tones it, whole.
+fn masked_layers<'a>(m: &Map, layers: impl IntoIterator<Item = &'a Layer>) -> Vec<&'a str> {
+    let masked = |l: &&Layer| super::effects::raster_masked_by(m, l).is_some() || !m.masks_named(l.mask_names()).is_empty();
+    layers.into_iter().filter(masked).map(|l| l.name.as_str()).collect()
+}
+
+/// Says which layers ([`masked_layers`]) `what` (a web item) draws without their masks.
+fn say_unmasked(s: &mut Session, what: &str, names: &[&str]) {
+    if !names.is_empty() {
+        let text = format!("{}: drawn or toned whole in {what}, which takes no masks", names.join(", "));
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedMask, text.into());
+    }
+}
+
 /// Build the saved payload for each share kind; web tools carry capabilities of their steps.
 fn share_bytes_inner(
     s: &mut Session,
@@ -430,16 +537,8 @@ fn share_bytes_inner(
             let mut renames = rustgis_data::io::FieldRenames::default();
             let html = out.file(|w| write_web_map(w, &m, &m.name, &mut unplaced, &mut limited, feature_limit, &mut renames))?;
             unplaced.say(s, "The web map");
-            // Each raster is a picture drawn without the layers that mask it, or its tone (#5200).
-            let masked = |l: &&Layer| {
-                let by = super::effects::raster_masked_by(&m, l).is_some() || !m.masks_named(l.mask_names()).is_empty();
-                by && l.visible && l.is_raster()
-            };
-            let names: Vec<&str> = m.layers.iter().filter(masked).map(|l| l.name.as_str()).collect();
-            if !names.is_empty() {
-                let text = format!("{}: drawn or toned whole in the web map, which takes no masks", names.join(", "));
-                s.notify_loss(LossCode::DroppedMask, text.into());
-            }
+            say_unmasked(s, "the web map", &masked_layers(&m, m.layers.iter().filter(|l| l.visible)));
+            say_unblended(s, "the web map", m.layers.iter().filter(|l| l.visible));
             if let Some(note) = renames.geojson_note("The web map") {
                 s.say(note);
             }
@@ -458,6 +557,9 @@ fn share_bytes_inner(
             let mut limited = 0usize;
             let zip = web_layer_zip(s, &l, &mut unplaced, &mut limited, out, feature_limit)?;
             unplaced.say(s, "The web layer");
+            let masked = masked_layers(s.map(), [&l]);
+            say_unmasked(s, "the web layer", &masked);
+            say_unblended(s, "the web layer", [&l]);
             if let Some(note) = rustgis_data::io::geojson_names_note(&l.dataset, &l.name) {
                 s.say(note);
             }
@@ -473,6 +575,9 @@ fn share_bytes_inner(
         "webStyle" => {
             let l = layer_of(s, p)?;
             let style = web_style(&l);
+            let masked = masked_layers(s.map(), [&l]);
+            say_unmasked(s, "the web style", &masked);
+            say_unblended(s, "the web style", [&l]);
             Ok((l.name.clone(), out.json_pretty(&style)?, l.name.clone()))
         }
         "locator" => {
@@ -515,6 +620,9 @@ fn share_bytes_inner(
         "webTool" => {
             let i = shared_model(s, p)?;
             let m = s.project.models.get_mut(i).ok_or("make a model first (Model Designer)")?;
+            if let Some(graph) = &m.graph {
+                crate::model::check_web_tool_inputs(graph)?;
+            }
             let name = m.name.clone();
             let (bytes, report) = crate::durable::output(m, None, |m| out.json_pretty(&crate::model::to_web_tool_file(&m.name, &m.steps)))?;
             crate::durable::notify(s, &report);
@@ -527,6 +635,8 @@ fn share_bytes_inner(
             for note in scene.notes() {
                 s.say(note);
             }
+            say_unmasked(s, "the web scene", &masked_layers(&m, m.layers.iter().filter(|l| shared_layer("webScene", l))));
+            say_unblended(s, "the web scene", m.layers.iter().filter(|l| shared_layer("webScene", l)));
             Ok((m.name.clone(), scene.bytes, m.name.clone()))
         }
         "linkChart" => {
@@ -1379,8 +1489,8 @@ fn remove_item(s: &mut Session, p: &Value) -> CmdResult {
     let n = v.as_u64().or_else(|| v.as_str().and_then(|t| t.trim().parse().ok())).ok_or("item must be a shared item's id")?;
     let at = s.project.shared.iter().position(|i| u64::from(i.id) == n).ok_or_else(|| format!("no shared item {n}"))?;
     let item = s.project.shared.remove(at);
-    if let Some(r) = &item.remote {
-        s.project.removed_shared_keys.push(r.dataset_key.clone());
+    if item.remote.is_some() {
+        s.project.removed_shared.push(item.clone());
     }
     Ok(json!({"removed": item.id, "name": item.name, "kind": item.kind, "server": item.remote.as_ref().map(|r| r.server.clone())}))
 }
@@ -1568,7 +1678,7 @@ fn styled_features(
             if !(already_stepped && i == from) {
                 rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
             }
-            if rows.get(i) == Some(&true) && ft.geometry().is_some() {
+            if rows.get(i) == Some(&true) && ft.has_geometry() {
                 count += 1;
             }
         }
@@ -1595,7 +1705,7 @@ fn styled_features(
             continue;
         }
         let Some(g) = ft.geometry() else { continue };
-        let Ok(g) = rustgis_data::Dataset::geometry_to_lonlat_by(&to, g) else {
+        let Ok(g) = rustgis_data::Dataset::geometry_to_lonlat_by(&to, &g) else {
             unplaced.add(&l.name, 1);
             continue;
         };
@@ -1633,11 +1743,12 @@ fn write_web_map(
     write!(
         page,
         r#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{title}</title>
-<style>html,body{{margin:0;height:100%;overflow:hidden;font-family:system-ui,sans-serif}}canvas{{display:block}}
+<style>html,body{{margin:0;height:100%;overflow:hidden;font-family:system-ui,sans-serif}}canvas{{display:block;touch-action:none}}
+#zoom{{position:fixed;left:10px;bottom:10px;display:flex;flex-direction:column;gap:6px}}#zoom button{{width:40px;height:40px;font-size:22px;border:0;border-radius:6px;background:#fffe;box-shadow:0 1px 4px #0003;cursor:pointer}}
 #panel{{position:fixed;top:8px;right:8px;background:#fffe;border-radius:6px;padding:6px 10px;font-size:13px;max-height:60vh;overflow:auto;box-shadow:0 1px 4px #0003}}
 #pop{{position:fixed;display:none;background:#fff;border-radius:6px;padding:6px 8px;font-size:12px;box-shadow:0 1px 6px #0004;max-width:320px;max-height:40vh;overflow:auto}}
 h1{{position:fixed;left:10px;top:4px;margin:0;font-size:16px;background:#fffc;padding:2px 8px;border-radius:4px}}</style></head>
-<body><h1>{title}</h1><canvas id="c"></canvas><div id="panel"></div><div id="pop"></div><script>
+<body><h1>{title}</h1><canvas id="c"></canvas><div id="zoom"><button type="button" id="in" title="Zoom in" aria-label="Zoom in">+</button><button type="button" id="out" title="Zoom out" aria-label="Zoom out">−</button></div><div id="panel"></div><div id="pop"></div><script>
 const L=["#,
         title = html_escape(title)
     )
@@ -1655,7 +1766,10 @@ const L=["#,
             let mut only = Map::new("raster");
             only.basemap = rustgis_map::Basemap::Blank;
             only.graticule = false;
-            only.layers = vec![l.clone()];
+            // Of its own colours: a blend would mix them with the blank map's white.
+            let mut own = l.clone();
+            own.blend = rustgis_map::effects::Blend::Normal;
+            only.layers = vec![own];
             let (a, b) = (
                 rustgis_geom::lonlat_to_merc(Coord::new(e.min_x, e.min_y.max(-85.0))),
                 rustgis_geom::lonlat_to_merc(Coord::new(e.max_x, e.max_y.min(85.0))),
@@ -1706,9 +1820,19 @@ else if(t==='LineString'||t==='MultiLineString'){{g.beginPath();(t==='LineString
 else if(t==='Point'||t==='MultiPoint'){{(t==='Point'?[c]:c).forEach(p=>{{const [x,y]=merc(p[0],p[1]);g.beginPath();g.arc(sx(x),sy(y),Math.max(2,st.size/2),0,7);g.fill();if(st.width>0)g.stroke()}})}}}}
 function draw(){{cv.width=innerWidth;cv.height=innerHeight;g.fillStyle='{bg}';g.fillRect(0,0,cv.width,cv.height);
 L.forEach((l,k)=>{{if(!on[k])return;if(l.image){{const i=imgs[k];if(i&&i.complete){{const b=l.bounds;g.globalAlpha=1;g.drawImage(i,sx(b[0]),sy(b[3]),(b[2]-b[0])/res,(b[3]-b[1])/res)}}return}}l.features.forEach(f=>geom(f.geometry,f.style))}});g.globalAlpha=1}}
-let drag=null;cv.onmousedown=e=>drag=[e.clientX,e.clientY,false];onmouseup=e=>{{if(drag&&!drag[2])pick(e);drag=null}};
-onmousemove=e=>{{if(!drag)return;const dx=e.clientX-drag[0],dy=e.clientY-drag[1];if(Math.abs(dx)+Math.abs(dy)>2)drag[2]=true;cx-=dx*res;cy+=dy*res;drag[0]=e.clientX;drag[1]=e.clientY;draw()}};
-cv.onwheel=e=>{{e.preventDefault();const k=e.deltaY<0?0.8:1.25,mx=(e.clientX-cv.width/2)*res+cx,my=cy-(e.clientY-cv.height/2)*res;res*=k;cx=mx-(e.clientX-cv.width/2)*res;cy=my+(e.clientY-cv.height/2)*res;draw()}};
+function zoom(k,x,y){{const mx=(x-cv.width/2)*res+cx,my=cy-(y-cv.height/2)*res;res*=k;cx=mx-(x-cv.width/2)*res;cy=my+(y-cv.height/2)*res;draw()}}
+// The pointers down on the map, and where a press that may still be a click or tap began.
+const at=new Map();let tap=null;
+const mid=()=>{{const [a,b]=[...at.values()];return [(a[0]+b[0])/2,(a[1]+b[1])/2,Math.hypot(a[0]-b[0],a[1]-b[1])]}};
+cv.onpointerdown=e=>{{if(e.button)return;cv.setPointerCapture(e.pointerId);at.set(e.pointerId,[e.clientX,e.clientY]);tap=at.size===1?[e.clientX,e.clientY]:null}};
+cv.onpointermove=e=>{{if(!at.has(e.pointerId))return;const old=at.size>1?mid():at.get(e.pointerId);at.set(e.pointerId,[e.clientX,e.clientY]);const now=at.size>1?mid():at.get(e.pointerId);
+if(tap&&Math.hypot(e.clientX-tap[0],e.clientY-tap[1])>(e.pointerType==='mouse'?2:8))tap=null;
+cx-=(now[0]-old[0])*res;cy+=(now[1]-old[1])*res;if(old[2]&&now[2])zoom(old[2]/now[2],now[0],now[1]);else draw()}};
+cv.onpointerup=e=>{{if(at.delete(e.pointerId)&&tap)pick(e);tap=null}};
+cv.onpointercancel=e=>{{at.delete(e.pointerId);tap=null}};
+cv.onwheel=e=>{{e.preventDefault();zoom(e.deltaY<0?0.8:1.25,e.clientX,e.clientY)}};
+document.getElementById('in').onclick=()=>zoom(0.8,cv.width/2,cv.height/2);
+document.getElementById('out').onclick=()=>zoom(1.25,cv.width/2,cv.height/2);
 function inside(pt,r){{let c=false;for(let i=0,j=r.length-1;i<r.length;j=i++){{const a=merc(...r[i]),b=merc(...r[j]);if((a[1]>pt[1])!==(b[1]>pt[1])&&pt[0]<(b[0]-a[0])*(pt[1]-a[1])/(b[1]-a[1])+a[0])c=!c}}return c}}
 function pick(e){{const pt=[(e.clientX-cv.width/2)*res+cx,cy-(e.clientY-cv.height/2)*res],pop=document.getElementById('pop');
 for(let k=L.length-1;k>=0;k--){{if(!on[k]||!L[k].features)continue;for(const f of L[k].features){{const G=f.geometry,t=G.type,c=G.coordinates;let hit=false;
@@ -1727,8 +1851,9 @@ onresize=draw;draw();
 
 /// Says, when a shared web map, web layer or OGC API Features item has layers that lost Z or M
 /// values on import, or whose positions are approximate or aren't longitude/latitude, what
-/// `target` lacks: one notice per kind, counting them ([`rustgis_data::export_notes`]). Run once
-/// the item is made, as [`note_label_classes`] is.
+/// `target` lacks: one notice per kind, counting them ([`rustgis_data::export_notes`]); and the
+/// stacked strokes a web style, layer, map or scene leaves out ([`note_strokes`]). Run once the item
+/// is made, as [`note_label_classes`] is.
 pub(crate) fn note_export(s: &mut Session, kind: &str, p: &Value, target: &str) {
     // Shared items are GeoJSON, longitude/latitude.
     let notes = match kind {
@@ -1768,6 +1893,37 @@ pub(crate) fn note_export(s: &mut Session, kind: &str, p: &Value, target: &str) 
     for note in notes {
         s.say(note);
     }
+    note_strokes(s, kind, p);
+}
+
+/// Says which line layers of a web style, layer, map or scene (`kind`) have stacked strokes, their
+/// own or a class's: it draws each line as one stroke, in its symbol's colour.
+fn note_strokes(s: &mut Session, kind: &str, p: &Value) {
+    let item = match kind {
+        "webStyle" => "web style",
+        "webLayer" => "web layer",
+        "webMap" => "web map",
+        "webScene" => "web scene",
+        _ => return,
+    };
+    let stacked = |l: &&Layer| l.geometry_type() == GeometryType::Polyline && l.has_strokes();
+    let names: Vec<String> = if matches!(kind, "webMap" | "webScene") {
+        let map = map_of(s, p).ok();
+        let layers = map.iter().flat_map(|m| &m.layers);
+        layers.filter(|l| shared_layer(kind, l)).filter(stacked).map(|l| l.name.clone()).collect()
+    } else {
+        s.layer_id(p).ok().and_then(|id| s.map().layer(id)).filter(stacked).map(|l| l.name.clone()).into_iter().collect()
+    };
+    if names.is_empty() {
+        return;
+    }
+    use crate::notice_text::NoticeText;
+    let layers = NoticeText::list_capped(names.into_iter().map(Into::into).collect());
+    let text = NoticeText::format(
+        "{layers}: stacked strokes aren't in the {item}, which draws each line as one stroke in its symbol's colour",
+        [("layers", layers), ("item", NoticeText::term(item))],
+    );
+    s.notify_loss(rustgis_data::loss::LossCode::ApproximatedStyle, text);
 }
 
 /// Says what a web layer or style (`kind`) leaves out of the labels: it labels every feature with
@@ -2231,7 +2387,7 @@ fn locator(
                 if i > row {
                     rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
                 }
-                let kept = ft.geometry().is_some_and(|g| match place(g) {
+                let kept = ft.geometry().is_some_and(|g| match place(&g) {
                     Place::At(_) => true,
                     // Counted as unplaced, as it is before the limit.
                     Place::Unconverted => {
@@ -2255,7 +2411,7 @@ fn locator(
             break;
         }
         let Some(g) = ft.geometry() else { continue };
-        let c = match place(g) {
+        let c = match place(&g) {
             Place::None => continue,
             Place::Unconverted => {
                 unplaced.add(&l.name, 1);
@@ -2284,6 +2440,7 @@ fn find(s: &mut Session, p: &Value) -> CmdResult {
     let text = ps(p, "text").map(str::trim).filter(|t| !t.is_empty()).ok_or("text is required")?.to_lowercase();
     let path = locator_path(s, p)?;
     let body = super::items::read_text(&json!({"path": path}))?;
+    crate::project::check_format(&body, "locator")?;
     let loc: Locator = serde_json::from_str(&body).map_err(|e| format!("not a RustGIS locator: {e}"))?;
     let limit = p.get("limit").and_then(Value::as_u64).unwrap_or(10).clamp(1, 100) as usize;
     // Exact, then prefix, then word prefix, then anywhere.
@@ -2454,7 +2611,7 @@ fn gltf(m: &Map, view: (f64, f64), out: Output<'_>) -> Result<SceneBytes, String
             }
             // Placed from longitude/latitude, whatever system the layer holds its coordinates in; a
             // feature with a place that can't be given there is left out, and said, as one too far.
-            let Some(lonlat) = to_lonlat.as_ref().and_then(|to| rustgis_data::Dataset::converted_to_lonlat(to, g)) else {
+            let Some(lonlat) = to_lonlat.as_ref().and_then(|to| rustgis_data::Dataset::converted_to_lonlat(to, &g)) else {
                 scene.unplaced += 1;
                 continue;
             };
@@ -3238,6 +3395,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #6348: a finger pans and two pinch, which mouse events don't do, and buttons zoom.
+    #[test]
+    fn a_shared_web_map_pans_and_zooms_by_touch() {
+        let mut ds = Dataset::new("Places", GeometryType::Point, vec![]);
+        ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![]);
+        let mut s = Session::new(crate::Project::default());
+        s.map_mut().add_dataset(ds);
+        let dir = std::env::temp_dir().join(format!("rustgis-share-6348-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("map.html");
+        s.run("share.webMap", &json!({"path": out.to_string_lossy().as_ref()})).unwrap();
+        let page = std::fs::read_to_string(&out).unwrap();
+        for part in
+            ["canvas{display:block;touch-action:none}", "cv.onpointerdown", "cv.onpointermove", "cv.onpointerup", "cv.onpointercancel"]
+        {
+            assert!(page.contains(part), "{part}");
+        }
+        for part in ["id=\"in\"", "id=\"out\"", "aria-label=\"Zoom in\"", "aria-label=\"Zoom out\""] {
+            assert!(page.contains(part), "{part}");
+        }
+        assert!(!page.contains("onmouse"), "mouse events would move the map a second time");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn upload_blocks_concurrent_sync_share_and_revalidates_store_before_commit() {
@@ -3411,6 +3592,8 @@ mod tests {
                     project: String::new(),
                     map: String::new(),
                     layer_id: None,
+                    datasets: Vec::new(),
+                    analyzed: String::new(),
                 }),
             })
             .collect();

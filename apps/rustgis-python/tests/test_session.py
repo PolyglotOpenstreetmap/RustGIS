@@ -1,5 +1,6 @@
 """Tests for the rustgis Python package (run after `maturin develop`)."""
 
+import itertools
 import json
 import shutil
 import subprocess
@@ -388,7 +389,7 @@ def test_a_layer_is_the_same_after_a_rename(sample):
     assert "removed" in repr(cities)
 
 
-def test_styling_filtering_and_selection(sample):
+def test_styling_filtering_and_selection(sample, tmp_path):
     countries = sample["Countries"].style("graduated", field="pop_est", classes=5)
     assert "Graduated" in countries.info["renderer"]
     cities = sample["Cities"]
@@ -396,8 +397,12 @@ def test_styling_filtering_and_selection(sample):
     assert n == cities.selected > 0
     selected = cities.to_geojson(selected=True)["features"]
     assert len(selected) == n and all(f["properties"]["pop_max"] > 10_000_000 for f in selected)
+    out = tmp_path / "big.geojson"
+    assert cities.to_file(out, selected_only=True)["features"] == n
     cities.clear_selection()
     assert cities.selected == 0 and cities.to_geojson(selected=True)["features"] == []
+    with pytest.raises(rustgis.RustGISError, match="no features are selected"):
+        cities.to_file(out, selected_only=True)
     cities.filter("pop_max > 10000000")
     assert cities.info["definitionQuery"]
     cities.filter(None)
@@ -596,19 +601,21 @@ def test_geojson_export_keeps_duplicate_columns_and_warns_once(tmp_path):
     assert (props["v"], props["v_1"]) == (3, 4)
 
 
-def test_geojson_export_reports_lost_heights_without_repeating_opening_notes(tmp_path):
-    for stream in (False, True):
+def test_geojson_export_keeps_heights_or_reports_them_without_repeating_opening_notes(tmp_path):
+    # A height is kept, read whole or in place; a number past it is dropped, and said.
+    for stream, position in itertools.product((False, True), ([1, 2, 3], [1, 2, 3, 4])):
         session = rustgis.Session()
         path = tmp_path / "heights.geojson"
         path.write_text(json.dumps({"type": "FeatureCollection", "features": [{
-            "type": "Feature", "geometry": {"type": "Point", "coordinates": [1, 2, 3]}, "properties": {}
+            "type": "Feature", "geometry": {"type": "Point", "coordinates": position}, "properties": {}
         }]}))
         layer = session.add_data(path, stream=stream)
         opening = [text for text, _ in session.notices()]
         exported = layer.to_geojson()
-        assert exported["features"][0]["geometry"]["coordinates"] == [1, 2]
+        assert exported["features"][0]["geometry"]["coordinates"] == [1, 2, 3]
         notes = [text for text, _ in session.notices()]
-        assert any("as GeoJSON" in text and "lacks the Z or M" in text for text in notes)
+        lost = [text for text in notes if "lacks the Z or M" in text or "more numbers than x, y and a height" in text]
+        assert len(lost) == (len(position) - 3), (stream, position, notes)
         assert not set(opening).intersection(notes), "opening reader notes must not be replayed"
         clean = session.add_geojson(POINTS, name="clean")
         session.notices()
@@ -639,6 +646,34 @@ def test_selected_rows_say_the_measures_of_one_that_loses_its_geometry():
     other.notices()
     layer.to_geojson(selected=True)
     assert not [text for text, _ in other.notices() if "M values" in text]
+
+
+def test_selected_rows_say_the_vertical_system_geojson_leaves_out():
+    s = rustgis.Session()
+    s.add_geojson(POINTS, name="gauges")
+    project = json.loads(s.project_json())
+    project["requires"] = ["feature-heights", "crs-block"]
+    dataset = project["maps"][0]["layers"][0]["dataset"]
+    dataset["features"][0]["z"] = [7.5]
+    dataset["crs_block"] = {"vertical": {
+        "type": "VerticalCRS",
+        "name": "NAP height",
+        "datum": {"type": "VerticalReferenceFrame", "name": "Normaal Amsterdams Peil"},
+        "coordinate_system": {"subtype": "vertical", "axis": [
+            {"name": "Gravity-related height", "abbreviation": "H", "direction": "up", "unit": "metre"}
+        ]},
+        "id": {"authority": "EPSG", "code": 5709},
+    }}
+    other = rustgis.Session()
+    other.run("project.openText", text=json.dumps(project))
+    layer = other["gauges"]
+    # Of the rows selected: one with a height, then those without.
+    for where, count in (("name = 'Hong Kong'", 1), ("name <> 'Hong Kong'", 0)):
+        layer.select(where)
+        other.notices()
+        layer.to_geojson(selected=True)
+        said = [text for text, _ in other.notices()]
+        assert len([text for text in said if "NAP height" in text]) == count, (where, said)
 
 
 def test_a_layer_of_another_session_is_refused(sample):

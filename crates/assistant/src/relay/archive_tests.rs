@@ -227,6 +227,60 @@ fn reply(rx: &Receiver<Option<String>>) -> Value {
     serde_json::from_str(&rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap()).unwrap()
 }
 
+/// #4735: a control point fit asked over MCP is made by the read worker (so a long spline fit doesn't hold the window) and its
+/// reply is the answer the command gives in the session.
+#[test]
+fn a_control_point_fit_over_mcp_waits_for_the_worker_and_replies_with_the_fit() {
+    let mut s = Session::new(Project::default());
+    let relay = Relay::start(0).unwrap();
+    let grant = relay.grant(true).unwrap();
+    let points = json!([[0, 0, 10.0, 45.0], [10, 0, 10.01, 45.0], [0, 10, 10.0, 44.99], [10, 10, 10.01, 44.99]]);
+    let params = json!({"points": points, "transform": "affine"});
+    let here = s.run("raster.gcpFit", &params).unwrap();
+    let (_, rx) = queue(&relay, &grant, command(1, "raster.gcpFit", params));
+    assert_eq!(relay.poll(&mut s), 0, "must not count inline");
+    assert!(rx.try_recv().is_err(), "no reply before the worker completes");
+    let done = worker(relay.take_archive_read().unwrap());
+    finish(&relay, &mut s, done);
+    let answer = reply(&rx);
+    assert_eq!(answer["result"]["isError"], false, "{answer}");
+    let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+    let fit: Value = serde_json::from_str(text).unwrap_or_else(|_| panic!("{text}"));
+    assert_eq!(fit["transform"], here["transform"], "{text}");
+    assert_eq!(fit["rmse"], here["rmse"], "{text}");
+    relay.stop();
+    drop(grant);
+}
+
+/// #4735: a warp asked over MCP is made by the read worker, and its reply is the command's: the layer is added as the read lands, not before.
+#[test]
+fn a_warp_over_mcp_waits_for_the_worker_and_adds_its_layer_as_it_lands() {
+    use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+    let mut s = Session::new(Project::default());
+    let (w, h) = (20u32, 16u32);
+    let z: Vec<f32> = (0..w * h).map(|i| (i % w) as f32 * 2.0 + (i / w) as f32).collect();
+    let gt = GeoTransform { origin_x: 0.0, origin_y: f64::from(h), pixel_width: 1.0, pixel_height: -1.0 };
+    let r = Raster::new("scan", w, h, vec![z], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    let bytes = geotiff::write(&r, 0).unwrap();
+    s.map_mut().add_raster("scan", rustgis_engine::map::raster::RasterLayer::from_bytes(r, "scan.tif", bytes));
+    let relay = Relay::start(0).unwrap();
+    let grant = relay.grant(true).unwrap();
+    let points = json!([[0, 0, 10.0, 45.0], [20, 0, 10.2, 45.0], [0, 16, 10.0, 44.84], [20, 16, 10.2, 44.84], [10, 8, 10.1, 44.92]]);
+    let params = json!({"layer": "scan", "transform": "affine", "points": points, "name": "warped"});
+    let (_, rx) = queue(&relay, &grant, command(1, "raster.georeference", params));
+    assert_eq!(relay.poll(&mut s), 0, "must not count inline");
+    assert!(rx.try_recv().is_err(), "no reply before the worker completes");
+    assert!(s.map().layer_by_name("warped").is_none());
+    let done = worker(relay.take_archive_read().unwrap());
+    assert!(s.map().layer_by_name("warped").is_none(), "the layer is added as the read lands");
+    finish(&relay, &mut s, done);
+    let answer = reply(&rx);
+    assert_eq!(answer["result"]["isError"], false, "{answer}");
+    assert!(s.map().layer_by_name("warped").is_some());
+    relay.stop();
+    drop(grant);
+}
+
 #[test]
 fn scoped_archive_reply_reports_only_changes_made_when_it_lands() {
     let (_root, mut s, _, replacement) = fixture();
@@ -537,6 +591,43 @@ fn selecting_the_active_layer_is_owned_before_each_archive_pause() {
         assert_eq!(s.active_layer, Some(b), "the user's active layer is restored");
         relay.stop();
     }
+}
+
+/// A layer the read worker's command adds is the agent's active layer for the rest of its message,
+/// and the user keeps the one they had selected (#5183).
+#[test]
+fn a_layer_added_by_the_read_worker_is_the_agents_not_the_users() {
+    use rustgis_engine::data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Cell};
+    use rustgis_engine::geom::Coord;
+    let mut s = Session::new(Project::default());
+    let mut ids = Vec::new();
+    for name in ["Cities", "Towns"] {
+        let mut ds = Dataset::new(name, GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![Cell::Text("Ouro".into())]);
+        ids.push(s.map_mut().add_dataset(ds));
+        s.run("labels.field", &json!({"layer": name, "field": "name"})).unwrap();
+    }
+    let relay = Relay::start(0).unwrap();
+    let grant = relay.grant(true).unwrap();
+    // The agent owns Cities, the user has Towns selected.
+    let (_, rx) = queue(&relay, &grant, command(1, "layer.select", json!({"layer": "Cities"})));
+    relay.poll(&mut s);
+    assert_eq!(reply(&rx)["result"]["isError"], false);
+    s.run("layer.select", &json!({"layer": "Towns"})).unwrap();
+    let batch = json!([command(2, "labels.convert", json!({"layer": "Cities"})), command(3, "layer.rename", json!({"name": "Mine"}))]);
+    let (_, rx) = queue(&relay, &grant, batch);
+    assert_eq!(relay.poll(&mut s), 0);
+    let done = worker(relay.take_archive_read().unwrap());
+    finish(&relay, &mut s, done);
+    let answer = reply(&rx);
+    assert!(answer.as_array().unwrap().iter().all(|r| r["result"]["isError"] == false), "{answer}");
+    assert_eq!(s.active_layer, Some(ids[1]), "the user keeps their layer");
+    assert!(s.actor.is_none());
+    let added = s.map().layer_by_name("Mine").expect("the rest of the message acts on the layer added").id;
+    assert!(!ids.contains(&added) && s.map().layer_by_name("Cities").is_some());
+    assert_eq!(lock(&relay.owner.shared.agents).get(&grant.token).unwrap().active, Some(added));
+    relay.stop();
+    drop(grant);
 }
 
 #[test]

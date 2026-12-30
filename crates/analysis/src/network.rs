@@ -1,11 +1,15 @@
 //! Vector workflows: shortest routes over a line network, random points, field profiles,
 //! attribute similarity and neighbourhood summaries.
 
+pub mod reach;
+pub mod transit;
+pub mod walk;
+
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use rustgis_data::{Dataset, Geometry};
+use rustgis_data::{Dataset, Geometry, ValueRef};
 use rustgis_geom::{Coord, EARTH_RADIUS_M, WGS84_MIN_RADIUS_M, haversine_m, wgs84_distance_m};
 
 /// A shortest route: its path, length in metres, cost, and the line rows it uses.
@@ -98,6 +102,97 @@ impl Joins {
             Some(level) => ((level + 0.0).to_bits(), true),
             None => (0.0f64.to_bits(), false),
         }
+    }
+}
+
+/// What travelling along a line costs, and in which directions it may be travelled, by its fields.
+/// With none of them, its length, both ways.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Travel {
+    /// A field that multiplies each line's length; zero or less closes the line.
+    pub cost: Option<usize>,
+    /// Counts minutes instead of metres.
+    pub time: Option<Speed>,
+    /// A field saying which way a line may be travelled ([`way_of`]).
+    pub oneway: Option<usize>,
+}
+
+/// How fast lines are travelled, in kilometres an hour.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Speed {
+    /// A field with each line's speed; zero or less closes the line.
+    pub field: Option<usize>,
+    /// The speed of a line that gives none.
+    pub usual: f64,
+}
+
+impl From<Option<usize>> for Travel {
+    fn from(cost: Option<usize>) -> Self {
+        Self { cost, ..Self::default() }
+    }
+}
+
+/// The ways a line may be travelled: bit 0 in the direction it is drawn, bit 1 against it.
+const BOTH: u8 = 3;
+
+/// Which ways a one-way field's value opens a line, or `None` for a value that says nothing known:
+/// a number above zero opens it as drawn, below zero against that, zero both ways; the words are
+/// OpenStreetMap's (`yes`, `-1`, `no`) and the usual ones of road data (`FT`, `TF`, `B`, `N`).
+pub(crate) fn way_of(v: rustgis_data::ValueRef<'_>) -> Option<u8> {
+    if let Some(n) = v.as_f64() {
+        return Some(if n > 0.0 {
+            1
+        } else if n < 0.0 {
+            2
+        } else {
+            BOTH
+        });
+    }
+    // Only null and text can mean "no value" or a word code; non-finite floats and other types
+    // (such as dates) are not understood and return None so callers report them.
+    let text = match v {
+        rustgis_data::ValueRef::Null => "",
+        rustgis_data::ValueRef::Text(t) => t,
+        _ => return None,
+    };
+    Some(match text.trim().to_ascii_lowercase().as_str() {
+        "" | "no" | "false" | "b" | "both" => BOTH,
+        "yes" | "true" | "ft" | "f" => 1,
+        "reverse" | "tf" | "t" => 2,
+        "n" | "none" => 0,
+        _ => return None,
+    })
+}
+
+impl Travel {
+    /// What each metre of row `r` costs, or `None` when the line is closed.
+    fn weight(&self, ds: &Dataset, r: usize) -> Option<f64> {
+        if self.ways(ds, r) == 0 {
+            return None;
+        }
+        // A cost multiplies each edge's length; no value means 1, and zero or less closes the
+        // line (impassable).
+        let cost = match self.cost.map(|fi| ds.value(r, fi).as_f64()) {
+            Some(Some(w)) if w.is_finite() && w > 0.0 => w,
+            Some(Some(_)) => return None,
+            _ => 1.0,
+        };
+        let Some(speed) = self.time else { return Some(cost) };
+        let kmh = match speed.field.map(|fi| ds.value(r, fi).as_f64()) {
+            Some(Some(v)) if v.is_finite() && v > 0.0 => v,
+            Some(Some(_)) => return None,
+            _ => speed.usual,
+        };
+        if !kmh.is_finite() || kmh <= 0.0 {
+            return None;
+        }
+        // Minutes for a metre.
+        Some(cost * 0.06 / kmh)
+    }
+
+    /// The ways row `r` may be travelled; both for a value that isn't understood.
+    fn ways(&self, ds: &Dataset, r: usize) -> u8 {
+        self.oneway.and_then(|fi| way_of(ds.value(r, fi))).unwrap_or(BOTH)
     }
 }
 
@@ -510,8 +605,12 @@ struct Network {
     /// Flat directed edges grouped by source node in source segment order.
     adj_edges: Vec<AdjEdge>,
     segs: Vec<Segment>,
+    /// Original first vertex of segments with Z or M, in ascending segment order.
+    source_vertices: Vec<(u32, u32)>,
     /// `(dataset_row, weight)` for each line that contributed at least one segment.
     lines: Vec<(usize, f64)>,
+    /// The ways each of [`Network::lines`] may be travelled; empty when all may be both ways.
+    ways: Vec<u8>,
     /// Connected component id for each node, used by OD Cost Matrix to skip unreachable
     /// destinations and stop searches early (#2640).
     components: Vec<u32>,
@@ -545,12 +644,14 @@ struct PreparedRow {
     skipped: usize,
     overflowed: bool,
     segs: Vec<PreparedSeg>,
+    vertices: Vec<u32>,
 }
 
 /// Estimates how many segments `row` can contribute before coordinate conversion, checking Cancel
 /// across multi-part geometries so planning stops promptly on hostile inputs.
 fn row_segment_estimate(ds: &Dataset, row: usize, pace: &mut crate::control::Pace) -> Result<usize, String> {
-    let Some(Geometry::Line(parts)) = ds.features.geometry(row) else { return Ok(0) };
+    let Some(g) = ds.features.geometry(row) else { return Ok(0) };
+    let Geometry::Line(parts) = &*g else { return Ok(0) };
     let mut total = 0usize;
     for part in parts {
         if pace.stop(4096) {
@@ -574,7 +675,7 @@ fn prepare_batch(
     ds: &Dataset,
     to: &rustgis_data::raster::Reprojection,
     batch: &[usize],
-    cost_field: Option<usize>,
+    travel: Travel,
     shared_segs: &AtomicUsize,
     max_segments: usize,
 ) -> Result<Vec<PreparedRow>, String> {
@@ -586,22 +687,19 @@ fn prepare_batch(
         if shared_segs.load(Ordering::Relaxed) > max_segments {
             break;
         }
-        let Some(line @ Geometry::Line(held)) = ds.features.geometry(r) else { continue };
-        let weight = match cost_field.map(|fi| ds.value(r, fi).as_f64()) {
-            Some(Some(w)) if w.is_finite() && w > 0.0 => w,
-            Some(Some(_)) => continue,
-            _ => 1.0,
-        };
+        let Some(g) = ds.features.geometry(r) else { continue };
+        let line @ Geometry::Line(held) = &*g else { continue };
+        let Some(weight) = travel.weight(ds, r) else { continue };
         let Some(line) = Dataset::converted_to_lonlat(to, line) else {
             let skipped = held.iter().map(|part| part.len().saturating_sub(1)).sum::<usize>();
             if skipped > 0 {
-                out.push(PreparedRow { row: r, weight, skipped, overflowed: false, segs: Vec::new() });
+                out.push(PreparedRow { row: r, weight, skipped, overflowed: false, segs: Vec::new(), vertices: Vec::new() });
             }
             continue;
         };
         let Geometry::Line(parts) = &*line else { continue };
         if cost_overflows(parts, weight, &mut pace)? {
-            out.push(PreparedRow { row: r, weight, skipped: 0, overflowed: true, segs: Vec::new() });
+            out.push(PreparedRow { row: r, weight, skipped: 0, overflowed: true, segs: Vec::new(), vertices: Vec::new() });
             continue;
         }
         let approx: usize = parts.iter().map(|p| p.len().saturating_sub(1)).sum();
@@ -609,7 +707,12 @@ fn prepare_batch(
         let mut segs = Vec::with_capacity(approx.min(remaining).min(PREPARED_ROW_INIT_CAP));
         let mut skipped = 0usize;
         let mut hit_cap = false;
+        let mut vertices = Vec::new();
+        let mut start = 0usize;
+        let has_zm = ds.features.row(r).is_some_and(|f| f.has_zm());
         'parts: for part in parts {
+            let at = start;
+            start = start.saturating_add(part.len());
             for (i, w) in part.windows(2).enumerate() {
                 if pace.stop(4096) {
                     return Err(crate::control::Cancelled.into());
@@ -621,6 +724,10 @@ fn prepare_batch(
                 }
                 let len = wgs84_distance_m(*a, *b);
                 segs.push((*a, *b, len, part_ends(i, part.len())));
+                if has_zm {
+                    vertices.try_reserve(1).map_err(|e| crate::heights::no_memory("Network", &e))?;
+                    vertices.push(u32::try_from(at + i).map_err(|_| "Network: too many vertices in a line with heights or measures")?);
+                }
                 unflushed += 1;
                 if unflushed >= PREPARED_SEG_FLUSH {
                     let total = shared_segs.fetch_add(unflushed, Ordering::Relaxed).saturating_add(unflushed);
@@ -640,7 +747,7 @@ fn prepare_batch(
             }
         }
         if !segs.is_empty() || skipped > 0 {
-            out.push(PreparedRow { row: r, weight, skipped, overflowed: false, segs });
+            out.push(PreparedRow { row: r, weight, skipped, overflowed: false, segs, vertices });
         }
         if hit_cap {
             break;
@@ -684,6 +791,11 @@ impl Network {
         self.adj_edges.get(start as usize..end as usize).unwrap_or(&[])
     }
 
+    /// The ways a segment may be travelled (bit 0 from its first end to its second, bit 1 back).
+    fn ways_of(&self, seg: &Segment) -> u8 {
+        self.ways.get(seg.line as usize).copied().unwrap_or(BOTH)
+    }
+
     #[inline]
     fn line_info(&self, seg: &Segment) -> (usize, f64) {
         self.lines.get(seg.line as usize).copied().unwrap_or((0, 1.0))
@@ -697,24 +809,25 @@ impl Network {
     /// Above [`BUILD_PARALLEL_MIN_ROWS`], coordinate conversion and WGS 84 geodesic lengths run
     /// in bounded row chunks across `rustgis_data::threads` workers and fold in exact source order
     /// into a flat CSR adjacency array (bit-identical to single-threaded construction).
-    fn build(ds: &Dataset, rows: &[usize], cost_field: Option<usize>, joins: Joins) -> Result<Self, String> {
+    fn build(ds: &Dataset, rows: &[usize], travel: impl Into<Travel>, joins: Joins) -> Result<Self, String> {
         let threads = crate::parallel::threads_for(rows.len(), BUILD_PARALLEL_MIN_ROWS);
-        Self::build_on(ds, rows, cost_field, joins, threads)
+        Self::build_on(ds, rows, travel, joins, threads)
     }
 
-    fn build_on(ds: &Dataset, rows: &[usize], cost_field: Option<usize>, joins: Joins, threads: usize) -> Result<Self, String> {
-        Self::build_with_limits(ds, rows, cost_field, joins, threads, MAX_SEGMENTS, chunk_segment_budget())
+    fn build_on(ds: &Dataset, rows: &[usize], travel: impl Into<Travel>, joins: Joins, threads: usize) -> Result<Self, String> {
+        Self::build_with_limits(ds, rows, travel, joins, threads, MAX_SEGMENTS, chunk_segment_budget())
     }
 
     fn build_with_limits(
         ds: &Dataset,
         rows: &[usize],
-        cost_field: Option<usize>,
+        travel: impl Into<Travel>,
         joins: Joins,
         threads: usize,
         max_segments: usize,
         chunk_seg_budget: usize,
     ) -> Result<Self, String> {
+        let travel = travel.into();
         let to = ds.lonlat_conversion()?;
         let route_error = |reason, skipped, overflowing| route_error(ds, reason, skipped, overflowing);
         let mut skipped_segments = 0usize;
@@ -724,6 +837,7 @@ impl Network {
         let mut nodes: Vec<Coord> = Vec::new();
         let mut deg: Vec<u32> = Vec::new();
         let mut segs: Vec<Segment> = Vec::new();
+        let mut source_vertices = Vec::new();
         let mut lines: Vec<(usize, f64)> = Vec::new();
 
         // The last vertex read, which is the next segment's first along a line.
@@ -758,6 +872,13 @@ impl Network {
             Ok(())
         };
 
+        let keep_source = |entries: &mut Vec<(u32, u32)>, segment: usize, vertex: u32| -> Result<(), String> {
+            entries.try_reserve(1).map_err(|e| crate::heights::no_memory("Network", &e))?;
+            let segment = u32::try_from(segment).map_err(|_| "Network: too many segments")?;
+            entries.push((segment, vertex));
+            Ok(())
+        };
+
         let mut pace = crate::control::Pace::default();
         let fold_row_serial = |r: usize,
                                push: &mut PushSeg<'_>,
@@ -768,16 +889,12 @@ impl Network {
                                deg: &mut Vec<u32>,
                                segs: &mut Vec<Segment>,
                                lines: &mut Vec<(usize, f64)>,
+                               source_vertices: &mut Vec<(u32, u32)>,
                                pace: &mut crate::control::Pace|
          -> Result<(), String> {
-            let Some(line @ Geometry::Line(held)) = ds.features.geometry(r) else { return Ok(()) };
-            // A cost multiplies each edge's length; no value means 1, and zero or less closes the
-            // line (impassable).
-            let weight = match cost_field.map(|fi| ds.value(r, fi).as_f64()) {
-                Some(Some(w)) if w.is_finite() && w > 0.0 => w,
-                Some(Some(_)) => return Ok(()),
-                _ => 1.0,
-            };
+            let Some(g) = ds.features.geometry(r) else { return Ok(()) };
+            let line @ Geometry::Line(held) = &*g else { return Ok(()) };
+            let Some(weight) = travel.weight(ds, r) else { return Ok(()) };
             let Some(line) = Dataset::converted_to_lonlat(&to, line) else {
                 *skipped_segments += held.iter().map(|part| part.len().saturating_sub(1)).sum::<usize>();
                 return Ok(());
@@ -789,7 +906,11 @@ impl Network {
             }
             let (level, levelled) = joins.level(ds, r);
             let mut line_idx: Option<u32> = None;
+            let has_zm = ds.features.row(r).is_some_and(|f| f.has_zm());
+            let mut start = 0usize;
             for part in parts {
+                let at = start;
+                start = start.saturating_add(part.len());
                 for (i, w) in part.windows(2).enumerate() {
                     if pace.stop(4096) {
                         return Err(crate::control::Cancelled.into());
@@ -814,7 +935,12 @@ impl Network {
                     };
                     let len = wgs84_distance_m(*a, *b);
                     let seg = (*a, *b, len, part_ends(i, part.len()));
+                    let segment = segs.len();
                     push(seg, (idx, level), *skipped_segments, *overflowing, nodes, deg, segs)?;
+                    if has_zm && segment < segs.len() {
+                        let vertex = u32::try_from(at + i).map_err(|_| "Network: too many vertices in a line with heights or measures")?;
+                        keep_source(source_vertices, segment, vertex)?;
+                    }
                 }
             }
             Ok(())
@@ -838,6 +964,7 @@ impl Network {
                     &mut deg,
                     &mut segs,
                     &mut lines,
+                    &mut source_vertices,
                     &mut pace,
                 )?;
             }
@@ -905,6 +1032,7 @@ impl Network {
                             &mut deg,
                             &mut segs,
                             &mut lines,
+                            &mut source_vertices,
                             &mut pace,
                         )?;
                     }
@@ -918,7 +1046,7 @@ impl Network {
                     &batches,
                     workers,
                     || (),
-                    |_, _, batch| prepare_batch(ds, &to, batch, cost_field, &shared_segs, max_segments),
+                    |_, _, batch| prepare_batch(ds, &to, batch, travel, &shared_segs, max_segments),
                 )?;
                 for batch_rows in prepared {
                     for pr in batch_rows {
@@ -935,11 +1063,15 @@ impl Network {
                         lines.push((pr.row, pr.weight));
                         let (level, levelled) = joins.level(ds, pr.row);
                         unlevelled += usize::from(!levelled);
-                        for seg in pr.segs {
+                        for (i, seg) in pr.segs.into_iter().enumerate() {
                             if pace.stop(4096) {
                                 return Err(crate::control::Cancelled.into());
                             }
+                            let segment = segs.len();
                             push_seg(seg, (idx, level), skipped_segments, overflowing, &mut nodes, &mut deg, &mut segs)?;
+                            if let Some(&vertex) = pr.vertices.get(i).filter(|_| segment < segs.len()) {
+                                keep_source(&mut source_vertices, segment, vertex)?;
+                            }
                         }
                     }
                     crate::control::advance(1);
@@ -972,6 +1104,23 @@ impl Network {
         adj_offsets.push(total_edges);
         drop(deg);
 
+        let mut ways: Vec<u8> = Vec::new();
+        if travel.oneway.is_some() {
+            for &(row, _) in &lines {
+                if pace.stop(1) {
+                    return Err(crate::control::Cancelled.into());
+                }
+                ways.push(travel.ways(ds, row));
+            }
+            if ways.iter().all(|w| *w == BOTH) {
+                ways = Vec::new();
+            }
+        }
+        let one_way = !ways.is_empty();
+        // The wrong way along a line costs more than any number: a search never takes it.
+        let way = |seg: &Segment, bit: u8, cost: f64| {
+            if ways.get(seg.line as usize).is_none_or(|w| w & bit != 0) { cost } else { f64::INFINITY }
+        };
         let mut adj_edges = vec![AdjEdge { to: 0, seg: 0, cost: 0.0 }; total_edges as usize];
         let seg_total = segs.len().max(1);
         let mut total_edge_cost = 0.0f64;
@@ -993,14 +1142,14 @@ impl Network {
                 let idx = *pos as usize;
                 *pos = pos.saturating_add(1);
                 if let Some(slot) = adj_edges.get_mut(idx) {
-                    *slot = AdjEdge { to: seg.b, seg: si_u32, cost };
+                    *slot = AdjEdge { to: seg.b, seg: si_u32, cost: way(seg, 1, cost) };
                 }
             }
             if let Some(pos) = cursor.get_mut(seg.b as usize) {
                 let idx = *pos as usize;
                 *pos = pos.saturating_add(1);
                 if let Some(slot) = adj_edges.get_mut(idx) {
-                    *slot = AdjEdge { to: seg.a, seg: si_u32, cost };
+                    *slot = AdjEdge { to: seg.a, seg: si_u32, cost: way(seg, 2, cost) };
                 }
             }
         }
@@ -1013,6 +1162,7 @@ impl Network {
             .saturating_add(adj_offsets.capacity().saturating_mul(size_of::<u32>()))
             .saturating_add(adj_edges.capacity().saturating_mul(size_of::<AdjEdge>()))
             .saturating_add(segs.capacity().saturating_mul(size_of::<Segment>()))
+            .saturating_add(source_vertices.capacity().saturating_mul(size_of::<(u32, u32)>()))
             .saturating_add(lines.capacity().saturating_mul(size_of::<(usize, f64)>()));
         let comp_retained = nodes.len().saturating_mul(size_of::<u32>());
         // `compute_components` pre-reserves `queue` to `nodes.len()`, so no growth slack occurs.
@@ -1042,13 +1192,18 @@ impl Network {
             adj_offsets,
             adj_edges,
             segs,
+            source_vertices,
             lines,
+            ways,
             components,
             seg_index,
             // Require headroom well below `f64::MAX` after accounting for both placed-end pieces
             // so neither off-geodesic placement pieces nor path-order floating-point rounding can
             // overflow `f64::MAX` while OD early-stop assumes every same-component path is finite.
-            finite_total_cost: total_edge_cost.is_finite()
+            // `components` are undirected, so with one-way edges a same-component destination may
+            // be unreachable and never settle; disable that early-stop assumption when directed.
+            finite_total_cost: !one_way
+                && total_edge_cost.is_finite()
                 && max_edge_cost.is_finite()
                 && (total_edge_cost + 2.0 * max_edge_cost) < f64::MAX / 2.0,
             skipped_segments,
@@ -1066,12 +1221,15 @@ impl Network {
             .saturating_add(self.adj_offsets.capacity().saturating_mul(size_of::<u32>()))
             .saturating_add(self.adj_edges.capacity().saturating_mul(size_of::<AdjEdge>()))
             .saturating_add(self.segs.capacity().saturating_mul(size_of::<Segment>()))
+            .saturating_add(self.source_vertices.capacity().saturating_mul(size_of::<(u32, u32)>()))
             .saturating_add(self.lines.capacity().saturating_mul(size_of::<(usize, f64)>()))
+            .saturating_add(self.ways.capacity())
             .saturating_add(self.components.capacity().saturating_mul(size_of::<u32>()))
             .saturating_add(self.seg_index.bytes())
     }
 }
 
+/// The most bytes of layer graphs kept for reuse.
 const GRAPH_CACHE_BYTES: usize = 256 << 20;
 
 struct CachedNetwork {
@@ -1081,17 +1239,18 @@ struct CachedNetwork {
     /// gives another graph from the same rows.
     held: (rustgis_data::raster::Crs, u64),
     rows: Vec<usize>,
-    /// The cost field, and where the lines join.
-    by: (Option<usize>, Joins),
+    /// What travelling costs, and where the lines join.
+    by: (Travel, Joins),
     graph: Arc<Network>,
 }
 
 static NETWORK: Mutex<Option<CachedNetwork>> = Mutex::new(None);
 
-/// Drops the cached network graph if its owning layer's table has already been dropped (e.g.
+/// Clears the file-based network and drops the cached layer graph if its owning layer's table has already been dropped (e.g.
 /// after a project closes or is replaced), without disturbing any graph whose layer is still live.
 pub fn purge_dead_cache() {
     purge_dead_cache_in(&NETWORK);
+    transit::cache::purge_cache();
 }
 
 fn purge_dead_cache_in(cache: &Mutex<Option<CachedNetwork>>) {
@@ -1110,8 +1269,9 @@ fn network_for(
     cache: &Mutex<Option<CachedNetwork>>,
     ds: &Dataset,
     rows: &[usize],
-    by: (Option<usize>, Joins),
+    by: (impl Into<Travel>, Joins),
 ) -> Result<Arc<Network>, String> {
+    let by = (by.0.into(), by.1);
     network_keyed(cache, ds, rows, by, || Network::build(ds, rows, by.0, by.1))
 }
 
@@ -1122,7 +1282,7 @@ fn network_keyed(
     cache: &Mutex<Option<CachedNetwork>>,
     ds: &Dataset,
     rows: &[usize],
-    by: (Option<usize>, Joins),
+    by: (impl Into<Travel>, Joins),
     build: impl FnOnce() -> Result<Network, String>,
 ) -> Result<Arc<Network>, String> {
     network_keyed_with_cap(cache, ds, rows, by, GRAPH_CACHE_BYTES, build)
@@ -1132,10 +1292,11 @@ fn network_keyed_with_cap(
     cache: &Mutex<Option<CachedNetwork>>,
     ds: &Dataset,
     rows: &[usize],
-    by: (Option<usize>, Joins),
+    by: (impl Into<Travel>, Joins),
     max_cache_bytes: usize,
     build: impl FnOnce() -> Result<Network, String>,
 ) -> Result<Arc<Network>, String> {
+    let by = (by.0.into(), by.1);
     crate::control::check()?;
     let features = ds.features.allocation_key();
     let held = (ds.coord_crs(), rustgis_data::raster::crs::grid_generation());
@@ -1197,12 +1358,12 @@ pub fn shortest_route_held(
     rows: &[usize],
     from: Coord,
     to: Coord,
-    cost_field: Option<usize>,
+    travel: impl Into<Travel>,
     joins: Joins,
     snap_m: f64,
 ) -> Result<Route, String> {
     check_route_ends(from, to, snap_m)?;
-    let graph = network_for(&NETWORK, held, rows, (cost_field, joins))?;
+    let graph = network_for(&NETWORK, held, rows, (travel, joins))?;
     route_on(&graph, held, from, to, snap_m)
 }
 
@@ -1496,10 +1657,15 @@ fn route_on(graph: &Network, ds: &Dataset, from: Coord, to: Coord, snap_m: f64) 
             return Ok((b, si, t));
         }
         let n = extra.push_node(q).ok_or_else(|| route_error("the layer has no lines".into(), skipped_segments))?;
-        for end in [a, b] {
+        let ways = graph.ways_of(seg);
+        for (end, out, back) in [(a, 2, 1), (b, 1, 2)] {
             let len = wgs84_distance_m(q, graph.nodes.get(end).copied().unwrap_or(q));
-            extra.push_edge(n, (end, len * weight, len, row));
-            extra.push_edge(end, (n, len * weight, len, row));
+            if ways & out != 0 {
+                extra.push_edge(n, (end, len * weight, len, row));
+            }
+            if ways & back != 0 {
+                extra.push_edge(end, (n, len * weight, len, row));
+            }
         }
         Ok((n, si, t))
     };
@@ -1512,8 +1678,13 @@ fn route_on(graph: &Network, ds: &Dataset, from: Coord, to: Coord, snap_m: f64) 
         };
         let (row, weight) = graph.line_info(seg);
         let len = wgs84_distance_m(a, b);
-        extra.push_edge(s, (t, len * weight, len, row));
-        extra.push_edge(t, (s, len * weight, len, row));
+        let ways = graph.ways_of(seg);
+        if t_t == s_t || ways & (if t_t > s_t { 1 } else { 2 }) != 0 {
+            extra.push_edge(s, (t, len * weight, len, row));
+        }
+        if t_t == s_t || ways & (if t_t > s_t { 2 } else { 1 }) != 0 {
+            extra.push_edge(t, (s, len * weight, len, row));
+        }
     }
     let n = extra.total_nodes();
     let base_segs = segs.len() as u32;
@@ -1645,14 +1816,17 @@ pub(crate) struct SegmentInfo {
     pub(crate) to: Coord,
     pub(crate) weight: f64,
     pub(crate) row: usize,
+    /// Whether it may be travelled from `a` to `b`, and back.
+    pub(crate) ahead: bool,
+    pub(crate) back: bool,
 }
 
 impl Graph {
     /// The network over `rows` of `ds` (in that order), each line's length multiplied by its
     /// `cost_field` value as for [`shortest_route`], joined as `joins` says. Reused while the
     /// lines don't change.
-    pub(crate) fn of(ds: &Dataset, rows: &[usize], cost_field: Option<usize>, joins: Joins) -> Result<Self, String> {
-        network_for(&NETWORK, ds, rows, (cost_field, joins)).map(Self)
+    pub(crate) fn of(ds: &Dataset, rows: &[usize], travel: impl Into<Travel>, joins: Joins) -> Result<Self, String> {
+        network_for(&NETWORK, ds, rows, (travel, joins)).map(Self)
     }
 
     /// What to say of how the lines of `ds` were joined ([`Joins::notes`]).
@@ -1700,7 +1874,17 @@ impl Graph {
         let seg = self.0.segs.get(i)?;
         let (a, b) = (seg.a as usize, seg.b as usize);
         let (row, weight) = self.0.line_info(seg);
-        Some(SegmentInfo { a, b, from: *self.0.nodes.get(a)?, to: *self.0.nodes.get(b)?, weight, row })
+        let ways = self.0.ways_of(seg);
+        let (ahead, back) = (ways & 1 != 0, ways & 2 != 0);
+        Some(SegmentInfo { a, b, from: *self.0.nodes.get(a)?, to: *self.0.nodes.get(b)?, weight, row, ahead, back })
+    }
+
+    pub(crate) fn source_vertices(&self, segment: usize) -> Option<[usize; 2]> {
+        let segment = u32::try_from(segment).ok()?;
+        let entries = &self.0.source_vertices;
+        let entry = entries.binary_search_by_key(&segment, |&(id, _)| id).ok()?;
+        let first = usize::try_from(entries.get(entry)?.1).ok()?;
+        Some([first, first.checked_add(1)?])
     }
 
     /// `p` moved onto the nearest segment, or None when none is within `snap_m` metres (or there
@@ -1724,10 +1908,12 @@ impl Graph {
     pub(crate) fn starts(&self, p: &Placed, source: usize) -> Vec<Start> {
         let Some(seg) = self.0.segs.get(p.seg) else { return Vec::new() };
         let (_, w) = self.0.line_info(seg);
-        vec![
-            Start { node: seg.a as usize, cost: p.to_a * w, length: p.to_a, source },
-            Start { node: seg.b as usize, cost: p.to_b * w, length: p.to_b, source },
-        ]
+        let ways = self.0.ways_of(seg);
+        let to = [(2, seg.a, p.to_a), (1, seg.b, p.to_b)];
+        to.into_iter()
+            .filter(|&(bit, _, length)| length == 0.0 || ways & bit != 0)
+            .map(|(_, node, length)| Start { node: node as usize, cost: length * w, length, source })
+            .collect()
     }
 
     /// The cheapest way to `to` found by `search`, as (cost, length): through either end of its
@@ -1738,13 +1924,17 @@ impl Graph {
         let (_, w) = self.0.line_info(seg);
         let (a, b) = (seg.a as usize, seg.b as usize);
         let mut best = (f64::INFINITY, f64::INFINITY);
-        for (node, along) in [(a, to.to_a), (b, to.to_b)] {
+        let ways = self.0.ways_of(seg);
+        for (bit, node, along) in [(1, a, to.to_a), (2, b, to.to_b)] {
+            if along > 0.0 && ways & bit == 0 {
+                continue;
+            }
             let cost = search.cost(node) + along * w;
             if cost < best.0 {
                 best = (cost, search.length(node) + along);
             }
         }
-        if from.seg == to.seg {
+        if from.seg == to.seg && (to.fraction == from.fraction || ways & (if to.fraction > from.fraction { 1 } else { 2 }) != 0) {
             let along = wgs84_distance_m(from.at, to.at);
             if along * w <= best.0 {
                 best = (along * w, along);
@@ -1949,8 +2139,9 @@ fn spread(ds: &Dataset, rows: &[usize], per: usize, seed: u64, reached: impl Fn(
             break;
         }
         reached(i);
-        let Some(Geometry::Polygon(polys)) = ds.features.geometry(*r) else { continue };
-        let e = ds.features.geometry(*r).map(|g| g.extent()).unwrap_or_default();
+        let Some(shape) = ds.features.geometry(*r) else { continue };
+        let Geometry::Polygon(polys) = &*shape else { continue };
+        let e = ds.features.row(*r).map(rustgis_data::RowRef::extent).unwrap_or_default();
         if !usable_polygon_extent(e) {
             continue;
         }
@@ -2017,6 +2208,9 @@ pub struct FieldProfile {
     pub ty: String,
     pub count: usize,
     pub nulls: usize,
+    /// In a numeric field, the values `min`, `max` and `mean` leave out: NaN, infinity or text that
+    /// isn't a number. Blank text is empty, as null is. 0 in other fields, which have none of them.
+    pub left_out: usize,
     /// Distinct values, counted until 100,000 are seen (`truncated` says counting stopped there,
     /// so `distinct` and `top` cover only the rows before).
     pub distinct: usize,
@@ -2027,27 +2221,45 @@ pub struct FieldProfile {
     pub top: Vec<(String, usize)>,
 }
 
-/// Profiles every field of a dataset.
-pub fn profile_fields(ds: &Dataset) -> Vec<FieldProfile> {
+/// Profiles every field of a dataset, or `Err` when the run was cancelled. A profile's `left_out`
+/// counts the values its `min`, `max` and `mean` leave out.
+pub fn profile_fields(ds: &Dataset) -> Result<Vec<FieldProfile>, crate::control::Cancelled> {
+    use crate::control;
+    const CHUNK: usize = 1024;
+    let rows = ds.features.len();
+    control::begin(rows.saturating_mul(ds.fields.len()));
     ds.fields
         .iter()
         .enumerate()
         .map(|(fi, f)| {
+            let numeric = f.ty.is_numeric();
             let mut counts: HashMap<String, usize> = HashMap::new();
-            let (mut nulls, mut sum, mut n_num) = (0usize, 0.0, 0usize);
+            let (mut nulls, mut left_out, mut sum, mut n_num) = (0usize, 0usize, 0.0, 0usize);
             let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
             let mut truncated = false;
-            for r in 0..ds.features.len() {
+            for r in 0..rows {
+                if r % CHUNK == 0 {
+                    control::check()?;
+                    control::advance((rows - r).min(CHUNK));
+                }
                 let v = ds.value(r, fi);
                 if v.is_null() {
                     nulls += 1;
                     continue;
                 }
-                if let Some(x) = v.as_f64().filter(|_| f.ty.is_numeric()) {
-                    sum += x;
-                    n_num += 1;
-                    min = min.min(x);
-                    max = max.max(x);
+                if numeric {
+                    match v.as_f64() {
+                        Some(x) => {
+                            sum += x;
+                            n_num += 1;
+                            min = min.min(x);
+                            max = max.max(x);
+                        }
+                        // Blank text is empty, as null is: the rule of the engine's
+                        // `table_stats::is_empty_text`, which its exploration counts by.
+                        None if matches!(v, ValueRef::Text(t) if t.trim().is_empty()) => {}
+                        None => left_out += 1,
+                    }
                 }
                 // Past the cap, counting stops (no text is made for the remaining rows).
                 if truncated {
@@ -2062,18 +2274,19 @@ pub fn profile_fields(ds: &Dataset) -> Vec<FieldProfile> {
             let mut top: Vec<(String, usize)> = counts.iter().map(|(k, v)| (k.clone(), *v)).collect();
             top.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
             top.truncate(5);
-            FieldProfile {
+            Ok(FieldProfile {
                 name: f.name.clone(),
                 ty: f.ty.label().to_string(),
-                count: ds.features.len(),
+                count: rows,
                 nulls,
+                left_out,
                 distinct: counts.len(),
                 truncated,
                 min: (n_num > 0).then_some(min),
                 max: (n_num > 0).then_some(max),
                 mean: (n_num > 0).then_some(sum / n_num as f64),
                 top,
-            }
+            })
         })
         .collect()
 }
@@ -2334,10 +2547,10 @@ pub fn within_report(ds: &Dataset, rows: &[usize], at: Coord, radius_m: f64) -> 
             crate::control::advance(1);
             let own = ds.features.geometry(*r)?;
             let converted;
-            let g = if lonlat.is_identity() {
-                own
+            let g: &Geometry = if lonlat.is_identity() {
+                &own
             } else {
-                converted = lonlat.geometry(own);
+                converted = lonlat.geometry(&own);
                 &converted
             };
             let (mut invalid, mut missing) = (false, false);
@@ -3030,7 +3243,7 @@ mod tests {
         assert_eq!(pts.len(), 25);
         assert!(pts.iter().all(|(_, c)| c.x > 0.0 && c.x < 1.0 && c.y > 0.0 && c.y < 1.0));
         assert_eq!(random_points(&poly, &[0], 25, 7), pts, "reproducible");
-        let p = profile_fields(&ds);
+        let p = profile_fields(&ds).unwrap();
         assert_eq!((p[0].min, p[0].max, p[0].distinct), (Some(1.0), Some(5.0), 2));
         let sim = similar(&ds, 0, &[0], 2).unwrap();
         assert_eq!(sim.matches[0].0, 1);
@@ -3581,7 +3794,7 @@ mod tests {
         // Shared segment counter stops batch preparation before preparing all 64 batches in a chunk.
         let to = ds.lonlat_conversion().unwrap();
         let shared = AtomicUsize::new(0);
-        let prepared = prepare_batch(&ds, &to, &rows[..64], None, &shared, limit).unwrap();
+        let prepared = prepare_batch(&ds, &to, &rows[..64], Travel::default(), &shared, limit).unwrap();
         let prepared_segs: usize = prepared.iter().map(|r| r.segs.len()).sum();
         assert!(prepared_segs <= limit + PREPARED_SEG_FLUSH, "prepared {prepared_segs} segments past limit {limit}");
 

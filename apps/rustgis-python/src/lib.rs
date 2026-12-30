@@ -44,6 +44,12 @@ fn with_native<T: Send>(py: Python<'_>, operation: impl FnOnce() -> T + Send) ->
     })
 }
 
+/// Runs `operation`, a bug in it told as its failure, named by `what` it does.
+fn caught<T>(what: &str, operation: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation))
+        .unwrap_or_else(|payload| Err(rustgis_engine::data::incident::bug(what, payload.as_ref())))
+}
+
 /// The store `use_saved_secrets` reads: the system keychain. A build for the Python tests
 /// (`--features test-stores`) reads the store the tests installed instead, and never the
 /// user's keychain.
@@ -102,6 +108,17 @@ impl Engine {
             self.losses.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).collect(&session);
             result
         })
+    }
+
+    /// [`Engine::with_session`] for an operation that can fail: a bug in it fails it too, as one in
+    /// a command does, and doesn't reach Python as a panic no `except Exception` catches.
+    fn attempt<T: Send>(
+        &self,
+        py: Python<'_>,
+        what: &str,
+        operation: impl FnOnce(&mut Session) -> Result<T, String> + Send,
+    ) -> Result<T, String> {
+        self.with_session(py, |session| caught(what, || operation(session)))
     }
 
     /// Logs what the session's store reported since the last call. Done after the operation, with
@@ -243,7 +260,7 @@ impl Engine {
     /// `dpi` (96 when left out).
     #[pyo3(signature = (width=None, height=None, dpi=None))]
     fn render_png<'py>(&self, py: Python<'py>, width: Option<f64>, height: Option<f64>, dpi: Option<f64>) -> PyResult<Bound<'py, PyBytes>> {
-        let result = self.with_session(py, |session| {
+        let result = self.attempt(py, "Drawing the map", |session| {
             session.follow_style_view();
             rustgis_engine::cmd::share::map_png(session, width, height, dpi)
         });
@@ -257,7 +274,7 @@ impl Engine {
     /// be read are said), or only its selected ones when `selected`.
     #[pyo3(signature = (layer, selected=false))]
     fn layer_geojson(&self, py: Python<'_>, layer: LayerRef, selected: bool) -> PyResult<String> {
-        let result = self.with_session(py, |session| {
+        let result = self.attempt(py, "Writing the layer as GeoJSON", |session| {
             let map = session.map();
             let found = match &layer {
                 LayerRef::Id(id) => map
@@ -344,40 +361,66 @@ impl Engine {
             // it did when each geometry was converted on its own.
             // A geometry with a place that can't be given there is left out, and counted.
             let to = found.dataset.lonlat_conversion();
-            let (mut unplaced, mut measured) = (0usize, 0usize);
+            let heights = found.dataset.heights_to(rustgis_engine::data::raster::Crs::LonLat);
+            let (mut unplaced, mut measured, mut high) = (0usize, 0usize, 0usize);
             for r in found.selection.iter().filter_map(|&i| found.dataset.features.row(i)) {
                 // Of the row in the layer: one left out without its geometry loses its measures too.
                 measured += rustgis_engine::data::ZmHeld::Heights.left_out([r]);
-                let g = match r.geometry() {
+                let shape = match r.geometry() {
                     Some(g) => {
                         let to = to.as_ref().map_err(|e| format!("{}: {e}", found.name))?;
-                        let g = rustgis_engine::data::Dataset::geometry_to_lonlat_by(to, g).ok().map(std::borrow::Cow::into_owned);
-                        unplaced += usize::from(g.is_none());
-                        g
+                        let place = |g| rustgis_engine::data::Dataset::geometry_to_lonlat_by(to, &g).map(std::borrow::Cow::into_owned);
+                        // Converted vertex for vertex, so its heights and measures are the copy's
+                        // too, and `drops` counts nothing: they are dropped only for another number
+                        // of vertices. Heights above the ellipsoid are above WGS 84's there.
+                        let mut drops = rustgis_engine::data::ZmDrops::default();
+                        let shape = match r.shape().filter(|_| r.zm().is_some()) {
+                            Some(shape) => {
+                                // Refused where no height can be, rather than each shape left out.
+                                if rustgis_engine::data::has_height(r) {
+                                    heights.check().map_err(|e| format!("{}: {e}", found.name))?;
+                                }
+                                heights.moved_by(shape, place, &mut drops).ok()
+                            }
+                            None => place(g.into_owned()).ok().map(rustgis_engine::data::Shape::flat),
+                        };
+                        unplaced += usize::from(shape.is_none());
+                        shape
                     }
                     None => None,
                 };
                 let at = ds.features.len();
-                let shape = r.zm().and_then(|_| r.shape());
-                ds.push(g, r.values().map(|v| v.to_value()).collect());
-                // Converted vertex for vertex, so its heights and measures are the copy's too, and
-                // `drops` counts nothing: they are dropped only for another number of vertices.
-                if let (Some(shape), Some(g)) = (shape, ds.features.geometry(at).cloned()) {
-                    let mut drops = rustgis_engine::data::ZmDrops::default();
-                    ds.features.set_shape(at, Some(shape.moved(g, &mut drops)), &mut drops);
+                ds.push(None, r.values().map(|v| v.to_value()).collect());
+                if let Some(shape) = shape {
+                    high += usize::from(rustgis_engine::data::has_height(r));
+                    ds.features.set_shape(at, Some(shape), &mut rustgis_engine::data::ZmDrops::default());
                 }
             }
             let text = rustgis_engine::data::io::to_geojson(&ds).to_string();
             // The selected rows lack what the layer's do: said of the layer, whose system and body
             // the copy in longitude/latitude no longer holds, at the selected rows' places.
             let target = format!("{} as GeoJSON", ds.name);
-            // The measures GeoJSON leaves out are counted in the selected rows alone.
+            // The measures and the vertical system GeoJSON leaves out are of the selected rows alone.
+            let vertical = rustgis_engine::data::vertical_left_out_of(
+                &found.dataset,
+                high,
+                &target,
+                rustgis_engine::data::raster::Crs::LonLat,
+                rustgis_engine::data::ZmHeld::Heights,
+            );
+            // `Both` suppresses the whole-layer measure note (`measured` counts selected rows
+            // below); any vertical note is filtered out in favour of `vertical` above.
             for note in rustgis_engine::data::export_notes_holding(
                 [(&found.dataset, ds.extent())],
                 &target,
                 rustgis_engine::data::raster::Crs::LonLat,
                 rustgis_engine::data::ZmHeld::Both,
             ) {
+                if note.loss != Some(rustgis_engine::data::loss::LossCode::DroppedVerticalCrs) {
+                    session.say(note);
+                }
+            }
+            if let Some(note) = vertical {
                 session.say(note);
             }
             if let Some(note) = rustgis_engine::data::zm_left_out_of(&ds.name, measured, &target, rustgis_engine::data::ZmHeld::Heights) {
@@ -399,7 +442,7 @@ impl Engine {
     /// opens). This save-equivalent output retains a bounded same-process restore snapshot;
     /// repeated identical text replaces that snapshot. Unfinished imports are refused.
     fn project_json(&self, py: Python<'_>) -> PyResult<String> {
-        let result = self.with_session(py, |session| {
+        let result = self.attempt(py, "Writing the project", |session| {
             let (text, report) = session.project.saved_text(None)?;
             for notice in report.notices() {
                 session.notify(notice, false);
@@ -412,7 +455,7 @@ impl Engine {
 
     /// Private bridge output: never remembered, and never includes keys in widget state.
     fn _peer_text(&self, py: Python<'_>) -> PyResult<(String, u32, Vec<String>)> {
-        let result = self.with_session(py, |session| {
+        let result = self.attempt(py, "Writing the project", |session| {
             let (text, report) = session.peer_text(rustgis_engine::Peer::Bridge)?;
             let addresses = report.layer_addresses();
             let notices = report.notices_without_layer_addresses();
@@ -424,7 +467,7 @@ impl Engine {
 
     /// Private bridge ingress bypasses the saved-text cache and creates no User authority.
     fn _open_peer_text(&self, py: Python<'_>, text: String) -> PyResult<()> {
-        let result = self.with_session(py, |session| {
+        let result = self.attempt(py, "Opening the project", |session| {
             let report = session.open_peer_text(rustgis_engine::Peer::Bridge, &text)?;
             for notice in report.notices() {
                 session.notify(notice, false);
@@ -469,7 +512,9 @@ impl Engine {
 #[pyfunction]
 fn load_plugins(py: Python<'_>) -> Vec<String> {
     // Reads and compiles the installed plugins' files: no reason to hold the GIL for it.
-    with_native(py, rustgis_engine::cmd::plugins::load_installed)
+    with_native(py, || {
+        caught("Loading the installed plugins", || Ok(rustgis_engine::cmd::plugins::load_installed())).unwrap_or_else(|bug| vec![bug])
+    })
 }
 
 /// Private entry point for the `rustgis-mcp` package's console script (`rustgis._cli:mcp`). Runs
@@ -479,6 +524,14 @@ fn load_plugins(py: Python<'_>) -> Vec<String> {
 #[pyfunction]
 fn _command_line(py: Python<'_>, args: Vec<String>) -> u8 {
     py.detach(|| rustgis_cli::main_with(args))
+}
+
+/// Where the desktop app's MCP server listens when nothing else is set, and the file that keeps its
+/// token, for `rustgis.connect()`. Reads neither, and makes no token.
+#[pyfunction]
+fn _mcp_http() -> (u16, Option<std::path::PathBuf>) {
+    use rustgis_assistant::relay;
+    (relay::default_http_port(), relay::http_token_path())
 }
 
 #[pymodule]
@@ -495,6 +548,7 @@ fn _rustgis(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Engine>()?;
     m.add_function(wrap_pyfunction!(load_plugins, m)?)?;
     m.add_function(wrap_pyfunction!(_command_line, m)?)?;
+    m.add_function(wrap_pyfunction!(_mcp_http, m)?)?;
     #[cfg(feature = "test-stores")]
     test_support::register(m)?;
     Ok(())

@@ -304,7 +304,7 @@ pub fn unpack_within(package: &Path, packages: &Path, limits: Limits) -> Result<
 /// would otherwise fill the disk before anything noticed. When the free space can't be read (the
 /// system doesn't say, or no disk holds the folder), the unpack goes on, within [`Limits::bytes`].
 fn room_for(shown: &str, packages: &Path, bytes: u64) -> Result<()> {
-    let Some((free, total)) = disk_space(packages) else { return Ok(()) };
+    let Some((free, total)) = dirs::disk_space(packages) else { return Ok(()) };
     let spare = (1u64 << 30).max(total / 20).min(4 << 30);
     if bytes.saturating_add(spare) <= free {
         return Ok(());
@@ -318,29 +318,6 @@ fn room_for(shown: &str, packages: &Path, bytes: u64) -> Result<()> {
         size_text(spare),
         dirs::PACKAGES_ENV
     )))
-}
-
-/// The free and total bytes of the disk holding `folder` (or the nearest folder above it that is
-/// there): the disk mounted at the longest path it lies under. `None` when the system doesn't say,
-/// and when it lists no disk the folder lies under (a network share named by its server, which the
-/// system's list of disks leaves out, say).
-fn disk_space(folder: &Path) -> Option<(u64, u64)> {
-    #[cfg(test)]
-    if let Some(space) = tests::DISK_SPACE.with(std::cell::Cell::get) {
-        return Some(space);
-    }
-    let there = folder.ancestors().find(|f| f.exists())?;
-    // Links resolved on Unix, where a disk is mounted on a folder. Windows' resolved form is
-    // `\\?\C:\…`, which no mount point (`C:\`) prefixes: there the path is only made absolute.
-    let there = if cfg!(unix) { fs::canonicalize(there).ok()? } else { std::path::absolute(there).ok()? };
-    let disks = sysinfo::Disks::new_with_refreshed_list_specifics(sysinfo::DiskRefreshKind::nothing().with_storage()).ok()?;
-    disks
-        .iter()
-        .filter(|d| there.starts_with(d.mount_point()))
-        .max_by_key(|d| d.mount_point().as_os_str().len())
-        .map(|d| (d.available_space(), d.total_space()))
-        // A disk that says it holds nothing (some network and virtual ones) doesn't say.
-        .filter(|&(_, total)| total > 0)
 }
 
 /// `bytes` for a person: in GiB from 1 GiB, else in MiB.
@@ -1573,14 +1550,23 @@ fn judge(stem: &str, ext: &str, beside: &crate::raster::world::LowercaseNames<'_
         return Judged::Passed;
     }
     // An `.xml` beside the dataset it describes (`roads.shp.xml`, `dem.tif.aux.xml`) is its
-    // metadata; another is a dataset when its root is a CityGML city model (told by the start of
-    // the file, not its name), and is counted when it is not or can't be read.
+    // metadata. Another is a dataset when its root is a CityGML city model (told by the start of
+    // the file, not its name). One that isn't a model is passed over when a folder or file beside
+    // it has its name, and counted otherwise. A folder, a text file or a file no reader opens
+    // isn't a described dataset, so a model named like one is still added.
     if ext == "xml" {
-        let companion = stem.ends_with(".aux") || stem.ends_with(".shp") || beside.contains(stem);
-        return if companion {
+        let named = beside.contains(stem);
+        let describes = stem.ends_with(".aux")
+            || stem.ends_with(".shp")
+            || (named
+                && Path::new(stem).extension().and_then(|e| e.to_str()).is_some_and(|e| !matches!(e, "txt" | "dat") && opened(e))
+                && !path.with_extension("").is_dir());
+        return if describes {
             Judged::Passed
         } else if is_citygml_file(path) {
             Judged::Data
+        } else if named {
+            Judged::Passed
         } else {
             Judged::Unrecognised
         };
@@ -1601,13 +1587,17 @@ fn judge(stem: &str, ext: &str, beside: &crate::raster::world::LowercaseNames<'_
         let named = world.iter().any(|w| beside.contains(&w.to_string_lossy().to_lowercase()));
         return data(named && crate::raster::world::places_among(path, beside));
     }
+    if opened(ext) { Judged::Data } else { Judged::Unrecognised }
+}
+
+/// Whether a reader opens files of the lowercase extension `ext`.
+fn opened(ext: &str) -> bool {
     let name = format!("x.{ext}");
-    let read = crate::formats::by_extension(ext).is_some()
+    crate::formats::by_extension(ext).is_some()
         || crate::raster::is_raster_name(&name)
         // A raster read through GDAL (ERDAS Imagine, JPEG 2000, netCDF…); a geodatabase is a
         // folder, listed by itself.
-        || crate::raster::gdal::is_gdal_raster_name(&name);
-    if read { Judged::Data } else { Judged::Unrecognised }
+        || crate::raster::gdal::is_gdal_raster_name(&name)
 }
 
 /// Whether the file at `path` is a CityGML city model, by its root: only the first

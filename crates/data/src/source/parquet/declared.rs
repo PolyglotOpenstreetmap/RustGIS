@@ -4,11 +4,12 @@
 //! (<https://github.com/opengeospatial/geoparquet/blob/v2.0.0/format-specs/geoparquet.md>,
 //! <https://github.com/apache/parquet-format/blob/apache-parquet-format-2.12.0/Geospatial.md>).
 
-use super::{DataError, ParquetMetaData, Physical, Reproject, Result, crs_code, is_crs84};
+use super::GeometryColumns;
+use super::{DataError, ParquetMetaData, Physical, Reproject, Result, crs_code, crs_id_code, is_crs84};
 use crate::loss::{LossCode, Note, Notes};
 use crate::raster::Crs;
 use crate::raster::planetary::{self, Declared};
-use crate::raster::wkt::clip;
+use crate::raster::wkt::{self, clip};
 use parquet::basic::LogicalType;
 use serde_json::{Value, json};
 
@@ -178,7 +179,10 @@ impl Column {
                         {
                             return Err(other.err().unwrap_or_else(|| DataError::Format(NO_GEOMETRY.into())));
                         }
-                        let names: Vec<String> = geometry_columns(md).iter().map(|c| format!("'{}'", clip(c))).collect();
+                        // One it has, in an encoding that isn't read (a struct, so not among them).
+                        let meta = geo.as_ref().and_then(|g| g.get("columns")).and_then(|c| c.get(chosen));
+                        check_encoding(meta).map_err(|e| with_other_columns(e, md))?;
+                        let names: Vec<String> = geometry_columns(md).names.iter().map(|c| format!("'{}'", clip(c))).collect();
                         if let Err(e) = other
                             && names.is_empty()
                         {
@@ -193,7 +197,7 @@ impl Column {
                 }
             },
             None => {
-                let (leaf, name, plain_bbox, notes) = main?;
+                let (leaf, name, plain_bbox, notes) = main.map_err(|e| with_other_columns(e, md))?;
                 (leaf, name, plain_bbox, notes, false)
             }
         };
@@ -208,16 +212,17 @@ impl Column {
             leaf,
             geo,
             native,
-            reproject: Reproject { crs: Crs::LonLat, t: None },
+            reproject: Reproject { crs: Crs::LonLat, t: None, vertical: None, assumed: false },
             notes,
             plain_bbox,
             unknown_crs: false,
             is_secondary,
             given: given.is_some(),
         };
-        check_encoding(column.meta())?;
+        check_encoding(column.meta()).map_err(|e| with_other_columns(e, md))?;
         if !binary(leaf) {
-            return Err(DataError::Format(format!("geometry column '{}' is not binary", column.name)));
+            let error = DataError::Format(format!("geometry column '{}' is not binary", column.name));
+            return Err(with_other_columns(error, md));
         }
         let unread_geo = geo_text.is_some() && column.geo.is_none();
         let before = column.notes.len();
@@ -279,17 +284,6 @@ impl Column {
     fn native_points(&self, md: &ParquetMetaData) -> bool {
         // 1 is a point and 4 a multipoint.
         self.native_types(md).all(|t| t.is_some_and(|t| t.iter().all(|t| matches!(t % 1000, 1 | 4))))
-    }
-
-    /// Whether the statistics of any row group list a type with Z or M values.
-    pub(super) fn native_zm(&self, md: &ParquetMetaData) -> bool {
-        self.native_types(md).flatten().flatten().any(|t| matches!(t / 1000, 1..=3))
-    }
-
-    /// Whether the statistics of every row group list its geometries' types, which say whether
-    /// any has Z or M values ([`Column::native_zm`]).
-    pub(super) fn native_typed(&self, md: &ParquetMetaData) -> bool {
-        md.num_row_groups() > 0 && self.native_types(md).all(|t| t.is_some())
     }
 
     /// The ISO WKB codes (thousands for Z and M) of the types in each row group, by its statistics;
@@ -414,11 +408,42 @@ impl Column {
     /// How coordinates in the declared system are placed. Another body's system is said, or
     /// refused when its coordinates aren't longitude/latitude.
     fn resolve(&mut self, said: Said) -> Result<Reproject> {
+        let vertical = match &said {
+            Said::System(crs) => crate::crs_block::CrsBlock::of_projjson(crs),
+            Said::Default | Said::Unknown | Said::Unresolved(_) => None,
+        };
+        let vertical = match vertical.transpose() {
+            Ok(vertical) => vertical,
+            Err(e) => {
+                self.notes.push(Note::loss(
+                    LossCode::DroppedVerticalCrs,
+                    format!("its vertical system for heights can't be read ({}) and isn't kept; heights are read as they are", clip(&e)),
+                ));
+                Some(crate::crs_block::CrsBlock::unknown())
+            }
+        };
+        // Longitude/latitude because the definition gives it, not in place of one that can't be used.
+        let given = match &said {
+            Said::System(crs) => crs_code(Some(crs)).map_or_else(|| is_crs84(crs), |code| Crs::from_epsg(code).is_some()),
+            Said::Default | Said::Unknown | Said::Unresolved(_) => true,
+        };
+        let definition = match (&vertical, &said) {
+            (Some(vertical), Said::System(system)) if vertical.is_ellipsoidal() => Some(system.clone()),
+            _ => None,
+        };
         let crs = match self.system(said)? {
             ResolvedSystem::System(crs) => crs,
             ResolvedSystem::PlanetaryFallback => Crs::LonLat,
         };
-        Ok(Reproject::from_crs(crs, &mut self.notes))
+        let assumed = crs == Crs::LonLat && !given;
+        // Its `id` can name another system than it defines, and is the one read.
+        let vertical = if !assumed && definition.is_some_and(|system| !wkt::projjson_on_datum_of(&system, crs)) {
+            self.notes.push(wkt::vertical_dropped(wkt::ANOTHER_DATUM));
+            Some(crate::crs_block::CrsBlock::unknown())
+        } else {
+            vertical
+        };
+        Ok(Reproject::from_crs(crs, &mut self.notes).assumed(assumed).with_vertical(vertical, &mut self.notes))
     }
 
     /// The declared system [`Column::resolve`] places coordinates from, without what converts from
@@ -602,7 +627,7 @@ impl Said {
             Said::Unresolved(_) => return Identity::None,
             Said::System(v) => v,
         };
-        match crs_code(Some(v)) {
+        match crs_id_code(Some(v)) {
             Some(4326) => Identity::LonLat,
             Some(code) => Identity::Epsg(code),
             None if is_crs84(v) => Identity::LonLat,
@@ -739,27 +764,59 @@ fn listed(md: &ParquetMetaData, geo: Option<&Value>) -> Vec<(usize, String)> {
 /// The geometry columns of a file, which open as layers of their own (`"layer"`): the main one
 /// first ([`main_column`]), then the others the `geo` metadata declares or whose native type is
 /// one, in the file's order. Does not resolve the primary column's coordinate system so a refused
-/// primary system cannot hide readable secondary columns. Empty for a file with no geometry column,
-/// an unsupported GeoParquet version, or a primary column that is not WKB binary.
-pub(super) fn geometry_columns(md: &ParquetMetaData) -> Vec<String> {
+/// primary system cannot hide readable secondary columns. When the primary column itself can't be
+/// read (a GeoArrow encoding, or a column that isn't there or isn't binary), the others alone, and
+/// none is the main one. Empty for a file with no geometry column or an unsupported GeoParquet
+/// version.
+pub(super) fn geometry_columns(md: &ParquetMetaData) -> GeometryColumns {
+    let none = GeometryColumns { names: Vec::new(), main: false, unread: Vec::new() };
     let geo = key(md, "geo").and_then(|v| serde_json::from_str::<Value>(v).ok()).filter(Value::is_object);
     if let Some(geo) = &geo
         && check_version(geo).is_err()
     {
-        return Vec::new();
+        return none;
     }
     let schema = md.file_metadata().schema_descr();
-    let Ok((leaf, main, _, _)) = main_column(md, geo.as_ref(), true) else { return Vec::new() };
-    if schema.column(leaf).physical_type() != Physical::BYTE_ARRAY {
-        return Vec::new();
+    let primary = geo.as_ref().and_then(|g| g.get("primary_column")).and_then(Value::as_str);
+    let main = main_column(md, geo.as_ref(), true)
+        .ok()
+        .filter(|(leaf, ..)| schema.column(*leaf).physical_type() == Physical::BYTE_ARRAY)
+        .map(|(_, name, ..)| name.to_string());
+    // Without a primary column named, a file with no main one is a table.
+    if main.is_none() && primary.is_none() {
+        return none;
     }
-    let mut out = vec![main.to_string()];
+    let declared = geo.as_ref().and_then(|g| g.get("columns"));
+    let is_main = main.is_some();
+    let mut names: Vec<String> = main.into_iter().collect();
     for (_, c) in listed(md, geo.as_ref()) {
-        if !out.contains(&c) {
-            out.push(c);
+        // (Beside a main one that is read, one that can't be is still a column: naming it says why.)
+        if !names.contains(&c) && (is_main || check_encoding(declared.and_then(|d| d.get(&c))).is_ok()) {
+            names.push(c);
         }
     }
-    out
+    let unread = declared.and_then(Value::as_object).into_iter().flat_map(|d| d.keys()).filter(|c| !names.contains(c)).cloned().collect();
+    GeometryColumns { names, main: is_main, unread }
+}
+
+/// `error`, why the main geometry column can't be read, with the file's other ones that can be.
+fn with_other_columns(error: DataError, md: &ParquetMetaData) -> DataError {
+    let columns = geometry_columns(md);
+    if columns.main || columns.names.is_empty() {
+        return error;
+    }
+    let names: Vec<String> = columns.names.iter().map(|c| format!("'{}'", clip(c))).collect();
+    let with = |text: String| {
+        format!(
+            "{text}, or name another of its geometry columns as the \"layer\" of Add Data (of the file itself, not by a web address): {}",
+            names.join(", ")
+        )
+    };
+    match error {
+        DataError::Unsupported(text) => DataError::Unsupported(with(text)),
+        DataError::Format(text) => DataError::Format(with(text)),
+        error => error,
+    }
 }
 
 /// The column with the first of the usual names, among columns with their leaf index.
@@ -828,6 +885,7 @@ fn esri(crs: &Value) -> Option<Crs> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Layer;
     use super::super::{ParquetSource, projjson};
     use super::*;
     use crate::Geometry;
@@ -907,8 +965,10 @@ mod tests {
         let columns = [("geometry", geometry(Some("EPSG:26916"))), ("centroid", geometry(None))];
         let bytes = file(&columns, DEGREES, &[]);
         let reader = parquet::file::reader::SerializedFileReader::new(bytes::Bytes::from(bytes.clone())).unwrap();
-        assert_eq!(geometry_columns(parquet::file::reader::FileReader::metadata(&reader)), ["geometry", "centroid"]);
-        let open = |layer: Option<&str>| super::super::open_any_shared(crate::source::Shared(Arc::new(bytes.clone())), "t", layer, None);
+        assert_eq!(geometry_columns(parquet::file::reader::FileReader::metadata(&reader)).names, ["geometry", "centroid"]);
+        let open = |layer: Option<&str>| {
+            super::super::open_any_shared(crate::source::Shared(Arc::new(bytes.clone())), "t", layer.map(Layer::Listed), None)
+        };
         let said = |s: &dyn FeatureSource| s.info().notes.iter().map(|n| n.text.clone()).collect::<Vec<_>>();
         let s = open(None).unwrap();
         assert_eq!((s.info().name.as_str(), s.coord_crs(), s.geometry_column()), ("t", Crs::from_epsg(26916).unwrap(), None));
@@ -931,7 +991,8 @@ mod tests {
         let web = Crs::from_epsg(3857).unwrap();
         let mut late = open(Some("centroid")).unwrap();
         assert!(late.assign_crs(web).unwrap());
-        let given = super::super::open_any_shared(crate::source::Shared(Arc::new(bytes.clone())), "t", Some("centroid"), Some(web));
+        let given =
+            super::super::open_any_shared(crate::source::Shared(Arc::new(bytes.clone())), "t", Some(Layer::Listed("centroid")), Some(web));
         for s in [late, given.unwrap()] {
             assert_eq!((s.info().name.as_str(), s.coord_crs(), s.geometry_column()), ("t (centroid)", web, Some("centroid")));
         }
@@ -948,20 +1009,48 @@ mod tests {
         // name read the main column without renaming or recording a secondary column.
         let one = file(&[("geometry", geometry(None))], DEGREES, &[]);
         let reader = parquet::file::reader::SerializedFileReader::new(bytes::Bytes::from(one.clone())).unwrap();
-        assert_eq!(geometry_columns(parquet::file::reader::FileReader::metadata(&reader)), ["geometry"]);
+        assert_eq!(geometry_columns(parquet::file::reader::FileReader::metadata(&reader)).names, ["geometry"]);
         for (stem, picked) in [("t", Some("t")), ("t", Some("geometry")), ("geometry", Some("geometry"))] {
-            let s = super::super::open_any_shared(crate::source::Shared(Arc::new(one.clone())), stem, picked, None).unwrap();
+            let s =
+                super::super::open_any_shared(crate::source::Shared(Arc::new(one.clone())), stem, picked.map(Layer::Listed), None).unwrap();
             assert_eq!((s.info().name.as_str(), s.geometry_column()), (stem, None));
             assert_eq!(said(s.as_ref()), Vec::<String>::new());
         }
-        let e = super::super::open_any_shared(crate::source::Shared(Arc::new(one)), "t", Some("nope"), None).err().unwrap().to_string();
+        let e = super::super::open_any_shared(crate::source::Shared(Arc::new(one)), "t", Some(Layer::Listed("nope")), None)
+            .err()
+            .unwrap()
+            .to_string();
         assert!(e.contains("no geometry column 'nope': its geometry columns are 'geometry'"), "{e}");
+        // A column the file has is never taken for its name, though its encoding isn't read.
+        let declared = |primary: &str, encoding: &str| {
+            let point = |encoding: &str| json!({"encoding": encoding, "geometry_types": ["Point"]});
+            let columns = json!({"geometry": point("WKB"), "centroid": point(encoding)});
+            let geo = json!({"version": "1.1.0", "primary_column": primary, "columns": columns}).to_string();
+            file(&[("geometry", None), ("centroid", None)], DEGREES, &[("geo", geo)])
+        };
+        let named = |bytes: Vec<u8>, layer: Option<Layer>| {
+            super::super::open_any_shared(crate::source::Shared(Arc::new(bytes)), "centroid", layer, None).err().unwrap().to_string()
+        };
+        let e = named(declared("geometry", "WKT"), Some(Layer::Listed("centroid")));
+        assert!(e.contains("WKT"), "{e}");
+        // Nor is one that isn't there the end of a file that has others: they are named.
+        let e = named(declared("shape", "WKB"), None);
+        assert!(e.contains("'shape'") && e.contains("not by a web address): 'geometry', 'centroid'"), "{e}");
+        // Saved, a name is a column alone, never the file's.
+        let one = file(&[("geometry", geometry(None))], DEGREES, &[]);
+        let saved = |stem: &str, layer: &str| {
+            super::super::open_any_shared(crate::source::Shared(Arc::new(one.clone())), stem, Some(Layer::Saved(layer)), None)
+        };
+        assert_eq!(saved("t", "geometry").unwrap().info().name, "t");
+        let e = saved("centroid", "centroid").err().unwrap().to_string();
+        assert!(e.contains("no geometry column 'centroid': its geometry columns are 'geometry'"), "{e}");
         // A refused primary column CRS does not hide a readable secondary column.
         let mars_primary = [("geometry", geometry(Some("IAU_2015:49910"))), ("centroid", geometry(None))];
         let mars_bytes = file(&mars_primary, DEGREES, &[]);
         let reader = parquet::file::reader::SerializedFileReader::new(bytes::Bytes::from(mars_bytes.clone())).unwrap();
-        assert_eq!(geometry_columns(parquet::file::reader::FileReader::metadata(&reader)), ["geometry", "centroid"]);
-        let s = super::super::open_any_shared(crate::source::Shared(Arc::new(mars_bytes)), "t", Some("centroid"), None).unwrap();
+        assert_eq!(geometry_columns(parquet::file::reader::FileReader::metadata(&reader)).names, ["geometry", "centroid"]);
+        let s =
+            super::super::open_any_shared(crate::source::Shared(Arc::new(mars_bytes)), "t", Some(Layer::Listed("centroid")), None).unwrap();
         assert_eq!((s.info().name.as_str(), s.coord_crs(), s.geometry_column()), ("t (centroid)", Crs::LonLat, Some("centroid")));
     }
 
@@ -1090,6 +1179,44 @@ mod tests {
         let note = super::unknown_note(&rustgis_geom::Extent::EMPTY);
         assert_eq!(note.loss, Some(LossCode::AssumedCrs));
         assert!(note.contains("couldn't be checked") && note.contains("Define Projection"), "{note:?}");
+    }
+
+    /// A 3D system without a code is read as longitude/latitude, so its heights aren't said to be
+    /// above WGS 84's ellipsoid; nor are another body's. With its code, or `OGC:CRS84`, they are as
+    /// the definition says.
+    #[test]
+    fn heights_of_a_system_only_assumed_arent_above_its_ellipsoid() {
+        use crate::crs_block::CrsBlock;
+        let system = |code: u32| -> Value {
+            serde_json::from_str(&terrio_crs::SpatialRef::from_epsg(code).unwrap().to_projjson().unwrap()).unwrap()
+        };
+        let mut uncoded = system(4480);
+        uncoded.as_object_mut().unwrap().remove("id");
+        let mut crs84 = system(4979);
+        crs84["id"] = json!({"authority": "OGC", "code": "CRS84"});
+        // ED50's definition, by the code of Monte Mario, on the same ellipsoid.
+        let mut contradicted = system(4937);
+        contradicted["datum"] = system(4230)["datum"].clone();
+        contradicted.as_object_mut().unwrap().remove("datum_ensemble");
+        let mut by_own_code = contradicted.clone();
+        contradicted["id"]["code"] = json!(4265);
+        by_own_code["id"]["code"] = json!(4230);
+        let mars = json!({"type": "GeographicCRS", "name": "Mars 2000", "datum": {"ellipsoid": {"semi_major_axis": 3_396_190.0}},
+            "coordinate_system": system(4979)["coordinate_system"]});
+        for (crs, block, dropped) in [
+            (uncoded, Some(CrsBlock::unknown()), 1),
+            (mars, Some(CrsBlock::unknown()), 1),
+            (contradicted, Some(CrsBlock::unknown()), 1),
+            (by_own_code, Some(CrsBlock::ellipsoidal()), 0),
+            (system(4937), Some(CrsBlock::ellipsoidal()), 0),
+            (system(4480), None, 0),
+            (system(4979), Some(CrsBlock::ellipsoidal()), 0),
+            (crs84, Some(CrsBlock::ellipsoidal()), 0),
+        ] {
+            let s = open(&[("geometry", None)], DEGREES, &[geo("2.0.0", json!({"crs": crs}))]);
+            let said = notes(&s).iter().filter(|(loss, _)| *loss == Some(LossCode::DroppedVerticalCrs)).count();
+            assert_eq!((&s.info().crs_block, said), (&block, dropped), "{crs}: {:?}", notes(&s));
+        }
     }
 
     #[test]
@@ -1305,7 +1432,7 @@ mod tests {
         .unwrap();
         let (planar_ds, _) = crate::source::materialize(&planar_src).unwrap();
         assert!(!planar_ds.polygon_on_left);
-        let planar_area = planar_ds.wgs84_measure(planar_ds.features.geometry(0).unwrap(), crate::Measure::Area).unwrap().unwrap();
+        let planar_area = planar_ds.wgs84_measure(&planar_ds.features.geometry(0).unwrap(), crate::Measure::Area).unwrap().unwrap();
         assert!(planar_area < half_earth_m2, "planar pole loop area should be the smaller polar cap, got {planar_area}");
 
         let spherical_src = ParquetSource::open_bytes(
@@ -1315,7 +1442,8 @@ mod tests {
         .unwrap();
         let (spherical_ds, _) = crate::source::materialize(&spherical_src).unwrap();
         assert!(spherical_ds.polygon_on_left);
-        let spherical_area = spherical_ds.wgs84_measure(spherical_ds.features.geometry(0).unwrap(), crate::Measure::Area).unwrap().unwrap();
+        let spherical_area =
+            spherical_ds.wgs84_measure(&spherical_ds.features.geometry(0).unwrap(), crate::Measure::Area).unwrap().unwrap();
         assert!(spherical_area > half_earth_m2, "spherical pole loop area should be its left/southern side, got {spherical_area}");
     }
 
@@ -1334,7 +1462,6 @@ mod tests {
             let md = ParquetMetaData::new(md.file_metadata().clone(), vec![group]);
             let column = Column::find(&md).unwrap();
             assert_eq!(column.notes.iter().count(), said, "{types:?}");
-            assert_eq!(column.native_zm(&md), types.is_some_and(|t| t.iter().any(|t| *t > 1000)));
         }
     }
 
@@ -1383,6 +1510,80 @@ mod tests {
                 )
             );
         }
+    }
+
+    /// The vertical part of a compound system the metadata declares is recorded (#726), one that
+    /// can't be read is said, and a system without one gives none.
+    #[test]
+    fn a_compound_system_gives_its_vertical_part() {
+        use crate::crs_block::CrsBlock;
+        let projjson = |code| -> Value {
+            serde_json::from_str(&terrio_crs::SpatialRef::from_epsg(code).and_then(|s| s.to_projjson()).unwrap()).unwrap()
+        };
+        let compound = projjson(7415);
+        let mut unreadable = compound.clone();
+        unreadable["components"][1] = json!({"type": "VerticalCRS", "name": "x"});
+        let nap = CrsBlock::of_epsg(5709);
+        assert!(nap.is_some());
+        // Without a code of its own, it is placed by its horizontal part's.
+        let mut uncoded = compound.clone();
+        uncoded.as_object_mut().unwrap().remove("id");
+        uncoded["components"][0] = projjson(28992);
+        let given = [(compound, nap.clone(), 0), (uncoded, nap, 0), (unreadable, Some(CrsBlock::unknown()), 1), (projjson(28992), None, 0)];
+        for (crs, block, lost) in given {
+            let bytes = file(&[("geometry", None)], Coord::new(155_000.0, 463_000.0), &[geo("1.1.0", json!({"crs": crs}))]);
+            let s = ParquetSource::open_bytes(bytes, "t").unwrap();
+            assert_eq!(s.info().crs_block, block, "{crs}");
+            assert!(matches!(s.coord_crs().epsg(), 7415 | 28992), "{crs}");
+            assert_eq!(notes(&s).iter().filter(|(code, _)| *code == Some(LossCode::DroppedVerticalCrs)).count(), lost, "{crs}");
+        }
+    }
+
+    /// An uncoded compound CRS in `geo` metadata is not treated as equal to a horizontal-only
+    /// native type or one with another vertical system, and deeply nested components do not recurse.
+    #[test]
+    fn uncoded_compound_preserves_native_discrepancy_and_bounds_nesting() {
+        use crate::crs_block::CrsBlock;
+        let projjson = |code| -> Value {
+            serde_json::from_str(&terrio_crs::SpatialRef::from_epsg(code).and_then(|s| s.to_projjson()).unwrap()).unwrap()
+        };
+        let mut uncoded = projjson(7415);
+        uncoded.as_object_mut().unwrap().remove("id");
+        uncoded["components"][0] = projjson(28992);
+        let nap = CrsBlock::of_epsg(5709);
+
+        // Native horizontal EPSG:28992 vs geo metadata uncoded compound (28992 + 5709): disagreement
+        // must still be reported rather than collapsing to equal and silently dropping the vertical part.
+        let native_horiz = LogicalType::geometry(Some("EPSG:28992".into()));
+        let bytes = file(&[("geometry", Some(native_horiz))], Coord::new(155_000.0, 463_000.0), &[geo("2.0.0", json!({"crs": uncoded}))]);
+        let s = ParquetSource::open_bytes(bytes, "t").unwrap();
+        assert!(notes(&s).iter().any(|(_, text)| text.contains("give coordinate systems")), "{:?}", notes(&s));
+        assert_eq!(s.info().crs_block, None);
+
+        // Matching uncoded compound in both native type and geo metadata agrees with no notice.
+        let native_compound = LogicalType::geometry(Some(uncoded.to_string()));
+        let bytes = file(
+            &[("geometry", Some(native_compound.clone()))],
+            Coord::new(155_000.0, 463_000.0),
+            &[geo("2.0.0", json!({"crs": uncoded}))],
+        );
+        let s = ParquetSource::open_bytes(bytes, "t").unwrap();
+        assert!(notes(&s).is_empty(), "{:?}", notes(&s));
+        assert_eq!(s.info().crs_block, nap);
+
+        // Same horizontal part but different vertical system in geo metadata must report disagreement.
+        let mut other_vertical = uncoded.clone();
+        other_vertical["name"] = json!("Amersfoort / RD New + NAVD88 height");
+        other_vertical["components"][1] = projjson(5703);
+        let bytes =
+            file(&[("geometry", Some(native_compound))], Coord::new(155_000.0, 463_000.0), &[geo("2.0.0", json!({"crs": other_vertical}))]);
+        let s = ParquetSource::open_bytes(bytes, "t").unwrap();
+        assert!(notes(&s).iter().any(|(_, text)| text.contains("give coordinate systems")), "{:?}", notes(&s));
+        assert_eq!(s.info().crs_block, nap);
+
+        // Nested components without a top-level id do not recurse beyond one level.
+        let nested = json!({"type": "CompoundCRS", "components": [{"type": "ProjectedCRS", "components": [projjson(28992)]}]});
+        assert_eq!(crs_code(Some(&nested)), None);
     }
 
     /// A system given when the file is opened (`crs` of Add Data) is used whatever the file

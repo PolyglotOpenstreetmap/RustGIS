@@ -26,6 +26,7 @@ pub mod geotiff;
 pub mod gpkg;
 pub mod grads;
 pub mod grib;
+pub mod heights;
 pub mod hgt;
 mod image_grid;
 mod lerc;
@@ -42,6 +43,7 @@ pub mod planetary;
 mod read_by_gdal;
 pub mod reproject;
 pub mod texture;
+mod turn;
 pub mod wkt;
 pub mod world;
 pub mod zarr;
@@ -867,6 +869,29 @@ impl Tally {
         let mut bits = if b.small_ints { vec![0u64; 1024] } else { Vec::new() };
         let mut distinct = std::collections::BTreeSet::new();
         let mut track = b.whole;
+        if !b.small_ints && !track {
+            // Only the bins: a run's are worked out together, without a branch, then counted. A
+            // cell left out goes in one bin more than there are.
+            let mut counts = [0u64; HISTOGRAM_BINS + 1];
+            let mut bins = [0u16; 512];
+            for (r, run) in data.chunks(bins.len()).enumerate() {
+                let first = start + r * bins.len();
+                for (j, (bin, &v)) in bins.iter_mut().zip(run).enumerate() {
+                    // [`round_positive`] of a place within the bins, which `i32` holds.
+                    let at = ((v as f64 - b.min) * b.k).clamp(0.0, HISTOGRAM_BINS as f64 - 1.0);
+                    let whole = at as i32;
+                    let at = whole + i32::from(at - f64::from(whole) >= 0.5);
+                    *bin = if valid(first + j, v) { at as u16 } else { HISTOGRAM_BINS as u16 };
+                }
+                for bin in bins.iter().take(run.len()) {
+                    if let Some(c) = counts.get_mut(usize::from(*bin)) {
+                        *c += 1;
+                    }
+                }
+            }
+            counts.iter().zip(&mut histogram).for_each(|(c, h)| *h = *c);
+            return Tally { histogram, bits, distinct, track };
+        }
         for (j, &v) in data.iter().enumerate() {
             if !valid(start + j, v) {
                 continue;
@@ -1092,6 +1117,11 @@ pub fn alpha_max(data_type: &str) -> f32 {
     }
 }
 
+/// Whether a pixel type ([`Raster::data_type`]) holds whole numbers only.
+pub fn whole_number_type(data_type: &str) -> bool {
+    matches!(data_type, "Int8" | "UInt8" | "Int16" | "UInt16" | "Int32" | "UInt32" | "Int64" | "UInt64")
+}
+
 /// Whether an alpha value draws its cell fully see-through, as the map draws it: an alpha of no
 /// value (`valid` false: NaN, or the raster's no-data), or one under half a 256th of `opaque` (the
 /// pixel type's [`alpha_max`]), which is nothing in 8 bits.
@@ -1161,6 +1191,20 @@ impl LayerPixels {
         }
     }
 
+    /// Updates metadata and gives the raster an allocation of its own, so what is keyed by its address (tiles, textures) is
+    /// made again. The bands are shared, not copied ([`Bands`]): they move when nothing else holds the raster, and the new
+    /// raster shares them with the one something else (an Undo step) holds until one of them writes a cell.
+    pub fn updated_anew<T>(self, _reason: &'static str, update: impl FnOnce(&mut Raster) -> T) -> (Self, T) {
+        let Self(PixelResolution::Whole(held) | PixelResolution::Preview(RasterPreview(held))) = self;
+        // A weak handle keeps the old allocation (and so its address) until the new one exists, when nothing else held it.
+        let old_allocation = Arc::downgrade(&held);
+        let mut raster = Arc::try_unwrap(held).unwrap_or_else(|shared| (*shared).clone());
+        let result = update(&mut raster);
+        let anew = Self::new(Arc::new(raster));
+        drop(old_allocation);
+        (anew, result)
+    }
+
     /// Updates metadata on either resolution, preserving sharing until the edit needs a copy.
     pub fn update<T>(&mut self, _reason: &'static str, update: impl FnOnce(&mut Raster) -> T) -> T {
         let raster = match &mut self.0 {
@@ -1175,6 +1219,68 @@ impl LayerPixels {
     }
 }
 
+/// A raster's bands, shared between copies of the raster until one is written (copy on write): a copy that changes only
+/// what describes the pixels (where the scan lies, its name) costs no pixels. Reads see a `Vec<Band>`; the first write
+/// through `DerefMut` copies the bands when another copy still holds them.
+#[derive(Clone, Default)]
+pub struct Bands(Arc<Vec<Band>>);
+
+impl Bands {
+    /// The identity of the allocation the cells live in, equal for copies that share them: what memory accounting counts once.
+    pub fn allocation(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+}
+
+impl std::ops::Deref for Bands {
+    type Target = Vec<Band>;
+    fn deref(&self) -> &Vec<Band> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Bands {
+    fn deref_mut(&mut self) -> &mut Vec<Band> {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl From<Vec<Band>> for Bands {
+    fn from(bands: Vec<Band>) -> Self {
+        Self(Arc::new(bands))
+    }
+}
+
+impl FromIterator<Band> for Bands {
+    fn from_iter<I: IntoIterator<Item = Band>>(iter: I) -> Self {
+        Self(Arc::new(iter.into_iter().collect()))
+    }
+}
+
+impl<'a> IntoIterator for &'a Bands {
+    type Item = &'a Band;
+    type IntoIter = std::slice::Iter<'a, Band>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut Bands {
+    type Item = &'a mut Band;
+    type IntoIter = std::slice::IterMut<'a, Band>;
+    fn into_iter(self) -> Self::IntoIter {
+        Arc::make_mut(&mut self.0).iter_mut()
+    }
+}
+
+impl IntoIterator for Bands {
+    type Item = Band;
+    type IntoIter = std::vec::IntoIter<Band>;
+    fn into_iter(self) -> Self::IntoIter {
+        Arc::try_unwrap(self.0).unwrap_or_else(|shared| (*shared).clone()).into_iter()
+    }
+}
+
 /// A raster on a grid: georeferenced, unless `georeferenced` is false (a scan, whose transform
 /// is only a stand-in).
 #[derive(Clone)]
@@ -1182,7 +1288,7 @@ pub struct Raster {
     pub name: String,
     pub width: u32,
     pub height: u32,
-    pub bands: Vec<Band>,
+    pub bands: Bands,
     pub transform: GeoTransform,
     pub crs: Crs,
     pub nodata: Option<f64>,
@@ -1203,6 +1309,8 @@ pub struct Raster {
     /// A JPEG scan's display transform. Even an unturned JPEG can retain
     /// a sampling step after its pixels are embedded as a GeoTIFF.
     scan_orientation: Option<Orientation>,
+    /// Made by `turn_scan` from a scan of this many pixels (#5932).
+    turned_from: Option<(u32, u32)>,
     /// With `overview`, whether the pixels are every `step`-th of the file's, from its top-left
     /// corner (a picture too large to read whole): each then spans exactly `step` of its pixels,
     /// where an overview's span its size over the file's. 1 otherwise.
@@ -1459,6 +1567,7 @@ impl Raster {
             source_pam: None,
             overview: None,
             scan_orientation: None,
+            turned_from: None,
             step: 1,
             posts: false,
             georeferenced: true,
@@ -3287,6 +3396,12 @@ impl SampleGrid {
         oriented_size(self.orientation, self.width, self.height)
     }
 
+    /// Whether its rows are the band's, left to right and top to bottom: [`SampleGrid::index`] is
+    /// then `row * width + col`.
+    pub fn is_upright(self) -> bool {
+        self.orientation == Orientation::NoTransforms
+    }
+
     /// The band index of a sample within this grid. Filter neighbours in file
     /// order as well, including the choice of a pixel exactly on a boundary.
     pub fn index(self, col: usize, row: usize) -> Option<usize> {
@@ -4100,6 +4215,49 @@ fn extent_of(transform: &GeoTransform, transformer: &Transformer, width: u32, he
 pub(crate) mod tests {
     use super::*;
 
+    /// #5876: `updated_anew` gives the pixels an allocation of their own, whether something else holds them or not, and
+    /// leaves what held them as it was.
+    #[test]
+    fn updated_anew_makes_a_new_allocation_and_leaves_the_old_pixels() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let raster = Raster::new("t", 2, 2, vec![vec![1.0, 2.0, 3.0, 4.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        for held_elsewhere in [false, true] {
+            let pixels = LayerPixels::new(Arc::new(raster.clone()));
+            let other = held_elsewhere.then(|| pixels.clone());
+            let before = Arc::as_ptr(pixels.preview_ok("test"));
+            let cells = pixels.preview_ok("test").bands[0].data.as_ptr();
+            let (anew, answer) = pixels.updated_anew("test", |r| {
+                r.transform.origin_x = 5.0;
+                7
+            });
+            let now = anew.preview_ok("test");
+            assert_eq!(answer, 7);
+            assert_ne!(Arc::as_ptr(now), before, "held elsewhere: {held_elsewhere}");
+            assert_eq!(now.transform.origin_x, 5.0);
+            assert_eq!(now.bands[0].data, [1.0, 2.0, 3.0, 4.0]);
+            assert_eq!(now.bands[0].data.as_ptr(), cells, "no cell was copied (held elsewhere: {held_elsewhere})");
+            if let Some(other) = other {
+                assert_eq!(other.preview_ok("test").transform.origin_x, 0.0, "what held the old pixels still sees them");
+            }
+        }
+    }
+
+    /// #5876: a copy of a raster shares its bands until one of them is written, and the write leaves the other as it was.
+    #[test]
+    fn a_copy_of_a_raster_shares_its_bands_until_one_is_written() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let one = Raster::new("t", 2, 2, vec![vec![1.0, 2.0, 3.0, 4.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let mut two = one.clone();
+        assert_eq!(one.bands[0].data.as_ptr(), two.bands[0].data.as_ptr(), "shared");
+        two.bands[0].data[0] = 9.0;
+        assert_eq!(one.bands[0].data[0], 1.0, "the other copy is as it was");
+        assert_eq!(two.bands[0].data[0], 9.0);
+        assert_ne!(one.bands[0].data.as_ptr(), two.bands[0].data.as_ptr(), "the write copied");
+        let mut three = one.clone();
+        three.bands.push(one.bands[0].clone());
+        assert_eq!((one.bands.len(), three.bands.len()), (1, 2));
+    }
+
     /// A PNG overlay drawn within a budget gives its decoder only a share of it: a large colour
     /// profile (small compressed) past that share isn't kept beside the pixels, which still decode.
     #[test]
@@ -4169,6 +4327,31 @@ pub(crate) mod tests {
             assert!(is_elevation_name(&format!("x.{ext}")), "{ext}");
         }
         assert!(!is_elevation_name("x.tif") && !is_elevation_name("hgt") && !is_elevation_name(""));
+    }
+
+    /// The histogram worked out in runs puts each value in the bin it falls in alone, halves up.
+    #[test]
+    fn a_run_of_bins_is_each_values_bin() {
+        let mut data: Vec<f32> = (0..5000).map(|i| (i as f32 * 0.37).sin() * 1e4).collect();
+        // On the halves between bins, and past both ends, as a stored range narrower than f32's is.
+        data.extend((0..=510).map(|i| i as f32 * 0.5));
+        data.extend([f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX, f32::MIN, -0.0, -9999.0, f32::MIN_POSITIVE]);
+        let valid = |i: usize, v: f32| v.is_finite() && v != -9999.0 && i % 97 != 5;
+        for (min, k) in [
+            (0.0, 1.0),
+            (-1e4, 255.0 / 2e4),
+            (f64::from(f32::MIN), 255.0 / (2.0 * f64::from(f32::MAX))),
+            (0.0, 0.0),
+            (0.0, f64::INFINITY),
+            (100.0, 1.0),
+        ] {
+            let mut want = vec![0u64; HISTOGRAM_BINS];
+            for (_, &v) in data.iter().enumerate().filter(|(i, v)| valid(i + 3, **v)) {
+                want[(round_positive((f64::from(v) - min) * k) as usize).min(HISTOGRAM_BINS - 1)] += 1;
+            }
+            let b = Binning { min, k, small_ints: false, whole: false };
+            assert_eq!(Tally::run(3, &data, &valid, b).histogram, want, "from {min} by {k}");
+        }
     }
 
     /// A large band's statistics, counted on any number of threads, are those of one pass on

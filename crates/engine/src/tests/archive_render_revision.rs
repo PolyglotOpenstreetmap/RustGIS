@@ -116,6 +116,7 @@ fn paused_map(path: &std::path::Path, kind: TileKind) -> (Map, render::View, mps
         indexed: true,
         notes: Default::default(),
         zm_dropped: false,
+        crs_block: None,
     };
     let id = map.add_dataset(ds.clone());
     let (paused, receive) = mpsc::sync_channel(1);
@@ -153,6 +154,7 @@ fn page(map: &Map) -> map::layout::Layout {
             more_extents: Vec::new(),
             extent_numbers: false,
             hide_graticule: false,
+            theme: None,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,

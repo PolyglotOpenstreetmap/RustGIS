@@ -115,64 +115,85 @@ pub fn runs_in_background(command: &str) -> Option<(&'static str, &'static str)>
     background_export(command).map(|(id, name, _)| (id, name))
 }
 
+/// Whether the export `command` an agent asks for with `p` is written off the window, as the
+/// window's own is: not where it answers with its text for want of a path (a mesh is capped at a
+/// million vertices), nor a map whose style's own view is still to load, which moves it first.
+pub(crate) fn writes_off_the_window(s: &Session, command: &str, p: &Value) -> bool {
+    match command {
+        "data.convert" | "imagery.mesh" => p.get("path").and_then(Value::as_str).is_some(),
+        "share.exportMap" => s.style_view.is_none(),
+        _ => true,
+    }
+}
+
+/// Why the background export `command` can't start with `p` (whose `path` may be the name a file
+/// is suggested by), as far as it is known without its work: asked before a person is asked where
+/// to save it.
+pub fn refusal(s: &Session, command: &str, p: &Value) -> Option<String> {
+    let (_, _, start) = background_export(command)?;
+    start(s, p).err()
+}
+
+/// The commands that write their file at `path`.
+pub(crate) const AT_PATH: &[&str] = &[
+    "share.exportRaster",
+    "share.exportMap",
+    "share.exportLayer",
+    "share.exportTable",
+    "share.export3d",
+    "layout.export",
+    "report.export",
+    "presentation.export",
+    "project.saveTemplate",
+    "project.package",
+    "map.save",
+    "map.package",
+    "gp.package",
+    "layer.save",
+    "offline.package",
+    "data.convert",
+    "map.exportOrbit",
+    "map.exportBlock",
+    "map.extractTiles",
+    "time.export",
+    "layout.save",
+    "report.save",
+    "report.saveTemplate",
+    "presentation.save",
+    "notebook.save",
+    "style.save",
+    "style.exportQgis",
+    "ramp.save",
+    "task.save",
+    "bookmark.save",
+    "raster.saveCurve",
+    "project.newTemplate",
+    "dl.package",
+    "imagery.hostedImagery",
+    "imagery.mesh",
+    "model.export",
+    "animation.export",
+    "share.webMap",
+    "share.webLayer",
+    "share.webStyle",
+    "share.locator",
+    "share.geodataService",
+    "share.webTool",
+    "share.webScene",
+    "share.linkChart",
+    "project.exportLog",
+    "raster.georeference",
+    "raster.project",
+    "raster.rasterize",
+    "raster.mosaic",
+];
+
 /// The parameter naming the file a command or tool writes, and that file as given (#4005): its
 /// admission binds it, so the writers check it again as they write it ([`rustgis_data::open_guard`]),
 /// whether or not the command can list every other file it reads. A tool that makes a file writes
 /// it at its `output` ([`super::gp::writes_files`]). `None` for anything else, and for a tool that
 /// writes its file under its own name.
 pub(crate) fn destination<'a>(id: &str, params: &'a Value, tool: Option<&rustgis_analysis::ToolSpec>) -> Option<(&'static str, &'a str)> {
-    /// The commands that write their file at `path`.
-    const AT_PATH: &[&str] = &[
-        "share.exportRaster",
-        "share.exportMap",
-        "share.exportLayer",
-        "share.exportTable",
-        "share.export3d",
-        "layout.export",
-        "report.export",
-        "presentation.export",
-        "project.saveTemplate",
-        "project.package",
-        "map.save",
-        "map.package",
-        "gp.package",
-        "layer.save",
-        "offline.package",
-        "data.convert",
-        "map.exportOrbit",
-        "map.exportBlock",
-        "time.export",
-        "layout.save",
-        "report.save",
-        "report.saveTemplate",
-        "presentation.save",
-        "notebook.save",
-        "style.save",
-        "style.exportQgis",
-        "ramp.save",
-        "task.save",
-        "bookmark.save",
-        "raster.saveCurve",
-        "project.newTemplate",
-        "dl.package",
-        "imagery.hostedImagery",
-        "imagery.mesh",
-        "model.export",
-        "animation.export",
-        "share.webMap",
-        "share.webLayer",
-        "share.webStyle",
-        "share.locator",
-        "share.geodataService",
-        "share.webTool",
-        "share.webScene",
-        "share.linkChart",
-        "project.exportLog",
-        "raster.georeference",
-        "raster.project",
-        "raster.rasterize",
-        "raster.mosaic",
-    ];
     let key = match tool {
         Some(spec) if super::gp::writes_files(spec) => "output",
         Some(_) => return None,
@@ -186,6 +207,23 @@ pub(crate) fn destination<'a>(id: &str, params: &'a Value, tool: Option<&rustgis
     let given = params.get(key)?.as_str()?;
     let path = if key == "path" && id != "raster.mosaic" { given } else { given.trim() };
     (!given.trim().is_empty()).then_some((key, path))
+}
+
+/// Refuses a `file:` URL as the file a command or tool writes, before it does any work (#6330): the
+/// writers take a path as given, so they would look for a folder named `file:`.
+pub(crate) fn refuse_url_output(id: &str, params: &Value, tool: Option<&rustgis_analysis::ToolSpec>) -> Result<(), String> {
+    let path = match id {
+        // They write at `path` too, but aren't bound by [`destination`].
+        "project.save" | "project.saveAs" | "project.sessionScript" | "gp.historyCode" | "gp.historyScript" | "stac.exportScript" => {
+            params.get("path").and_then(Value::as_str)
+        }
+        "snapshot" => crate::policy::snapshot_save_path(params),
+        _ => destination(id, params, tool).map(|(_, path)| path),
+    };
+    if path.is_some_and(|path| path.trim().get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))) {
+        return Err("give a plain filesystem path for the output, not a file: URL".into());
+    }
+    Ok(())
 }
 
 /// Puts an export's finished file where it goes: written at `path`, or, when it is downloaded
@@ -554,7 +592,14 @@ pub(crate) fn write_here(s: &mut Session, p: &Value, command: &str) -> CmdResult
     // The probe keeps authority checks at file commit even when the user cannot cancel this run.
     let control = if s.stoppable { rustgis_analysis::control::Control::stoppable() } else { rustgis_analysis::control::Control::new() };
     let (mut wrote, pending_cjk) = crate::render::rustgis_tiles::cache::with_still(still, || {
+        // Stopped with the run that called it too (a script's, a task's), whose probe its own
+        // control takes the place of.
+        let outer = rustgis_data::progress::current();
         let work = start(s, &p)?;
+        let work: Work = Box::new(move || {
+            let _stop = rustgis_data::progress::also_stop_with(outer);
+            work()
+        });
         let (res, hit) = built_with_fonts(command, || written_under(name, &control, work));
         Ok::<_, String>((res?, hit))
     })?;
@@ -594,6 +639,120 @@ impl Made {
     pub(crate) fn new(bytes: Vec<u8>, answer: Value) -> Self {
         Made { bytes, answer, notes: Default::default(), done: None, taken: None }
     }
+}
+
+/// The sources of the layers of a copy's maps that `of` takes by their instance, each with its
+/// layer's.
+fn sources(copy: &mut Session, of: impl Fn(u64) -> bool) -> impl Iterator<Item = (u64, &mut rustgis_map::source::SourceLayer)> {
+    copy.project.maps.iter_mut().filter(move |m| of(m.instance_id())).flat_map(|m| &mut m.layers).filter_map(|l| {
+        let instance = l.instance_id();
+        Some((instance, l.source.as_mut()?))
+    })
+}
+
+/// The work of an export whose file `build` makes from a copy of the session, on the thread it runs
+/// on: for a file made of much of the project, whose maker says things and draws as it goes. The
+/// copy shares the layers' rows and pixels, and what is said on it is said where the export lands.
+///
+/// A layer whose source had failed before is missing from the picture of a map it `draws` (their
+/// instances), and is reported; one of another map only if it fails as the file is made.
+pub(crate) fn copied_export(
+    s: &Session,
+    p: &Value,
+    draws: &[u64],
+    build: impl FnOnce(&mut Session, &Value, Output<'_>) -> Result<Made, String> + Send + 'static,
+) -> Result<Work, String> {
+    let path = super::ps(p, "path").ok_or("path is required")?.to_string();
+    let room = s.download_room()?;
+    let (copy, p, draws) = (super::layout::preview::output_copy(s), p.clone(), draws.to_vec());
+    Ok(Box::new(move || {
+        // Bound first, so it is dropped after the copy.
+        let (_rows, mut copy) = copy();
+        let failed_before: std::collections::HashSet<u64> =
+            sources(&mut copy, |map| !draws.contains(&map)).filter(|(_, s)| s.error.is_some()).map(|(instance, _)| instance).collect();
+        let (mut held, mut notes) = (None, rustgis_data::loss::Notes::new());
+        let written = build(&mut copy, &p, Output { path: &path, room }).and_then(|made| {
+            rustgis_data::progress::check().map_err(|e| e.to_string())?;
+            held = place(room.is_some(), &path, made.bytes)?;
+            notes = made.notes;
+            Ok(made.answer)
+        });
+        let ok = written.is_ok();
+        // Said again whole, so each keeps its translation and what it is of.
+        let said = copy.take_said(path.clone().into());
+        for (_, source) in sources(&mut copy, |_| true).filter(|(instance, _)| failed_before.contains(instance)) {
+            source.error = None;
+        }
+        let mut wrote = drawn(&copy.project.maps, Vec::new(), written, path).inspect_err(|_| {
+            // Cancelled: nothing it said is said.
+            for (_, source) in sources(&mut copy, |_| true) {
+                source.unsay_opening();
+            }
+        })?;
+        wrote.notes.extend(notes);
+        wrote.refused_notes.extend(said.iter().map(|n| rustgis_data::loss::Note { loss: n.loss(), text: n.text.clone(), tally: None }));
+        // The files of tile layers whose headers' losses it said: not said again as the map shows them.
+        let headers: Vec<_> = copy
+            .project
+            .maps
+            .iter()
+            .flat_map(|m| {
+                m.tiles.iter().filter(|t| !t.headers_said.is_empty()).map(|t| (m.instance_id(), t.instance_id(), t.headers_said.clone()))
+            })
+            .collect();
+        // And the rasters whose reading it said, one still being read on the map among them.
+        let rasters: Vec<_> = copy
+            .project
+            .maps
+            .iter()
+            .flat_map(|m| &m.layers)
+            .filter_map(|l| Some((l.instance_id(), l.raster.as_ref().filter(|r| r.has_said_reading())?.clone())))
+            .collect();
+        // And the streamed layers whose reads' losses it said.
+        let streamed: Vec<_> = sources(&mut copy, |_| true)
+            .filter(|(_, source)| source.has_read_notes())
+            .map(|(instance, source)| (instance, source.clone()))
+            .collect();
+        let exported = wrote.then.take();
+        wrote.then = Some(Box::new(move |s: &mut Session, answer: &mut Value| {
+            let mark = s.notice_mark();
+            for notice in said {
+                // The reliefs it says as they land are said here too (given back if it is withdrawn).
+                for relief in &notice.reliefs {
+                    s.reliefs_landing.remove(relief);
+                }
+                s.relay_notice(notice);
+            }
+            // Of a file that failed too: what is said above is said once.
+            for (map, tile, files) in headers {
+                let live = s.project.maps.iter_mut().filter(|m| m.instance_id() == map).flat_map(|m| &mut m.tiles);
+                for t in live.filter(|t| t.instance_id() == tile) {
+                    for file in files.iter().filter(|f| !t.headers_said.contains(*f)).cloned().collect::<Vec<_>>() {
+                        t.headers_said.push(file);
+                    }
+                }
+            }
+            for (instance, copied) in streamed {
+                let live = s.project.maps.iter_mut().flat_map(|m| &mut m.layers).find(|l| l.instance_id() == instance);
+                if let Some(source) = live.and_then(|l| l.source.as_mut()) {
+                    source.read_notes_said_by(&copied);
+                }
+            }
+            for (instance, copied) in rasters {
+                let live = s.project.maps.iter_mut().flat_map(|m| &mut m.layers).find(|l| l.instance_id() == instance);
+                if let Some(raster) = live.and_then(|l| l.raster.as_mut()) {
+                    raster.reading_said_by(&copied);
+                }
+            }
+            if ok {
+                // What landed on the map meanwhile is said with the file, as a command says it.
+                s.notice_landed_rasters();
+                s.retain_written_notices(mark);
+            }
+            exported.map_or(Ok(()), |then| then(s, answer))
+        }));
+        Ok(Wrote { download: held, ..wrote })
+    }))
 }
 
 /// `command`'s file, made by `build` for the path it is given: written there, or, where files are
@@ -732,6 +891,19 @@ pub(crate) fn no_layer_file(s: &Session, p: &Value) -> Result<(), String> {
         )),
         _ => Ok(()),
     }
+}
+
+/// Refuses a `path` a raster would be written at when the session reads what is there: a layer's or
+/// a table's source, a local tile archive, the open project ([`super::gp::refuse_own_source`]). Said
+/// before anything is read or made. A download goes to no file here.
+pub(crate) fn not_own_source(s: &Session, path: Option<&str>) -> Result<(), String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(path) = path.filter(|_| !s.downloads_files()) {
+        super::gp::refuse_own_source(s, std::path::Path::new(path)).map_err(|why| format!("{path}: {why}"))?;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (s, path);
+    Ok(())
 }
 
 /// Keeps a completed file visible when its result cannot be delivered to the session.
@@ -1150,7 +1322,7 @@ pub fn export_start(s: &mut Session, command: &str, p: &Value) -> Result<ExportR
 
 #[cfg(not(target_arch = "wasm32"))]
 /// Prepares only a registered, admitted export and seals its initiating authority.
-pub(crate) fn export_start_raw(s: &mut Session, op: crate::policy::Authorized<crate::policy::CommandOp>) -> Result<ExportRun, String> {
+pub(crate) fn export_start_raw(s: &mut Session, op: &crate::policy::Authorized<crate::policy::CommandOp>) -> Result<ExportRun, String> {
     let crate::policy::CommandOp::Registered { spec, params } = op.op() else { return Err("not a registered export".into()) };
     let inputs = s.capture_project_inputs().then(rustgis_data::provenance::Capture::start);
     let (command, p) = (spec.id, params);
@@ -1222,13 +1394,26 @@ fn export_land_floored(s: &mut Session, started: Started, done: Result<Wrote, St
         let written_path = done.as_ref().ok().and_then(|wrote| wrote.written_path.clone());
         let notes = done.as_ref().ok().map(Wrote::completion_notes).unwrap_or_default();
         let losses = done.as_ref().ok().map(Wrote::losses).unwrap_or_default();
-        let finished = s.finish_export(&owner, |s| match done {
+        // A publish that returned a result had sent its final request.
+        let sent = command == super::geolens::PUBLISH_COMMAND && done.is_ok();
+        let land = |s: &mut Session| match done {
             Ok(wrote) => said(s, wrote),
             Err(why) => {
                 outcome = Outcome::ProjectUnchanged;
                 Err(why)
             }
+        };
+        // The last resort a command run here has too: a bug says so, with what was written.
+        let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if sent { s.finish_sent(&owner, land) } else { s.finish_export(&owner, land) }
+        }))
+        .unwrap_or_else(|panic| {
+            let label = super::spec(command).map_or(command, |spec| spec.label);
+            Err(rustgis_data::incident::bug(label, panic.as_ref()))
         });
+        if sent {
+            return finished.map_err(super::geolens::unconfirmed)?;
+        }
         finished.unwrap_or_else(|why| {
             say_refused_losses(s, written_path.as_deref(), &losses);
             Err(completion_with_notes(command, written_path.as_deref(), &notes, why))
@@ -1241,7 +1426,9 @@ fn export_land_floored(s: &mut Session, started: Started, done: Result<Wrote, St
     // Its failure said once, under the command, as `Session::run` says one.
     if let Err(e) = &landed {
         let text = Session::redacted(e);
-        if !s.notices_since(mark).iter().any(|n| n.error && n.text == text.as_str()) {
+        if e.starts_with(super::geolens::STOPPED_AT_WARNINGS) {
+            s.warn(e.as_str());
+        } else if !s.notices_since(mark).iter().any(|n| n.error && n.text == text.as_str()) {
             s.notify_redacted(text, true);
         }
     }

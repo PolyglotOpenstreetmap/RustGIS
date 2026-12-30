@@ -324,7 +324,7 @@ A QGIS project (`.qgs`, or a `.qgz` archive) opens as a new map of the current p
 on the desktop, or **Project › New › QGIS Project…** (`project.importQgis={"path": "…/towns.qgs"}`).
 The QGIS Project picker filters for `.qgs` and `.qgz` files on both desktop and web.
 Its layers come in the layer tree's order, each from its file (GeoPackage, Shapefile, GeoJSON,
-GeoTIFF and the other formats RustGIS reads, a SpatiaLite table, a GPX file's waypoints, routes
+GeoTIFF and the other formats RustGIS reads, a GPX file's waypoints, routes
 or tracks), a CSV of points or WKT geometry, XYZ tiles (raster or vector, from their address),
 an MBTiles file on this computer (raster or vector), a PMTiles archive (raster or vector, a file
 or a web address) or a web service, unchecked layers and groups hidden. A web service's layer
@@ -356,7 +356,9 @@ layer comes in empty with its fields, as QGIS opens it (QGIS doesn't save its fe
 virtual layer that selects every column of one file's layer (`SELECT * FROM t`, with or without
 a `WHERE` clause, its fields named with or without the table, or no query) comes in as that
 layer, the clause its filter; another query, or one on a layer that isn't a file's (a memory,
-CSV, database or web layer), is noted. Vector tiles are drawn in RustGIS's colours, noted: QGIS's own vector tile style (and a
+CSV, database or web layer), is noted. A file or CSV layer without geometry (such as a GeoPackage attribute table or a
+CSV without coordinates) comes in as a standalone table, noted; its filter and other layer
+settings aren't applied. Vector tiles are drawn in RustGIS's colours, noted: QGIS's own vector tile style (and a
 MapLibre style it was made from) isn't read. A PostGIS or SQL Server table isn't connected to on
 import. On the desktop, the notes name a saved connection to its database to log in to and add
 the table from: one already saved, else one made from the project's (without its password, at
@@ -534,7 +536,7 @@ Each layer keeps its look:
   and effects of other kinds are left out, noted. These notes carry the loss codes
   [`dropped.style-effect`](loss-codes.md#dropped.style-effect) and
   [`approximated.style-effect`](loss-codes.md#approximated.style-effect).
-- **Layer settings**: opacity, blending, visibility range, filter (subset string), and the
+- **Layer settings**: opacity, layer and feature blending, visibility range, filter (subset string), and the
   reference scale.
 - **Diagrams**: pie charts as pie [diagrams](cartography.md#diagrams), their slices in QGIS's order and
   direction from its start angle, with the categories' colours, the background, outline,
@@ -862,10 +864,15 @@ two. The panes that go to a window are **AI Assistant** (`Assistant`), **Symbolo
 **Labeling**, **Tools** (`Geoprocessing`), **Layer Properties** (`LayerProperties`),
 **History**, **Bookmarks**, **SQL** (`Sql`), **Notebook**, **Report**, **Presentation**,
 **Infographics**, **Shared Items** (`Shares`), **Tasks**, **Workflow Manager** (`Jobs`),
-**Profile**, **Diagnostic Monitor** (`Diagnostics`) and **Messages** (`DiagnosticLog`). The ones
-that follow the map's tools or a choice made in the main window (Annotate, Editing, Data Design,
-Directions, Workflows, Web Data, Format, Time Series, Script, which has its own window, and a
-plugin's panel) stay in the right pane.
+**Profile**, **Diagnostic Monitor** (`Diagnostics`), **Messages** (`DiagnosticLog`) and a
+plugin's panel (`Plugin`). The ones that follow the map's tools or a choice made in the main
+window (Annotate, Editing, Data Design, Directions, Workflows, Web Data, Format, Time Series and
+Script, which has its own window) stay in the right pane.
+
+A plugin panel's window has the panel's title and holds one panel: opening another plugin's panel
+replaces it, and disabling or removing the plugin closes it. A pick made from it brings the main
+window forward, where the map is, and Esc in either window ends it. Which panel was open is not
+kept when RustGIS closes: after a restart the window opens when you next open a plugin's panel.
 
 Opening a pane that is in its window, from the ribbon or Command Search, brings its window forward
 instead of opening a tab, even with no layer selected for Symbology, Labeling or Layer Properties.
@@ -1033,6 +1040,11 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
       **Delete**. A recorded tool's step is named after the tool.
     - In the Browser pane, a click on a task opens its steps; **Run All Steps** is in its context
       menu.
+    - On the desktop, a run's tools, routes, simulations and queries are worked out in the
+      background first, as a script's are: the status bar shows **Run Task** and **Cancel**, and a
+      cancelled run adds nothing. From the first step of any other kind, the rest holds the window
+      until it finishes, except the task's SQL query steps before any step that reaches outside the
+      project, which still run in the background.
     - A task from a file (`.rgistask`, or inside a project or a package) can't read or write files,
       use the network, run other software or perform actions reserved to the user. Its built-in analysis tools may still name their output layers with a plain
       name: one with `/`, `\`, `.` or `:` (a folder, an extension or a drive) makes the task count
@@ -1130,9 +1142,12 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
   version that lost each time, by area, until it is dismissed. **Package for the Field**
   and **Bring Back** carry an area to a phone and its edits back (see [Field Work](field-work.md)).
   **Feature Cache** prepares
-  every layer's geometry for the current projection (Fill, Empty, Cancel, Auto Cache).
-- **Settings › Customize** chooses the ribbon's tabs and the Quick Access Toolbar's extra
-  buttons. Settings and Help always remain visible. **Help** opens the user guide and the
+  every layer's geometry for the current projection (Fill, Empty, Cancel, Auto Cache). On the
+  desktop, Fill and turning Auto Cache on run in the background: Cancel stops the fill after the
+  layer it is on, and turns Auto Cache off. In the browser, and after a change of projection with
+  Auto Cache on, the fill runs at once and can't be cancelled.
+- **Settings › Customize** chooses the ribbon's tabs and groups and the Quick Access Toolbar's
+  extra buttons. Settings and Help always remain visible. **Help** opens the user guide and the
   **Diagnostic Monitor** (frame rate, draw time, data size).
 - **Plugins**: **Plugins › Plugin Manager** installs, updates and removes [plugins](../plugins.md)
   from the registry at [plugins.rustgis.app](https://plugins.rustgis.app) or from a file.
@@ -1177,8 +1192,11 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
   preset or a supported projected EPSG or ESRI code, such as `3010` or `ESRI:102033`, found by
   name or code as in [Finding a coordinate system](maps.md#finding-a-coordinate-system)), and the
   **Extent** it opens on (the full extent, or **Use Current View** to keep the view you are looking
-  at). A project opened at start keeps its own projection and view; the Projection and Extent
-  settings apply to the sample and a blank map. If the project no longer opens (moved or deleted), RustGIS starts with the sample
+  at), and the **Basemap** (**Follow Theme**, or one of the built-in basemaps; **Blank** also takes a
+  **Paper color**, the map's background). The basemap is also that of every new map and project
+  (`ui.startup={"basemap": "blank", "color": "#F4EFE6"}`, or `{"basemap": "theme"}` to follow the
+  theme). A project opened at start keeps its own projection, view and basemap; these settings
+  apply to the sample and a blank map. If the project no longer opens (moved or deleted), RustGIS starts with the sample
   and says why. After a crash it starts with the sample too, in case the project is what crashed, and offers
   back the [recovery copy](#autosave-and-recovery) autosave kept of unsaved work, if any;
   starting `rustgis --sample` also skips the start-up project. The choices are remembered on this

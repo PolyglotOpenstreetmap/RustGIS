@@ -38,6 +38,17 @@ fn a_new_project_waits_for_its_first_layer_without_requiring_project_crs() {
     assert!(!crate::sample::world_project().crs_from_first_layer);
 }
 
+/// WGS 84 with a height is the longitude/latitude every layer without a system is in, so a first layer
+/// in it leaves the project as one does, the map's view and all; another system in degrees is taken.
+#[test]
+fn a_first_layer_in_wgs_84_with_a_height_leaves_the_project_as_it_was() {
+    for (crs, taken) in [(4979, None), (4267, Some(Crs::Epsg(4267)))] {
+        let mut layer = rustgis_map::Layer::new(1, rustgis_data::Dataset::new("wells", rustgis_data::GeometryType::Point, Vec::new()));
+        layer.dataset.crs = Some(Crs::Epsg(crs));
+        assert_eq!(crate::cmd::project::layer_system(&layer), taken, "EPSG:{crs}");
+    }
+}
+
 /// A project saved without the option, as every project before it was on, keeps it off.
 #[test]
 fn a_project_saved_without_the_option_keeps_it_off() {
@@ -692,6 +703,78 @@ fn an_export_of_a_layer_with_no_system_takes_the_projects() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Heights in an unknown vertical system aren't given the project's by an export nobody gave a
+/// system (#6095), whole or read in place; one asked for is written, with its notice.
+#[test]
+fn an_export_does_not_give_unknown_heights_the_projects_vertical_system() {
+    use rustgis_data::crs_block::CrsBlock;
+    let dir = std::env::temp_dir().join(format!("rustgis-project-crs-{}-heights", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("wells.geojson");
+    let wells = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"n":1},"geometry":{"type":"Point","coordinates":[5.387,52.155,3.5]}}]}"#;
+    std::fs::write(&source, wells).unwrap();
+    for stream in [false, true] {
+        let mut s = Session::new(Project::default());
+        s.run("project.coordinateSystem", &json!({"crs": "EPSG:7415"})).unwrap();
+        s.run("layer.addData", &json!({"path": source, "stream": stream})).unwrap();
+        let layer = &s.map().layers[0];
+        assert_eq!(layer.is_streamed(), stream);
+        let id = layer.id;
+        let mut export = |asked: Option<&str>| {
+            let path = dir.join(format!("{stream}-{}.gpkg", asked.is_some()));
+            let mut params = json!({"layer": id, "path": path});
+            if let Some(crs) = asked {
+                params["crs"] = crs.into();
+            }
+            let out = said(&mut s, "share.exportLayer", &params).join("\n");
+            let back = rustgis_data::io::read_path(&path).unwrap().0;
+            assert_eq!(back.features.rows().next().unwrap().zm().unwrap().z(), Some(&[3.5][..]), "stream {stream}");
+            (back.crs, back.crs_block, out)
+        };
+        let (crs, heights, out) = export(None);
+        assert_eq!((crs, heights), (Crs::from_epsg(28992), Some(CrsBlock::unknown())), "stream {stream}: {out}");
+        assert!(out.contains("x and y written in EPSG:28992") && out.contains("EPSG:7415"), "{out}");
+        assert!(!out.contains("not converted"), "{out}");
+        let (crs, heights, out) = export(Some("EPSG:7415"));
+        assert_eq!((crs, heights), (Crs::from_epsg(7415), CrsBlock::of_epsg(5709)), "stream {stream}: {out}");
+        assert!(out.contains("written as they are, not converted"), "{out}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The x and y notice applies whether a file can also name the heights or has to leave their
+/// reference out. Only the latter gets a loss notice.
+#[test]
+fn the_default_horizontal_system_does_not_decide_whether_a_height_reference_is_kept() {
+    use rustgis_data::crs_block::CrsBlock;
+    use rustgis_data::loss::LossCode;
+    let dir = std::env::temp_dir().join(format!("rustgis-project-crs-{}-vertical", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("project.coordinateSystem", &json!({"crs": "EPSG:7415"})).unwrap();
+    let point = r#"{"type":"Feature","properties":{"n":1},"geometry":{"type":"Point","coordinates":[5.387,52.155,7.5]}}"#;
+    s.run("layer.addDataText", &json!({"fileName": "point.geojson", "text": point})).unwrap();
+    let navd = CrsBlock::of_epsg(5703).unwrap();
+    for (name, block, lost) in
+        [("named.gpkg", navd.clone(), false), ("named.shp", navd.clone(), true), ("ellipsoid.gpkg", CrsBlock::ellipsoidal(), true)]
+    {
+        s.map_mut().layers[0].dataset.crs_block = Some(block);
+        let path = dir.join(name);
+        let mark = s.notice_mark();
+        s.run("share.exportLayer", &json!({"path": path})).unwrap();
+        let notices = s.notices_since(mark);
+        assert!(notices.iter().any(|n| n.text.contains("x and y written in EPSG:28992")), "{name}: {notices:?}");
+        let losses = notices.iter().filter(|n| n.loss == Some(LossCode::DroppedVerticalCrs)).count();
+        assert_eq!(losses, usize::from(lost), "{name}: {notices:?}");
+        let (back, _) = rustgis_data::io::read_path(&path).unwrap();
+        let expected = if lost { CrsBlock::unknown() } else { navd.clone() };
+        assert!(back.crs_block.as_ref().unwrap().same_system(&expected), "{name}: {:?}", back.crs_block);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A Cancel while a tool's output is converted into the project's system stops the run, which
 /// adds nothing: stopped at each of its looks in turn, the last of which is the conversion's.
 #[test]
@@ -826,6 +909,26 @@ fn a_layer_made_from_another_the_project_system_cant_hold_stays_in_longitude_lat
     let out = said(&mut s, "analysis.simulate", &json!({"layer": "Arctic", "count": 2, "seed": 1, "name": "Pts"}));
     assert_eq!(s.map().layer_by_name("Pts").unwrap().dataset.coord_crs(), Crs::LonLat);
     assert!(!out.iter().any(|m| m.contains("kept in")), "{out:?}");
+}
+
+/// A first layer in a system in degrees changes no map, so the notice doesn't say they are in Web
+/// Mercator: one may be in a projection of its own (#5183).
+#[test]
+fn a_first_layer_in_degrees_says_maps_keep_their_projections() {
+    let mut s = Session::new(Project::default());
+    s.run("map.projection", &json!({"type": "robinson"})).unwrap();
+    s.run("project.coordinateSystem", &json!({"fromFirstLayer": true})).unwrap();
+    let spec = *s.registry.get("layer.addData").unwrap();
+    let watch = crate::cmd::project::first_layer_watch(&s, &spec);
+    let mut wells = rustgis_data::Dataset::new("wells", rustgis_data::GeometryType::Point, Vec::new());
+    wells.crs = Some(Crs::Epsg(4267));
+    let mark = s.notice_mark();
+    crate::cmd::layer::add_dataset(&mut s, wells);
+    crate::cmd::project::take_first_layer_system(&mut s, &watch.unwrap());
+    assert_eq!(s.map().projection.code(), "robinson");
+    let said: Vec<_> =
+        s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.starts_with("The project's coordinate system")).collect();
+    assert!(matches!(said.as_slice(), [t] if t.contains("maps keep their projections") && !t.contains("Web Mercator")), "{said:?}");
 }
 
 /// A raster of 2 × 2 pixels around Bern, in UTM zone 32 north.

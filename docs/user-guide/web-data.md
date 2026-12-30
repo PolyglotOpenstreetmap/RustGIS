@@ -133,14 +133,55 @@ no address of its own can't be ticked. The files are saved, not added to the map
 **Add Data**. When a saved connection is picked for the API, its login is sent for the items and
 files at the connection's own address, and for no other address.
 
-From the command line or Python it is `stac.download`, with `items` (as `stac.search` returns
-them, or `{"url": …}`), an optional `asset` key and a `folder`. Add `"list": "mosaic.json"` and it
-also saves a STAC ItemCollection beside the files, one item for each file it saved, which the next
-section reads; `"list": "points.vpc"` saves it as a virtual point cloud instead (see
-[Adding downloaded point clouds as one layer](#adding-downloaded-point-clouds-as-one-layer)). A file of that name that isn't a list is never replaced. `connection` is a saved
-connection's id: its login is sent to the items and files at that connection's address and to no
-other, and none is sent when it is left out. It can't be given with `anonymous`, and a connection
-whose login isn't open and can't be read is refused before anything is fetched.
+From the command line or Python it is `stac.download`, with `items` (as `stac.search` returns them,
+or `{"url": …}`), an optional `asset` key and a `folder`. An `id` or `collection` given beside a
+`url` is checked: the item fails when the one read at that address has another. Add `"list":
+"mosaic.json"` and it also saves a STAC ItemCollection beside the files, one item for each file it
+saved, which the next section reads; `"list": "points.vpc"` saves it as a virtual point cloud
+instead (see [Adding downloaded point clouds as one
+layer](#adding-downloaded-point-clouds-as-one-layer)). A file of that name that isn't a list is
+never replaced. `connection` is a saved connection's id: its login is sent to the items and files at
+that connection's address and to no other, and none is sent when it is left out. It can't be given
+with `anonymous`, and a connection whose login isn't open and can't be read is refused before
+anything is fetched.
+
+### Exporting a search as a script
+
+**Export script**, beside **Find Items**, saves the search the pane describes (the collection, the
+dates, the cloud limit, the sort and the search area, whether a drawn shape, a selection, a file or the map's
+view) as a script that makes the same request without RustGIS. Pick the kind:
+
+| Kind | Needs | Asks with |
+|---|---|---|
+| Python (`.py`) | `pip install pystac-client` | pystac-client, which follows the pages up to the limit |
+| Jupyter notebook (`.ipynb`) | the same, in a cell of its own | the same |
+| Bash (`.sh`) | curl | one POST |
+| Windows cmd (`.cmd`) | curl, in Windows 10 and later | one POST |
+| R (`.R`) | R 4.1 or later, httr2 | one POST |
+| Rust (`.rs`) | `cargo add ureq serde_json` | one POST |
+
+pystac-client first checks that the API's landing page advertises Item Search. On an API that answers
+`/search` without advertising it, the search works in the pane, but the Python script and the notebook stop
+with `DoesNotConformTo` before they search. Export the bash, cmd, R or Rust script there instead.
+
+The script holds the search the pane describes: its body is the one the app posts to the API's
+`/search`. A script always asks with a POST, which a STAC API takes; the pane itself asks with a GET
+for a search with no drawn area, so a server that only answers a GET won't answer the script. The bash, cmd, R and Rust scripts ask for the first page
+of the answer (the bash and Rust ones say that its `next` link is the next). A script holds no login: with a saved
+connection picked, a login saved for the address (unless `anonymous` is set), or an address with a
+password or a token in it, nothing is written and the pane
+says so. A static catalog has no search to ask (RustGIS walks its files itself), so it has no script.
+What is not part of the search (the footprints layer, the item properties, the phase of a preset)
+is left out, and a notice says so.
+
+From the command line or Python it is `stac.exportScript`, with `as` (`python`, `notebook`, `bash`,
+`cmd`, `r` or `rust`), the search as `stac.search` takes it, and `path` to write the file (its
+extension must be the kind's: `.py`, `.ipynb`, `.sh`, `.cmd` or `.bat`, `.R`, `.rs`); without `path` the answer
+holds the script as `text`:
+
+```
+rustgis-cli run --cmd 'stac.exportScript={"as":"bash","bbox":[10,45,11,46],"collections":"sentinel-2-l2a","maxCloud":20,"path":"search.sh"}'
+```
 
 ### Adding downloaded tiles as one mosaic
 
@@ -284,7 +325,9 @@ band of them as a data cube: a collection's cloud-optimised GeoTIFFs, with one f
 and band, such as INPE's [Brazil Data Cube](https://data.inpe.br/bdc/) or Sentinel-2 on Earth Search.
 
 - **Search:** the collection is searched over the area (the map's, or `"bbox"`) and the period
-  (`"start"`, `"end"`), page after page, up to 2,000 items.
+  (`"start"`, `"end"`), page after page, up to 2,000 items. In the desktop app the search, the range's
+  sample and the files' first headers are read on a thread of their own, with **Cancel**; the cube is
+  added once they are in.
 - **Grouping:** items go by the grid tile they cover (`grid:code`, `s2:mgrs_tile`, Landsat's WRS
   path and row, the Brazil Data Cube's `bdc:tiles`, else their bounding box), and by day.
 - **Layers:** each tile becomes a tile layer read in place, a file per date. The time slider shows
@@ -299,7 +342,11 @@ and band, such as INPE's [Brazil Data Cube](https://data.inpe.br/bdc/) or Sentin
   means one value throughout. It is in the band's own units: its `raster:bands` (or `eo:bands`)
   scale and offset turn it into the files' stored values. Without one, each file is stretched on
   its own, between its 2nd and 98th percentiles.
-- **Saved with the project:** each tile's dates and addresses.
+- **Saved with the project:** each tile's dates and addresses, and which dates are public where a tile
+  mixes them. A project with such a tile needs this release or a later one to open.
+- **Public and private files together:** a tile whose dates are partly public `s3://` files and partly
+  other web addresses reads the public ones without a login, and the others with yours. A file
+  that two dates name, one of them not as public, is read with your login at both.
 - **Files in public buckets:** a collection whose items give their files as `s3://` addresses
   (Digital Earth Australia, Digital Earth Africa, the Copernicus DEM on Earth Search) is read
   from AWS at the files' web addresses. Reads are anonymous unless an S3 connection explicitly

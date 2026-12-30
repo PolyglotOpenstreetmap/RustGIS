@@ -803,7 +803,11 @@ fn install_service_layer(
         }
         // Read in protocol buffer pages: their positions as the service's system places them, so
         // there are no axes to check.
-        Downloaded::Read(read) => super::layer::add_read(s, p, *read, zoom)?,
+        Downloaded::Read(read) => {
+            // As the bytes of any file but a GeoParquet are: refused rather than left unread.
+            super::layer::columns_heard(p, "").map_err(|e| format!("{name}: {e}"))?;
+            super::layer::add_read(s, p, *read, zoom)?
+        }
     };
     mark_service_source(s, &r, url);
     match &drawing {
@@ -899,10 +903,12 @@ fn download_layer_with(
     // The features read when a fetch made after the layer's description ran out of the command's
     // wait (#4169): a read that ends there was cut short by it.
     let mut timed_out = None;
-    let (downloaded, note) = loop {
+    let (downloaded, notes) = loop {
         let pages = match step {
-            Step::Done(bytes, note) => break (Downloaded::Bytes(bytes), note),
-            Step::Decoded(dataset, report, note) => break (Downloaded::Read(Box::new((*dataset, *report))), note),
+            Step::Done(bytes, notes) => break (Downloaded::Bytes(bytes), notes),
+            Step::Decoded(dataset, report, note) => {
+                break (Downloaded::Read(Box::new((*dataset, *report))), note.into_iter().collect());
+            }
             // A first answer that timed out says how to add a large layer instead.
             Step::Failed(e) => return Err(crate::sources::message_with_address(url, &cache::large_file_hint(e))),
             Step::Fetch(pages) => pages,
@@ -964,9 +970,9 @@ fn download_layer_with(
     if let Some(read) = timed_out {
         return Err(rustgis_data::error::ErrorCode::NetworkTimeout.message(crate::sources::message_with_address(url, &cut_by_wait(read))));
     }
-    // A definite cut carries its loss code from `ogc`, so `--strict`, Python and MCP see it;
-    // "may be incomplete" and plain diagnostics stay plain notices (#4599).
-    if let Some(note) = note {
+    // A definite cut or dimension drop carries its loss code from `ogc`, so `--strict`, Python
+    // and MCP see each one; "may be incomplete" and plain diagnostics stay plain notices (#4599).
+    for note in notes {
         s.say(note.prefixed(name));
     }
     Ok((downloaded, drawing))
@@ -1904,11 +1910,19 @@ fn add_discovered(
             let template = advertised.template.as_deref().unwrap_or(template.as_str());
             let crossed_origin = capability_crossed || advertised.crossed_origin || crosses_origin(source, template);
             restrict(template);
+            // A service may name more than a tile layer keeps, or names it can't keep.
+            let named: Vec<&String> =
+                layers.iter().filter(|n| rustgis_map::tiles::valid_named_layer(n)).take(rustgis_map::tiles::MAX_NAMED_LAYERS).collect();
             let r = add_tiles(
                 s,
-                &json!({"url": template, "kind": "vector", "name": name, "layers": layers, "overlay": true, "bounds": layer.bbox, "connection":p.get("connection")}),
+                &json!({"url": template, "kind": "vector", "name": name, "layers": named, "overlay": true, "bounds": layer.bbox, "connection":p.get("connection")}),
                 crossed_origin,
             )?;
+            s.notify_counted(
+                Some(rustgis_data::loss::LossCode::DroppedTileSourceLayers),
+                "{n} source layer names of a vector tile service were left out: a tile layer keeps at most 64, each non-blank, of at most 200 bytes and without control characters",
+                u32::try_from(layers.len() - named.len()).unwrap_or(u32::MAX),
+            );
             zoom(s);
             Ok(r)
         }
@@ -2840,7 +2854,7 @@ mod tests {
                         json!({"type": "FeatureCollection", "features": features, "exceededTransferLimit": offset + count < 6})
                     } else {
                         json!({"id": 0, "name": "squares", "type": "Feature Layer", "geometryType": "esriGeometryPolygon",
-                            "maxRecordCount": 2, "advancedQueryCapabilities": {"supportsPagination": true},
+                            "maxRecordCount": 2, "hasZ": false, "hasM": false, "advancedQueryCapabilities": {"supportsPagination": true},
                             "extent": {"xmin": 0, "ymin": 0, "xmax": 6, "ymax": 1, "spatialReference": {"wkid": 4326}},
                             "fields": [{"name": "OBJECTID", "type": "esriFieldTypeOID"}, {"name": "code", "type": "esriFieldTypeString", "length": 8}]})
                     }
@@ -2891,6 +2905,27 @@ mod tests {
         let url = serve_slow_squares(std::time::Duration::ZERO);
         let r = s.run("service.add", &json!({"url": url, "layer": "squares", "text": doc})).unwrap();
         assert_eq!(r["features"], 6, "{r}");
+    }
+
+    /// Nested columns asked of an ArcGIS layer read in protocol buffers are refused, as they are of
+    /// one read in GeoJSON: nothing is added without them.
+    #[test]
+    fn columns_asked_of_a_layer_read_in_protocol_buffers_are_refused() {
+        use rustgis_data::{Coord, Dataset, Geometry, GeometryType, ReadReport};
+        let url = "https://x.example.invalid/arcgis/rest/services/P/FeatureServer/0/query?where=1%3D1&f=geojson";
+        let install = |s: &mut Session, p: &Value| {
+            let mut ds = Dataset::new("query", GeometryType::Point, Vec::new());
+            ds.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), Vec::new());
+            let read = Downloaded::Read(Box::new((ds, ReadReport::default())));
+            super::install_service_layer(s, p, "wells", url, read, None, None, None, |_| Ok("wells.geojson".to_string()))
+        };
+        let mut s = Session::new(crate::Project::default());
+        let e = install(&mut s, &json!({"columns": ["names.primary"]})).unwrap_err();
+        assert_eq!(e, format!("wells: {}", crate::cmd::layer::ONLY_GEOPARQUET_COLUMNS));
+        assert!(s.map().layers.is_empty());
+        // None asked for: added.
+        install(&mut s, &json!({"columns": []})).unwrap();
+        assert_eq!(s.map().layers.len(), 1);
     }
 
     /// An OGC API Features layer whose next page runs out of the command's wait isn't used, the
@@ -3090,6 +3125,33 @@ mod tests {
             // The page past the budget isn't read, nor what follows it: a coded loss (#4599).
             assert_eq!(note.loss(), Some(rustgis_data::loss::LossCode::DroppedFeature), "{}", note.text);
         }
+    }
+
+    /// A GeoJSON ArcGIS layer with measures that stops early reports both losses with their own
+    /// codes so `--strict --allow dropped.feature` still sees `dropped.zm`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn arcgis_geojson_measures_loss_keeps_its_own_code_alongside_page_failure() {
+        use crate::render::rustgis_tiles::address::Origin;
+        use crate::render::rustgis_tiles::cache::Fetched;
+        use rustgis_data::loss::LossCode::{DroppedFeature, DroppedZm};
+        let query = "https://gis.example.org/arcgis/rest/services/P/FeatureServer/0/query?where=1%3D1&f=geojson";
+        let desc = br#"{"maxRecordCount":2,"hasZ":false,"hasM":true,"advancedQueryCapabilities":{"supportsPagination":true}}"#;
+        let page0 = br#"{"type":"FeatureCollection","exceededTransferLimit":true,"features":[{"type":"Feature","id":1,"geometry":{"type":"Point","coordinates":[0,0]},"properties":{}},{"type":"Feature","id":2,"geometry":{"type":"Point","coordinates":[1,1]},"properties":{}}]}"#;
+        let mut s = Session::new(crate::Project::default());
+        let result = download_layer_with(&mut s, "routes", query, 65536, false, |url, _, _, ceiling| {
+            let bytes = if !url.contains("/query") {
+                desc.to_vec()
+            } else if url.contains("resultOffset=0") {
+                page0.to_vec()
+            } else {
+                return Err("http status: 500".into());
+            };
+            Ok(Fetched { validators: Default::default(), bytes, origin: Origin::named(url).narrow_reach(ceiling) })
+        });
+        assert!(result.is_ok());
+        let losses: Vec<_> = s.notices_since(0).iter().filter_map(|n| n.loss()).collect();
+        assert_eq!(losses, [DroppedFeature, DroppedZm], "{:?}", s.notices_since(0));
     }
 
     /// A document a service links to is fetched within the reach its linking document's fetch was

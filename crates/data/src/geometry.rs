@@ -61,10 +61,10 @@ pub fn pole_loop_message(layers: &[&str], rings: usize, features: usize) -> Opti
 
 /// The rings that loop around a pole ([`Geometry::pole_loop_rings`]) in these features, and the
 /// features that have any: what [`pole_loop_message`] says.
-pub fn pole_loop_count<'a>(geometries: impl Iterator<Item = &'a Geometry>) -> (usize, usize) {
+pub fn pole_loop_count<G: std::borrow::Borrow<Geometry>>(geometries: impl Iterator<Item = G>) -> (usize, usize) {
     let (mut rings, mut features) = (0usize, 0usize);
     for geometry in geometries {
-        let count = geometry.pole_loop_rings();
+        let count = geometry.borrow().pole_loop_rings();
         if count > 0 {
             features += 1;
             rings += count;
@@ -383,13 +383,24 @@ impl Geometry {
             Geometry::MultiPoint(points) if reproject => projection = buffer(points),
             _ => {}
         }
+        // Rings around a pole are measured with more points, at most this many in all, each made
+        // beside the ring it replaces ([`crate::Dataset::converted_for_measure`]).
+        if reproject && largest_ring > 0 {
+            largest_ring = largest_ring.saturating_add(crate::MAX_LOOP_POINTS);
+            let larger = largest_ring.saturating_mul(std::mem::size_of::<Coord>());
+            projection = projection.saturating_add(allocation_block(larger).saturating_mul(2));
+        }
         Ok(projection.saturating_add(rustgis_geom::wgs84_ring_scratch_bytes(largest_ring, allocation_block)))
     }
 
+    /// The number of vertices, from the lengths of its parts rather than a walk over them.
     pub fn coord_count(&self) -> usize {
-        let mut n = 0;
-        self.for_each_coord(|_| n += 1);
-        n
+        match self {
+            Geometry::Point(_) => 1,
+            Geometry::MultiPoint(v) => v.len(),
+            Geometry::Line(parts) => parts.iter().map(Vec::len).sum(),
+            Geometry::Polygon(polys) => polys.iter().flatten().map(Vec::len).sum(),
+        }
     }
 
     pub fn extent(&self) -> Extent {

@@ -34,8 +34,10 @@ struct Opts {
     sql: bool,
     /// Its description, when not the usual one.
     description: Option<&'static str>,
-    /// Its points have Z values (100).
+    /// Its points have Z values (1, sent as 100), given when asked for (`returnZ`).
     z: bool,
+    /// With `z`, only pages at or past this offset carry Z values.
+    z_from_offset: usize,
     /// It answers every page from the start, whatever its offset.
     ignores_offset: bool,
     /// An empty page names no fields.
@@ -74,6 +76,7 @@ impl Default for Opts {
             sql: true,
             description: None,
             z: false,
+            z_from_offset: 0,
             ignores_offset: false,
             empty_without_fields: false,
             padded: false,
@@ -106,6 +109,7 @@ fn service_with(host: &str, opts: Opts) -> (String, Arc<Asked>) {
         sql,
         description,
         z,
+        z_from_offset,
         ignores_offset,
         empty_without_fields,
         padded,
@@ -189,6 +193,7 @@ fn service_with(host: &str, opts: Opts) -> (String, Arc<Asked>) {
                 parts.push(field("BAD", 4));
             }
         }
+        let z = z && offset >= z_from_offset && value("returnZ").as_deref() == Some("true");
         if z {
             parts.insert(1, number(10, 1));
         }
@@ -388,16 +393,95 @@ fn views_anywhere_never_panic_and_ask_for_a_few_cells() {
 }
 
 #[test]
-fn what_pages_lose_is_said_by_each_read_and_none_when_nothing_is() {
-    // Z values: said once, by the layer, as other sources say them; not again by its reads.
+fn heights_are_asked_for_and_kept_by_views_and_visits() {
     let (query, _) = service_with("live-z.test", Opts { z: true, ..Opts::default() });
     let src = open_blocking(&query).unwrap();
-    assert!(
-        src.info.zm_dropped && src.info.notes == vec![crate::loss::Note::loss(crate::loss::LossCode::DroppedZm, crate::zm_note(None))],
-        "{:?}",
-        src.info.notes
+    assert!(src.info.notes.is_empty() && !src.info.zm_dropped, "{:?}", src.info.notes);
+    let high = |f: &Feature| f.zm().and_then(|zm| zm.z()).is_some_and(|z| z.len() == 1);
+    let b = read(&src, Request { extent: Some(small_view()), limit: 1000, own: None }).unwrap();
+    assert!(b.notes.is_empty() && b.features.len() == 16 && b.features.iter().all(high), "{:?}", b.notes);
+    let mut kept = 0;
+    let mut visit = |chunk: Vec<Feature>| {
+        kept += chunk.iter().filter(|f| high(f)).count();
+        Ok(())
+    };
+    src.visit_chunks(None, 4 << 10, &mut visit).unwrap();
+    assert_eq!(kept as u64, FEATURES);
+    // A query that says it wants none gets none.
+    let flat = open_blocking(&format!("{query}&returnZ=false")).unwrap();
+    let b = read(&flat, Request { extent: Some(small_view()), limit: 1000, own: None }).unwrap();
+    assert!(b.features.len() == 16 && !b.features.iter().any(high));
+}
+
+/// The vertical system the layer's description names goes with its heights into a copy of it (#726);
+/// one EPSG doesn't have is said once.
+#[test]
+fn the_vertical_system_of_the_description_is_recorded() {
+    let layer = |says: &str| -> &'static str {
+        Box::leak(
+            format!(
+                r#"{{"name":"Points","objectIdField":"OBJECTID","maxRecordCount":30,"supportedQueryFormats":"JSON, PBF","geometryType":"esriGeometryPoint","useStandardizedQueries":true,"advancedQueryCapabilities":{{"supportsPagination":true}}{says}}}"#
+            )
+            .into_boxed_str(),
+        )
+    };
+    let nap = crate::crs_block::CrsBlock::of_epsg(5709);
+    let unknown = Some(crate::crs_block::CrsBlock::unknown());
+    let cases = [
+        (r#","hasZ":true,"sourceSpatialReference":{"wkid":4326,"vcsWkid":5709}"#, true, nap.clone(), nap.clone(), 0),
+        (r#","hasZ":true,"sourceSpatialReference":{"wkid":4326,"vcsWkid":115700}"#, true, unknown.clone(), unknown.clone(), 1),
+        (r#","sourceSpatialReference":{"wkid":4326,"vcsWkid":115700}"#, true, unknown.clone(), unknown.clone(), 1),
+        (r#","sourceSpatialReference":{"wkid":4326,"vcsWkid":115700}"#, false, unknown.clone(), None, 0),
+        (r#","hasZ":true"#, true, None, unknown.clone(), 0),
+        (r#","hasZ":false,"sourceSpatialReference":{"wkid":4326,"vcsWkid":115700}"#, false, None, None, 0),
+    ];
+    for (i, (says, z, given, recorded, said)) in cases.into_iter().enumerate() {
+        let opts = Opts { z, description: Some(layer(says)), ..Opts::default() };
+        let (query, _) = service_with(&format!("arcgis-vertical-{i}.test"), opts);
+        let src = open_blocking(&query).unwrap();
+        assert_eq!(src.info().crs_block, given, "{says}");
+        let (ds, report) = crate::source::materialize(&src).unwrap();
+        assert_eq!(ds.crs_block, recorded, "{says}");
+        let losses = report.messages.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedVerticalCrs)).count();
+        assert_eq!(losses, said, "{says}: {:?}", report.messages);
+    }
+    // `features_query` forces `returnGeometry=true`, so a query with `returnGeometry=false` still
+    // records the description's vertical system for the fetched heights.
+    let (query, _) = service_with(
+        "arcgis-vertical-retgeom.test",
+        Opts {
+            z: true,
+            description: Some(layer(r#","hasZ":true,"sourceSpatialReference":{"wkid":4326,"vcsWkid":5709}"#)),
+            ..Opts::default()
+        },
     );
-    assert!(read(&src, Request { extent: Some(small_view()), limit: 1000, own: None }).unwrap().notes.is_empty());
+    let src = open_blocking(&format!("{query}&returnGeometry=false")).unwrap();
+    assert_eq!(src.info().crs_block, nap);
+    let (ds, _) = crate::source::materialize(&src).unwrap();
+    assert_eq!(ds.crs_block, nap);
+    // When `hasZ` is omitted and heights appear only on a later page, the unsupported vertical
+    // system notice is emitted when a read or chunk visit encounters those heights.
+    let (query, _) = service_with(
+        "arcgis-vertical-late-z.test",
+        Opts {
+            z: true,
+            z_from_offset: 30,
+            description: Some(layer(r#","sourceSpatialReference":{"wkid":4326,"vcsWkid":115700}"#)),
+            ..Opts::default()
+        },
+    );
+    let src = open_blocking(&query).unwrap();
+    assert_eq!(src.info().crs_block, unknown);
+    assert_eq!(src.info().notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedVerticalCrs)).count(), 0);
+    let batch = read(&src, Request { extent: None, limit: 1000, own: None }).unwrap();
+    assert_eq!(batch.notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedVerticalCrs)).count(), 1);
+    let (ds, report) = crate::source::materialize(&src).unwrap();
+    assert_eq!(ds.crs_block, unknown);
+    assert_eq!(report.messages.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedVerticalCrs)).count(), 1);
+}
+
+#[test]
+fn what_pages_lose_is_said_by_each_read_and_none_when_nothing_is() {
     // Values each page loses: said by each read, a view's counted in its pages.
     let (query, _) = service_with("live-utf8.test", Opts { bad_text: true, ..Opts::default() });
     let src = open_blocking(&query).unwrap();
@@ -562,17 +646,15 @@ fn pages_whose_answers_are_too_large_are_asked_for_again_shorter() {
 
 #[test]
 fn a_materialized_layer_says_each_loss_once() {
-    for (host, opts, want) in [
-        ("live-once-z.test", Opts { z: true, ..Opts::default() }, "Z or M"),
-        ("live-once-utf8.test", Opts { bad_text: true, ..Opts::default() }, "UTF-8"),
-    ] {
-        let (query, _) = service_with(host, opts);
-        let src = open_blocking(&query).unwrap();
-        let (ds, report) = crate::source::materialize(&src).unwrap();
-        assert_eq!(ds.features.len(), FEATURES as usize);
-        let said: Vec<&crate::loss::Note> = report.messages.iter().filter(|m| m.contains(want)).collect();
-        assert_eq!(said.len(), 1, "{host}: {:?}", report.messages);
-    }
+    let (query, _) = service_with("live-once-utf8.test", Opts { bad_text: true, ..Opts::default() });
+    let (ds, report) = crate::source::materialize(&open_blocking(&query).unwrap()).unwrap();
+    assert_eq!(ds.features.len(), FEATURES as usize);
+    assert_eq!(report.messages.iter().filter(|m| m.contains("UTF-8")).count(), 1, "{:?}", report.messages);
+    // Heights are kept, so there is nothing to say of them.
+    let (query, _) = service_with("live-once-z.test", Opts { z: true, ..Opts::default() });
+    let (ds, report) = crate::source::materialize(&open_blocking(&query).unwrap()).unwrap();
+    assert!(report.messages.is_empty(), "{:?}", report.messages);
+    assert!(ds.features.rows().all(|r| r.zm().as_deref().and_then(crate::Zm::z).is_some()));
     let (query, _) = service("live-once-clean.test", 30, true, None);
     let (_, report) = crate::source::materialize(&open_blocking(&query).unwrap()).unwrap();
     assert!(report.messages.is_empty(), "{:?}", report.messages);

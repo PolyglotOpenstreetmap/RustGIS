@@ -56,6 +56,7 @@ fn differences(file: &Path, of: &Raster, corner: [f64; 2], written: &[usize], da
     check("whether the corner is in place", &(near(0) && near(1)).into(), true.into());
     let colors: &[&str] = match (&of.color, written.len()) {
         (ColorHint::Rgb { .. }, _) => &["Red", "Green", "Blue", "Alpha"],
+        (ColorHint::Palette(_), _) => &["Palette"],
         (_, 1) => &["Gray"],
         _ => &[],
     };
@@ -121,6 +122,42 @@ fn gray(size: (u32, u32), bands: Vec<Vec<f32>>, system: (Crs, [f64; 2], f64), no
     raster(size, bands, system, nodata, ColorHint::Gray, data_type)
 }
 
+/// A plain GeoTIFF's colour table: its colours, the cells as its indexes, and the no-data value.
+#[test]
+fn gdal_reads_the_colour_table_we_write() {
+    if !super::gdal::test_runs().unwrap() {
+        return;
+    }
+    let table: Vec<[u8; 4]> = (0..256u32).map(|i| [i as u8, 255 - i as u8, 7, 255]).collect();
+    let system = SYSTEMS[1];
+    let dir = tempfile::tempdir().unwrap();
+    for nodata in [None, Some(255.0)] {
+        let hole = if nodata.is_some() { f32::NAN } else { 9.0 };
+        let r = raster(
+            (3, 2),
+            vec![vec![0.0, 1.0, 2.0, hole, 254.0, 3.0]],
+            system,
+            nodata,
+            ColorHint::Palette(table.clone()),
+            PixelType::UInt8,
+        );
+        for (name, bytes) in [("one", geotiff::write(&r, 0).unwrap()), ("all", geotiff::write_all(&r).unwrap())] {
+            let path = dir.path().join(format!("{name}.tif"));
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(differences(&path, &r, system.1, &[0], PixelType::UInt8, nodata), Vec::<String>::new(), "{name} {nodata:?}");
+            let info: Json = serde_json::from_str(&gdal("gdalinfo", &["-json", path.to_str().unwrap()])).unwrap();
+            let entries = info["bands"][0]["colorTable"]["entries"].as_array().unwrap();
+            assert_eq!(entries.len(), 256);
+            // (GDAL gives the no-data value's colour no opacity.)
+            for (i, (entry, color)) in entries.iter().zip(&table).enumerate() {
+                for channel in 0..3 {
+                    assert_eq!(entry[channel], color[channel], "{name} {nodata:?}: colour {i}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn gdal_reads_every_pixel_type_we_write() {
     if !super::gdal::test_runs().unwrap() {
@@ -165,6 +202,17 @@ fn gdal_reads_every_system_colour_and_tile_we_write() {
         let bands = (0..3 + u8::from(alpha)).map(|b| (0..6).map(|i| f32::from(b * 60 + i)).collect()).collect();
         let r = raster((3, 2), bands, utm, None, ColorHint::Rgb { alpha }, PixelType::UInt8);
         wrong.extend(written(&r, utm.1, false, ExportOptions::default()));
+    }
+    // Bands picked for a colour image: in another order, one twice, and a fourth as its alpha.
+    let picked_from =
+        gray((3, 2), (0..5u8).map(|b| (0..6).map(|i| f32::from(b * 40 + i)).collect()).collect(), utm, None, PixelType::UInt8);
+    let dir = tempfile::tempdir().unwrap();
+    for picked in [&[2, 0, 1][..], &[3, 3, 1], &[4, 2, 0, 3]] {
+        let path = dir.path().join("picked.tif");
+        cogwrite::write_file_rgb(&picked_from, picked, &path).unwrap();
+        let drawn = Raster { color: ColorHint::Rgb { alpha: picked.len() == 4 }, ..picked_from.clone() };
+        let found = differences(&path, &drawn, utm.1, picked, PixelType::UInt8, None);
+        wrong.extend(found.into_iter().map(|w| format!("bands {picked:?} as colour: {w}")));
     }
     // More than a tile each way, and the last ones part full.
     let cells = (0..520 * 515).map(|i| (i % 251) as f32 + 0.5).collect();

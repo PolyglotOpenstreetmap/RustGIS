@@ -29,6 +29,8 @@ const GRID_LABELS_CUT: &str = "\0grid labels cut";
 /// The kind of the one notice of layout elements drawn without their drop shadow
 /// ([`element_shadow_left_out`]).
 const ELEMENT_SHADOWS_LEFT_OUT: &str = "\0element shadows left out";
+/// The key of the one notice of rasters whose rotation the globe leaves out ([`raster_not_turned`]).
+const RASTERS_NOT_TURNED: &str = "\0rasters not turned";
 /// The key of [`clock_in_utc`]'s loss: no layer's or text's can be it.
 const CLOCK_IN_UTC: &str = "\0clock in UTC";
 /// Starts the kind of the one notice of north arrows drawn from their SVG as a picture, one for
@@ -43,6 +45,7 @@ fn is_summary(key: &str) -> bool {
     key == EXTRA_GLYPHS
         || key == GRID_LABELS_CUT
         || key == ELEMENT_SHADOWS_LEFT_OUT
+        || key == RASTERS_NOT_TURNED
         || key.starts_with(NORTH_SVG_PICTURES)
         || key.starts_with(MORE_LOSSES)
 }
@@ -63,6 +66,8 @@ pub(crate) enum Detail {
     GridLabelsCut(BTreeSet<String>),
     /// The layout elements drawn without their drop shadow, as each is named (#3458).
     ElementShadowsLeftOut(BTreeSet<String>),
+    /// The raster layers drawn without their rotation on the globe, by name (#5183).
+    RastersNotTurned(BTreeSet<String>),
     /// The north arrows drawn from their SVG as a picture, as each is named (#4308): `enlarged` for
     /// those a page enlarges, else those a PDF or SVG records.
     NorthSvgPictures {
@@ -93,6 +98,18 @@ impl Detail {
                     format!(
                         "grid labels of {} map frame(s) run off the page, so they are cut off: {named}{more}; moving a frame in from the page's edge would show them",
                         frames.len()
+                    ),
+                )
+            }
+            Self::RastersNotTurned(layers) => {
+                let named = layers.iter().take(10).cloned().collect::<Vec<_>>().join(", ");
+                let more = layers.len().saturating_sub(10);
+                let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+                Note::loss(
+                    LossCode::ApproximatedRasterTurn,
+                    format!(
+                        "the rotation of {} raster layer(s) isn't drawn on the globe: {named}{more}; switch to a flat map to see them turned",
+                        layers.len()
                     ),
                 )
             }
@@ -298,6 +315,7 @@ fn add(to: &mut Vec<Entry>, mut entry: Entry) -> bool {
             (Detail::Glyphs { missing, .. }, Detail::Glyphs { missing: other, .. }) => missing.merge(other),
             (Detail::GridLabelsCut(frames), Detail::GridLabelsCut(other)) => frames.extend(other),
             (Detail::ElementShadowsLeftOut(elements), Detail::ElementShadowsLeftOut(other)) => elements.extend(other),
+            (Detail::RastersNotTurned(layers), Detail::RastersNotTurned(other)) => layers.extend(other),
             (Detail::NorthSvgPictures { arrows, .. }, Detail::NorthSvgPictures { arrows: other, .. }) => arrows.extend(other),
             (Detail::MoreLosses { kinds, more, .. }, Detail::MoreLosses { kinds: other, more: other_more, .. }) => {
                 *more |= other_more;
@@ -324,8 +342,13 @@ fn add(to: &mut Vec<Entry>, mut entry: Entry) -> bool {
             }
         }
         // Another store's summary, of a code this one has none of yet, or the one notice of grid
-        // labels cut or of elements' shadows left out, which names every frame or element already.
-        Detail::MoreLosses { .. } | Detail::GridLabelsCut(_) | Detail::ElementShadowsLeftOut(_) | Detail::NorthSvgPictures { .. } => {
+        // labels cut, of elements' shadows left out or of rasters not turned, which names every one
+        // already.
+        Detail::MoreLosses { .. }
+        | Detail::GridLabelsCut(_)
+        | Detail::ElementShadowsLeftOut(_)
+        | Detail::RastersNotTurned(_)
+        | Detail::NorthSvgPictures { .. } => {
             to.push((key, detail));
         }
         Detail::Loss(code, text) => more_losses(to, key, code, text),
@@ -764,6 +787,48 @@ fn note_capped_marks(name: Option<&str>, n: u32) {
     );
 }
 
+/// Layer `name`'s rock hachures (#5195) are seeded `drawn` mm apart, not the `asked`: the view
+/// would have held more seeds than one frame tries.
+pub(crate) fn hachures_widened(name: &str, asked: f64, drawn: f64) {
+    // To a hundredth: 1.2 mm three times over isn't 3.5999999999999996 mm.
+    let drawn = (drawn * 100.0).round() / 100.0;
+    let text = format!(
+        "{name}: its rock hachures are seeded {drawn} mm apart, not {asked} mm, as a layer tries at most {} seeds a drawing; draw a smaller map frame or page, or use wider spacing",
+        crate::raster::MAX_SEEDS
+    );
+    note_loss(format!("{name} hachures spacing"), LossCode::ApproximatedRockHachures, text);
+}
+
+/// Layer `name`'s raster is drawn without its rotation (`raster.rotation`), as the globe draws it:
+/// one loss for every such layer, counting them (#5183).
+pub(crate) fn raster_not_turned(name: &str) {
+    let entry = (RASTERS_NOT_TURNED.to_string(), Detail::RastersNotTurned(BTreeSet::from([name.to_string()])));
+    if !SAID.with(|s| add(&mut s.borrow_mut(), entry)) {
+        turn_away(1);
+    }
+}
+
+/// Layer `name`'s rock hachures (#5195) aren't drawn, as its raster is read in place.
+pub(crate) fn hachures_left_out(name: &str) {
+    let text = format!("{name}: its rock hachures aren't drawn on a raster read in place; open the file whole to draw them");
+    note_loss(format!("{name} hachures left out"), LossCode::DroppedRockHachures, text);
+}
+
+/// Layer `name`'s rock hachures (#5195) aren't drawn, as the row buffer couldn't be allocated.
+pub(crate) fn hachures_out_of_memory(name: &str) {
+    let text = format!("{name}: its rock hachures weren't drawn, as there isn't memory for them; draw a smaller map frame or page");
+    note_loss(format!("{name} hachures memory"), LossCode::DroppedRockHachures, text);
+}
+
+/// Layer `name`'s rock hachures (#5195) are part of its picture in a PDF or SVG, under its mask or
+/// tone curve.
+pub(crate) fn hachures_in_picture(name: &str) {
+    let text = format!(
+        "{name}: its rock hachures are part of the layer's picture, not vectors, as it has a mask or a tone curve, or memory ran short"
+    );
+    note_loss(format!("{name} hachures picture"), LossCode::ApproximatedRockHachures, text);
+}
+
 /// Layer `name`'s drop shadow or outer glow (#3734), `what` ([`crate::shadow::Beneath::what`]),
 /// wasn't drawn: the pictures it is cast with couldn't be allocated. Said as a dropped effect
 /// (#4109), as are [`heat_shadow_short`] and [`shadow_not_stood_up`].
@@ -801,6 +866,16 @@ pub(crate) fn shadow_not_stood_up(name: &str, what: &str) {
     );
 }
 
+/// Layer `name` stands its polygons up, sorted from back to front as one picture, so its features
+/// don't blend with each other (#2521).
+pub(crate) fn extruded_unblended(name: &str) {
+    note_loss(
+        format!("{name} extruded blend"),
+        LossCode::DroppedEffect,
+        format!("{name}: its extruded features cover one another, without its feature blend"),
+    );
+}
+
 /// Layer `name`'s legend rows leave out its drop shadow or outer glow (#3734), `what`: the
 /// pictures they are cast with under a swatch couldn't be allocated. Said as a dropped effect
 /// (#4109), as the map's [`shadow_left_out`] is.
@@ -833,14 +908,25 @@ pub(crate) fn legend_swatch_left_out(name: &str) {
     );
 }
 
-/// A legend left out what it gives some classes (#5196): the code and text a file gave `texts` of
-/// them, the details of `nested` sizes drawn one inside another, and the `classLabels` text of
-/// `labels` that also have a title.
-pub(crate) fn legend_details_left_out(texts: usize, nested: usize, labels: usize) {
+/// A legend left out what it gives some classes (#5196), each how many: the end of a text
+/// longer than a text draws, the code of a row with no box to write it in, a code its patch has no
+/// room for, the details of sizes drawn one inside another, and the `classLabels` text of those that
+/// also have a title.
+pub(crate) fn legend_details_left_out([texts, no_box, cramped, nested, labels]: [usize; 5]) {
     let legend = ELEMENT.with_borrow(Clone::clone).map_or_else(String::new, |e| format!("{e}: "));
     let mut left = Vec::new();
     if texts > 0 {
-        left.push(format!("the code or text of {texts} class(es) isn't drawn, only their titles"));
+        left.push(format!(
+            "the text of {texts} class(es) is cut at its 200th line: a wider wrapWidth or fewer line breaks of its own shorten it"
+        ));
+    }
+    if no_box > 0 {
+        left.push(format!("the code of {no_box} class(es) isn't drawn, as a line or point row has no box to write it in"));
+    }
+    if cramped > 0 {
+        left.push(format!(
+            "the code of {cramped} class(es) isn't drawn, as its patch has no room for it: a larger one (patchWidth, patchHeight) or a shorter code gives it some"
+        ));
     }
     if nested > 0 {
         left.push(format!("the classDetails of {nested} class(es) aren't drawn, as their sizes are drawn one inside another"));
@@ -1043,6 +1129,32 @@ pub(crate) fn displaced_marks_unlevelled(name: &str) {
     );
 }
 
+/// Layer `name`, with strokes that fade along its lines, is drawn from its thinned copy, on which a
+/// winding stretch is shorter than it is: memory has no room for its full shapes.
+pub(crate) fn fade_thinned(name: &str) {
+    note_loss(
+        format!("{name}\0fade thinned"),
+        LossCode::ApproximatedLineGradient,
+        format!(
+            "{name}: the colours along its lines may shift a little as you zoom: its lines have more vertices than memory allows drawing at full detail; filter or clip the layer to fewer features to keep them still"
+        ),
+    );
+}
+
+/// A stroke of the layer being drawn ([`layer`]) that fades along its line is kept as pictures in a
+/// PDF or SVG. Outside any layer (a legend's swatch), under a key no layer's can be.
+pub(crate) fn fade_pictured() {
+    let layer = LAYER.with_borrow(Clone::clone);
+    let key = layer.as_ref().map_or("\0fade picture\0outside".into(), |name| format!("{name}\0fade picture"));
+    let name = layer.as_deref().unwrap_or("Lines outside any layer");
+    let its = if layer.is_some() { "its" } else { "their" };
+    note_loss(
+        key,
+        LossCode::ApproximatedLineGradient,
+        format!("{name}: {its} colour gradients along lines are pictures, not vectors, in the exported file"),
+    );
+}
+
 /// What a block diagram's walls drew of walls layer `name`: `n` of the polygons along them fill
 /// with a gradient or shapeburst, which walls don't draw.
 pub(crate) fn walls_left_plain(name: &str, n: usize) {
@@ -1240,15 +1352,31 @@ pub(crate) fn raster_dem_failed_text(layer: &str, n: usize, reason: &str) -> Str
 /// notice, those that couldn't be read as a [`LossCode::DroppedReliefTiles`] or
 /// [`LossCode::DroppedRasterTiles`] loss.
 pub(crate) fn elevation_gaps(index: usize, layer: &str, gaps: &rustgis_tiles::ElevationGaps) {
-    elevation_gap_kind(index, layer, &gaps.relief, true);
-    elevation_gap_kind(index, layer, &gaps.raster, false);
+    for entry in elevation_gap_entries(index, layer, gaps) {
+        if !SAID.with(|s| add(&mut s.borrow_mut(), entry)) {
+            turn_away(1);
+        }
+    }
 }
 
-fn elevation_gap_kind(index: usize, layer: &str, gaps: &rustgis_tiles::ElevationGapCounts, relief: bool) {
+/// [`elevation_gaps`] as (kind, notice), kept nowhere: a live layer's frame says its own layer's
+/// without reading what other frames on this thread approximated.
+pub(crate) fn elevation_gap_notices(index: usize, layer: &str, gaps: &rustgis_tiles::ElevationGaps) -> Vec<(String, Note)> {
+    elevation_gap_entries(index, layer, gaps).into_iter().map(|(key, detail)| (key, detail.into_note())).collect()
+}
+
+fn elevation_gap_entries(index: usize, layer: &str, gaps: &rustgis_tiles::ElevationGaps) -> Vec<Entry> {
+    let mut entries = elevation_gap_kind(index, layer, &gaps.relief, true);
+    entries.extend(elevation_gap_kind(index, layer, &gaps.raster, false));
+    entries
+}
+
+fn elevation_gap_kind(index: usize, layer: &str, gaps: &rustgis_tiles::ElevationGapCounts, relief: bool) -> Vec<Entry> {
     let kind = if relief { "relief" } else { "raster" };
+    let mut entries = Vec::new();
     if gaps.no_data > 0 {
         let text = if relief { elevation_no_data_text(layer, gaps.no_data) } else { raster_dem_no_data_text(layer, gaps.no_data) };
-        note(format!("{ELEVATION_TILES}{kind}\0no data\0{index}\0{layer}"), text);
+        entries.push((format!("{ELEVATION_TILES}{kind}\0no data\0{index}\0{layer}"), Detail::Text(text)));
     }
     if gaps.failed > 0 {
         let reason = gaps.reason.as_deref().unwrap_or("unknown");
@@ -1257,8 +1385,9 @@ fn elevation_gap_kind(index: usize, layer: &str, gaps: &rustgis_tiles::Elevation
         } else {
             (LossCode::DroppedRasterTiles, raster_dem_failed_text(layer, gaps.failed, reason))
         };
-        note_loss(format!("{ELEVATION_TILES}{kind}\0failed\0{index}\0{layer}"), code, text);
+        entries.push((format!("{ELEVATION_TILES}{kind}\0failed\0{index}\0{layer}"), Detail::Loss(code, text)));
     }
+    entries
 }
 
 /// Starts the kinds of the notices of a tile layer's elevation tiles that drew nothing

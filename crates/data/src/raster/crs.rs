@@ -657,6 +657,37 @@ impl Crs {
         }
     }
 
+    /// The EPSG code of the 2D geographic coordinate system this system's datum belongs to
+    /// (`4326` for WGS 84 and its UTM zones, `4258` for ETRS89), or `None` when none is known.
+    pub fn geographic_code(self) -> Option<u32> {
+        match self {
+            Crs::LonLat | Crs::WebMercator => Some(4326),
+            Crs::Epsg(c) => terrio_crs::SpatialRef::from_epsg(u32::from(c)).ok()?.geographic_code(),
+            Crs::Custom(_) => {
+                let d = self.custom_def()?;
+                let sr = match &d.wkt {
+                    Some(w) => super::wkt::spatial_ref_of_wkt(w),
+                    None => terrio_crs::SpatialRef::from_proj4(&format!("{} +type=crs", d.proj4)).ok()?,
+                };
+                sr.geographic_code()
+            }
+            Crs::Engineering => None,
+        }
+    }
+
+    /// The system in x and y alone of one whose EPSG code also says what heights are in: the
+    /// horizontal part of a compound system (`EPSG:28992` of `EPSG:7415`), or the 2D system of a
+    /// geographic 3D one (`EPSG:4326` of `EPSG:4979`). `None` for any other, or when it isn't known.
+    pub(crate) fn without_heights(self) -> Option<Crs> {
+        let system = terrio_crs::SpatialRef::from_epsg(u32::from(self.epsg())).ok()?;
+        let code = match system.compound_parts() {
+            Some((horizontal, _)) => horizontal,
+            None if system.has_height() && system.is_geographic() => system.geographic_code()?,
+            None => return None,
+        };
+        Crs::from_epsg(code)
+    }
+
     /// Text [`Crs::parse`] reads back as this system: `EPSG:32645`, `ENGINEERING`, or a custom
     /// one's definition.
     pub fn code(self) -> String {
@@ -761,6 +792,40 @@ impl Crs {
         let t = self.transformer().ok();
         let unit = t.as_ref().and_then(|t| t.params().map(|p| p.to_meter)).filter(|m| m.is_finite() && *m > 0.0).unwrap_or(1.0);
         (unit, t.map_or([(1.0, 0.0), (0.0, 1.0)], |t| t.axis_directions()))
+    }
+
+    /// The system as terrio-crs computes it, for a conversion of its own to build on (heights,
+    /// [`super::heights`]). Refused for a local drawing's, which has no place on the globe.
+    pub(super) fn spatial_ref(self) -> Result<terrio_crs::SpatialRef, String> {
+        let code = match self {
+            Crs::LonLat => 4326,
+            Crs::WebMercator => 3857,
+            Crs::Engineering => return Err(format!("{} has no place on the globe", self.label())),
+            Crs::Epsg(_) | Crs::Custom(_) => match self.transformer()?.kind {
+                Kind::Terrio(live) => return Ok(live.peek().sr.clone()),
+                Kind::LonLat => 4326,
+                Kind::Merc => 3857,
+                Kind::Engineering => return Err(format!("{} has no place on the globe", self.label())),
+            },
+        };
+        terrio_crs::SpatialRef::from_epsg(code).map_err(|e| e.to_string())
+    }
+
+    /// For a system whose coordinates are longitude and latitude, a full turn in their unit (360,
+    /// or 400 in grads) and whether the latitude comes first; `None` for a projected one.
+    pub(super) fn turn(self) -> Option<(f64, bool)> {
+        match self {
+            Crs::LonLat => Some((360.0, false)),
+            Crs::WebMercator | Crs::Engineering => None,
+            Crs::Epsg(_) | Crs::Custom(_) => match self.transformer().ok()?.kind {
+                Kind::Terrio(live) => {
+                    let t = live.peek();
+                    t.geographic.then_some((360.0 / t.unit, t.lat_first))
+                }
+                Kind::LonLat => Some((360.0, false)),
+                Kind::Merc | Kind::Engineering => None,
+            },
+        }
     }
 
     /// Which way its coordinates point ([`Transformer::axis_directions`]): east, then north, for
@@ -2253,6 +2318,9 @@ const WRAPPING: &[&str] = &[
     "wink2",
     "lagrng",
     "tpeqd",
+    "igh",
+    "bonne",
+    "vandg",
 ];
 
 impl Terrio {
@@ -2264,14 +2332,28 @@ impl Terrio {
         let back = |c: Coord| -> Option<Coord> {
             let (x, y) = inverse.transform(c.x, c.y).ok()?;
             if let Some(p) = wraps {
-                let (fx, fy) = forward.transform(x, y).ok()?;
                 // Within 5 m (Robinson's pieces overlap by up to 2.5 m at some table rows), or a
                 // ten-millionth of the distance from the centre: a place past an edge lands
                 // kilometres or a world away.
                 let unit = if p.to_meter > 0.0 { p.to_meter } else { 1.0 };
                 let slack = 5.0 / unit + 1e-7 * c.x.abs().max(c.y.abs());
-                if (fx - c.x).abs() > slack || (fy - c.y).abs() > slack {
-                    return None;
+                // Van der Grinten's own formula loses its digits near the centre and central
+                // meridian (in PROJ too), while its map outline is the circle around the
+                // projection centre through the pole, so check that circle directly.
+                if p.method == "vandg" {
+                    let (e0, n0) = (self.lon_sign * p.x_0 / unit, self.lat_sign * p.y_0 / unit);
+                    let (cx, cy) = if self.lat_first { (n0, e0) } else { (e0, n0) };
+                    let lon0 = p.lon_0 + p.prime_meridian;
+                    let radius =
+                        forward.transform(lon0, 90.0).map_or(std::f64::consts::PI * p.a / unit, |(px, py)| (px - cx).hypot(py - cy));
+                    if (c.x - cx).hypot(c.y - cy) > radius + slack {
+                        return None;
+                    }
+                } else {
+                    let lands = |(fx, fy): (f64, f64)| (fx - c.x).abs() <= slack && (fy - c.y).abs() <= slack;
+                    if !forward.transform(x, y).is_ok_and(lands) {
+                        return None;
+                    }
                 }
             }
             Some(Coord::new(x, y))
@@ -2983,6 +3065,8 @@ impl Transformer {
     pub fn to_lonlat_unnoted(&self, c: Coord) -> Option<Coord> {
         let out = match &self.kind {
             Kind::LonLat => c,
+            // An infinite northing would come out at a pole, finite.
+            Kind::Merc | Kind::Engineering if !c.is_finite() => return None,
             Kind::Merc | Kind::Engineering => merc_to_lonlat(c),
             Kind::Terrio(live) => {
                 let t = live.now();
@@ -3155,6 +3239,7 @@ impl Transformer {
     pub fn from_merc(&self, c: Coord) -> Option<Coord> {
         match &self.kind {
             Kind::Merc | Kind::Engineering => Some(c),
+            _ if !c.is_finite() => None,
             _ => self.from_lonlat(merc_to_lonlat(c)),
         }
     }
@@ -3175,6 +3260,28 @@ mod tests {
         assert_eq!(kept(), 0);
         assert!(super::super::wkt::read_wkt_noted(&heights).is_ok());
         assert_eq!(kept(), 1);
+    }
+
+    /// An infinite northing is no place: the Web Mercator formula alone gives it a pole's finite
+    /// latitude (#6008).
+    #[test]
+    fn a_web_mercator_place_that_is_not_finite_has_no_longitude_latitude() {
+        for crs in [Crs::WebMercator, Crs::Engineering] {
+            let t = crs.transformer().unwrap();
+            for v in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+                for c in [Coord::new(1.0, v), Coord::new(v, 1.0)] {
+                    assert_eq!(t.to_lonlat_unnoted(c), None, "{crs:?} {c:?}");
+                    assert_eq!(t.to_lonlat(c), None, "{crs:?} {c:?}");
+                }
+            }
+            assert!(t.to_lonlat_unnoted(Coord::new(1.0, 1e12)).is_some(), "a finite one still converts");
+        }
+        for crs in [Crs::LonLat, Crs::Epsg(32632)] {
+            let t = crs.transformer().unwrap();
+            for v in [f64::INFINITY, f64::NEG_INFINITY] {
+                assert_eq!(t.from_merc(Coord::new(1_000_000.0, v)), None, "{crs:?} {v}");
+            }
+        }
     }
 
     /// A refusal that names the form to give doesn't use `<code>`, which the redactor reads as the
@@ -4273,6 +4380,65 @@ mod tests {
             for (x, y) in [(2.4e7, 1.2e7), (-2.4e7, -8.9e6), (2.4e7, 0.0), (1e6, 2.2e7)] {
                 let off = t.to_lonlat(Coord::new(x, y));
                 assert!(off.is_none(), "ESRI:{code}: {x}, {y}: {off:?}");
+            }
+        }
+    }
+
+    /// Goode homolosine, Bonne and Van der Grinten give no place for coordinates past their
+    /// outlines (or between Goode's pieces), where their inverses go on, in PROJ 9.9.1 too (`invproj
+    /// +proj=igh +R=6371000 <<< "-9499000 8501000"` gives 16.9°W 85.4°N, which is 11,900 km away),
+    /// and every place inside comes back, Van der Grinten's centre and Goode's cuts included.
+    #[test]
+    fn goode_bonne_and_van_der_grinten_end_at_their_outlines() {
+        for (def, off) in [
+            ("+proj=igh", [(-9.499e6, 8.501e6), (1.9e7, 6e6), (-4.4e6, 8.6e6)]),
+            ("+proj=bonne +lat_1=60", [(-9.99e5, 2.4001e7), (1.8e7, -1e7), (0.0, 1.2e7)]),
+            ("+proj=vandg", [(1.9e7, 1.9e7), (-2.1e7, 1e6), (0.0, 2.1e7)]),
+        ] {
+            let crs = Crs::parse(&format!("{def} +R=6371000 +units=m +no_defs")).unwrap();
+            let t = crs.transformer().unwrap();
+            for (x, y) in off {
+                let p = t.to_lonlat(Coord::new(x, y));
+                assert!(p.is_none(), "{def}: {x}, {y}: {p:?}");
+            }
+            for lon in (-179..=179).step_by(2) {
+                for lat in (-89..=89).step_by(2) {
+                    let (lon, lat) = (f64::from(lon), f64::from(lat));
+                    let back =
+                        t.from_lonlat(Coord::new(lon, lat)).and_then(|c| t.to_lonlat(c)).unwrap_or_else(|| panic!("{def}: {lon}, {lat}"));
+                    assert!((back.x - lon).abs() < 1e-5 && (back.y - lat).abs() < 1e-5, "{def}: {lon}, {lat}: {back:?}");
+                }
+            }
+        }
+        let t = |def: &str| Crs::parse(def).unwrap().transformer().unwrap();
+        let vandg = t("+proj=vandg +R=6371000 +units=m +no_defs");
+        let p = vandg.to_lonlat(Coord::new(1000.0, 1000.0)).unwrap();
+        assert!((p.x - 0.008993216).abs() < 1e-8 && (p.y - 0.008993216).abs() < 1e-8, "{p:?}");
+        // Near the central meridian beyond 127 km, where Van der Grinten's forward formula still
+        // loses more than 5 m of precision, valid interior points still come back.
+        let p_mid = vandg.to_lonlat(Coord::new(-204.0, 130_000.0)).unwrap();
+        assert!((p_mid.x + 0.00183).abs() < 1e-4 && (p_mid.y - 1.16907).abs() < 1e-4, "{p_mid:?}");
+        // Reversed and north-first axes with unequal false offsets measure the outline circle in
+        // native axes.
+        let p_wsu = t("+proj=vandg +R=6371000 +units=m +axis=wsu +x_0=1000000 +y_0=2000000 +no_defs")
+            .to_lonlat(Coord::new(-1001000.0, -2001000.0))
+            .unwrap();
+        assert!((p_wsu.x - 0.008993216).abs() < 1e-8 && (p_wsu.y - 0.008993216).abs() < 1e-8, "{p_wsu:?}");
+        let p_neu = t("+proj=vandg +R=6371000 +units=m +axis=neu +x_0=1000000 +y_0=2000000 +no_defs")
+            .to_lonlat(Coord::new(2001000.0, 1001000.0))
+            .unwrap();
+        assert!((p_neu.x - 0.008993216).abs() < 1e-8 && (p_neu.y - 0.008993216).abs() < 1e-8, "{p_neu:?}");
+        // Both edges of Goode's cuts: the pieces' own coordinates there, and a centimetre inside.
+        let goode = t("+proj=igh +R=6371000 +units=m +no_defs");
+        for (cut, lats) in [(-40.0, 1..90), (-100.0, -89..0), (-20.0, -89..0), (80.0, -89..0)] {
+            for lat in lats.map(f64::from) {
+                for (side, inside) in [(-1e-12, -0.01), (1e-12, 0.01)] {
+                    let edge = goode.from_lonlat(Coord::new(cut + side, lat)).unwrap_or_else(|| panic!("{cut} {side}, {lat}"));
+                    for x in [edge.x, edge.x + inside] {
+                        let p = goode.to_lonlat(Coord::new(x, edge.y)).unwrap_or_else(|| panic!("{cut} {side}, {lat}: {x}"));
+                        assert!((p.x - cut).abs() < 1e-4 && (p.y - lat).abs() < 1e-6, "{cut} {side}, {lat}: {p:?}");
+                    }
+                }
             }
         }
     }

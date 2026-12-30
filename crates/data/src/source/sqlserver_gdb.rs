@@ -88,10 +88,11 @@ pub(super) fn read_catalog(conn: &Conn, owner: &str) -> Result<Catalog> {
             Some(Srs { srid: int_of(at(r, 0))?, auth_name: text_of(at(r, 3)), auth_srid: int_of(at(r, 1)), srtext: text_of(at(r, 2)) })
         })
         .collect();
-    let release = conn.query(&q.release, &[]).ok().and_then(|rows| {
-        let r = rows.first()?;
-        Some(format!("{}.{}.{}", int_of(at(r, 0))?, int_of(at(r, 1))?, int_of(at(r, 2))?))
-    });
+    let release = match conn.query(&q.release, &[]) {
+        Ok(rows) => rows.first().and_then(|r| Some(format!("{}.{}.{}", int_of(at(r, 0))?, int_of(at(r, 1))?, int_of(at(r, 2))?))),
+        Err(DataError::Cancelled) => return Err(DataError::Cancelled),
+        Err(_) => None,
+    };
     Ok(Catalog::from_rows(owner, release, items, registry, layers, srs))
 }
 
@@ -134,7 +135,10 @@ pub(super) struct Reading {
 /// How to read `table` when the catalog registers it; Ok(None) for an unregistered table (or a
 /// database without a geodatabase). `columns` are the base table's column names.
 pub(super) fn reading(conn: &Conn, table: &Table, columns: &[String]) -> Result<Option<Reading>> {
-    let Some(catalog) = super::geodatabase(conn) else { return Ok(None) };
+    let Some(catalog) = super::geodatabase(conn) else {
+        crate::progress::check()?;
+        return Ok(None);
+    };
     let Some(item) = registered(&catalog, table)? else { return Ok(None) };
     let native_spatial = native_spatial(table);
     let views = views_of(conn, item, &table.schema)?;
@@ -167,7 +171,10 @@ pub(super) enum Probe {
 /// kind; any other is probed through its reading (its versioned view or Default rows), not its
 /// base table, whose rows may still be in the delta tables.
 pub(super) fn probe(conn: &Conn, table: &Table) -> Result<Option<Probe>> {
-    let Some(catalog) = super::geodatabase(conn) else { return Ok(None) };
+    let Some(catalog) = super::geodatabase(conn) else {
+        crate::progress::check()?;
+        return Ok(None);
+    };
     let Some(item) = registered(&catalog, table)? else { return Ok(None) };
     if let Some(family) = known_family(item, &table.column) {
         return Ok(Some(Probe::Known(family)));
@@ -352,7 +359,10 @@ pub(super) fn listing_of(catalog: &Catalog, spatial: Vec<Table>) -> GdbListing {
 /// The geodatabase's listing; `None` when the database holds none (or its catalog can't be read:
 /// see [`super::geodatabase_problem`]).
 pub fn geodatabase_tables(conn: &Conn) -> Result<Option<GdbListing>> {
-    let Some(catalog) = super::geodatabase(conn) else { return Ok(None) };
+    let Some(catalog) = super::geodatabase(conn) else {
+        crate::progress::check()?;
+        return Ok(None);
+    };
     Ok(Some(listing_of(&catalog, super::tables(conn)?)))
 }
 
@@ -403,9 +413,13 @@ fn left_out_note(columns: &[String]) -> Option<crate::loss::Note> {
     Some(crate::loss::Note::loss(crate::loss::LossCode::DroppedColumn, text))
 }
 
+/// How many rows of a table [`read_table`] makes between looks at Cancel.
+const CHECK_EVERY: u64 = 4096;
+
 /// A registered non-spatial table loaded whole (through its versioned view when versioned), at
 /// most `limit` rows, its fields carrying their geodatabase aliases. The report says when there
-/// are more rows than were read.
+/// are more rows than were read. Cancel is looked at before the rows are asked for and as they are
+/// made into features, not while the server answers a statement.
 pub fn read_table(conn: &Conn, item: &Item, limit: usize) -> Result<(Dataset, ReadReport)> {
     let limit = clamp_limit(limit);
     let columns = columns_of(conn, &item.schema, &item.table)?;
@@ -426,25 +440,34 @@ pub fn read_table(conn: &Conn, item: &Item, limit: usize) -> Result<(Dataset, Re
     };
     let reading = reading_of(plan, &base, item, None)?;
     let (fields, sql, left_out) = table_select(&reading, &columns, limit);
+    crate::progress::check()?;
     let rows = conn.query(&sql, &[])?;
     let mut unread = Vec::new();
-    let features: Features = rows
+    let features = rows
         .iter()
         .zip(1u64..)
         .map(|(r, n)| {
-            Feature::new(
+            if n.is_multiple_of(CHECK_EVERY) {
+                crate::progress::check()?;
+            }
+            Ok(Feature::new(
                 id_of(at(r, 0)).unwrap_or(n),
                 None,
                 fields.iter().enumerate().map(|(k, f)| attr_of(f.ty, at(r, k + 1), &mut unread, k)).collect(),
-            )
+            ))
         })
-        .collect();
+        .collect::<Result<Features>>()?;
     let unread_dates = crate::source::unread_dates_note(&fields, &unread);
     let mut report = ReadReport { messages: reading.notes.clone().into(), unread_dates: unread_dates.clone(), ..Default::default() };
     report.messages.extend(unread_dates);
     report.messages.extend(left_out_note(&left_out));
     let count_sql = format!("SELECT COUNT_BIG(*) FROM {} t", reading.from);
-    let count = conn.query_within(&count_sql, &[], PROBE_TIMEOUT).ok().flatten().and_then(|r| first_count(&r));
+    let count = match conn.query_within(&count_sql, &[], PROBE_TIMEOUT) {
+        Ok(Some(r)) => first_count(&r),
+        Ok(None) => None,
+        Err(DataError::Cancelled) => return Err(DataError::Cancelled),
+        Err(_) => None,
+    };
     report.messages.extend(rows_note(count, features.len(), limit));
     let mut dataset = Dataset::new(reading.alias.clone().unwrap_or_else(|| item.short_name().to_string()), GeometryType::None, fields);
     dataset.features = features;

@@ -181,6 +181,12 @@ fn fade(mut l: PlacedLabel, opacity: f32) -> PlacedLabel {
     l
 }
 
+/// The address `t` is fetched from: wrapped for an anonymous read when the layer or the date shown takes one,
+/// while keeping `t.url` itself clean for display and saving.
+fn fetch_url(t: &TileLayer) -> String {
+    if t.reads_anonymously(&t.url) { rustgis_tiles::s3::anonymous_once(&t.url) } else { t.url.clone() }
+}
+
 /// How the tiles crate sees a tile layer.
 pub fn spec(t: &TileLayer) -> Spec {
     Spec {
@@ -192,7 +198,7 @@ pub fn spec(t: &TileLayer) -> Spec {
             TileKind::MbTiles => Kind::MbTiles,
             TileKind::Cog => Kind::Cog,
         },
-        url: t.url.clone(),
+        url: fetch_url(t),
         subdomains: t.subdomains.clone(),
         min_zoom: t.min_zoom,
         max_zoom: t.max_zoom,
@@ -210,12 +216,13 @@ pub fn spec(t: &TileLayer) -> Spec {
 /// order, as [`source_layers::of_metadata`](rustgis_data::source_layers::of_metadata) keeps
 /// them. `None` for other tile layers, and while the archive's header is on its way.
 pub fn source_layers(t: &TileLayer) -> Option<Vec<String>> {
+    let _guard = t.open_guard.enter();
     let kind = match t.kind {
         TileKind::PmTiles => Kind::PmTiles,
         TileKind::MbTiles => Kind::MbTiles,
         _ => return None,
     };
-    rustgis_tiles::source::source_layers(kind, &t.url)
+    rustgis_tiles::source::source_layers(kind, &fetch_url(t))
 }
 
 /// Non-blocking fetch error recorded when every recent visible fetch of `t` failed (#4086).
@@ -233,7 +240,8 @@ pub(crate) fn known_attributions(t: &TileLayer) -> rustgis_tiles::source::KnownA
 /// raster tiles and a cloud-optimised GeoTIFF do, vector tiles and a style don't, and an archive
 /// is known once its header is read (`None` until then; its error when it can't be).
 pub fn draws_pictures(t: &TileLayer) -> Result<Option<bool>, String> {
-    let archive = |kind| rustgis_tiles::source::archive_holds_vectors(kind, &t.url).map(|v| v.map(|vectors| !vectors));
+    let _guard = t.open_guard.enter();
+    let archive = |kind| rustgis_tiles::source::archive_holds_vectors(kind, &fetch_url(t)).map(|v| v.map(|vectors| !vectors));
     match t.kind {
         TileKind::Raster | TileKind::Cog => Ok(Some(true)),
         TileKind::Vector | TileKind::Style => Ok(Some(false)),
@@ -286,6 +294,7 @@ pub fn labelled_tile_layers(map: &Map, camera: &Camera) -> Vec<(u64, String)> {
 /// Where a MapLibre style layer's root properties place the map; `Ok(None)` while the style is
 /// still loading (asking starts loading it). Other tile layers have no view of their own.
 pub fn style_view(t: &TileLayer) -> Result<Option<rustgis_tiles::style::StyleView>, String> {
+    let _guard = t.open_guard.enter();
     if t.kind != TileKind::Style {
         return Ok(Some(Default::default()));
     }
@@ -542,14 +551,17 @@ pub(crate) fn draw(
                     0
                 };
                 let open_guard = t.open_guard.clone();
-                g.cmds.push(DrawCmd::LiveTiles { name: t.name.clone(), spec: s, opacity: t.opacity, archive_revision, open_guard });
+                let (name, at) = (t.name.clone(), u32::try_from(index).unwrap_or(u32::MAX));
+                g.cmds.push(DrawCmd::LiveTiles { index: at, name, spec: s, opacity: t.opacity, archive_revision, open_guard });
                 let d = rustgis_tiles::Drawn {
                     labels: Vec::new(),
                     attribution: p.attribution,
                     pending: p.pending,
                     error: p.error,
                     absent: p.absent,
-                    elevation: p.elevation,
+                    // Not counted while tiles are on their way: each kind is said once, and the
+                    // layer's frames count them when they have come.
+                    elevation: if p.pending { Default::default() } else { p.elevation },
                 };
                 collect(d, index, t, &mut out);
                 continue;
@@ -1085,6 +1097,8 @@ pub(crate) mod tests {
 
     /// Requests that are never answered: their tiles stay on their way.
     static PARKED: std::sync::Mutex<Vec<rustgis_tiles::cache::Done>> = std::sync::Mutex::new(Vec::new());
+    /// The unanswered half of `live-relief-gap.test/part/`, its own test's to let go.
+    static PART: std::sync::Mutex<Vec<rustgis_tiles::cache::Done>> = std::sync::Mutex::new(Vec::new());
     /// Fetches under `stuck.test/`, left unanswered until a test lets them go: another's fetch
     /// still under way.
     static STUCK: std::sync::Mutex<Vec<rustgis_tiles::cache::Done>> = std::sync::Mutex::new(Vec::new());
@@ -1161,8 +1175,16 @@ pub(crate) mod tests {
                             "tiles": [format!("https://live-relief-gap.test/{case}{{z}}/{{x}}/{{y}}.png")]}},
                         "layers": layers});
                     done(Ok(doc.to_string().into_bytes()));
+                } else if rest == "part-style.json" {
+                    let doc = serde_json::json!({"version": 8,
+                        "sources": {"dem": {"type": "raster-dem", "minzoom": 1, "maxzoom": 1,
+                            "tiles": ["https://live-relief-gap.test/part/{z}/{x}/{y}.png"]}},
+                        "layers": [{"id": "raster-dem-as-raster", "type": "raster", "source": "dem"}]});
+                    done(Ok(doc.to_string().into_bytes()));
                 } else if rest.starts_with("gone/") {
                     done(Err("http status: 404".into()));
+                } else if rest.starts_with("part/1/1/") {
+                    PART.lock().unwrap().push(done);
                 } else {
                     done(Err("http status: 500".into()));
                 }
@@ -2172,6 +2194,54 @@ pub(crate) mod tests {
         assert!(!live.quads.is_empty(), "the valid raster layer still draws");
     }
 
+    /// The GPU map's scene leaves a live layer's elevation tiles uncounted while some are still
+    /// on their way: the kind is said once, so a count made then would stay (#5269).
+    #[test]
+    fn a_live_layers_scene_counts_no_elevation_gaps_while_tiles_are_on_their_way() {
+        /// Dropping the callbacks ends their requests, so other tests don't wait them out.
+        struct Release;
+        impl Drop for Release {
+            fn drop(&mut self) {
+                let held = std::mem::take(&mut *PART.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+                drop(held);
+            }
+        }
+        serve();
+        let _release = Release;
+        let half = rustgis_tiles::template::HALF_WORLD;
+        let view = View {
+            width: 1024.0,
+            height: 1024.0,
+            pixels_per_point: 1.0,
+            camera: Camera { center: Coord::new(0.0, 0.0), res: 2.0 * half / 1024.0, bearing: 0.0, pitch: 0.0 },
+            sky: false,
+        };
+        let mut m = Map::new("Map");
+        m.graticule = false;
+        m.tiles.push(TileLayer::new("Relief", TileKind::Style, "https://live-relief-gap.test/part-style.json"));
+        let s = super::spec(&m.tiles[0]);
+        let mut failed = 0;
+        for _ in 0..100 {
+            if let Some(live) = super::live(&s, 1.0, &view) {
+                failed = live.elevation.raster.failed;
+                assert!(live.pending, "half the tiles are never answered");
+            }
+            if failed == 2 {
+                break;
+            }
+            // test-wait: the mock fetch completes on the tile cache's worker
+            rustgis_tiles::cache::wait(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(failed, 2);
+        let _ = crate::take_approximations(&[]);
+        let Some(crate::RenderOutput::Gpu(scene)) = crate::render_backend(&mut m, &view, crate::Backend::GpuLive) else {
+            panic!("gpu scene")
+        };
+        assert!(scene.cmds.iter().any(|c| matches!(c, crate::gpu_scene::DrawCmd::LiveTiles { .. })));
+        let said = crate::take_approximations(&[]);
+        assert!(!said.iter().any(|(_, n)| n.text.contains("couldn't be read")), "{said:?}");
+    }
+
     /// A live raster layer over a raster-dem source retains its failed elevation tile, without
     /// turning it into the ordinary error used for raster tile failures.
     #[test]
@@ -2607,12 +2677,10 @@ pub(crate) mod tests {
             DrawCmd::Image { .. } => false,
             _ => true,
         }));
-        // Blended, or a style that draws more than raster tiles: still a picture.
+        // Blended, the frame is the CPU's; a style that draws more than raster tiles is a picture.
         m.tiles[0].opacity = 1.0;
         m.tiles[0].blend = rustgis_map::effects::Blend::Multiply;
-        let Some(RenderOutput::Gpu(scene)) = crate::render_backend(&mut m, &view, Backend::Gpu) else { panic!("a gpu scene") };
-        assert!(scene.cmds.iter().any(|c| matches!(c, DrawCmd::Image { .. })));
-        assert!(!scene.cmds.iter().any(|c| matches!(c, DrawCmd::Tiles { .. })));
+        assert!(matches!(crate::render_backend(&mut m, &view, Backend::Gpu), Some(RenderOutput::Cpu(_))));
         m.tiles[0].blend = rustgis_map::effects::Blend::Normal;
         m.tiles.insert(0, TileLayer::new("Blue", TileKind::Style, "https://tiles.test/style.json"));
         crate::render_complete(&mut m, &view).unwrap();
@@ -2688,11 +2756,39 @@ pub(crate) mod tests {
         m.tiles[0].blend = rustgis_map::effects::Blend::Screen;
         let p = pixel(&mut m);
         assert!(p[0] > 220 && p[1] > 80 && p[2] > 0xE0, "{p:?}");
+        // Added: the red alone and the blue alone, summed.
+        m.tiles[0].blend = rustgis_map::effects::Blend::Normal;
+        let blue = pixel(&mut m);
+        let over = m.tiles.remove(0);
+        let red = pixel(&mut m);
+        m.tiles.insert(0, over);
+        m.tiles[0].blend = rustgis_map::effects::Blend::Add;
+        let p = pixel(&mut m);
+        assert!((0..3).all(|c| p[c].abs_diff(red[c].saturating_add(blue[c])) <= 1) && p != blue, "{red:?} + {blue:?}: {p:?}");
         // And in the mosaic warped onto another projection (the globe shades it a little).
         m.tiles[0].blend = rustgis_map::effects::Blend::Multiply;
         m.projection = Projection::Globe;
         let p = pixel(&mut m);
         assert!(p[0] < 60 && p[1] < 40 && p[2] < 60, "{p:?}");
+    }
+
+    /// With no other tile layer beneath it, one blends with the basemap (#2521): added to a white
+    /// one it leaves it white, on the globe and in another projection too, where it is warped.
+    #[test]
+    fn a_blended_tile_layer_alone_blends_with_the_basemap() {
+        serve();
+        for projection in [Projection::WebMercator, Projection::Globe, Projection::Custom("EPSG:3035".into())] {
+            let mut m = Map::new("Map");
+            (m.graticule, m.basemap) = (false, rustgis_map::Basemap::Blank);
+            m.set_projection(projection.clone());
+            let paper = pixel(&mut m);
+            m.tiles.push(TileLayer::new("Blue", TileKind::Style, "https://tiles.test/style.json"));
+            let blue = pixel(&mut m);
+            assert!(blue[0] < 100, "{projection:?}: {blue:?}");
+            m.tiles[0].blend = rustgis_map::effects::Blend::Add;
+            let p = pixel(&mut m);
+            assert!((0..4).all(|c| p[c] >= paper[c]), "{projection:?}: {p:?} on {paper:?}");
+        }
     }
 
     /// A layout page drawn while a map frame's tiles are still on their way says so, for the
@@ -2734,6 +2830,7 @@ pub(crate) mod tests {
                 more_extents: Vec::new(),
                 extent_numbers: false,
                 hide_graticule: false,
+                theme: None,
                 border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
                 border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
                 bearing: 0.0,
@@ -2788,6 +2885,43 @@ pub(crate) mod tests {
             Some("every tile in view failed: http status: 400 (1 tile)"),
             "margin-only Ready tile must not hide all-failed on-screen tiles"
         );
+    }
+
+    #[test]
+    fn tile_metadata_uses_the_layers_kept_guard() {
+        use rustgis_data::open_guard::{Guard, Kept, with_guard};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for (name, kind, prime_sources) in [
+            ("style.json", TileKind::Style, false),
+            ("pictures.mbtiles", TileKind::MbTiles, false),
+            ("sources.mbtiles", TileKind::MbTiles, true),
+            ("pictures.pmtiles", TileKind::PmTiles, false),
+            ("sources.pmtiles", TileKind::PmTiles, true),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"{}").unwrap();
+            let guard = Guard::new(vec![root.clone()], std::slice::from_ref(&path), "guarded metadata");
+            let mut t = TileLayer::new(name, kind, path.to_string_lossy());
+            t.open_guard = with_guard(Some(guard), Kept::now);
+            if prime_sources {
+                super::source_layers(&t);
+            }
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(30); // test-wait: bound the background file read
+            loop {
+                let result = if kind == TileKind::Style {
+                    super::style_view(&t).map(|v| v.is_some())
+                } else {
+                    super::draws_pictures(&t).map(|v| v.is_some())
+                };
+                if result != Ok(false) {
+                    assert!(matches!(&result, Err(e) if e.contains("guarded metadata")), "{name}: {result:?}");
+                    break;
+                }
+                assert!(std::time::Instant::now() < end);
+                std::thread::yield_now();
+            }
+        }
     }
 
     /// #4607: a style draws labels of its own only when it has a shown symbol layer: one of
@@ -2996,5 +3130,35 @@ pub(crate) mod tests {
         assert!(labels.iter().any(|l| l == "Tileville"), "{labels:?}");
         assert!(notices.is_empty(), "{notices:?}");
         assert!(map.label_lock.is_some());
+    }
+
+    /// #5906: an anonymous tile layer keeps its stored URL plain while `spec` marks web fetches
+    /// anonymous across tile kinds and leaves local archive paths untouched.
+    #[test]
+    fn anonymous_tile_layer_spec_wraps_web_urls_only() {
+        let mut cog = TileLayer::new("Cube", TileKind::Cog, "https://b.s3.af-south-1.amazonaws.com/a.tif#cube=1");
+        assert_eq!(super::spec(&cog).url, cog.url);
+        cog.anonymous = true;
+        assert_eq!(super::spec(&cog).url, "rustgis-anonymous:https://b.s3.af-south-1.amazonaws.com/a.tif#cube=1");
+
+        let mut pmtiles = TileLayer::new("WebArchive", TileKind::PmTiles, "https://example.org/a.pmtiles");
+        pmtiles.anonymous = true;
+        let pm_spec = super::spec(&pmtiles);
+        assert_eq!(pm_spec.url, "rustgis-anonymous:https://example.org/a.pmtiles");
+        assert!(!rustgis_tiles::pmtiles::is_local(&pm_spec.url));
+
+        let mut style = TileLayer::new("WebStyle", TileKind::Style, "https://example.org/style.json");
+        style.anonymous = true;
+        let st_spec = super::spec(&style);
+        assert_eq!(st_spec.url, "rustgis-anonymous:https://example.org/style.json");
+        assert!(!rustgis_tiles::source::is_local_style(&st_spec.url));
+
+        let mut raster = TileLayer::new("WebRaster", TileKind::Raster, "https://example.org/{z}/{x}/{y}.png");
+        raster.anonymous = true;
+        assert_eq!(super::spec(&raster).url, "rustgis-anonymous:https://example.org/{z}/{x}/{y}.png");
+
+        let mut local = TileLayer::new("Local", TileKind::PmTiles, "/data/a.pmtiles");
+        local.anonymous = true;
+        assert_eq!(super::spec(&local).url, "/data/a.pmtiles");
     }
 }

@@ -2,7 +2,8 @@
 //!
 //! - `layers`: enforces the crate layering (nothing below L6 may depend on egui/eframe/rfd, a
 //!   crate may only depend on lower layers, and every crate under `crates/` has a layer).
-//! - `attribution`: every image and font file has a row in `ATTRIBUTION.md` (see `attribution.rs`).
+//! - `attribution`: every image, font, data and test file has a row in `ATTRIBUTION.md` (see
+//!   `attribution.rs`).
 //! - `memory [--cli <path>] [--update]`: the command line's peak memory on generated data: loading's
 //!   peak and what each workflow adds to it, in MiB, checked against `xtask/memory-limits.txt`
 //!   (Linux; see `memory.rs`).
@@ -22,6 +23,8 @@
 //!   from the types it is saved from, or checks it is up to date and the fixture projects open.
 //! - `web-pwa <dir>`: writes the web app's service worker into a `trunk build` output directory
 //!   (`dist/web`) from the template `apps/rustgis-web/sw.js`, listing the built files to cache.
+
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 mod attribution;
 mod changed;

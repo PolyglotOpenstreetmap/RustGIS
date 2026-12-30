@@ -8,7 +8,7 @@ use rustgis_geom::Coord;
 
 use crate::capped::write_pieces;
 use crate::io::{Row, Walk};
-use crate::{Dataset, Geometry};
+use crate::{Dataset, Geometry, Shape, Zm};
 
 /// Refuses text XML can't hold: it is kept exactly or refused, never cleaned without reporting its
 /// loss. `place` says where in the file of `format` the text goes, for the refusal.
@@ -382,17 +382,31 @@ pub(crate) fn finish_gpx(out: &mut impl Write) -> crate::Result<()> {
 pub fn wkt(g: &Geometry) -> String {
     let mut out = Vec::new();
     // A `Vec` takes every write, and the text is ASCII.
-    let _ = write_wkt(&mut out, g);
+    let _ = write_wkt(&mut out, g, None);
     text(out).unwrap_or_default()
 }
 
 /// [`wkt`]'s text, written to `out`.
-fn write_wkt(out: &mut impl Write, g: &Geometry) -> std::io::Result<()> {
-    fn coord(out: &mut impl Write, p: &Coord) -> std::io::Result<()> {
-        write!(out, "{} {}", p.x, p.y)
-    }
+fn write_wkt<W: Write>(out: &mut W, g: &Geometry, zm: Option<&crate::Zm>) -> std::io::Result<()> {
+    let (z, m) = zm.map_or((None, None), |zm| (zm.z(), zm.m()));
+    let suffix = match (z.is_some(), m.is_some()) {
+        (false, false) => "",
+        (true, false) => " Z",
+        (false, true) => " M",
+        (true, true) => " ZM",
+    };
+    let mut vertex = 0;
+    let mut coord = |out: &mut W, p: &Coord| {
+        write!(out, "{} {}", p.x, p.y)?;
+        for values in [z, m].into_iter().flatten() {
+            let value = values.get(vertex).copied().unwrap_or(f64::NAN);
+            write!(out, " {value}")?;
+        }
+        vertex += 1;
+        Ok(())
+    };
     /// Coordinates, comma-separated.
-    fn list(out: &mut impl Write, v: &[Coord]) -> std::io::Result<()> {
+    fn list<W: Write>(out: &mut W, v: &[Coord], coord: &mut impl FnMut(&mut W, &Coord) -> std::io::Result<()>) -> std::io::Result<()> {
         for (i, p) in v.iter().enumerate() {
             if i > 0 {
                 out.write_all(b", ")?;
@@ -402,24 +416,28 @@ fn write_wkt(out: &mut impl Write, g: &Geometry) -> std::io::Result<()> {
         Ok(())
     }
     /// Each ring's coordinates in parentheses, comma-separated.
-    fn rings(out: &mut impl Write, rs: &[Vec<Coord>]) -> std::io::Result<()> {
+    fn rings<W: Write>(
+        out: &mut W,
+        rs: &[Vec<Coord>],
+        coord: &mut impl FnMut(&mut W, &Coord) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
         for (i, r) in rs.iter().enumerate() {
             if i > 0 {
                 out.write_all(b", ")?;
             }
             out.write_all(b"(")?;
-            list(out, r)?;
+            list(out, r, coord)?;
             out.write_all(b")")?;
         }
         Ok(())
     }
     match g {
         Geometry::Point(p) => {
-            out.write_all(b"POINT (")?;
+            write!(out, "POINT{suffix} (")?;
             coord(out, p)?;
         }
         Geometry::MultiPoint(v) => {
-            out.write_all(b"MULTIPOINT (")?;
+            write!(out, "MULTIPOINT{suffix} (")?;
             for (i, p) in v.iter().enumerate() {
                 if i > 0 {
                     out.write_all(b", ")?;
@@ -430,29 +448,29 @@ fn write_wkt(out: &mut impl Write, g: &Geometry) -> std::io::Result<()> {
             }
         }
         Geometry::Line(parts) if parts.len() == 1 => {
-            out.write_all(b"LINESTRING (")?;
+            write!(out, "LINESTRING{suffix} (")?;
             if let Some(p) = parts.first() {
-                list(out, p)?;
+                list(out, p, &mut coord)?;
             }
         }
         Geometry::Line(parts) => {
-            out.write_all(b"MULTILINESTRING (")?;
-            rings(out, parts)?;
+            write!(out, "MULTILINESTRING{suffix} (")?;
+            rings(out, parts, &mut coord)?;
         }
         Geometry::Polygon(polys) => {
             if polys.len() == 1 {
-                out.write_all(b"POLYGON (")?;
+                write!(out, "POLYGON{suffix} (")?;
                 if let Some(rs) = polys.first() {
-                    rings(out, rs)?;
+                    rings(out, rs, &mut coord)?;
                 }
             } else {
-                out.write_all(b"MULTIPOLYGON (")?;
+                write!(out, "MULTIPOLYGON{suffix} (")?;
                 for (i, rs) in polys.iter().enumerate() {
                     if i > 0 {
                         out.write_all(b", ")?;
                     }
                     out.write_all(b"(")?;
-                    rings(out, rs)?;
+                    rings(out, rs, &mut coord)?;
                     out.write_all(b")")?;
                 }
             }
@@ -531,26 +549,41 @@ pub fn decode_polyline(s: &str, precision: u32) -> Result<Vec<Coord>, String> {
 const MAX_WKT_COORDS: usize = 5_000_000;
 
 /// Reads well-known text (or EWKT, `SRID=2263;POINT (…)`): the geometry (`None` when empty) and
-/// the SRID if one is given. Z and M values are dropped (see [`parse_wkt_zm`]); a
-/// `GEOMETRYCOLLECTION` keeps its first non-empty member.
+/// the SRID if one is given. Use [`parse_wkt_zm`] to retain the heights and measures.
+/// A `GEOMETRYCOLLECTION` keeps its first non-empty member.
 pub fn parse_wkt(text: &str) -> Result<(Option<Geometry>, Option<u32>), String> {
-    parse_wkt_zm(text).map(|(g, srid, _)| (g, srid))
+    parse_wkt_zm(text).map(|(g, srid, _)| (g.map(|shape| shape.into_parts().0), srid))
 }
 
-/// [`parse_wkt`], also telling whether a coordinate had Z or M values, which were dropped.
-pub fn parse_wkt_zm(text: &str) -> Result<(Option<Geometry>, Option<u32>, bool), String> {
-    parse_wkt_report(text).map(|(g, srid, zm, _)| (g, srid, zm))
+/// Losses from reading one WKT value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WktLosses {
+    /// Whether any height or measure was left out.
+    pub ordinates: bool,
+    /// Nonempty collection members left out by the first-member reader.
+    pub collection_members: usize,
 }
 
-/// Parses WKT for tabular imports. The fourth tuple element says later non-empty collection
-/// members were dropped. Nested losses mark the input value once, not once per collection.
-pub(crate) type WktRead = (Option<Geometry>, Option<u32>, bool, bool);
-
-pub(crate) fn parse_wkt_report(text: &str) -> Result<WktRead, String> {
-    parse_wkt_checked(text, |_| Ok(())).map_err(|error| match error {
+/// [`parse_wkt`] with heights, measures and its losses.
+pub fn parse_wkt_zm(text: &str) -> Result<(Option<Shape>, Option<u32>, WktLosses), String> {
+    parse_wkt_mode(text, WktMode::FirstMember, |_| Ok(())).map(|read| (read.shape, read.srid, read.losses)).map_err(|error| match error {
         WktError::Invalid(error) => error,
         WktError::Workspace(error) => error.to_string(),
     })
+}
+
+/// Parsed WKT for tabular imports. Each collection kind is merged in source order.
+pub(crate) struct WktRead {
+    pub(crate) shape: Option<Shape>,
+    pub(crate) srid: Option<u32>,
+    pub(crate) losses: WktLosses,
+    pub(crate) ordinates_by_kind: [bool; 3],
+    pub(crate) additional: Vec<Shape>,
+}
+
+enum WktMode {
+    FirstMember,
+    SplitByKind,
 }
 
 pub(crate) enum WktError {
@@ -570,8 +603,12 @@ impl From<String> for WktError {
     }
 }
 
-/// Checks token and geometry allocations while the caller's input is still borrowed.
+/// Builds the geometry from borrowed text, checking each geometry allocation.
 pub(crate) fn parse_wkt_checked(text: &str, check: impl Fn(usize) -> crate::Result<()>) -> Result<WktRead, WktError> {
+    parse_wkt_mode(text, WktMode::SplitByKind, check)
+}
+
+fn parse_wkt_mode(text: &str, mode: WktMode, check: impl Fn(usize) -> crate::Result<()>) -> Result<WktRead, WktError> {
     let text = text.trim();
     let (srid, body) = if text.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("SRID=")) {
         let (s, rest) = text.split_once(';').ok_or("an SRID= without the ';' before its geometry")?;
@@ -579,19 +616,80 @@ pub(crate) fn parse_wkt_checked(text: &str, check: impl Fn(usize) -> crate::Resu
     } else {
         (None, text)
     };
-    let mut workspace = WktWorkspace { check: &check, held: 0 };
-    let toks = wkt_tokens(body, &mut workspace)?;
-    let mut p = WktParser { toks, at: 0, coords: 0, zm: false, members_dropped: false, workspace };
-    let g = p.geometry(0)?;
-    if p.at != p.toks.len() {
-        return Err("text after the geometry".into());
+    let mut lexer = WktLexer { rest: body, count: 0, stop: None };
+    let lookahead = lexer.next();
+    let workspace = WktWorkspace { check: &check, held: 0 };
+    let mut p = WktParser {
+        lexer,
+        lookahead,
+        coords: 0,
+        retained: 0,
+        z: Vec::new(),
+        m: Vec::new(),
+        dim: WktDimension::Inferred,
+        discarding: false,
+        current_infinite: false,
+        losses: WktLosses::default(),
+        ordinates_by_kind: [false; 3],
+        groups: matches!(mode, WktMode::SplitByKind).then(Default::default),
+        workspace,
+    };
+    let error = match p.geometry(0) {
+        Ok(g) if p.lookahead.is_none() && p.lexer.stop.is_none() => {
+            let shape = g.map(|g| p.shape(g)).transpose()?;
+            if let Some(ref shape) = shape
+                && p.current_infinite
+                && let Some(slot) = crate::source::split::KINDS.iter().position(|&k| k == shape.geometry().kind())
+                && let Some(lost) = p.ordinates_by_kind.get_mut(slot)
+            {
+                *lost = true;
+            }
+            let mut others = Vec::new();
+            let mut first = shape;
+            if let Some(groups) = p.groups.take() {
+                use crate::columns::CellBytes;
+                for parts in groups {
+                    if parts.len() > 1 {
+                        // The merged shape and the member vectors can coexist during the merge.
+                        let bytes = parts.iter().map(|s| s.heap_bytes(&crate::memory::allocation_block)).sum::<usize>();
+                        (p.workspace.check)(p.workspace.held.saturating_add(bytes.saturating_mul(2))).map_err(WktError::Workspace)?;
+                    }
+                    if let Some(joined) = crate::io::merge_shapes(parts).map_err(WktError::Workspace)? {
+                        if first.is_none() {
+                            first = Some(joined);
+                        } else {
+                            p.workspace.reserve_one(&mut others, 2)?;
+                            others.push(joined);
+                        }
+                    }
+                }
+            }
+            return Ok(WktRead { shape: first, srid, losses: p.losses, ordinates_by_kind: p.ordinates_by_kind, additional: others });
+        }
+        Ok(_) => WktError::from("text after the geometry"),
+        Err(error) => error,
+    };
+    if matches!(error, WktError::Workspace(crate::DataError::Cancelled)) {
+        return Err(error);
     }
-    Ok((g, srid, p.zm, p.members_dropped))
+    // A malformed token makes the row skippable, including after an allocation failed. Finish
+    // the lexical check on error, with the partial geometry already dropped.
+    while p.lexer.next().is_some() {}
+    let Some(stop) = p.lexer.stop else { return Err(error) };
+    drop(error);
+    Err(match stop {
+        WktLexStop::BadNumber(lexeme) => {
+            check(wkt_slots::<u8>(lexeme.len().saturating_add(32).saturating_mul(2))).map_err(WktError::Workspace)?;
+            format!("a bad number '{lexeme}'").into()
+        }
+        WktLexStop::Unexpected(c) => format!("an unexpected '{c}'").into(),
+        WktLexStop::Cancelled => WktError::Workspace(crate::DataError::Cancelled),
+    })
 }
 
-#[derive(Debug, PartialEq)]
-enum WktTok {
-    Word(String),
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WktTok<'a> {
+    Word(&'a str),
     Num(f64),
     Open,
     Close,
@@ -616,8 +714,7 @@ impl WktWorkspace<'_> {
             let old = out.capacity();
             let cap = old.saturating_mul(2).max(initial);
             self.add(wkt_slots::<T>(cap))?;
-            out.try_reserve_exact(cap - old)
-                .map_err(|_| WktError::Workspace(crate::DataError::Format("not enough memory to parse WKT".into())))?;
+            out.try_reserve_exact(cap - old).map_err(|_| WktError::Workspace(crate::io::no_memory_for("WKT")))?;
             self.held = self.held.saturating_sub(wkt_slots::<T>(old));
         }
         Ok(())
@@ -628,120 +725,212 @@ fn wkt_slots<T>(capacity: usize) -> usize {
     crate::memory::allocation_block(capacity.saturating_mul(size_of::<T>()))
 }
 
-/// Splits the input into borrowed tokens. Counting these first avoids holding
-/// both a growing token buffer and its replacement on a large geometry.
-fn wkt_lexemes(s: &str) -> impl Iterator<Item = (&str, char)> {
-    let mut chars = s.char_indices().peekable();
-    std::iter::from_fn(move || {
-        let (start, c) = chars.find(|(_, c)| !c.is_whitespace())?;
-        let mut end = start + c.len_utf8();
-        if c.is_ascii_alphabetic() {
-            while let Some((i, d)) = chars.next_if(|(_, d)| d.is_ascii_alphabetic()) {
-                end = i + d.len_utf8();
-            }
-        } else if c.is_ascii_digit() || matches!(c, '-' | '+' | '.') {
-            while let Some((i, d)) = chars.next_if(|(_, d)| d.is_ascii_digit() || matches!(d, '-' | '+' | '.' | 'e' | 'E')) {
-                end = i + d.len_utf8();
-            }
-        }
-        Some((s.get(start..end).unwrap_or(""), c))
-    })
+enum WktLexStop<'a> {
+    BadNumber(&'a str),
+    Unexpected(char),
+    Cancelled,
 }
 
-fn wkt_tokens(s: &str, workspace: &mut WktWorkspace<'_>) -> Result<Vec<WktTok>, WktError> {
-    let mut count = 0usize;
-    for (lexeme, c) in wkt_lexemes(s) {
-        match c {
-            '(' | '[' | ')' | ']' | ',' => {}
-            c if c.is_ascii_alphabetic() => {}
-            c if c.is_ascii_digit() || matches!(c, '-' | '+' | '.') => {
-                if lexeme.parse::<f64>().is_err() {
-                    workspace.add(wkt_slots::<u8>(lexeme.len().saturating_add(32).saturating_mul(2)))?;
-                    return Err(format!("a bad number '{lexeme}'").into());
-                }
-            }
-            c => return Err(format!("an unexpected '{c}'").into()),
+struct WktLexer<'a> {
+    rest: &'a str,
+    count: usize,
+    stop: Option<WktLexStop<'a>>,
+}
+
+impl<'a> WktLexer<'a> {
+    /// Numeric and word tokens are ASCII. Decode a character only for Unicode whitespace or an
+    /// unexpected character. The character whitespace rule also includes vertical tab.
+    fn next(&mut self) -> Option<WktTok<'a>> {
+        let start = self.rest.bytes().position(|b| !b.is_ascii_whitespace() && b != b'\x0b')?;
+        let mut text = self.rest.get(start..)?;
+        let first = *text.as_bytes().first()?;
+        let c = if first.is_ascii() {
+            char::from(first)
+        } else {
+            let (start, c) = text.char_indices().find(|(_, c)| !c.is_whitespace())?;
+            text = text.get(start..)?;
+            c
+        };
+        self.count += 1;
+        if self.count.is_multiple_of(4096) && crate::progress::check().is_err() {
+            return self.fail(WktLexStop::Cancelled);
         }
-        count += 1;
-        if count.is_multiple_of(4096) {
-            crate::progress::check().map_err(WktError::Workspace)?;
-        }
-    }
-    workspace.add(wkt_slots::<WktTok>(count))?;
-    let mut out = Vec::new();
-    out.try_reserve_exact(count).map_err(|_| WktError::Workspace(crate::DataError::Format("not enough memory to parse WKT".into())))?;
-    for (lexeme, c) in wkt_lexemes(s) {
+        let mut end = c.len_utf8();
         let token = match c {
             '(' | '[' => WktTok::Open,
             ')' | ']' => WktTok::Close,
             ',' => WktTok::Comma,
             c if c.is_ascii_alphabetic() => {
-                workspace.add(wkt_slots::<u8>(lexeme.len()))?;
-                WktTok::Word(lexeme.to_ascii_uppercase())
+                while text.as_bytes().get(end).is_some_and(u8::is_ascii_alphabetic) {
+                    end += 1;
+                }
+                let word = text.get(..end)?;
+                if word.eq_ignore_ascii_case("NaN") { WktTok::Num(f64::NAN) } else { WktTok::Word(word) }
             }
             c if c.is_ascii_digit() || matches!(c, '-' | '+' | '.') => {
-                let Ok(n) = lexeme.parse() else {
-                    workspace.add(wkt_slots::<u8>(lexeme.len().saturating_add(32).saturating_mul(2)))?;
-                    return Err(format!("a bad number '{lexeme}'").into());
-                };
-                WktTok::Num(n)
+                while text.as_bytes().get(end).is_some_and(|&b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E')) {
+                    end += 1;
+                }
+                let lexeme = text.get(..end)?;
+                match lexeme.parse() {
+                    Ok(n) => WktTok::Num(n),
+                    Err(_) => return self.fail(WktLexStop::BadNumber(lexeme)),
+                }
             }
-            c => return Err(format!("an unexpected '{c}'").into()),
+            c => return self.fail(WktLexStop::Unexpected(c)),
         };
-        out.push(token);
+        self.rest = text.get(end..)?;
+        Some(token)
     }
-    Ok(out)
+
+    fn fail(&mut self, stop: WktLexStop<'a>) -> Option<WktTok<'a>> {
+        self.rest = "";
+        self.stop = Some(stop);
+        None
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WktDimension {
+    Inferred,
+    Z,
+    M,
+    Zm,
+}
+
+impl WktDimension {
+    fn from_tag(word: &str) -> Option<Self> {
+        if word.eq_ignore_ascii_case("Z") {
+            Some(Self::Z)
+        } else if word.eq_ignore_ascii_case("M") {
+            Some(Self::M)
+        } else if word.eq_ignore_ascii_case("ZM") {
+            Some(Self::Zm)
+        } else {
+            None
+        }
+    }
 }
 
 struct WktParser<'a> {
     workspace: WktWorkspace<'a>,
-    toks: Vec<WktTok>,
-    at: usize,
+    lexer: WktLexer<'a>,
+    lookahead: Option<WktTok<'a>>,
     coords: usize,
-    /// A coordinate had more than x and y.
-    zm: bool,
-    /// This value lost at least one non-empty member, at any nesting depth.
-    members_dropped: bool,
+    retained: usize,
+    z: Vec<f64>,
+    m: Vec<f64>,
+    dim: WktDimension,
+    /// True while parsing discarded collection members in first-member mode, so their ordinates
+    /// are counted without allocating or padding the retained vectors.
+    discarding: bool,
+    /// Whether the geometry currently being parsed had an infinite Z or M ordinate.
+    current_infinite: bool,
+    losses: WktLosses,
+    ordinates_by_kind: [bool; 3],
+    /// Members grouped by kind for a tabular import.
+    groups: Option<[Vec<Shape>; 3]>,
 }
 
-impl WktParser<'_> {
-    fn next(&mut self) -> Option<&WktTok> {
-        let t = self.toks.get(self.at);
-        self.at += 1;
-        t
+impl<'a> WktParser<'a> {
+    fn advance(&mut self) {
+        self.lookahead = self.lexer.next();
     }
 
-    fn peek(&self) -> Option<&WktTok> {
-        self.toks.get(self.at)
+    fn next(&mut self) -> Option<WktTok<'a>> {
+        let token = self.lookahead?;
+        self.advance();
+        Some(token)
     }
 
-    fn expect(&mut self, t: WktTok) -> Result<(), WktError> {
-        if self.next() == Some(&t) { Ok(()) } else { Err(format!("expected {t:?}").into()) }
+    fn expect(&mut self, t: WktTok<'a>) -> Result<(), WktError> {
+        if self.next() == Some(t) { Ok(()) } else { Err(format!("expected {t:?}").into()) }
     }
 
     /// `x y [z [m]]`.
     fn coord(&mut self) -> Result<Coord, WktError> {
-        let mut nums = [0.0f64; 4];
-        let mut len = 0usize;
-        while let Some(WktTok::Num(n)) = self.peek() {
-            // Two to four numbers: a fifth is already wrong, so stop there.
-            if len == nums.len() {
-                return Err("a coordinate needs two to four numbers".into());
+        const BAD_COORD: &str = "a coordinate needs two to four numbers";
+        let Some(WktTok::Num(x)) = self.next() else { return Err(BAD_COORD.into()) };
+        let Some(WktTok::Num(y)) = self.next() else { return Err(BAD_COORD.into()) };
+        let mut ordinate = || {
+            if let Some(WktTok::Num(value)) = self.lookahead {
+                self.advance();
+                Some(value)
+            } else {
+                None
             }
-            nums[len] = *n;
-            len += 1;
-            self.at += 1;
+        };
+        let third = ordinate();
+        let fourth = ordinate();
+        if matches!(self.lookahead, Some(WktTok::Num(_))) || !x.is_finite() || !y.is_finite() {
+            return Err(BAD_COORD.into());
         }
         self.coords += 1;
-        self.zm |= len > 2;
         if self.coords > MAX_WKT_COORDS {
             return Err("too many coordinates".into());
         }
-        let (x, y) = (nums[0], nums[1]);
-        if len < 2 || !x.is_finite() || !y.is_finite() {
-            return Err("a coordinate needs two to four numbers".into());
+        let (z, m) = match self.dim {
+            WktDimension::M if fourth.is_none() => (None, third),
+            WktDimension::Z if fourth.is_none() => (third, None),
+            WktDimension::M | WktDimension::Z => return Err("too many ordinates for the geometry's dimension".into()),
+            WktDimension::Zm | WktDimension::Inferred => (third, fourth),
+        };
+        if self.discarding {
+            self.losses.ordinates |= z.is_some_and(|v| !v.is_nan()) || m.is_some_and(|v| !v.is_nan());
+        } else {
+            let infinite = z.is_some_and(f64::is_infinite) || m.is_some_and(f64::is_infinite);
+            self.losses.ordinates |= infinite;
+            self.current_infinite |= infinite;
+            Self::save_ordinate(&mut self.workspace, &mut self.z, self.retained, z)?;
+            Self::save_ordinate(&mut self.workspace, &mut self.m, self.retained, m)?;
+            self.retained += 1;
         }
         Ok(Coord::new(x, y))
+    }
+
+    fn save_ordinate(
+        workspace: &mut WktWorkspace<'_>,
+        values: &mut Vec<f64>,
+        retained: usize,
+        ordinate: Option<f64>,
+    ) -> Result<(), WktError> {
+        if values.is_empty() && ordinate.is_none() {
+            return Ok(());
+        }
+        if values.is_empty() && retained > 0 {
+            workspace.reserve_one(values, retained.saturating_add(1))?;
+            values.resize(retained, f64::NAN);
+        }
+        workspace.reserve_one(values, 4)?;
+        values.push(ordinate.filter(|v| v.is_finite()).unwrap_or(f64::NAN));
+        Ok(())
+    }
+
+    fn shape(&mut self, geometry: Geometry) -> Result<Shape, WktError> {
+        let (mut z, m) = (std::mem::take(&mut self.z), std::mem::take(&mut self.m));
+        let (has_z, has_m) = (!z.is_empty(), !m.is_empty());
+        if !(has_z || has_m) {
+            return Ok(Shape::flat(geometry));
+        }
+        if has_z && has_m {
+            let length = z.len().saturating_add(m.len());
+            self.workspace.add(wkt_slots::<f64>(length))?;
+            z.try_reserve_exact(m.len()).map_err(|_| WktError::Workspace(crate::io::no_memory_for("WKT heights and measures")))?;
+            z.extend(m);
+        } else if has_m {
+            z = m;
+        }
+        // `Zm::of_list` stores up to two values inline and shrinks larger over-allocated vectors
+        // into a boxed slice, which briefly holds both buffers.
+        if z.capacity() > z.len() && z.len() > 2 {
+            self.workspace.add(wkt_slots::<f64>(z.len()))?;
+        }
+        // Charge the boxed `Tall` entry before allocating it.
+        self.workspace.add(Shape::tall_bytes(&crate::memory::allocation_block))?;
+        let zm = Zm::of_list(z, has_z, has_m).ok_or("invalid WKT ordinates")?;
+        Shape::try_with_zm(geometry, zm)
+            .map_err(|_| WktError::Workspace(crate::io::no_memory_for("WKT heights and measures")))?
+            .ok_or_else(|| WktError::from("invalid WKT ordinates"))
     }
 
     /// `( a, b, … )`, each item read by `item`.
@@ -779,51 +968,59 @@ impl WktParser<'_> {
 
     /// Whether the next word is `EMPTY` (taken if so).
     fn empty(&mut self) -> bool {
-        if matches!(self.peek(), Some(WktTok::Word(w)) if w == "EMPTY") {
-            self.at += 1;
+        if matches!(self.lookahead, Some(WktTok::Word(w)) if w.eq_ignore_ascii_case("EMPTY")) {
+            self.advance();
             true
         } else {
             false
         }
     }
 
-    /// Parses every member, retaining the first non-empty one and flagging later non-empty
-    /// members at the discard step; nested collections contribute to the same value's flag.
+    /// Parses a geometry and its nested collection members: in `FirstMember` mode keeps the first
+    /// non-empty member and counts later ones as lost; in `SplitByKind` mode groups every member
+    /// by geometry kind.
     fn geometry(&mut self, depth: usize) -> Result<Option<Geometry>, WktError> {
         if depth > 8 {
             return Err("geometry collections nested too deep".into());
         }
-        let Some(WktTok::Word(kind)) = self.toks.get(self.at) else { return Err("expected a geometry type".into()) };
-        self.at += 1;
-        let bytes = wkt_slots::<u8>(kind.len());
-        self.workspace.add(bytes)?;
-        let kind = kind.clone();
-        let geometry = self.geometry_body(&kind, depth);
-        drop(kind);
-        self.workspace.held = self.workspace.held.saturating_sub(bytes);
-        geometry
+        let Some(WktTok::Word(kind)) = self.next() else { return Err("expected a geometry type".into()) };
+        let (kind, suffix) = if let Some(base) = kind.strip_suffix(['M', 'm']) {
+            match base.strip_suffix(['Z', 'z']) {
+                Some(base) => (base, Some(WktDimension::Zm)),
+                None => (base, Some(WktDimension::M)),
+            }
+        } else {
+            kind.strip_suffix(['Z', 'z']).map_or((kind, None), |base| (base, Some(WktDimension::Z)))
+        };
+        let tag = match self.lookahead {
+            Some(WktTok::Word(word)) => WktDimension::from_tag(word),
+            _ => None,
+        };
+        if tag.is_some() {
+            self.advance();
+        }
+        let inherited = self.dim;
+        self.dim = tag.or(suffix).unwrap_or(inherited);
+        let result = self.geometry_body(kind, depth);
+        self.dim = inherited;
+        result
     }
 
     fn geometry_body(&mut self, kind: &str, depth: usize) -> Result<Option<Geometry>, WktError> {
-        // `POINT Z (…)`, `POINTZ (…)`, `POINT ZM (…)`: the dimensions are read, then dropped.
-        if matches!(self.peek(), Some(WktTok::Word(w)) if matches!(w.as_str(), "Z" | "M" | "ZM")) {
-            self.at += 1;
-        }
-        let kind = kind.strip_suffix("ZM").or_else(|| kind.strip_suffix('Z')).or_else(|| kind.strip_suffix('M')).unwrap_or(kind);
         if self.empty() {
             return Ok(None);
         }
         Ok(Some(match kind {
-            "POINT" => {
+            kind if kind.eq_ignore_ascii_case("POINT") => {
                 self.expect(WktTok::Open)?;
                 let c = self.coord()?;
                 self.expect(WktTok::Close)?;
                 Geometry::Point(c)
             }
             // Points with or without their own parentheses.
-            "MULTIPOINT" => Geometry::MultiPoint(self.list(|p| {
-                if p.peek() == Some(&WktTok::Open) {
-                    p.at += 1;
+            kind if kind.eq_ignore_ascii_case("MULTIPOINT") => Geometry::MultiPoint(self.list(|p| {
+                if p.lookahead == Some(WktTok::Open) {
+                    p.advance();
                     let c = p.coord()?;
                     p.expect(WktTok::Close)?;
                     Ok(c)
@@ -831,36 +1028,74 @@ impl WktParser<'_> {
                     p.coord()
                 }
             })?),
-            "LINESTRING" => {
+            kind if kind.eq_ignore_ascii_case("LINESTRING") => {
                 let coords = self.coords()?;
                 Geometry::Line(self.singleton(coords)?)
             }
-            "MULTILINESTRING" => Geometry::Line(self.rings()?),
-            "POLYGON" => {
+            kind if kind.eq_ignore_ascii_case("MULTILINESTRING") => Geometry::Line(self.rings()?),
+            kind if kind.eq_ignore_ascii_case("POLYGON") => {
                 let rings = self.rings()?;
                 Geometry::Polygon(self.singleton(rings)?)
             }
-            "MULTIPOLYGON" => Geometry::Polygon(self.list(Self::rings)?),
-            "GEOMETRYCOLLECTION" => {
-                let members = self.list(|p| p.geometry(depth + 1))?;
-                use crate::columns::CellBytes;
-                let slots = wkt_slots::<Option<Geometry>>(members.capacity());
+            kind if kind.eq_ignore_ascii_case("MULTIPOLYGON") => Geometry::Polygon(self.list(Self::rings)?),
+            kind if kind.eq_ignore_ascii_case("GEOMETRYCOLLECTION") => {
+                self.expect(WktTok::Open)?;
                 let mut first = None;
-                for member in members {
-                    if first.is_none() {
-                        first = member;
-                    } else if member.is_some() {
-                        self.members_dropped = true;
-                        let bytes = member.heap_bytes(&crate::memory::allocation_block);
-                        drop(member);
-                        self.workspace.held = self.workspace.held.saturating_sub(bytes);
+                let was_discarding = self.discarding;
+                let result = loop {
+                    if self.groups.is_none() && (was_discarding || first.is_some()) {
+                        self.discarding = true;
                     }
-                }
-                self.workspace.held = self.workspace.held.saturating_sub(slots);
-                return Ok(first);
+                    let retained = self.retained;
+                    if self.groups.is_some() {
+                        self.current_infinite = false;
+                    }
+                    let member = match self.geometry(depth + 1) {
+                        Ok(member) => member,
+                        Err(error) => break Err(error),
+                    };
+                    if self.groups.is_some() {
+                        if let Some(member) = member {
+                            let member = match self.shape(member) {
+                                Ok(member) => member,
+                                Err(error) => break Err(error),
+                            };
+                            self.retained = retained;
+                            let kind = member.geometry().kind();
+                            let Some(slot) = crate::source::split::KINDS.iter().position(|&k| k == kind) else {
+                                break Err("collection member has no geometry type".into());
+                            };
+                            if let Some(lost) = self.ordinates_by_kind.get_mut(slot) {
+                                *lost |= std::mem::take(&mut self.current_infinite);
+                            }
+                            let Some(group) = self.groups.as_mut().and_then(|groups| groups.get_mut(slot)) else {
+                                break Err("collection member has no geometry type".into());
+                            };
+                            if let Err(error) = self.workspace.reserve_one(group, 2) {
+                                break Err(error);
+                            }
+                            group.push(member);
+                        }
+                    } else if !self.discarding {
+                        first = member;
+                    } else if let Some(member) = member {
+                        use crate::columns::CellBytes;
+                        self.losses.collection_members += 1;
+                        self.workspace.held = self.workspace.held.saturating_sub(member.heap_bytes(&crate::memory::allocation_block));
+                    }
+                    match self.next() {
+                        Some(WktTok::Comma) => {}
+                        Some(WktTok::Close) => break Ok(first),
+                        _ => break Err("expected ',' or ')'".into()),
+                    }
+                };
+                self.discarding = was_discarding;
+                return result;
             }
             other => {
                 self.workspace.add(wkt_slots::<u8>(other.len().saturating_add(32).saturating_mul(2)))?;
+                self.workspace.add(wkt_slots::<u8>(other.len()))?;
+                let other = other.to_ascii_uppercase();
                 return Err(format!("'{other}' geometries aren't read").into());
             }
         }))
@@ -922,9 +1157,9 @@ pub(crate) fn write_wkt_csv_of<'a>(ds: &Dataset, rows: impl Iterator<Item = Row<
         if let Some(g) = f.geometry.as_deref() {
             // As `write_csv_cell` would: WKT holds no quote or line break and starts like no
             // formula, so its cell is quoted for a comma alone, with nothing in it to escape.
-            let quote: &[u8] = if write_wkt(&mut NoComma, g).is_err() { b"\"" } else { b"" };
+            let quote: &[u8] = if write_wkt(&mut NoComma, g, None).is_err() { b"\"" } else { b"" };
             out.write_all(quote)?;
-            write_wkt(out, g)?;
+            write_wkt(out, g, f.zm().as_deref())?;
             out.write_all(quote)?;
         }
         for v in f.values() {
@@ -940,6 +1175,88 @@ pub(crate) fn write_wkt_csv_of<'a>(ds: &Dataset, rows: impl Iterator<Item = Row<
 mod tests {
     use super::*;
     use crate::{Field, FieldType, GeometryType, Value};
+
+    #[test]
+    fn wkt_reads_a_line_with_room_for_coordinates_only() {
+        let text = format!("LINESTRING ({}127 0)", "0 0, ".repeat(127));
+        let check = |bytes| {
+            if bytes > 4096 { Err(crate::DataError::Format("test budget".into())) } else { Ok(()) }
+        };
+        let parsed = parse_wkt_checked(&text, check);
+        assert!(
+            matches!(parsed, Ok(WktRead { shape: Some(shape), srid: None, losses: WktLosses { ordinates: false, collection_members: 0 }, ordinates_by_kind: [false, false, false], additional })
+            if additional.is_empty() && matches!(shape.geometry(), Geometry::Line(parts)
+                if parts.len() == 1 && parts[0].len() == 128 && parts[0][127] == Coord::new(127.0, 0.0)))
+        );
+    }
+
+    #[test]
+    fn first_member_discarded_ordinates_do_not_pad_retained_prefix() {
+        let mut text = format!("GEOMETRYCOLLECTION (LINESTRING ({}4095 0)", "0 0, ".repeat(4095));
+        for _ in 0..2048 {
+            text.push_str(", POINT Z (1 2 3)");
+        }
+        text.push(')');
+        // Only the 4096 XY vertices (64 KiB) plus parser overhead fit; padding a 4096-element Z
+        // vector would exceed this budget and repeat across discarded members.
+        let check = |bytes| {
+            if bytes > 160 * 1024 { Err(crate::DataError::Format("test budget".into())) } else { Ok(()) }
+        };
+        let Ok(parsed) = parse_wkt_mode(&text, WktMode::FirstMember, check) else {
+            panic!("expected discarded ordinates to stay within the budget");
+        };
+        let shape = parsed.shape.unwrap();
+        assert!(shape.zm().is_none());
+        assert_eq!(parsed.losses, WktLosses { ordinates: true, collection_members: 2048 });
+
+        let nan_discard = "GEOMETRYCOLLECTION (POINT (1 2), GEOMETRYCOLLECTION (POINT Z (3 4 NaN), POINT EMPTY))";
+        let (shape, _, losses) = parse_wkt_zm(nan_discard).unwrap();
+        assert!(shape.unwrap().zm().is_none());
+        assert_eq!(losses, WktLosses { ordinates: false, collection_members: 1 });
+    }
+
+    #[test]
+    fn malformed_wkt_stays_invalid_when_coordinates_exceed_the_budget() {
+        let prefix = "0 0, ".repeat(64);
+        let valid = format!("LINESTRING ({prefix}1e+2 -2E-1)");
+        let invalid = format!("LINESTRING ({prefix}1e+ -2E-1)");
+        let check = |bytes| {
+            if bytes > 256 { Err(crate::DataError::Format("test budget".into())) } else { Ok(()) }
+        };
+        assert!(matches!(parse_wkt_checked(&valid, check), Err(WktError::Workspace(_))));
+        assert!(matches!(parse_wkt_checked(&invalid, check), Err(WktError::Invalid(error)) if error == "a bad number '1e+'"));
+    }
+
+    #[test]
+    fn wkt_cursor_keeps_whitespace_and_dimension_syntax() {
+        let text = "sRiD=4326;pOiNtZm [\u{2002}+.5\x0b-2E-1 3 4]";
+        let Ok(WktRead {
+            shape: Some(shape),
+            srid: Some(4326),
+            losses: WktLosses { ordinates: false, collection_members: 0 },
+            ordinates_by_kind: [false, false, false],
+            additional: others,
+        }) = parse_wkt_checked(text, |_| Ok(()))
+        else {
+            panic!("expected the typed point and its SRID");
+        };
+        assert!(others.is_empty());
+        assert_eq!(shape.geometry(), &Geometry::Point(Coord::new(0.5, -0.2)));
+        let zm = shape.zm().unwrap();
+        assert_eq!(zm.z(), Some([3.0].as_slice()));
+        assert_eq!(zm.m(), Some([4.0].as_slice()));
+        let trailing = "POINT (1 2) extra 1e+";
+        assert_eq!(parse_wkt(trailing), Err("a bad number '1e+'".into()));
+        assert_eq!(parse_wkt("POINT Z (1 2 3 4)"), Err("too many ordinates for the geometry's dimension".into()));
+        assert_eq!(parse_wkt("POINT M (1 2 3 4)"), Err("too many ordinates for the geometry's dimension".into()));
+    }
+
+    #[test]
+    fn wkt_stops_for_cancel_during_a_long_shape() {
+        let text = format!("LINESTRING ({}1 1)", "0 0, ".repeat(2000));
+        let _cancel = crate::progress::also_stop_when(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        assert!(matches!(parse_wkt_checked(&text, |_| Ok(())), Err(WktError::Workspace(crate::DataError::Cancelled))));
+    }
 
     #[test]
     fn encoded_polylines() {

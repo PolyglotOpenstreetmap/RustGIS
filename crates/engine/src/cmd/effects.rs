@@ -473,8 +473,16 @@ pub(super) fn raster_masked_by<'a>(map: &rustgis_map::Map, l: &'a rustgis_map::L
     shapes.or_else(values)
 }
 
-/// Refuses for web tiles a raster the map masks ([`raster_masked_by`]), as one whose tone is.
-pub(super) fn whole_for_tiles(map: &rustgis_map::Map, l: &rustgis_map::Layer) -> Result<(), String> {
+/// Refuses for web tiles a raster the map masks ([`raster_masked_by`]), as one whose tone is, and a
+/// Shaded Relief with rock hachures (#5195), which the tiles would be written without.
+pub(crate) fn whole_for_tiles(map: &rustgis_map::Map, l: &rustgis_map::Layer) -> Result<(), String> {
+    use rustgis_map::raster::RasterRenderer;
+    if l.raster.as_ref().is_some_and(|r| matches!(r.style.renderer, RasterRenderer::ShadedRelief { rock_hachures: Some(_), .. })) {
+        return Err(format!(
+            "'{}' has rock hachures, which web tiles can't take: take them off (raster.symbology with \"type\": \"shadedRelief\", \"rockHachures\": false, and the relief's ramp, azimuth, altitude and zFactor) before exporting tiles",
+            l.name
+        ));
+    }
     raster_masked_by(map, l).map_or(Ok(()), |by| {
         Err(format!(
             "'{}' is masked by '{by}', which web tiles can't take: take the mask off (layer.mask with \"mask\": null) before exporting tiles",
@@ -598,14 +606,28 @@ pub(super) fn tone_json(t: &Tone) -> Value {
 pub fn commands() -> Vec<C> {
     vec![
         C::new("layer.blend", "Layer Blend", "Style › Effects", |s, p| {
-            let m = ps(p, "mode").ok_or("mode is required")?;
-            let mode = Blend::from_code(m).ok_or_else(|| format!("unknown blend mode '{m}'"))?;
-            with(s, p, |l| l.blend = mode)
+            let read = |key: &str| ps(p, key).map(|m| Blend::from_code(m).ok_or_else(|| format!("unknown blend mode '{m}'"))).transpose();
+            let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
+            let (mode, features) = (read("mode")?, read("features")?);
+            if features.is_none() && given("features") {
+                return Err("features takes a blend mode's name".into());
+            }
+            if mode.is_none() && (features.is_none() || given("mode")) {
+                return Err("mode is required".into());
+            }
+            let id = s.layer_id(p)?;
+            if features.is_some() && s.map().layer(id).is_some_and(|l| l.raster.is_some()) {
+                return Err("a raster layer has no features to blend with each other".into());
+            }
+            with(s, p, |l| {
+                l.blend = mode.unwrap_or(l.blend);
+                l.feature_blend = features.unwrap_or(l.feature_blend);
+            })
         })
         .roles(&[])
         .effects(crate::policy::Effects::NONE)
         .when(need_layer)
-        .params(r#"{"layer"?, "mode": "normal"|"multiply"|"screen"|"overlay"|"darken"|"lighten"|"difference"}"#),
+        .params(r#"{"layer"?, "mode": "normal"|"multiply"|"screen"|"add"|"overlay"|"darken"|"lighten"|"difference" | "features": one of the same modes} (either or both; one left out stays as it is. mode: how a raster or feature layer's colours combine with what is beneath it; "add" sums them, as Plus, Addition or Linear Dodge in other programs. features: how a feature layer's features combine with each other where they overlap, on the layer's own picture; "add" lights up where many gather)"#),
         C::new("layer.tone", "Layer Tone", "Style › Effects", set_tone)
             .inputs(tone_inputs)
             .roles(&[])

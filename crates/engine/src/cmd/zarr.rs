@@ -28,10 +28,12 @@ pub fn commands() -> Vec<C> {
         ),
         C::new("zarr.reduce", "Summarise Zarr Over Time", "View › Time Series", reduce).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network).with(crate::policy::Effect::Files)).params(
             r#"{"layer"? (a Zarr layer: its store, variable and steps; default the active layer) | "path": folder | "url": "https://…", "variable"?, "index"?, "stat": "mean"|"min"|"max"|"sum"|"std" (the population standard deviation, n)|"count"|"countAbove", "above"?: number (countAbove's threshold), "start"?, "end"?: dates (default: the layer's period, else the whole axis), "months"?: [1–12] (a season across years: [12, 1, 2]), "minValid"?: 0–1 (a cell with a smaller share of values is left empty; default 0), "name"?: text, "crs"?, "anonymous"?: bool (read without any saved login, S3 connection or implicit credentials)} → a raster layer of the statistic (desktop)"#,
-        ),
+        )
+        .read_ahead(REDUCING, true, |s, p, _| Ok(reduce_ahead(s, p).into())),
         C::new("layer.addZarr", "Add Zarr Variable", "Home › Add › Add Data", add).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network).with(crate::policy::Effect::Files)).params(
             r#"{"path": folder | "url": "https://…", "variable"?: "its path in the store (default: the first)", "index"?: {"time": 3, "level": 0} (other dimensions' steps, default 0), "cells"?: [first column, first row, end column, end row] (a window of the map's cells as stored, the ends not included, at least 2 × 2: only the chunks it touches are read, and in shards only their chunks it needs, by range) | "bbox"?: [west, south, east, north] (a window by the grid's coordinates: degrees for a longitude/latitude grid; its coordinates are read to place it), "crs"?: "EPSG:… for a store that doesn't say", "name"?: text, "time"?: bool (follow the time slider: the layer shows the step the slider is at, and turns the slider on over the variable's dates when it is off; with cells or bbox, each step reads only that window; desktop), "start"?, "end"?: dates (with time: the period to take, for an axis longer than the slider's 20,000 steps), "ran"?: (internal: a slice the app has read), "summary"?: bool (internal: with ran, a summary over time rather than a slice), "anonymous"?: bool (read without any saved login, S3 connection or implicit credentials)}"#,
-        ),
+        )
+        .read_ahead(ADDING, true, add_ahead),
     ]
 }
 
@@ -110,13 +112,33 @@ fn fetch_parts(root: &str, parts: &[zarr::Part], anonymous: bool) -> Result<(Has
 /// sharded variable) the shards' chunks their indexes give. A file refused (HTTP 403) is counted.
 #[cfg(not(target_arch = "wasm32"))]
 fn fetch_plan(root: &str, store: &zarr::Store, plan: &zarr::Plan, anonymous: bool) -> Result<(HashMap<String, Vec<u8>>, usize), String> {
-    let (mut got, mut forbidden) = fetch(root, &plan.keys, anonymous)?;
-    let (parts, f) = fetch_parts(root, &plan.parts, anonymous)?;
-    got.extend(parts);
+    let (mut got, mut forbidden) = (HashMap::new(), 0);
+    let mut total = 0u64;
+    // In batches, Cancel looked at before each, all within what one fetch may take.
+    let mut add = |(files, refused): (HashMap<String, Vec<u8>>, usize), got: &mut HashMap<String, Vec<u8>>| {
+        total = files.values().fold(total, |n, b| n.saturating_add(b.len() as u64));
+        if total > zarr::MAX_READ {
+            let why = format!("more than {} GB to read: take a smaller part", zarr::MAX_READ >> 30);
+            return Err(crate::sources::message_with_address(root, &why));
+        }
+        got.extend(files);
+        forbidden += refused;
+        Ok(())
+    };
+    let check = || rustgis_data::progress::check().map_err(|e| e.to_string());
+    for keys in plan.keys.chunks(SERIES_BATCH) {
+        check()?;
+        add(fetch(root, keys, anonymous)?, &mut got)?;
+    }
+    for parts in plan.parts.chunks(SERIES_BATCH) {
+        check()?;
+        add(fetch_parts(root, parts, anonymous)?, &mut got)?;
+    }
     let inner = zarr::inner_parts(store, plan, &got).map_err(|e| crate::sources::message_with_address(root, &e.to_string()))?;
-    let (chunks, g) = fetch_parts(root, &inner, anonymous)?;
-    got.extend(chunks);
-    forbidden += f + g;
+    for parts in inner.chunks(SERIES_BATCH) {
+        check()?;
+        add(fetch_parts(root, parts, anonymous)?, &mut got)?;
+    }
     Ok((got, forbidden))
 }
 
@@ -493,21 +515,30 @@ fn place_window(
     }
 }
 
-/// `layer.addZarr`. By a folder or web address it reads the slice on the UI thread, with no Cancel,
-/// as it did before windows: the Add Data › Zarr dialog reads its slices off the frame and hands
-/// them over (`"ran"`), and none of the background paths takes a command that adds a layer from a
-/// store yet. A window bounds the read: `"cells"` reads only the chunks it touches and its part of
-/// the coordinates; `"bbox"` first reads the variable's two map coordinates whole (none for a grid
-/// its `spatial:transform` places), at most
-/// `MAX_COORDS` values each (32 MB as Float64), each file a download of at most 60 s.
+/// What `layer.addZarr` is called while it reads on a thread of its own.
+const ADDING: &str = "Add Zarr Variable";
+
+/// `layer.addZarr`. The desktop app reads a slice, or a following layer's first steps, on a thread of
+/// its own with Cancel ([`add_ahead`]); elsewhere they are read here, waited for. A web store's slice
+/// the Add Data › Zarr dialog fetched itself is handed over (`"ran"`). A window bounds the read:
+/// `"cells"` reads only the chunks it touches and its part of the coordinates; `"bbox"` first reads
+/// the variable's two map coordinates whole (none for a grid its `spatial:transform` places), at
+/// most `MAX_COORDS` values each (32 MB as Float64), each file a download of at most 60 s.
 pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(ahead) = super::reads::take::<Result<Added, String>>(s, ADDING) {
+        return ahead?.land(s, p);
+    }
     let asked = asked_window(p)?;
     if b(p, "time") == Some(true) {
-        return add_following(s, p, asked);
+        if p.get("ran").is_some_and(|r| !r.is_null()) {
+            return Err("time and ran don't go together".into());
+        }
+        #[cfg(target_arch = "wasm32")]
+        return Err("in the web app, a Zarr variable can't follow the time slider yet".into());
     }
     let src = source(p)?;
-    #[cfg_attr(target_arch = "wasm32", expect(unused_mut, reason = "windowed reads are desktop only"))]
-    let mut sel = selection(p);
+    let sel = selection(p);
     let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty());
     let crs_parsed = crs.map(Crs::parse_coded).transpose()?;
     let root = match &src {
@@ -518,8 +549,8 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
         return Err("internal read results are reserved for the app".into());
     }
     if let Some(id) = super::f(p, "ran").filter(|v| *v >= 0.0 && v.fract() == 0.0).map(|v| v as u64) {
-        let i = s.downloaded.iter().position(|(d, _)| *d == id).ok_or("no such read (it was dropped when another project opened)")?;
-        let (_, tif) = s.downloaded.remove(i);
+        let i = s.work.downloaded.iter().position(|(d, _)| *d == id).ok_or("no such read (it was dropped when another project opened)")?;
+        let (_, tif) = s.work.downloaded.remove(i);
         // What reading the store said, a typed system's notes among them, is said by the app that
         // read it, which has the store: its GeoTIFF doesn't carry it (`zarrui::poll`).
         let mut r = raster::read_bytes("zarr.tif", &tif).map_err(|e| e.to_string())?;
@@ -543,7 +574,120 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
         Err("in the web app, add Zarr variables with Home › Add › Add Data › Zarr…".into())
     }
     #[cfg(not(target_arch = "wasm32"))]
-    match src {
+    {
+        // Checked above, and read again from `p` where the read is made.
+        let _ = (crs_parsed, src, asked);
+        AddAsked::of(s, p).read()?.land(s, p)
+    }
+}
+
+/// A variable `layer.addZarr` read, to be added.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) enum Added {
+    Slice(Box<Slice>),
+    Following(Box<Following>),
+}
+
+/// A slice read, as the layer it adds.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct Slice {
+    name: String,
+    layer: RasterLayer,
+    anonymous: bool,
+}
+
+/// A variable that is to follow the time slider: its first step read, and the one the slider is at.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct Following {
+    root: String,
+    zt: ZarrTime,
+    first: std::sync::Arc<raster::Raster>,
+    /// The step the slider was at when it was asked for, when that isn't the first.
+    at: Option<(usize, std::sync::Arc<raster::Raster>)>,
+    anonymous: bool,
+    said: Vec<String>,
+}
+
+/// What `layer.addZarr` asks for, captured from the session.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct AddAsked {
+    p: Value,
+    anonymous: bool,
+    /// The time slider's window, while it is on.
+    slider: Option<(f64, f64)>,
+}
+
+/// Reads what `layer.addZarr` adds on a thread of its own: not a slice the app read itself (`ran`).
+#[cfg(not(target_arch = "wasm32"))]
+fn add_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
+    if p.get("ran").is_some_and(|r| !r.is_null()) {
+        return Ok(Default::default());
+    }
+    let asked = AddAsked::of(s, p);
+    Ok(Some(super::reads::ahead(ADDING, ADDING.into(), move || asked.read())).into())
+}
+
+#[cfg(target_arch = "wasm32")]
+use super::reads::no_read as add_ahead;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl AddAsked {
+    pub(crate) fn of(s: &Session, p: &Value) -> AddAsked {
+        AddAsked {
+            p: p.clone(),
+            anonymous: s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true),
+            slider: s.map().time.as_ref().map(rustgis_map::time::TimeSlider::window),
+        }
+    }
+
+    pub(crate) fn read(self) -> Result<Added, String> {
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        let asked = asked_window(&self.p)?;
+        if b(&self.p, "time") == Some(true) {
+            read_following(&self.p, asked, self.anonymous, self.slider).map(|f| Added::Following(Box::new(f)))
+        } else {
+            read_one(&self.p, asked, self.anonymous)
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Added {
+    pub(crate) fn land(self, s: &mut Session, p: &Value) -> CmdResult {
+        match self {
+            Added::Slice(slice) => {
+                let Slice { name, layer, anonymous } = *slice;
+                let out = super::raster::add_raster(s, &name, layer)?;
+                if anonymous {
+                    keep_anonymous(s);
+                }
+                Ok(out)
+            }
+            Added::Following(following) => following.land(s, p),
+        }
+    }
+}
+
+/// The layer just added is read without any saved login from now on.
+#[cfg(not(target_arch = "wasm32"))]
+fn keep_anonymous(s: &mut Session) {
+    if let Some(id) = s.active_layer
+        && let Some(l) = s.map_mut().layer_mut(id)
+    {
+        l.anonymous = true;
+        if let Some(rl) = l.raster.as_mut() {
+            rl.anonymous = true;
+        }
+    }
+}
+
+/// Reads a slice from its store.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_one(p: &Value, asked: Option<Asked>, anonymous: bool) -> Result<Added, String> {
+    let mut sel = selection(p);
+    let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty());
+    let crs_parsed = crs.map(Crs::parse_coded).transpose()?;
+    match source(p)? {
         Source::Dir(d) => {
             let store = zarr::read_metadata(Path::new(&d)).map_err(|e| format!("{d}: {e}"))?;
             pick_variable(&store, &mut sel)?;
@@ -573,10 +717,9 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
             // where the store gives none: the only case that used it (#5540).
             let unused = sel.window.is_some() && zarr::grid_crs(&store, &sel.variable).is_some();
             layer.crs = crs.filter(|_| !unused).map(str::to_string);
-            super::raster::add_raster(s, &name, layer)
+            Ok(Added::Slice(Box::new(Slice { name, layer, anonymous: false })))
         }
         Source::Url(u) => {
-            let anonymous = s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true);
             let store = store_at(&u, &sel.variable, anonymous)?;
             pick_variable(&store, &mut sel)?;
             let cut = place_window(&u, &store, &mut sel, asked, anonymous)?;
@@ -604,17 +747,7 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
             // keeps it, so a time series read from the layer finds it; only where the store gives
             // none, the only case that used it (#5540).
             layer.crs = crs.filter(|_| zarr::grid_crs(&store, &sel.variable).is_none()).map(str::to_string);
-            let out = super::raster::add_raster(s, &name, layer)?;
-            if anonymous
-                && let Some(id) = s.active_layer
-                && let Some(l) = s.map_mut().layer_mut(id)
-            {
-                l.anonymous = true;
-                if let Some(rl) = l.raster.as_mut() {
-                    rl.anonymous = true;
-                }
-            }
-            Ok(out)
+            Ok(Added::Slice(Box::new(Slice { name, layer, anonymous })))
         }
     }
 }
@@ -1329,127 +1462,145 @@ fn follow(s: &mut Session, wait: bool) {
 /// `layer.addZarr` with `"time": true`: the variable's time axis read from its coordinate, a layer
 /// that shows the step the slider is at, and the slider turned on over the axis when it is off.
 /// The stretch is fixed at the first slice's, so a colour means one value at every step.
-fn add_following(s: &mut Session, p: &Value, asked: Option<Asked>) -> CmdResult {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = (s, p, asked);
-        Err("in the web app, a Zarr variable can't follow the time slider yet".into())
+/// Reads the first step of a variable that is to follow the time slider, and the step it is at
+/// (`slider`: its window, while it is on), before the map is touched.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_following(p: &Value, asked: Option<Asked>, anonymous: bool, slider: Option<(f64, f64)>) -> Result<Following, String> {
+    let src = source(p)?;
+    let mut sel = selection(p);
+    let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
+    if let Some(c) = &crs {
+        Crs::parse_coded(c)?;
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        if p.get("ran").is_some_and(|r| !r.is_null()) {
-            return Err("time and ran don't go together".into());
-        }
-        let src = source(p)?;
-        let mut sel = selection(p);
-        let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
-        if let Some(c) = &crs {
-            Crs::parse_coded(c)?;
-        }
-        let anonymous = s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true);
-        let (root, store, chunks) = match src {
-            Source::Dir(d) => {
-                let store = zarr::read_metadata(Path::new(&d)).map_err(|e| format!("{d}: {e}"))?;
-                // The variable first (the store's first when none is given), so its coordinates are read.
-                pick_variable(&store, &mut sel)?;
-                let mut chunks = HashMap::new();
-                let mut total = 0u64;
-                for k in zarr::coordinate_keys(&store, &sel.variable) {
-                    let path = Path::new(&d).join(&k);
-                    let Ok(meta) = std::fs::metadata(&path) else { continue };
-                    if !meta.is_file() || meta.len() > zarr::MAX_CHUNK_FILE {
-                        continue;
-                    }
-                    total = total.saturating_add(meta.len());
-                    if total > zarr::MAX_READ {
-                        return Err(format!("{d}: the coordinates are too large to read"));
-                    }
-                    if let Ok(b) = rustgis_data::provenance::read(&path) {
-                        chunks.insert(k, b);
-                    }
+    let (root, store, chunks) = match src {
+        Source::Dir(d) => {
+            let store = zarr::read_metadata(Path::new(&d)).map_err(|e| format!("{d}: {e}"))?;
+            // The variable first (the store's first when none is given), so its coordinates are read.
+            pick_variable(&store, &mut sel)?;
+            let mut chunks = HashMap::new();
+            let mut total = 0u64;
+            for k in zarr::coordinate_keys(&store, &sel.variable) {
+                let path = Path::new(&d).join(&k);
+                let Ok(meta) = std::fs::metadata(&path) else { continue };
+                if !meta.is_file() || meta.len() > zarr::MAX_CHUNK_FILE {
+                    continue;
                 }
-                let full = std::path::absolute(&d).map(|p| p.display().to_string()).unwrap_or(d);
-                (full, std::sync::Arc::new(store), chunks)
+                total = total.saturating_add(meta.len());
+                if total > zarr::MAX_READ {
+                    return Err(format!("{d}: the coordinates are too large to read"));
+                }
+                if let Ok(b) = rustgis_data::provenance::read(&path) {
+                    chunks.insert(k, b);
+                }
             }
-            Source::Url(u) => {
-                let store = cached_store(&u, &sel.variable, anonymous)?;
-                (u, store, HashMap::new())
-            }
-        };
-        pick_variable(&store, &mut sel)?;
-        // A window: every step reads only its cells (and in shards only their chunks it needs).
-        let window_notes = place_window(&root, &store, &mut sel, asked, anonymous)?;
-        let chunks = if chunks.is_empty() && is_web(&root) {
-            fetch(&root, &zarr::coordinate_keys(&store, &sel.variable), anonymous)?.0
-        } else {
-            chunks
-        };
-        let (dim, dates) = zarr::time_axis(&store, &sel.variable, &chunks).ok_or_else(|| {
-            format!(
-                "{} has no time dimension (a coordinate with CF units, such as \"days since 2001-01-01\", or of whole years, such as 2017)",
-                sel.variable
-            )
-        })?;
-        // A window is checked against the grid as a still window is (within it, 2 × 2 cells at
-        // least), before the slider is touched: the same for every step, so step 0 stands for all.
-        if sel.window.is_some() {
-            let first = zarr::Selection { index: sel.index.iter().filter(|(d, _)| *d != dim).cloned().collect(), ..sel.clone() };
-            zarr::plan(&store, &first).map_err(|e| crate::sources::message_with_address(&root, &e.to_string()))?;
+            let full = std::path::absolute(&d).map(|p| p.display().to_string()).unwrap_or(d);
+            (full, std::sync::Arc::new(store), chunks)
         }
-        // Each date is a step: an axis out of order or with a date twice (stores joined end to end)
-        // can't be followed step by step.
-        if !dates.iter().all(|d| d.is_finite()) || !dates.windows(2).all(|w| w[0] < w[1]) {
-            return Err(format!("{}'s time axis isn't in increasing order without repeats, so it can't follow the slider", sel.variable));
+        Source::Url(u) => {
+            let store = cached_store(&u, &sel.variable, anonymous)?;
+            (u, store, HashMap::new())
         }
-        // The period asked for, else the whole axis.
-        let date = |k: &str| -> Result<Option<f64>, String> {
-            match p.get(k).filter(|v| !v.is_null()) {
-                None => Ok(None),
-                Some(v) => rustgis_data::time::parse_input(v)
-                    .map(Some)
-                    .ok_or_else(|| format!("{k} is a date (2015-06-01, a year, or milliseconds since 1970)")),
-            }
-        };
-        let (start, end) = (date("start")?, date("end")?);
-        let inside = |d: &f64| start.is_none_or(|a| *d >= a) && end.is_none_or(|z| *d <= z);
-        let (cut, dates_len) = (start.is_none() && end.is_none() && dates.len() > rustgis_map::raster::MAX_ZARR_STEPS, dates.len());
-        let (first, picked): (usize, Vec<f64>) = if cut {
-            // An axis longer than the slider takes, with no period given (the Zarr dialog gives
-            // none): from the step picked on it, as many steps as the slider takes.
-            let at = sel.index.iter().find(|(d, _)| *d == dim).map_or(0, |(_, i)| usize::try_from(*i).unwrap_or(usize::MAX));
-            if at >= dates.len() {
-                return Err(format!("the step picked on {dim} is past its {} steps", dates.len()));
-            }
-            (at, dates[at..].iter().copied().take(rustgis_map::raster::MAX_ZARR_STEPS).collect())
-        } else {
-            let first = dates.iter().position(inside).ok_or("no step of the variable falls between start and end")?;
-            (first, dates[first..].iter().copied().take_while(inside).collect())
-        };
-        if picked.len() > rustgis_map::raster::MAX_ZARR_STEPS {
-            return Err(format!(
-                "{} has {} steps there; the time slider takes {} at most: give start and end",
-                sel.variable,
-                picked.len(),
-                rustgis_map::raster::MAX_ZARR_STEPS
-            ));
+    };
+    pick_variable(&store, &mut sel)?;
+    // A window: every step reads only its cells (and in shards only their chunks it needs).
+    let window_notes = place_window(&root, &store, &mut sel, asked, anonymous)?;
+    let chunks =
+        if chunks.is_empty() && is_web(&root) { fetch(&root, &zarr::coordinate_keys(&store, &sel.variable), anonymous)?.0 } else { chunks };
+    let (dim, dates) = zarr::time_axis(&store, &sel.variable, &chunks).ok_or_else(|| {
+        format!(
+            "{} has no time dimension (a coordinate with CF units, such as \"days since 2001-01-01\", or of whole years, such as 2017)",
+            sel.variable
+        )
+    })?;
+    // A window is checked against the grid as a still window is (within it, 2 × 2 cells at
+    // least), before the slider is touched: the same for every step, so step 0 stands for all.
+    if sel.window.is_some() {
+        let first = zarr::Selection { index: sel.index.iter().filter(|(d, _)| *d != dim).cloned().collect(), ..sel.clone() };
+        zarr::plan(&store, &first).map_err(|e| crate::sources::message_with_address(&root, &e.to_string()))?;
+    }
+    // Each date is a step: an axis out of order or with a date twice (stores joined end to end)
+    // can't be followed step by step.
+    if !dates.iter().all(|d| d.is_finite()) || !dates.windows(2).all(|w| w[0] < w[1]) {
+        return Err(format!("{}'s time axis isn't in increasing order without repeats, so it can't follow the slider", sel.variable));
+    }
+    // The period asked for, else the whole axis.
+    let date = |k: &str| -> Result<Option<f64>, String> {
+        match p.get(k).filter(|v| !v.is_null()) {
+            None => Ok(None),
+            Some(v) => rustgis_data::time::parse_input(v)
+                .map(Some)
+                .ok_or_else(|| format!("{k} is a date (2015-06-01, a year, or milliseconds since 1970)")),
         }
-        let mut zt = ZarrTime {
-            store: root.clone(),
-            variable: sel.variable.clone(),
-            index: sel.index.iter().filter(|(d, _)| *d != dim).cloned().collect(),
-            dim,
-            offset: first as u64,
-            dates: picked,
-            crs,
-            window: sel.window.map(|w| [w.x0, w.y0, w.x1, w.y1]),
-            shown: None,
-            read_generation: rustgis_map::raster::next_read_generation(),
-        };
-        zt.repair();
-        // The first step read before the slider is touched, so a store that can't be read leaves
-        // the map as it was.
-        let first = read_step_with(&zt, 0, slice_key_for(&zt, 0, anonymous), anonymous)
-            .map_err(|e| crate::sources::message_with_address(&root, &e))?;
+    };
+    let (start, end) = (date("start")?, date("end")?);
+    let inside = |d: &f64| start.is_none_or(|a| *d >= a) && end.is_none_or(|z| *d <= z);
+    let (cut, dates_len) = (start.is_none() && end.is_none() && dates.len() > rustgis_map::raster::MAX_ZARR_STEPS, dates.len());
+    let (first, picked): (usize, Vec<f64>) = if cut {
+        // An axis longer than the slider takes, with no period given (the Zarr dialog gives
+        // none): from the step picked on it, as many steps as the slider takes.
+        let at = sel.index.iter().find(|(d, _)| *d == dim).map_or(0, |(_, i)| usize::try_from(*i).unwrap_or(usize::MAX));
+        if at >= dates.len() {
+            return Err(format!("the step picked on {dim} is past its {} steps", dates.len()));
+        }
+        (at, dates[at..].iter().copied().take(rustgis_map::raster::MAX_ZARR_STEPS).collect())
+    } else {
+        let first = dates.iter().position(inside).ok_or("no step of the variable falls between start and end")?;
+        (first, dates[first..].iter().copied().take_while(inside).collect())
+    };
+    if picked.len() > rustgis_map::raster::MAX_ZARR_STEPS {
+        return Err(format!(
+            "{} has {} steps there; the time slider takes {} at most: give start and end",
+            sel.variable,
+            picked.len(),
+            rustgis_map::raster::MAX_ZARR_STEPS
+        ));
+    }
+    let mut zt = ZarrTime {
+        store: root.clone(),
+        variable: sel.variable.clone(),
+        index: sel.index.iter().filter(|(d, _)| *d != dim).cloned().collect(),
+        dim,
+        offset: first as u64,
+        dates: picked,
+        crs,
+        window: sel.window.map(|w| [w.x0, w.y0, w.x1, w.y1]),
+        shown: None,
+        read_generation: rustgis_map::raster::next_read_generation(),
+    };
+    zt.repair();
+    // The first step read before the slider is touched, so a store that can't be read leaves
+    // the map as it was.
+    let first =
+        read_step_with(&zt, 0, slice_key_for(&zt, 0, anonymous), anonymous).map_err(|e| crate::sources::message_with_address(&root, &e))?;
+    rustgis_data::progress::check().map_err(|e| e.to_string())?;
+    let at = match slider.and_then(|window| zt.step_for(Some(window))) {
+        Some(i) if i != 0 => Some((
+            i,
+            read_step_with(&zt, i, slice_key_for(&zt, i, anonymous), anonymous)
+                .map_err(|e| crate::sources::message_with_address(&root, &e))?,
+        )),
+        _ => None,
+    };
+    // A long axis taken in part (no period given): said, with the period taken.
+    let part = cut.then(|| {
+        let day = |d: Option<&f64>| d.map_or_else(String::new, |d| rustgis_data::time::format(*d, "YYYY-MM-DD HH:mm"));
+        format!(
+            "{} has {dates_len} steps: the layer takes {} of them, {} to {}; give start and end for another period",
+            zt.variable,
+            zt.dates.len(),
+            day(zt.dates.first()),
+            day(zt.dates.last())
+        )
+    });
+    let said = window_notes.into_iter().chain(part).collect();
+    Ok(Following { root, zt, first, at, anonymous, said })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Following {
+    /// Adds the layer, turning the slider on over the variable's dates when it is off.
+    fn land(self, s: &mut Session, p: &Value) -> CmdResult {
+        let Following { root, mut zt, first, at, anonymous, said } = self;
         // The slider, on over the variable's dates when it is off.
         if s.map().time.is_none() {
             let dates: Vec<Value> = zt.dates.iter().map(|d| serde_json::json!(d)).collect();
@@ -1458,16 +1609,16 @@ fn add_following(s: &mut Session, p: &Value, asked: Option<Asked>) -> CmdResult 
         let window = s.map().time.as_ref().map(rustgis_map::time::TimeSlider::window);
         let want = zt.step_for(window);
         // The first slice the layer shows sets its style; with no step in the window, the first step's.
-        let r = match want {
-            Some(i) if i != 0 => read_step_with(&zt, i, slice_key_for(&zt, i, anonymous), anonymous)
-                .map_err(|e| crate::sources::message_with_address(&root, &e))?,
-            _ => first,
+        // The slider moved while they were read: a step read stands in until the slider's is (below).
+        let (shown, r) = match (want, at) {
+            (Some(i), Some((read, r))) if i != 0 => (Some(read), r),
+            (want, _) => (want.map(|_| 0), first),
         };
         let mut layer = RasterLayer::from_path((*r).clone(), root.clone());
         if is_web(&root) {
             layer.path = None;
         }
-        layer.data = want.map(|_| rustgis_data::raster::LayerPixels::new(r.clone()));
+        layer.data = shown.map(|_| rustgis_data::raster::LayerPixels::new(r.clone()));
         // One stretch for every step: the first slice's range, fixed.
         let band = layer.style.renderer.bands().first().copied().unwrap_or(0);
         if !matches!(layer.style.stretch, rustgis_map::raster::Stretch::Custom { .. })
@@ -1478,33 +1629,18 @@ fn add_following(s: &mut Session, p: &Value, asked: Option<Asked>) -> CmdResult 
                 layer.style.stretch = rustgis_map::raster::Stretch::custom(n.lo, n.hi);
             }
         }
-        zt.shown = want;
+        zt.shown = shown;
         let name = ps(p, "name").map(str::to_string).unwrap_or_else(|| {
             layer_name(&root, &zarr::Selection { variable: zt.variable.clone(), index: zt.index.clone(), window: None }, &[])
         });
-        // A long axis taken in part (no period given): said, with the period taken.
-        let part = cut.then(|| {
-            let day = |d: Option<&f64>| d.map_or_else(String::new, |d| rustgis_data::time::format(*d, "YYYY-MM-DD HH:mm"));
-            format!(
-                "{} has {dates_len} steps: the layer takes {} of them, {} to {}; give start and end for another period",
-                zt.variable,
-                zt.dates.len(),
-                day(zt.dates.first()),
-                day(zt.dates.last())
-            )
-        });
         layer.time_zarr = Some(zt);
         let mut out = super::raster::add_raster(s, &name, layer)?;
-        if anonymous
-            && let Some(id) = s.active_layer
-            && let Some(l) = s.map_mut().layer_mut(id)
-        {
-            l.anonymous = true;
-            if let Some(rl) = l.raster.as_mut() {
-                rl.anonymous = true;
-            }
+        if anonymous {
+            keep_anonymous(s);
         }
-        let said: Vec<String> = window_notes.into_iter().chain(part).collect();
+        if shown != want {
+            follow_time(s);
+        }
         for w in &said {
             s.warn(w.clone());
         }
@@ -1514,7 +1650,6 @@ fn add_following(s: &mut Session, p: &Value, asked: Option<Asked>) -> CmdResult 
         Ok(out)
     }
 }
-
 // --- A point's time series (opengeos/RustGIS#555) -------------------------------------------------
 
 /// The store a series reads, and what of it: from a Zarr layer (one that follows the time slider,
@@ -1932,7 +2067,14 @@ impl ReduceRun {
         // What reading the slices said (a shift the store's system doesn't apply, …), once each:
         // the summary is in their grid, so it is said of it too.
         let mut lost: Vec<rustgis_data::loss::Note> = Vec::new();
+        rustgis_data::progress::begin(self.steps.len());
+        // Each slice counted, once read, for the pane and for the run it is part of.
+        let count = || {
+            done.fetch_add(1, Ordering::Relaxed);
+            rustgis_data::progress::step(1).map_err(|e| e.to_string())
+        };
         for &i in &self.steps {
+            rustgis_data::progress::check().map_err(|e| e.to_string())?;
             if cancel.load(Ordering::Relaxed) {
                 return Err("cancelled".into());
             }
@@ -1940,13 +2082,13 @@ impl ReduceRun {
             // summary doesn't push out the slices a layer following the slider holds.
             let r = match kept_slice(&slice_key_for(&self.zt, i, self.anonymous)) {
                 Some(r) => r,
-                None => match read_slice_with(&self.zt, i, self.anonymous)? {
+                None => match rustgis_data::progress::without_counting(|| read_slice_with(&self.zt, i, self.anonymous))? {
                     Some(r) => std::sync::Arc::new(r),
                     // A step never written is its fill value: no value for any cell, so it only
                     // lowers the counts (and the step after it still sets the grid).
                     None => {
                         unwritten += 1;
-                        done.fetch_add(1, Ordering::Relaxed);
+                        count()?;
                         continue;
                     }
                 },
@@ -1984,7 +2126,7 @@ impl ReduceRun {
                     totals.add(c, f64::from(*v));
                 }
             }
-            done.fetch_add(1, Ordering::Relaxed);
+            count()?;
         }
         let first = first.ok_or_else(|| {
             if unwritten > 0 {
@@ -2009,6 +2151,13 @@ impl ReduceRun {
 /// asked for. At most the time slider's 20,000 steps.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn reduce_start(s: &Session, p: &Value) -> Result<ReduceRun, String> {
+    reduce_of(p, cube_source(s, p))
+}
+
+/// [`reduce_start`] from what it takes of the session, read before: the store's metadata and dates
+/// are read here, which for a web store is requests.
+#[cfg(not(target_arch = "wasm32"))]
+fn reduce_of(p: &Value, source: Result<(SeriesSource, bool), String>) -> Result<ReduceRun, String> {
     let stat = Stat::parse(p)?;
     // A variable of classes is summarised by cube.reduce, which reads its dates in order; so is a
     // median, which holds every date's value, and first and firstDate, which rank them.
@@ -2021,7 +2170,8 @@ pub fn reduce_start(s: &Session, p: &Value) -> Result<ReduceRun, String> {
     let min_valid = super::cube::min_share(p)?;
     // The name given, checked before the store is read.
     let given = super::name_given(p, "the output's name", 200)?;
-    let ZarrCube { zt, period, anonymous } = zarr_cube(s, p)?;
+    let (src, anonymous) = source?;
+    let ZarrCube { zt, period, anonymous } = cube_of(src, anonymous)?;
     let steps = super::cube::steps(&zt.dates, period, p)?;
     let months = super::cube::months(p)?;
     let (var, dates) = (zt.variable.clone(), &zt.dates);
@@ -2053,11 +2203,38 @@ pub struct ZarrCube {
     pub anonymous: bool,
 }
 
-/// The cube of a Zarr layer, or of the store and variable the parameters name.
+/// The cube of a Zarr layer, or of the store and variable the parameters name, asked for: read
+/// ([`CubeAsked::read`]) without the session.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn zarr_cube(s: &Session, p: &Value) -> Result<ZarrCube, String> {
-    let mut src = series_source(s, p)?;
+pub(crate) struct CubeAsked {
+    src: SeriesSource,
+    anonymous: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn cube_asked(s: &Session, p: &Value) -> Result<CubeAsked, String> {
+    cube_source(s, p).map(|(src, anonymous)| CubeAsked { src, anonymous })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl CubeAsked {
+    pub(crate) fn read(self) -> Result<ZarrCube, String> {
+        cube_of(self.src, self.anonymous)
+    }
+}
+
+/// What a cube takes from the session: its store and variable, and whether to read it without a
+/// login.
+#[cfg(not(target_arch = "wasm32"))]
+fn cube_source(s: &Session, p: &Value) -> Result<(SeriesSource, bool), String> {
+    let src = series_source(s, p)?;
     let anonymous = s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true) || src.anonymous;
+    Ok((src, anonymous))
+}
+
+/// The cube of `src`, its store's metadata and dates read.
+#[cfg(not(target_arch = "wasm32"))]
+fn cube_of(mut src: SeriesSource, anonymous: bool) -> Result<ZarrCube, String> {
     // A layer that is a window of its variable: its steps over time would be read whole.
     if src.sel.window.is_some() {
         return Err(format!(
@@ -2110,7 +2287,44 @@ pub fn zarr_cube(s: &Session, p: &Value) -> Result<ZarrCube, String> {
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_REDUCE_CELLS: usize = 32_000_000;
 
-/// `zarr.reduce`: the summary computed here (blocking), and added as a raster layer kept in the
+/// What a summary over time is called while it runs.
+const REDUCING: &str = "Summarise Zarr Over Time";
+
+/// A summary worked out, and the GeoTIFF the project keeps of it.
+#[cfg(not(target_arch = "wasm32"))]
+struct Reduced {
+    run: ReduceRun,
+    raster: raster::Raster,
+    tif: Vec<u8>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Reduced {
+    fn of(run: ReduceRun) -> Result<Reduced, String> {
+        let raster = run.run(&std::sync::atomic::AtomicBool::new(false), &std::sync::atomic::AtomicUsize::new(0))?;
+        // The last look at Cancel: writing the GeoTIFF is one step, of one band of at most
+        // MAX_REDUCE_CELLS cells.
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        let tif = zarr::write_project_slice(&raster).map_err(|e| e.to_string())?;
+        Ok(Reduced { run, raster, tif })
+    }
+}
+
+/// The store read and the summary worked out on the thread that runs the read. The Time Series pane
+/// has a run of its own, with the slices read in the pane.
+#[cfg(not(target_arch = "wasm32"))]
+fn reduce_ahead(s: &Session, p: &Value) -> Option<super::reads::ReadWork> {
+    let source = cube_source(s, p);
+    let p = p.clone();
+    Some(super::reads::ahead(REDUCING, REDUCING.into(), move || reduce_of(&p, source).and_then(Reduced::of)))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn reduce_ahead(_: &Session, _: &Value) -> Option<super::reads::ReadWork> {
+    None
+}
+
+/// `zarr.reduce`: the summary computed here (blocking) unless it was read ahead, and added as a raster layer kept in the
 /// project as a GeoTIFF.
 fn reduce(s: &mut Session, p: &Value) -> CmdResult {
     #[cfg(target_arch = "wasm32")]
@@ -2120,10 +2334,9 @@ fn reduce(s: &mut Session, p: &Value) -> CmdResult {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let run = reduce_start(s, p)?;
-        let r = run.run(&std::sync::atomic::AtomicBool::new(false), &std::sync::atomic::AtomicUsize::new(0))?;
-        let tif = zarr::write_project_slice(&r).map_err(|e| e.to_string())?;
-        let mut layer = RasterLayer::from_written(r, format!("{}.tif", store_name(&run.root)), tif);
+        let ahead = super::reads::take::<Result<Reduced, String>>(s, REDUCING);
+        let Reduced { run, raster, tif } = ahead.unwrap_or_else(|| Reduced::of(reduce_start(s, p)?))?;
+        let mut layer = RasterLayer::from_written(raster, format!("{}.tif", store_name(&run.root)), tif);
         layer.subdataset = None;
         let mut out = super::raster::add_raster(s, &run.name, layer)?;
         out["steps"] = serde_json::json!(run.total());

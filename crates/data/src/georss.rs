@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use roxmltree::{Node, NodeId, ParsingOptions};
 use rustgis_geom::Coord;
 
-use crate::xml::{LeftOut, left_out_list};
+use crate::xml::{LeftOut, Losses, LossesByLayer, left_out_list};
 use crate::{DataError, Dataset, Field, FieldType, Geometry, GeometryType, ReadReport, Result, Value};
 
 /// GeoRSS file types (feeds are often plain `.xml`, which is read when its contents say so).
@@ -71,75 +71,86 @@ fn bbox(ll: Coord, ur: Coord) -> Option<Geometry> {
 /// An item's place, `Ok(None)` when it has none, `Err` when it has one that can't be read.
 /// Unreadable polygon holes and coordinate pairs past the first in points are counted where omitted.
 fn place(item: &Node, lost_holes: &mut usize, excess_points: &mut usize) -> std::result::Result<Option<Geometry>, ()> {
-    let g = |name: &str| item.children().find(|c| c.is_element() && local(c) == name);
-    let parse = |n: Node| lat_lons(&text_of(&n)).ok_or(());
-    let mut point = |pts: Vec<Coord>| {
-        *excess_points += pts.len().saturating_sub(1);
-        pts.first().map(|c| Some(Geometry::Point(*c))).ok_or(())
-    };
-    if let Some(n) = g("point") {
-        return point(parse(n)?);
-    }
-    if let Some(n) = g("line") {
-        let pts = parse(n)?;
-        return if pts.len() >= 2 { Ok(Some(Geometry::Line(vec![pts]))) } else { Err(()) };
-    }
-    if let Some(n) = g("polygon") {
-        return ring(parse(n)?).map(|r| Some(Geometry::Polygon(vec![vec![r]]))).ok_or(());
-    }
-    if let Some(n) = g("box") {
-        return match parse(n)?.as_slice() {
-            [ll, ur] => bbox(*ll, *ur).map(Some).ok_or(()),
-            _ => Err(()),
-        };
-    }
-    if let Some(w) = g("where") {
-        // GML inside: the first geometry element.
-        let Some(gml) = w.descendants().find(|d| d.is_element() && matches!(local(d), "Point" | "LineString" | "Polygon" | "Envelope"))
-        else {
-            return Err(());
-        };
-        let pos = |name: &str| gml.descendants().find(|d| d.is_element() && local(d) == name).ok_or(());
-        return match local(&gml) {
-            "Point" => point(parse(pos("pos")?)?),
-            "LineString" => {
-                let pts = parse(pos("posList")?)?;
-                if pts.len() >= 2 { Ok(Some(Geometry::Line(vec![pts]))) } else { Err(()) }
-            }
-            "Polygon" => {
-                let ext = gml.descendants().find(|d| d.is_element() && local(d) == "exterior").ok_or(())?;
-                let outer = ring(parse(ext.descendants().find(|d| d.is_element() && local(d) == "posList").ok_or(())?)?).ok_or(())?;
-                let mut rings = vec![outer];
-                for i in gml.descendants().filter(|d| d.is_element() && local(d) == "interior") {
-                    if let Some(r) = i
-                        .descendants()
-                        .find(|d| d.is_element() && local(d) == "posList")
-                        .and_then(|p| lat_lons(&text_of(&p)))
-                        .and_then(ring)
-                    {
-                        rings.push(r);
-                    } else {
-                        *lost_holes += 1;
-                    }
-                }
-                Ok(Some(Geometry::Polygon(vec![rings])))
-            }
-            _ => {
-                let ll = parse(pos("lowerCorner")?)?;
-                let ur = parse(pos("upperCorner")?)?;
-                match (ll.first(), ur.first()) {
-                    (Some(a), Some(b)) => bbox(*a, *b).map(Some).ok_or(()),
-                    _ => Err(()),
-                }
-            }
-        };
+    if let Some(n) = FIRST_PLACES.into_iter().find_map(|name| child(item, name)) {
+        return place_in(&n, lost_holes, excess_points).map(Some);
     }
     // W3C Basic Geo: geo:lat and geo:long, on the item or in a geo:Point.
-    let holder = g("Point").unwrap_or(*item);
-    match (child_text(&holder, "lat"), child_text(&holder, "long").or_else(|| child_text(&holder, "lon"))) {
-        (Some(lat), Some(lon)) => point(lat_lons(&format!("{lat} {lon}")).ok_or(())?),
+    w3c_point(&child(item, "Point").unwrap_or(*item), excess_points)
+}
+
+/// The first of the points an element gives, the others counted.
+fn first_point(pts: &[Coord], excess_points: &mut usize) -> std::result::Result<Geometry, ()> {
+    *excess_points += pts.len().saturating_sub(1);
+    pts.first().map(|c| Geometry::Point(*c)).ok_or(())
+}
+
+/// The point the W3C Basic Geo elements in `holder` give, counting as [`place`] does.
+fn w3c_point(holder: &Node, excess_points: &mut usize) -> std::result::Result<Option<Geometry>, ()> {
+    match (child_text(holder, "lat"), child_text(holder, "long").or_else(|| child_text(holder, "lon"))) {
+        (Some(lat), Some(lon)) => first_point(&lat_lons(&format!("{lat} {lon}")).ok_or(())?, excess_points).map(Some),
         (None, None) => Ok(None),
         _ => Err(()),
+    }
+}
+
+/// The place in one of `FIRST_PLACES`, counting as [`place`] does.
+fn place_in(n: &Node, lost_holes: &mut usize, excess_points: &mut usize) -> std::result::Result<Geometry, ()> {
+    let parse = |n: Node| lat_lons(&text_of(&n)).ok_or(());
+    let line = |pts: Vec<Coord>| if pts.len() >= 2 { Ok(Geometry::Line(vec![pts])) } else { Err(()) };
+    match local(n) {
+        "point" => first_point(&parse(*n)?, excess_points),
+        "line" => line(parse(*n)?),
+        "polygon" => ring(parse(*n)?).map(|r| Geometry::Polygon(vec![vec![r]])).ok_or(()),
+        "box" => match parse(*n)?.as_slice() {
+            [ll, ur] => bbox(*ll, *ur).ok_or(()),
+            _ => Err(()),
+        },
+        // A `where`, GML inside: the first geometry element.
+        _ => gml_place(&gml_geometries(n).next().ok_or(())?, lost_holes, excess_points),
+    }
+}
+
+/// Whether an element is one of the GML geometries [`gml_place`] reads.
+fn is_gml_geometry(n: &Node) -> bool {
+    n.is_element() && matches!(local(n), "Point" | "LineString" | "Polygon" | "Envelope")
+}
+
+/// The GML geometries inside a `where` that [`gml_place`] reads, in order.
+fn gml_geometries<'a, 'i>(n: &Node<'a, 'i>) -> impl Iterator<Item = Node<'a, 'i>> {
+    n.descendants().filter(is_gml_geometry)
+}
+
+/// The place a GML geometry gives, counting as [`place`] does.
+fn gml_place(gml: &Node, lost_holes: &mut usize, excess_points: &mut usize) -> std::result::Result<Geometry, ()> {
+    let parse = |n: Node| lat_lons(&text_of(&n)).ok_or(());
+    let line = |pts: Vec<Coord>| if pts.len() >= 2 { Ok(Geometry::Line(vec![pts])) } else { Err(()) };
+    let pos = |name: &str| gml.descendants().find(|d| d.is_element() && local(d) == name).ok_or(());
+    match local(gml) {
+        "Point" => first_point(&parse(pos("pos")?)?, excess_points),
+        "LineString" => line(parse(pos("posList")?)?),
+        "Polygon" => {
+            let ext = gml.descendants().find(|d| d.is_element() && local(d) == "exterior").ok_or(())?;
+            let outer = ring(parse(ext.descendants().find(|d| d.is_element() && local(d) == "posList").ok_or(())?)?).ok_or(())?;
+            let mut rings = vec![outer];
+            for i in gml.descendants().filter(|d| d.is_element() && local(d) == "interior") {
+                if let Some(r) =
+                    i.descendants().find(|d| d.is_element() && local(d) == "posList").and_then(|p| lat_lons(&text_of(&p))).and_then(ring)
+                {
+                    rings.push(r);
+                } else {
+                    *lost_holes += 1;
+                }
+            }
+            Ok(Geometry::Polygon(vec![rings]))
+        }
+        _ => {
+            let ll = parse(pos("lowerCorner")?)?;
+            let ur = parse(pos("upperCorner")?)?;
+            match (ll.first(), ur.first()) {
+                (Some(a), Some(b)) => bbox(*a, *b).ok_or(()),
+                _ => Err(()),
+            }
+        }
     }
 }
 
@@ -246,10 +257,9 @@ fn attrs(picked: &Picked) -> Vec<Value> {
 /// The child elements that give an item its place, by their names without a namespace, as
 /// [`place`] looks them up. These lists must stay in step with it.
 const PLACE_ELEMENTS: [&str; 9] = ["point", "line", "polygon", "box", "where", "Point", "lat", "long", "lon"];
-/// The place elements [`place`] reads first, in its order, and those of W3C Basic Geo, a point,
-/// which it reads when an item has none of the others: [`PLACE_ELEMENTS`] in two parts.
+/// The place elements [`place`] reads first, in its order. The rest of [`PLACE_ELEMENTS`] are those
+/// of W3C Basic Geo, a point, which it reads when an item has none of these.
 const FIRST_PLACES: [&str; 5] = ["point", "line", "polygon", "box", "where"];
-const GEO_ELEMENTS: [&str; 4] = ["Point", "lat", "long", "lon"];
 
 /// Whether text holds anything but spaces.
 fn filled(text: &str) -> bool {
@@ -313,6 +323,93 @@ fn has_unread_address(n: &Node, read: &str) -> bool {
     found.iter().any(|a| *a != read && !words.contains(a))
 }
 
+/// Whether an iTunes category, or one inside it, is named (its `text`) by something that is not
+/// among the item's categories.
+fn has_unread_category(c: &Node, categories: &HashSet<&str>) -> bool {
+    walk(*c, 0, &mut |d| {
+        d.is_element()
+            && local(&d) == "category"
+            && d.attribute("text").map(str::trim).is_some_and(|t| !t.is_empty() && !categories.contains(t))
+    })
+}
+
+/// Whether an element that gives a place says nothing but `read`, the place its item is read with,
+/// read as [`place`] would read it. One of W3C Basic Geo's numbers says its part of a point.
+fn says_place(n: &Node, read: &Geometry) -> bool {
+    let number = |part: fn(&Coord) -> f64| matches!(read, Geometry::Point(at) if text_of(n).parse() == Ok(part(at)));
+    let (mut holes, mut excess) = (0, 0);
+    let said = match local(n) {
+        "lat" => return number(|at| at.y),
+        "long" | "lon" => return number(|at| at.x),
+        "Point" => {
+            let Geometry::Point(at) = read else {
+                return false;
+            };
+            // Every populated child must say its part of `at`: an altitude or another
+            // coordinate with a different value carries more than `at`.
+            let extra = n.children().filter(Node::is_element).any(|c| {
+                if !holds_something(&c) {
+                    return false;
+                }
+                match local(&c) {
+                    "lat" => text_of(&c).parse() != Ok(at.y),
+                    "long" | "lon" => text_of(&c).parse() != Ok(at.x),
+                    _ => true,
+                }
+            });
+            if extra {
+                return false;
+            }
+            w3c_point(n, &mut excess).ok().flatten()
+        }
+        "where" => {
+            let is_geometry = |d: &Node| d.is_element() && matches!(local(d), "Point" | "LineString" | "Polygon" | "Envelope");
+            let mut gmls = n.descendants().filter(is_geometry);
+            let Some(gml) = gmls.next() else {
+                return false;
+            };
+            if gmls.next().is_some() {
+                return false;
+            }
+            let coords = n
+                .descendants()
+                .filter(|d| {
+                    d.is_element()
+                        && matches!(local(d), "pos" | "posList" | "lowerCorner" | "upperCorner" | "coordinates" | "coord")
+                        && holds_something(d)
+                })
+                .count();
+            let expected_coords = match local(&gml) {
+                "Point" | "LineString" => 1,
+                "Polygon" => {
+                    if gml.descendants().filter(|d| d.is_element() && local(d) == "exterior").count() != 1 {
+                        return false;
+                    }
+                    1 + gml.descendants().filter(|d| d.is_element() && local(d) == "interior").count()
+                }
+                _ => {
+                    let single = |name: &str| {
+                        gml.descendants()
+                            .find(|d| d.is_element() && local(d) == name)
+                            .and_then(|p| lat_lons(&text_of(&p)))
+                            .is_some_and(|pts| pts.len() == 1)
+                    };
+                    if !single("lowerCorner") || !single("upperCorner") {
+                        return false;
+                    }
+                    2
+                }
+            };
+            if coords != expected_coords {
+                return false;
+            }
+            place_in(n, &mut holes, &mut excess).ok()
+        }
+        _ => place_in(n, &mut holes, &mut excess).ok(),
+    };
+    said.as_ref() == Some(read) && holes + excess == 0
+}
+
 /// What is lost of an element of a field's kind, as the notice names it. One that was picked
 /// loses text beside a category's `term` or the addresses inside it, such as the links of an
 /// XHTML `summary`. Another loses what it holds, unless it is empty or says what was read for its
@@ -333,6 +430,9 @@ fn field_loss<'a>(
         _ => &picked.id,
     };
     let inside = || Cow::Owned(format!("addresses inside {name}"));
+    if name == "category" && !nil(c) && has_unread_category(c, categories) {
+        return Some(Cow::Borrowed(name));
+    }
     if let Some(&read) = used.get(&c.id()) {
         let text = bounded_text(c);
         if name == "category" && !text.is_empty() && !categories.contains(text.as_str()) {
@@ -363,16 +463,83 @@ fn field_loss<'a>(
     has_unread_address(c, value).then(inside)
 }
 
+/// The element of an item that [`place`] reads its place from: the first it has of [`FIRST_PLACES`].
+fn place_element<'a, 'input>(item: &Node<'a, 'input>) -> Option<Node<'a, 'input>> {
+    FIRST_PLACES.into_iter().find_map(|n| child(item, n))
+}
+
+/// Names what the element a place is read from, `n`, holds beside it, for `record`: in a `geo:Point`,
+/// an altitude and the like, or another latitude or longitude; in a `where`, the geometries after
+/// the first that aren't the same place and any other sibling element beside it; in a simple place,
+/// any populated child element. The holes and pairs the place itself lost are counted as it is read
+/// ([`place`]). Text of their own in `Point` or `where`, which neither has a use for, is named too.
+fn beside_place<'a>(n: &Node<'a, '_>, at: &Geometry, record: &mut impl FnMut(Cow<'a, str>)) {
+    let name = local(n);
+    if matches!(name, "Point" | "where") && n.children().any(|t| t.is_text() && t.text().is_some_and(filled)) {
+        record(Cow::Owned(format!("text inside {name}")));
+    }
+    match name {
+        "Point" => {
+            // The two [`w3c_point`] reads: the pairs past the first in them are counted there.
+            let long = if child_text(n, "long").is_some() { "long" } else { "lon" };
+            let read = [child(n, "lat"), child(n, long)];
+            for c in n.children().filter(|c| c.is_element() && holds_something(c) && !read.contains(&Some(*c))) {
+                let child_name = local(&c);
+                if !matches!(child_name, "lat" | "long" | "lon") {
+                    record(Cow::Owned(format!("{child_name} inside Point")));
+                } else if !says_place(&c, at) {
+                    record(Cow::Owned(format!("second {child_name} inside Point")));
+                }
+            }
+        }
+        "where" => {
+            let Some(first) = gml_geometries(n).next() else { return };
+            let own = first.range();
+            // Scan extra geometries through [`walk`] so candidates under `xsi:nil` or nested items
+            // are excluded while keeping the first-geometry selection identical to [`place_in`].
+            let mut extra_geoms = Vec::new();
+            walk(*n, 0, &mut |d| {
+                if is_gml_geometry(&d) && !own.contains(&d.range().start) && holds_something(&d) {
+                    extra_geoms.push(d);
+                }
+                false
+            });
+            for g in extra_geoms {
+                let (mut holes, mut excess) = (0, 0);
+                if gml_place(&g, &mut holes, &mut excess).as_ref() != Ok(at) || holes + excess > 0 {
+                    record(Cow::Owned(format!("second {} inside where", local(&g))));
+                }
+            }
+            for c in n.children().filter(|c| {
+                c.is_element()
+                    && !is_gml_geometry(c)
+                    && !c.range().contains(&own.start)
+                    && holds_something(c)
+                    && !walk(*c, 0, &mut |d| is_gml_geometry(&d) && holds_something(&d))
+            }) {
+                record(Cow::Owned(format!("{} inside where", local(&c))));
+            }
+        }
+        _ => {
+            for c in n.children().filter(|c| c.is_element() && holds_something(c)) {
+                record(Cow::Owned(format!("{} inside {name}", local(&c))));
+            }
+        }
+    }
+}
+
 /// Counts, by name, what an item holds that isn't read, and so is left out: the child elements
 /// that aren't read and hold something (`elev`, `author`, `enclosure` and the like), another
-/// value of a field (see [`field_loss`]), a category's `label` of its own, and a second place of
-/// another kind, such as a `polygon` beside the `point` that is read. A W3C point beside a
-/// `point` is the same place given twice, which feeds do, and not a second one; neither is a
-/// second element of the name that is read. An Atom entry is an item here too, as in the notices
-/// beside this one.
-fn count_left_out<'a>(item: &Node<'a, '_>, picked: &Picked<'a, '_>, left_out: &mut LeftOut) {
-    // The place `place` reads, found once for the item: the first it has of `FIRST_PLACES`.
-    let placed = FIRST_PLACES.into_iter().find(|n| item.children().any(|e| e.is_element() && local(&e) == *n));
+/// value of a field (see [`field_loss`]), a category's `label` of its own and the `scheme` or
+/// `domain` it is from, a link's `title`, and a second place, such as a `polygon` beside the `point`
+/// that is read. One that says the place that is read, `at`, is the same place given twice, which
+/// feeds do in more than one of the spellings, and not a second one. Attributes that say how a
+/// value is written aren't counted: Atom calls a link's `type`, `hreflang` and `length` hints about
+/// what is at its address (RFC 4287, 4.2.7), and RSS's `isPermaLink` says how to read the `guid`,
+/// whose text is kept. An Atom entry is an item here too, as in the notices beside this one.
+fn count_left_out<'a>(item: &Node<'a, '_>, at: &Geometry, picked: &Picked<'a, '_>, left_out: &mut LeftOut) {
+    let place = place_element(item);
+    let placed = place.as_ref().map(local);
     let used: HashMap<NodeId, &str> = [&picked.title, &picked.link, &picked.description, &picked.date, &picked.id]
         .into_iter()
         .flatten()
@@ -393,27 +560,153 @@ fn count_left_out<'a>(item: &Node<'a, '_>, picked: &Picked<'a, '_>, left_out: &m
             seen.insert(name);
         }
     };
+    // Which W3C elements `place` reads: a `geo:Point`, or else the latitude and longitude, a `lon`
+    // only without a populated `long`.
+    let w3c_read = if child(item, "Point").is_some() {
+        &["Point"][..]
+    } else if child_text(item, "long").is_some() {
+        &["lat", "long"]
+    } else {
+        &["lat", "lon"]
+    };
+    let mut first_places: HashSet<&str> = HashSet::new();
     for c in item.children().filter(Node::is_element) {
         let name = local(&c);
+        let own = |a: &str| c.attribute(a).map(str::trim).filter(|v| !v.is_empty());
         // An item inside this one is read as a feature of its own.
         if matches!(name, "item" | "entry") {
             continue;
         }
         if PLACE_ELEMENTS.contains(&name) {
-            let second = placed.is_some_and(|p| name != p && !(p == "point" && GEO_ELEMENTS.contains(&name)));
-            if second && holds_something(&c) {
-                record(Cow::Borrowed(name));
+            // The first element of a kind `place` reads is the one it reads.
+            let first = first_places.insert(name);
+            let reads = placed.map_or(w3c_read.contains(&name), |p| p == name);
+            if reads && first {
+                if holds_something(&c) {
+                    beside_place(&c, at, &mut record);
+                }
+                continue;
+            }
+            if !holds_something(&c) {
+                continue;
+            }
+            if !says_place(&c, at) {
+                record(if reads { Cow::Owned(format!("second {name}")) } else { Cow::Borrowed(name) });
             }
         } else if name == "category" || name == "link" || [TITLE, DESCRIPTION, DATE, ID].iter().any(|f| f.contains(&name)) {
-            if let Some(loss) = field_loss(&c, picked, &used, &categories) {
+            let loss = field_loss(&c, picked, &used, &categories);
+            // Only a link that isn't read is `link` here: what is lost of one that is read has a
+            // name of its own, unless it is text beside its address, which is said as the link too.
+            let link_lost = loss.as_deref() == Some("link");
+            if let Some(loss) = loss {
                 record(loss);
             }
-            let label = c.attribute("label").map(str::trim).filter(|l| !l.is_empty());
-            if name == "category" && !nil(&c) && label.is_some_and(|l| !categories.contains(l)) {
-                record(Cow::Borrowed("category label"));
+            if name == "category" && !nil(&c) {
+                if own("label").is_some_and(|l| !categories.contains(l)) {
+                    record(Cow::Borrowed("category label"));
+                }
+                // Atom's and RSS's names for the vocabulary the category is from.
+                for (attribute, said) in [("scheme", "category scheme"), ("domain", "category domain")] {
+                    if own(attribute).is_some() {
+                        record(Cow::Borrowed(said));
+                    }
+                }
+            }
+            // A link left out is said whole, and its title with it.
+            let is_read = |t: &str| [&picked.title, &picked.link].into_iter().flatten().any(|(_, v)| v == t);
+            if name == "link" && !link_lost && !nil(&c) && own("title").is_some_and(|t| !is_read(t)) {
+                record(Cow::Borrowed("link title"));
             }
         } else if holds_something(&c) {
             record(Cow::Borrowed(name));
+        }
+    }
+}
+
+/// The layers a feed gives, a bit each ([`LossesByLayer`]).
+const POINTS: u8 = 1;
+const LINES: u8 = 2;
+const POLYGONS: u8 = 4;
+
+/// The layer an item whose place can't be read would have been in, by the element [`place`] takes,
+/// or none when that doesn't say.
+fn layer_meant(item: &Node) -> u8 {
+    let Some(place) = place_element(item) else { return POINTS };
+    match local(&place) {
+        "point" => POINTS,
+        "line" => LINES,
+        "polygon" | "box" => POLYGONS,
+        _ => match place.descendants().map(|d| local(&d)).find(|n| matches!(*n, "Point" | "LineString" | "Polygon" | "Envelope")) {
+            Some("Point") => POINTS,
+            Some("LineString") => LINES,
+            Some(_) => POLYGONS,
+            None => 0,
+        },
+    }
+}
+
+/// What is left out of a feed or of some of its layers.
+#[derive(Default)]
+struct FeedLosses {
+    skipped: usize,
+    /// Items with no place at all.
+    without: usize,
+    excess_points: usize,
+    lost_holes: usize,
+    /// Details of items that are kept, left out because this reader doesn't read them.
+    left_out: LeftOut,
+}
+
+impl Losses for FeedLosses {
+    fn add(&mut self, other: &Self) {
+        self.skipped += other.skipped;
+        self.without += other.without;
+        self.excess_points += other.excess_points;
+        self.lost_holes += other.lost_holes;
+        self.left_out.merge_whole(&other.left_out);
+    }
+
+    fn left_out(&mut self) -> &mut LeftOut {
+        &mut self.left_out
+    }
+}
+
+impl FeedLosses {
+    /// Says each loss, counted, in `report`.
+    fn say(&self, name: &str, report: &mut ReadReport) {
+        report.skipped = self.skipped;
+        if self.excess_points > 0 {
+            let (pairs, verb) = if self.excess_points == 1 { ("pair", "was") } else { ("pairs", "were") };
+            report.messages.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedGeometry,
+                format!("{} excess GeoRSS Point coordinate {pairs} {verb} left out", self.excess_points),
+            ));
+        }
+        if self.skipped > 0 {
+            report.messages.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedFeature,
+                format!("{} items had places that couldn't be read", self.skipped),
+            ));
+        }
+        if self.without > 0 {
+            report.messages.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedFeature,
+                format!("{} items have no place and were left out", self.without),
+            ));
+        }
+        if self.lost_holes > 0 {
+            let what = if self.lost_holes == 1 {
+                "1 hole in a polygon was unreadable and left out".to_string()
+            } else {
+                format!("{} holes in polygons were unreadable and left out", self.lost_holes)
+            };
+            report.messages.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedRing, what));
+        }
+        if !self.left_out.is_empty() {
+            report.messages.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedElement,
+                format!("{name}: GeoRSS details this reader doesn't keep were left out: {}", left_out_list(&self.left_out)),
+            ));
         }
     }
 }
@@ -434,69 +727,33 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>>
         Dataset::new(format!("{name} lines"), GeometryType::Polyline, fields()),
         Dataset::new(format!("{name} polygons"), GeometryType::Polygon, fields()),
     ];
-    let mut excess_points = 0usize;
-    let (mut skipped, mut without, mut lost_holes) = (0usize, 0usize, 0usize);
-    // Details of items that are kept, left out because this reader doesn't read them.
-    let mut left_out = LeftOut::new();
+    let mut lost = LossesByLayer::<FeedLosses>::default();
+    let (mut lost_holes, mut excess_points) = (0usize, 0usize);
     for item in root.descendants().filter(|n| n.is_element() && matches!(local(n), "item" | "entry")) {
         match place(&item, &mut lost_holes, &mut excess_points) {
             Ok(Some(g)) => {
-                let i = match g.kind() {
-                    GeometryType::Polyline => 1,
-                    GeometryType::Polygon => 2,
-                    _ => 0,
+                let (i, layer) = match g.kind() {
+                    GeometryType::Polyline => (1, LINES),
+                    GeometryType::Polygon => (2, POLYGONS),
+                    _ => (0, POINTS),
                 };
                 if let Some(ds) = layers.get_mut(i) {
                     let picked = pick(&item);
+                    lost.leave_out(layer, |left_out| count_left_out(&item, &g, &picked, left_out));
                     ds.push_next(Some(g), attrs(&picked));
-                    count_left_out(&item, &picked, &mut left_out);
                 }
             }
-            Ok(None) => without += 1,
-            Err(()) => skipped += 1,
+            Ok(None) => lost.of(0).without += 1,
+            Err(()) => lost.of(layer_meant(&item)).skipped += 1,
         }
     }
-    let mut report = ReadReport { skipped, ..ReadReport::default() };
-    if excess_points > 0 {
-        let (pairs, verb) = if excess_points == 1 { ("pair", "was") } else { ("pairs", "were") };
-        report.messages.push(crate::loss::Note::loss(
-            crate::loss::LossCode::DroppedGeometry,
-            format!("{excess_points} excess GeoRSS Point coordinate {pairs} {verb} left out"),
-        ));
-    }
-    if skipped > 0 {
-        report.messages.push(crate::loss::Note::loss(
-            crate::loss::LossCode::DroppedFeature,
-            format!("{skipped} items had places that couldn't be read"),
-        ));
-    }
-    if without > 0 {
-        report.messages.push(crate::loss::Note::loss(
-            crate::loss::LossCode::DroppedFeature,
-            format!("{without} items have no place and were left out"),
-        ));
-    }
-    if lost_holes > 0 {
-        let what = if lost_holes == 1 {
-            "1 hole in a polygon was unreadable and left out".to_string()
-        } else {
-            format!("{lost_holes} holes in polygons were unreadable and left out")
-        };
-        report.messages.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedRing, what));
-    }
-    if !left_out.is_empty() {
-        report.messages.push(crate::loss::Note::loss(
-            crate::loss::LossCode::DroppedElement,
-            format!("{name}: GeoRSS details this reader doesn't keep were left out: {}", left_out_list(&left_out)),
-        ));
-    }
-    // What the file as a whole said goes with its first layer only.
-    let out: Vec<(Dataset, ReadReport)> = layers
-        .into_iter()
-        .filter(|d| !d.features.is_empty())
-        .enumerate()
-        .map(|(i, d)| (d, if i == 0 { report.clone() } else { ReadReport::default() }))
-        .collect();
+    lost.of(POINTS).excess_points = excess_points;
+    lost.of(POLYGONS).lost_holes = lost_holes;
+    let given: Vec<u8> =
+        [POINTS, LINES, POLYGONS].into_iter().zip(&layers).filter(|(_, d)| !d.features.is_empty()).map(|(layer, _)| layer).collect();
+    let mut out: Vec<(Dataset, ReadReport)> =
+        layers.into_iter().filter(|d| !d.features.is_empty()).map(|d| (d, ReadReport::default())).collect();
+    lost.say(&given, out.iter_mut().map(|(_, report)| report), |losses, report| losses.say(&name, report));
     if out.is_empty() {
         return Err(DataError::Format(format!("{file_name}: no items with a place")));
     }
@@ -506,6 +763,47 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An item whose place can't be read is said with the layer its place was for, by the element
+    /// that gives it, and with every layer when that says nothing.
+    #[test]
+    fn an_unreadable_place_is_said_with_the_layer_it_was_for() {
+        for (place, points, lines, polygons) in [
+            ("<georss:point>x</georss:point>", 1, 0, 0),
+            ("<geo:lat>1</geo:lat>", 1, 0, 0),
+            ("<georss:line>1 2</georss:line>", 0, 1, 0),
+            ("<georss:polygon>1 2</georss:polygon>", 0, 0, 1),
+            ("<georss:box>1 2</georss:box>", 0, 0, 1),
+            ("<georss:where><gml:Point/></georss:where>", 1, 0, 0),
+            ("<georss:where><gml:LineString/></georss:where>", 0, 1, 0),
+            ("<georss:where><gml:Envelope/></georss:where>", 0, 0, 1),
+            ("<georss:where><gml:Curve/></georss:where>", 1, 1, 1),
+        ] {
+            let xml = format!(
+                r#"<rss xmlns:georss="http://www.georss.org/georss" xmlns:gml="http://www.opengis.net/gml" xmlns:geo="http://www.w3.org/2003/01/geo/wgs84_pos#"><channel>
+<item><georss:point>1 2</georss:point></item><item><georss:line>1 2 3 4</georss:line></item><item><georss:polygon>1 2 3 4 5 6 1 2</georss:polygon></item>
+<item>{place}</item></channel></rss>"#
+            );
+            let layers = read("a.rss", xml.as_bytes()).unwrap();
+            assert_eq!(layers.iter().map(|(_, r)| r.skipped).collect::<Vec<_>>(), [1, 0, 0], "{place}");
+            let alone: Vec<_> = layers.iter().map(|(_, r)| r.alone.as_ref().unwrap().skipped).collect();
+            assert_eq!(alone, [points, lines, polygons], "{place}");
+        }
+    }
+
+    /// A feed with nothing left out says nothing, on any of its layers.
+    #[test]
+    fn a_clean_feed_of_several_layers_says_nothing() {
+        let xml = br#"<rss xmlns:georss="http://www.georss.org/georss"><channel>
+<item><georss:point>1 2</georss:point></item><item><georss:line>1 2 3 4</georss:line></item></channel></rss>"#;
+        let layers = read("a.rss", xml).unwrap();
+        assert_eq!(layers.len(), 2);
+        for (ds, report) in &layers {
+            let alone = report.alone.as_ref().unwrap();
+            assert!(report.messages.is_empty() && alone.messages.is_empty(), "{}: {report:?}", ds.name);
+            assert_eq!((report.skipped, alone.skipped), (0, 0), "{}", ds.name);
+        }
+    }
 
     #[test]
     fn xml_loss_excess_point_pairs_are_counted() {
@@ -704,7 +1002,7 @@ mod tests {
     /// What a one-item feed's feature holds, and what its notice lists (empty without a notice).
     fn one(body: &str) -> (Vec<Value>, String) {
         let xml = format!(
-            r#"<rss xmlns:georss="http://www.georss.org/georss" xmlns:media="http://search.yahoo.com/mrss/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><channel><item>{body}<georss:point>45 -110</georss:point></item></channel></rss>"#
+            r#"<rss xmlns:georss="http://www.georss.org/georss" xmlns:geo="http://www.w3.org/2003/01/geo/wgs84_pos#" xmlns:media="http://search.yahoo.com/mrss/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><channel><item>{body}<georss:point>45 -110</georss:point></item></channel></rss>"#
         );
         let (layer, report) = read("f.rss", xml.as_bytes()).unwrap().remove(0);
         let mut said = String::new();
@@ -738,6 +1036,87 @@ mod tests {
         check(3, &[("<pubDate/><pubDate>2026</pubDate>", "2026", "")]);
         check(4, &[("<guid/><guid>urn:1</guid>", "urn:1", "")]);
         check(5, &[(r#"<category term="">Flood</category>"#, "Flood", "")]);
+    }
+
+    /// What the element a place is read from holds beside it is said too (#5874): an altitude or another
+    /// coordinate in a `geo:Point`, another geometry in a `where`. The same place again isn't, nor is
+    /// a part of the geometry read, whose lost holes are counted as holes.
+    #[test]
+    fn details_inside_the_place_read_are_said() {
+        use crate::loss::LossCode;
+        let said = |place: &str| -> Vec<(Option<LossCode>, String)> {
+            let xml = format!(
+                r#"<rss xmlns:georss="g" xmlns:gml="m" xmlns:geo="w" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><channel><item><title>t</title>{place}</item></channel></rss>"#
+            );
+            let layers = read("w.rss", xml.as_bytes()).unwrap();
+            let lead = "w: GeoRSS details this reader doesn't keep were left out: ";
+            layers[0].1.messages.iter().map(|m| (m.loss, m.as_str().strip_prefix(lead).unwrap_or(m.as_str()).to_string())).collect()
+        };
+        let point = |inside: &str| said(&format!("<geo:Point><geo:lat>45</geo:lat><geo:long>-110</geo:long>{inside}</geo:Point>"));
+        assert_eq!(point("<geo:alt>9</geo:alt>"), [(Some(LossCode::DroppedElement), "alt inside Point on 1 item".into())]);
+        assert_eq!(point("<geo:lat>46</geo:lat>"), [(Some(LossCode::DroppedElement), "second lat inside Point on 1 item".into())]);
+        assert_eq!(point("<geo:lon>-111</geo:lon>"), [(Some(LossCode::DroppedElement), "second lon inside Point on 1 item".into())]);
+        assert_eq!(point("stray"), [(Some(LossCode::DroppedElement), "text inside Point on 1 item".into())]);
+        // the pairs past the first are said once, as before
+        let pairs = said("<geo:Point><geo:lat>1 2</geo:lat><geo:long>3 4</geo:long></geo:Point>");
+        assert!(pairs.len() == 1 && pairs[0].0 == Some(LossCode::DroppedGeometry) && !pairs[0].1.contains("inside Point"), "{pairs:?}");
+        // an element that says it is nil loses nothing
+        let nil = said(r#"<geo:Point xsi:nil="true"><geo:lat>45</geo:lat><geo:long>-110</geo:long><geo:alt>9</geo:alt></geo:Point>"#);
+        assert!(nil.is_empty(), "{nil:?}");
+        for clean in ["", " ", "<geo:alt/>", "<geo:lat>45.0</geo:lat>", "<geo:lon>-110</geo:lon>"] {
+            assert!(point(clean).is_empty(), "{clean}: {:?}", point(clean));
+        }
+
+        let inside = |gml: &str| said(&format!("<georss:where>{gml}</georss:where>"));
+        let at = |pos: &str| format!("<gml:Point><gml:pos>{pos}</gml:pos></gml:Point>");
+        let line = "<gml:LineString><gml:posList>1 1 2 2</gml:posList></gml:LineString>";
+        let hole =
+            |posts: &str| format!("<gml:interior><gml:LinearRing><gml:posList>{posts}</gml:posList></gml:LinearRing></gml:interior>");
+        let polygon = |hole: &str| {
+            format!(
+                "<gml:Polygon><gml:exterior><gml:LinearRing><gml:posList>0 0 0 4 4 4 0 0</gml:posList></gml:LinearRing></gml:exterior>{hole}</gml:Polygon>"
+            )
+        };
+        assert_eq!(
+            inside(&(at("45 -110") + &at("46 -111"))),
+            [(Some(LossCode::DroppedElement), "second Point inside where on 1 item".into())]
+        );
+        assert_eq!(inside(&(at("45 -110") + line)), [(Some(LossCode::DroppedElement), "second LineString inside where on 1 item".into())]);
+        assert_eq!(
+            inside(&(at("45 -110") + "<gml:name>Paris</gml:name>")),
+            [(Some(LossCode::DroppedElement), "name inside where on 1 item".into())]
+        );
+        assert_eq!(inside(&(at("45 -110") + "stray")), [(Some(LossCode::DroppedElement), "text inside where on 1 item".into())]);
+        assert_eq!(
+            inside(&polygon(&hole("1 x"))),
+            [(Some(LossCode::DroppedRing), "1 hole in a polygon was unreadable and left out".into())]
+        );
+        for clean in [
+            at("45 -110"),
+            at("45 -110") + " ",
+            at("45 -110") + &at("45.0 -110"),
+            at("45 -110") + "<gml:Point/>",
+            at("45 -110") + "<gml:name/>",
+            format!("<gml:MultiPoint><gml:pointMember>{}</gml:pointMember></gml:MultiPoint>", at("45 -110")),
+            at("45 -110") + &format!(r#"<wrapper xsi:nil="true">{}</wrapper>"#, at("46 -111")),
+            at("45 -110") + &format!("<item><title>in</title><georss:where>{}</georss:where></item>", at("46 -111")),
+            polygon(&hole("1 1 1 2 2 2 1 1")),
+        ] {
+            assert!(inside(&clean).is_empty(), "{clean}: {:?}", inside(&clean));
+        }
+
+        // Simple GeoRSS places report populated child elements and stay silent on empty or nil ones.
+        assert_eq!(
+            said(r#"<georss:point>45 -71<georss:elev unit="m"/></georss:point>"#),
+            [(Some(LossCode::DroppedElement), "elev inside point on 1 item".into())]
+        );
+        for clean in [
+            "<georss:point>45 -71</georss:point>",
+            "<georss:point>45 -71<georss:elev/></georss:point>",
+            r#"<georss:point>45 -71<georss:elev xsi:nil="true" unit="m"/></georss:point>"#,
+        ] {
+            assert!(said(clean).is_empty(), "{clean}: {:?}", said(clean));
+        }
     }
 
     #[test]
@@ -823,6 +1202,124 @@ mod tests {
     }
 
     #[test]
+    fn a_categorys_vocabulary_is_said() {
+        check(
+            5,
+            &[
+                (r#"<category term="eq" scheme="https://x.org/kinds"/>"#, "eq", "category scheme on 1 item"),
+                (r#"<category domain="https://x.org/kinds">eq</category>"#, "eq", "category domain on 1 item"),
+                (r#"<category term="eq" scheme=" "/>"#, "eq", ""),
+                (r#"<category xsi:nil="true" scheme="https://x.org/kinds"/>"#, "", ""),
+            ],
+        );
+    }
+
+    #[test]
+    fn an_itunes_category_is_said() {
+        let podcast = |body: &str| format!(r#"<x:category xmlns:x="http://www.itunes.com/dtds/podcast-1.0.dtd" {body}"#);
+        check(
+            5,
+            &[
+                (&podcast(r#"text="Science"/>"#), "", "category on 1 item"),
+                (
+                    &podcast(r#"text="Science"><x:category text="Earth"/></x:category><category>Science</category>"#),
+                    "Science",
+                    "category on 1 item",
+                ),
+                (&podcast(r#"text="Science"/><category>Science</category>"#), "Science", ""),
+                (&podcast(r#"text=" "/>"#), "", ""),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_links_title_is_said_and_hints_are_not() {
+        check(
+            1,
+            &[
+                (r#"<link href="https://x.org/a" title="Report"/>"#, "https://x.org/a", "link title on 1 item"),
+                (r#"<title>Report</title><link href="https://x.org/a" title="Report"/>"#, "https://x.org/a", ""),
+                (r#"<link href="https://x.org/a"/><link href="https://x.org/b" title="Data"/>"#, "https://x.org/a", "link on 1 item"),
+                (r#"<link href="https://x.org/a" type="text/html" hreflang="en" length="10"/>"#, "https://x.org/a", ""),
+                (r#"<link>https://x.org/a</link><guid isPermaLink="false">1</guid>"#, "https://x.org/a", ""),
+            ],
+        );
+    }
+
+    /// `one` puts a point after the body, so a point in the body is the one read.
+    #[test]
+    fn a_second_place_of_the_same_kind_is_said() {
+        let said = |body: &str| one(body).1;
+        assert_eq!(said("<georss:point>46 -111</georss:point>"), "second point on 1 item");
+        for same in ["45 -110", " 45.0,-110 ", "45 -110</georss:point><georss:point>"] {
+            assert_eq!(said(&format!("<georss:point>{same}</georss:point>")), "", "{same}");
+        }
+        let w3c = |body: &str| {
+            let xml = format!(r#"<rss xmlns:geo="http://www.w3.org/2003/01/geo/wgs84_pos#"><channel><item>{body}</item></channel></rss>"#);
+            read("w.rss", xml.as_bytes()).unwrap()[0].1.messages.texts().map(str::to_string).collect::<Vec<_>>()
+        };
+        let at = |lat: f64| format!("<geo:Point><geo:lat>{lat}</geo:lat> <geo:long>-110</geo:long></geo:Point>");
+        assert_eq!(w3c(&(at(45.0) + &at(46.0))), ["w: GeoRSS details this reader doesn't keep were left out: second Point on 1 item"]);
+        assert!(w3c(&(at(45.0) + &at(45.0))).is_empty());
+        // Two elements side by side, whose text would run together.
+        let point = |lat: &str, long: &str| format!("<geo:Point><geo:lat>{lat}</geo:lat><geo:long>{long}</geo:long></geo:Point>");
+        let lat = |lat: &str| format!("<geo:lat>{lat}</geo:lat>");
+        for (item, lost) in [
+            (point("45", "-110") + &point("45.0", "-110"), ""),
+            (point("1", "23") + &point("12", "3"), "second Point on 1 item"),
+            (point("45", "-110") + &lat("45.0"), ""),
+            (point("45", "-110") + &lat("46"), "lat on 1 item"),
+            (lat("45") + "<geo:long>-110</geo:long>" + &lat("45.0"), ""),
+            (lat("45") + "<geo:long>-110</geo:long>" + &lat("46"), "second lat on 1 item"),
+            // An empty `long` falls back to `lon`, so a second `lon` is `second lon`.
+            (lat("45") + "<geo:long/><geo:lon>-110</geo:lon><geo:lon>-111</geo:lon>", "second lon on 1 item"),
+            // A comment inside a number, and an empty `long` before a `lon`, as the reader reads them.
+            (point("45", "-110") + &point("4<!--x-->5", "-110"), ""),
+            (point("45", "-110") + &point("45", "</geo:long><geo:lon>-110</geo:lon><geo:long>"), ""),
+            (point("45", "-110") + &point("45", "-110</geo:long><geo:lon>-110.0</geo:lon><geo:long>"), ""),
+            (point("45", "-110") + &point("45", "-110</geo:long><geo:lon>-111</geo:lon><geo:long>"), "second Point on 1 item"),
+            (point("45", "-110") + &point("45", "-110</geo:long><geo:lat>46</geo:lat><geo:long>"), "second Point on 1 item"),
+            (point("45", "-110") + &point("45", "-110</geo:long><geo:alt>9</geo:alt><geo:long>"), "second Point on 1 item"),
+        ] {
+            assert_eq!(
+                w3c(&item).join("").trim_start_matches("w: GeoRSS details this reader doesn't keep were left out: "),
+                lost,
+                "{item}"
+            );
+        }
+        let gml = |kind: &str, at: &str| {
+            format!("<georss:where><g:{kind} xmlns:g='http://www.opengis.net/gml'><g:pos>{at}</g:pos></g:{kind}></georss:where>")
+        };
+        // Beside the point that is read, other elements say it once more or a place of their own.
+        for (beside, lost) in [
+            (point("45.0", "-110"), ""),
+            (lat("45") + "<geo:lon>-110.0</geo:lon>", ""),
+            (lat("46") + "<geo:long>-110</geo:long>", "lat on 1 item"),
+            (point("46", "-110"), "Point on 1 item"),
+            (gml("Point", "45 -110"), ""),
+            (gml("Point", "45 -110 46 -110"), "where on 1 item"),
+            (gml("Point", "45 -110").replace("<g:pos>", "<g:name>Home</g:name><g:pos>"), ""),
+            (
+                "<georss:where><g:Point xmlns:g='http://www.opengis.net/gml'><g:pos>45 -110</g:pos></g:Point>\
+                 <g:Point xmlns:g='http://www.opengis.net/gml'><g:pos>46 -111</g:pos></g:Point></georss:where>"
+                    .to_string(),
+                "where on 1 item",
+            ),
+            (gml("Point", "45 -110").replace("</g:pos>", "</g:pos><g:pos>46 -111</g:pos>"), "where on 1 item"),
+        ] {
+            assert_eq!(said(&beside), lost, "{beside}");
+        }
+        let wheres = |second: String| {
+            let xml = format!(
+                r#"<rss xmlns:georss="http://www.georss.org/georss"><channel><item>{}{second}</item></channel></rss>"#,
+                gml("Point", "45 -110")
+            );
+            read("g.rss", xml.as_bytes()).unwrap()[0].1.messages.len()
+        };
+        assert_eq!([wheres(gml("Point", "45 -110")), wheres(gml("Point", "46 -110")), wheres(gml("LineString", "45 -110"))], [0, 1, 1]);
+    }
+
+    #[test]
     fn addresses_inside_read_text_are_said() {
         let inside = "addresses inside summary on 1 item";
         check(
@@ -894,6 +1391,24 @@ mod tests {
         let tail = format!("at least {} more kinds (from first {cap} tracked)", cap - 6 + 1);
         assert!(got.contains("t0000 on 1 item"), "{got}");
         assert!(got.ends_with(&tail), "{got}");
+    }
+
+    /// The whole feed counts a detail its polygon had first on the points too, though they have as
+    /// many kinds of their own as are tracked before it.
+    #[test]
+    fn the_whole_feed_counts_a_detail_past_one_layers_cap() {
+        let item = |place: &str, detail: &str| format!("<item>{place}<{detail}>1</{detail}></item>");
+        let point = "<georss:point>45 -110</georss:point>";
+        let mut items = item("<georss:polygon>45 -110 46 -110 46 -111 45 -110</georss:polygon>", "elev");
+        items.extend((0..crate::xml::MAX_LEFT_OUT_KINDS).map(|i| item(point, &format!("t{i:04}"))));
+        items.push_str(&item(point, "elev").repeat(2));
+        let feed = format!(r#"<rss xmlns:georss="http://www.georss.org/georss"><channel>{items}</channel></rss>"#);
+        let layers = read("x.rss", feed.as_bytes()).unwrap();
+        assert_eq!(layers.len(), 2);
+        let said = |r: &ReadReport| r.messages.texts().find(|t| t.contains("left out")).unwrap().to_string();
+        assert!(said(&layers[0].1).contains("elev on 3 items"), "{}", said(&layers[0].1));
+        let polygons = said(layers[1].1.alone.as_ref().unwrap());
+        assert!(polygons.ends_with("elev on 1 item"), "{polygons}");
     }
 
     #[test]

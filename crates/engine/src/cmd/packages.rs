@@ -72,7 +72,7 @@ fn key(p: &Value) -> String {
 
 /// The packages folder for `s`, or why there is none.
 fn folder(s: &Session, path: &str) -> Result<PathBuf, String> {
-    s.packages_folder().ok_or_else(|| {
+    s.packages_folder_for(path).ok_or_else(|| {
         format!(
             "{path}: there is no folder to unpack packages to (no documents folder); name one with {}",
             rustgis_data::dirs::PACKAGES_ENV
@@ -106,9 +106,15 @@ fn layers_of(dataset: &Path, p: &Value) -> Result<Listed, String> {
     if rustgis_data::raster::is_gpkg_name(&dataset.to_string_lossy())
         && let Ok(whole) = super::layer::gpkg_whole_tables(dataset)
     {
-        let brought: std::collections::HashSet<String> =
-            whole.features.iter().chain(whole.rasters.iter().map(|(name, _)| name)).map(|n| n.to_ascii_lowercase()).collect();
-        let names = whole.features.into_iter().chain(whole.rasters.into_iter().map(|(name, _)| name)).chain(whole.skipped).collect();
+        let brought: std::collections::HashSet<String> = whole
+            .features
+            .iter()
+            .chain(whole.rasters.iter().map(|(name, _)| name))
+            .chain(&whole.tables)
+            .map(|n| n.to_ascii_lowercase())
+            .collect();
+        let rasters = whole.rasters.into_iter().map(|(name, _)| name);
+        let names = whole.features.into_iter().chain(rasters).chain(whole.tables).chain(whole.skipped).chain(whole.hidden).collect();
         return Ok(Listed { names: Some(names), whole: brought });
     }
     // A geodatabase's tables, and a network dataset's internal ones, which aren't listed but
@@ -486,25 +492,57 @@ fn planned() -> u64 {
     memory::share(memory::physical(), memory::held(), memory::available()).unwrap_or(floor)
 }
 
-/// What a file not measured takes once read, in tenths of its size on disk: 4 times, a generous
-/// guess kept for a File Geodatabase's files, rasters, compressed files and any format not listed
-/// in [`read_tenths`] (#4648). A package refused that would fit can still be added a dataset at a
-/// time.
+/// What a file not measured takes once read, in tenths of its size on disk: 4 times, a guess kept
+/// for any format [`read_tenths`] doesn't list, such as another raster format or a zip (#4648). A
+/// package refused that would fit can still be added a dataset at a time.
 const UNMEASURED_TENTHS: u64 = 40;
 
-/// What a file of `len` bytes at `path` is estimated to take once read: `len` times
-/// [`read_tenths`] over ten, saturating.
+/// Whether `path` lies directly inside a File Geodatabase (`.gdb`) folder.
+fn in_geodatabase(path: &Path) -> bool {
+    path.parent().and_then(Path::extension).is_some_and(|e| e.eq_ignore_ascii_case("gdb"))
+}
+
+/// Whether `path` is named as a GeoTIFF (`.tif` or `.tiff`, in any case).
+fn is_geotiff(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff"))
+}
+
+/// What a file of `len` bytes at `path` is estimated to take once read: for a GeoTIFF outside a
+/// geodatabase whose header reads, [`rustgis_data::raster::geotiff::peak_read_bytes`] (the decoded
+/// `f32` bands plus the larger of the live chunk buffer and any rotated north-up grid) times 1.2
+/// for allocator and reader overhead (measured as 1.04x on uncompressed 3-band bytes and 1.12x on
+/// uncompressed float32, and applied as an assumption for compressed GeoTIFFs as well); otherwise
+/// `len` times [`read_tenths`] over ten, saturating.
 fn read_estimate(path: &Path, len: u64) -> u64 {
+    if !in_geodatabase(path)
+        && is_geotiff(path)
+        && let Some(peak) = rustgis_data::provenance::open(path)
+            .ok()
+            .and_then(|file| rustgis_data::raster::geotiff::peak_read_bytes(std::io::BufReader::new(file)))
+            .filter(|&n| n > 0)
+    {
+        return peak.saturating_mul(12) / 10;
+    }
     len.saturating_mul(read_tenths(path)) / 10
 }
 
-/// What the file at `path` takes once read, in tenths of its size on disk, from its extension.
-/// Measured with `cargo xtask memory --formats` (the peak of reading the file alone in the command
-/// line, over an idle process's, over the file's size): the highest of a wide table (60,000 rows of
-/// 60 fields) and a narrow one (90,000 bare points), rounded up to 0.5. Measured on Linux with the
-/// dev build of `rustgis-cli`; two runs of the wide table agreed within 0.03. The numbers are not
-/// checked by a test, so a change to them is a re-measurement.
+/// What the file at `path` takes once read, in tenths of its size on disk, from its extension, or
+/// for a File Geodatabase's files from the folder they are in. Measured with
+/// `cargo xtask memory --formats` (the peak of reading a dataset alone in the command line, over an
+/// idle process's, over its size): the highest of a wide table (60,000 rows of 60 fields) and a
+/// narrow one (90,000 bare points; 900,000 for a geodatabase), rounded up to 0.5. For GeoTIFF,
+/// [`read_estimate`] sizes readable files from their header's decoded pixel bytes and falls back to
+/// this uncompressed figure (the highest of three bands of bytes and one of floats, each 8,000
+/// pixels square) when a header can't be read. The geodatabases measured are the ones that command
+/// writes: points without the indexes ArcGIS adds, no lines, polygons or rasters. Measured on Linux
+/// with the dev build of `rustgis-cli`. No test measures them again, so a change to them is a
+/// re-measurement.
 fn read_tenths(path: &Path) -> u64 {
+    // Whatever its files are named, a geodatabase was measured as the whole folder on point
+    // classes; lines, polygons and rasters inside it share this 5x figure.
+    if in_geodatabase(path) {
+        return 50;
+    }
     match path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).as_deref() {
         Some("csv") => 155,
         Some("geojson") => 35,
@@ -513,12 +551,13 @@ fn read_tenths(path: &Path) -> u64 {
         Some("fgb") => 35,
         Some("parquet" | "geoparquet") => 145,
         Some("kml") => 110,
+        Some("tif" | "tiff") => 45,
         _ => UNMEASURED_TENTHS,
     }
 }
 
 /// The bytes the datasets at `paths` take on disk, each file counted once, and what they are
-/// estimated to take once read ([`read_tenths`] of each file): a folder's files (a geodatabase's),
+/// estimated to take once read ([`read_estimate`] of each file): a folder's files (a geodatabase's),
 /// or a file with its companions beside it (such as a Shapefile's `.dbf`). Each folder is listed
 /// at most once; Cancel is looked at between them.
 fn read_sizes(paths: &[&Path]) -> Result<(u64, u64), String> {
@@ -526,8 +565,9 @@ fn read_sizes(paths: &[&Path]) -> Result<(u64, u64), String> {
     let mut counted: HashSet<PathBuf> = HashSet::new();
     let (mut total, mut estimated) = (0u64, 0u64);
     let mut add = |path: PathBuf, len: u64| {
-        let each = read_estimate(&path, len);
-        if counted.insert(path) {
+        if !counted.contains(&path) {
+            let each = read_estimate(&path, len);
+            counted.insert(path);
             total = total.saturating_add(len);
             estimated = estimated.saturating_add(each);
         }
@@ -649,7 +689,9 @@ pub(crate) fn ahead(s: &Session, p: &Value, preview: bool) -> Option<super::read
                 // looked at row by row.
                 if let Some(gdb) = ps(&member.params, "path").filter(|path| rustgis_data::filegdb::is_geodatabase(Path::new(path))) {
                     let layer = ps(&member.params, "layer").map(str::trim).filter(|l| !l.is_empty());
-                    member.geodatabase = Some(rustgis_data::filegdb::read_dir(Path::new(gdb), layer));
+                    let read = rustgis_data::filegdb::read_dir(Path::new(gdb), layer);
+                    super::missing_codes::look_through(read.iter().flat_map(|read| &read.layers));
+                    member.geodatabase = Some(read);
                 }
             }
             Ok(opened)
@@ -679,6 +721,7 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
     let mut added = Vec::new();
     // Every layer added, with its map: a dataset can land on another than the one before it.
     let mut landed = Vec::new();
+    let maps_before = s.project.maps.len();
     let mut failed: Vec<(String, String)> = unresolved.into_iter().map(|(name, why)| (name, why.unwrap_or_default())).collect();
     for Member { item, params, ready, geodatabase } in members {
         let add = |s: &mut Session| match (geodatabase, ps(&params, "path")) {
@@ -726,6 +769,7 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
         };
         s.notify_loss(rustgis_data::loss::LossCode::DroppedFeature, text.into());
     }
+    super::layer::frame_made_maps(s, maps_before, None);
     // Layer ids are each map's (#1971): those on the map in view are `layers`, the rest named by map.
     let (layers, elsewhere) = super::layer::layers_by_view(s, &landed);
     let mut out = json!({
@@ -1081,6 +1125,27 @@ mod tests {
             "{:?}",
             s.notices_since(mark)
         );
+    }
+
+    /// A package whose folder was chosen for it unpacks there; once the choice is taken away, it
+    /// unpacks to the packages folder again (#5086).
+    #[test]
+    fn a_package_unpacks_into_the_folder_chosen_for_it() {
+        let dir = scratch("package-chosen");
+        let path = package(&dir).display().to_string();
+        let (packages, chosen) = (dir.join("Packages"), dir.join("Chosen"));
+        let mut s = Session::new(crate::Project::default());
+        s.set_packages_folder(Some(packages.clone()));
+        s.set_package_folder_for(&path, Some(chosen.clone()));
+        let p = json!({"path": path});
+        s.run("info.fileLayers", &p).unwrap();
+        s.run("layer.addData", &p).unwrap();
+        assert!(chosen.join("T/p30/towns.geojson").is_file());
+        assert!(!packages.exists(), "nothing went to the packages folder");
+        s.set_package_folder_for(&path, None);
+        s.run("layer.addData", &p).unwrap();
+        assert!(packages.join("T/p30/towns.geojson").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A package of `files` (name, bytes), written to `dir`.
@@ -1565,6 +1630,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A GeoPackage's `layer_styles` is excluded from a whole-file add (`whole`) but stays in
+    /// `names` so explicit package selection (`p30/data.gpkg/layer_styles`) resolves it (#6072).
+    #[test]
+    fn package_geopackage_resolves_layer_styles_by_name() {
+        let dir = std::env::temp_dir().join(format!("rustgis-package-layer-styles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("data.gpkg");
+        let towns = br#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"n":1},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#;
+        let dataset = rustgis_data::io::read_bytes("towns.geojson", towns).unwrap().0;
+        rustgis_data::source::gpkg::write(&dataset, &file).unwrap();
+        rusqlite::Connection::open(&file)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE layer_styles (id INTEGER PRIMARY KEY, f_table_name TEXT);
+                 INSERT INTO layer_styles VALUES (1, 'towns');
+                 INSERT INTO gpkg_contents (table_name, data_type) VALUES ('layer_styles', 'attributes');",
+            )
+            .unwrap();
+        let listed = layers_of(&file, &json!({})).unwrap();
+        let names = listed.names.expect("GeoPackage names");
+        assert!(names.iter().any(|n| n.eq_ignore_ascii_case("layer_styles")), "{names:?}");
+        assert!(!listed.whole.contains("layer_styles"), "{:?}", listed.whole);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A package of two files of `ext` and `rows` rows, `X.mpkx` in `dir`, and the bytes they
     /// take on disk once unpacked.
     fn package_of_two(dir: &Path, ext: &str, rows: usize) -> (PathBuf, u64) {
@@ -1639,10 +1730,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rustgis-package-unmeasured-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("empty.gdb")).unwrap();
-        std::fs::write(dir.join("a.tif"), vec![0u8; 1000]).unwrap();
+        std::fs::write(dir.join("a.img"), vec![0u8; 1000]).unwrap();
         std::fs::write(dir.join("b.geojson"), vec![0u8; 1000]).unwrap();
-        let (tif, geojson, empty) = (dir.join("a.tif"), dir.join("b.geojson"), dir.join("empty.gdb"));
-        assert_eq!(read_sizes(&[&tif]).unwrap(), (1000, 4000), "a raster is not measured");
+        let (img, geojson, empty) = (dir.join("a.img"), dir.join("b.geojson"), dir.join("empty.gdb"));
+        assert_eq!(read_sizes(&[&img]).unwrap(), (1000, 4000), "a raster other than GeoTIFF is not measured");
         assert_eq!(read_sizes(&[&empty]).unwrap(), (0, 0));
         let (disk, estimate) = read_sizes(&[&geojson]).unwrap();
         assert_eq!(disk, 1000);
@@ -1653,6 +1744,49 @@ mod tests {
         // A hostile length saturates rather than overflowing.
         assert_eq!(read_estimate(Path::new("a.csv"), u64::MAX), u64::MAX / 10);
         assert_eq!(read_estimate(Path::new("a.csv"), 0), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A geodatabase's files and a GeoTIFF are sized by what they were measured to take, not the
+    /// 4 times of what isn't measured (#5088): 5 and 4.5 times their size.
+    #[test]
+    fn a_geodatabase_and_a_geotiff_are_sized_by_their_measured_memory() {
+        let dir = scratch("package-gdb-tif-sizes");
+        for folder in ["d.gdb", "D2.GDB", "plain"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+            std::fs::write(dir.join(folder).join("a00000001.gdbtable"), vec![0u8; 1000]).unwrap();
+        }
+        for name in ["a.tif", "b.TIFF"] {
+            std::fs::write(dir.join(name), vec![0u8; 1000]).unwrap();
+        }
+        assert_eq!(read_sizes(&[&dir.join("d.gdb")]).unwrap(), (1000, 5000));
+        assert_eq!(read_sizes(&[&dir.join("D2.GDB")]).unwrap(), (1000, 5000), "in any case");
+        assert_eq!(read_sizes(&[&dir.join("plain")]).unwrap(), (1000, 4000), "the same file outside a geodatabase");
+        assert_eq!(read_sizes(&[&dir.join("a.tif")]).unwrap(), (1000, 4500));
+        assert_eq!(read_sizes(&[&dir.join("b.TIFF")]).unwrap(), (1000, 4500));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A compressed GeoTIFF is sized from its header's decoded pixels rather than its small
+    /// compressed file on disk, so a high-ratio raster cannot slip past the package budget.
+    #[test]
+    fn a_compressed_geotiff_is_sized_from_its_decoded_pixels() {
+        use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+
+        let dir = scratch("package-compressed-geotiff");
+        let transform = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.001, pixel_height: -0.001 };
+        let wgs84 = Crs::from_epsg(4326).unwrap();
+        let raster = Raster::new("flat", 512, 512, vec![vec![42.0; 512 * 512]], transform, wgs84, None, ColorHint::Gray, "UInt8").unwrap();
+        let bytes = geotiff::write(&raster, 0).unwrap();
+        let tif = dir.join("compressed.tif");
+        std::fs::write(&tif, &bytes).unwrap();
+        let (disk, estimate) = read_sizes(&[&tif]).unwrap();
+        assert_eq!(disk, bytes.len() as u64);
+        assert!(disk < 10_000, "Deflate should compress a constant 512x512 raster well below 10 KB: {disk}");
+        let peak = geotiff::peak_read_bytes(std::io::Cursor::new(&bytes)).unwrap();
+        assert!(peak >= 512 * 512 * 4, "peak covers at least the decoded f32 band: {peak}");
+        assert_eq!(estimate, peak * 12 / 10, "sized from peak_read_bytes with 1.2x overhead, not 4.5x compressed disk size");
+        assert!(estimate > disk * 100, "compressed disk multiplier would drastically under-estimate");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

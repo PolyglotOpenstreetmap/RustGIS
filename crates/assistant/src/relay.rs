@@ -85,8 +85,9 @@ const MAX_PREAUTH_CONNECTIONS: usize = 4;
 const MAX_QUEUE: usize = 64;
 /// How long a new connection may take to send its attach.
 const PREAUTH_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long an attached client may stay silent before the relay closes it.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long an attached client may stay silent before the relay closes it. `rustgis-cli mcp
+/// --attach` sends an empty line well within it.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long a reply may take to be written to a client.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a request waits for the app to run it; after that it is cancelled.
@@ -157,6 +158,8 @@ struct Shared {
     next_id: AtomicU64,
     /// Connections that have not attached yet.
     preauth: AtomicUsize,
+    /// [`IDLE_TIMEOUT`] in milliseconds, unless a test shortened it.
+    idle_ms: AtomicU64,
     /// Authenticated connections.
     attached: AtomicUsize,
     /// What the attached clients call themselves (MCP's `clientInfo.name`), by connection id.
@@ -193,6 +196,8 @@ struct Shared {
     run_id: String,
     /// The port of MCP over HTTP beside the relay, while it runs ([`Relay::serve_http`]).
     http_port: Mutex<Option<u16>>,
+    /// The HTTP listener's thread, which holds the port until it ends.
+    http_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Each agent (by the token it attached with): its name in the undo history and the layer
     /// it last made active, kept apart from the user's selection.
     agents: Mutex<HashMap<String, AgentState>>,
@@ -242,6 +247,9 @@ struct Archive {
     /// The project and selected map at this pause, after the preceding batch segment ran.
     opened: u64,
     map: u64,
+    /// The user's active layer and the agent's as its command began to land
+    /// ([`Relay::begin_archive_landing`]), to be left again once it has ([`Relay::leave_agent`]).
+    entered: Option<(Option<u32>, Option<u32>)>,
 }
 
 impl Shared {
@@ -538,11 +546,11 @@ pub(crate) fn private_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-/// A fresh token for one relay run: 16 bytes from the operating system's random source, as 32
-/// hex characters.
-fn random_token() -> Result<String, String> {
+/// A new token no one can guess: 16 bytes from the operating system's random source, as 32 hex
+/// characters. For one relay run, and for a JupyterLab the app starts.
+pub fn random_token() -> Result<String, String> {
     let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).map_err(|e| format!("the MCP relay could not read the operating system's random source: {e}"))?;
+    getrandom::fill(&mut bytes).map_err(|e| format!("could not read the operating system's random source: {e}"))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -640,6 +648,7 @@ impl Relay {
             streams: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(0),
             preauth: AtomicUsize::new(0),
+            idle_ms: AtomicU64::new(IDLE_TIMEOUT.as_secs() * 1000),
             attached: AtomicUsize::new(0),
             clients: Mutex::new(BTreeMap::new()),
             reply_wait,
@@ -657,6 +666,7 @@ impl Relay {
             grant_ids: AtomicU64::new(0),
             run_id: random_token()?.chars().take(8).collect(),
             http_port: Mutex::new(None),
+            http_thread: Mutex::new(None),
             agents: Mutex::new(HashMap::new()),
             screen: AtomicBool::new(false),
             shot: Mutex::new(None),
@@ -674,6 +684,13 @@ impl Relay {
     /// The port the listener is on (what `start(0)` chose).
     pub fn port(&self) -> u16 {
         self.owner.port
+    }
+
+    /// Shortens [`IDLE_TIMEOUT`] for this relay, so a test can outlast it.
+    #[doc(hidden)]
+    pub fn set_idle_timeout(&self, idle: Duration) {
+        let idle = idle.min(IDLE_TIMEOUT);
+        self.owner.shared.idle_ms.store(u64::try_from(idle.as_millis()).unwrap_or(IDLE_TIMEOUT.as_secs() * 1000), SeqCst);
     }
 
     /// Whether the listener is still running (false after [`Relay::stop`] or the last owner's drop).
@@ -777,7 +794,7 @@ impl Relay {
         let scope = shot.scope;
         let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             s.finish_deferred(shot.completion, |s| match shot_png {
-                Ok(png) => crate::mcp::snapshot_result_checked(s, &png, "screen", settled, &shot.args, None, &scope),
+                Ok(png) => crate::mcp::snapshot_result_checked(s, &png, "screen", settled, &shot.args, None, Default::default(), &scope),
                 Err(why) => crate::mcp::render_snapshot_checked(s, &shot.args, Some(&why), &scope),
             })?
         }))
@@ -798,9 +815,18 @@ impl Relay {
     }
 
     /// Starts the reply's change report at the moment the admitted command actually runs (or is
-    /// known never to run), so work the queue ran meanwhile is not attributed to the agent.
+    /// known never to run), so work the queue ran meanwhile is not attributed to the agent. The
+    /// command lands on the agent's own active layer, so a layer it adds is the agent's from then
+    /// on and the user keeps the one they had. [`Relay::finish_archive_read`] follows on the same
+    /// frame.
     pub fn begin_archive_landing(&self, s: &mut Session) {
+        let token = lock(&self.owner.shared.archive)
+            .as_ref()
+            .filter(|a| a.entered.is_none() && s.opened == a.opened && s.map().instance_id() == a.map)
+            .map(|a| a.req.token.clone());
+        let entered = token.map(|token| self.enter_agent(s, &token));
         if let Some(archive) = lock(&self.owner.shared.archive).as_mut() {
+            archive.entered = entered.or(archive.entered);
             archive.batch.begin_landing(s);
         }
     }
@@ -820,11 +846,21 @@ impl Relay {
     /// [`Relay::finish_archive_read`], or with `abandon` set the suffix is cancelled with that error.
     fn complete_archive_read(&self, s: &mut Session, result: Result<Value, String>, abandon: Option<&str>) {
         let Some(archive) = lock(&self.owner.shared.archive).take() else { return };
-        let Archive { req, batch, started, opened, map } = archive;
+        let Archive { req, batch, started, opened, map, entered } = archive;
         // Check before entering the agent: its remembered layer ID is only map-local, and a
         // stale continuation must not change the current actor, selection or stored agent state.
-        let same_context = abandon.is_none() && s.opened == opened && s.map().instance_id() == map;
-        let layers = same_context.then(|| self.enter_agent(s, &req.token));
+        let same_map = s.opened == opened && s.map().instance_id() == map;
+        let same_context = abandon.is_none() && same_map;
+        // Entered as the command began to land, unless it was never begun. What it left on another
+        // map or project isn't the agent's or the user's layer there.
+        let layers = match entered {
+            Some(_) if !same_map => {
+                s.actor = None;
+                None
+            }
+            Some(layers) => Some(layers),
+            None => same_context.then(|| self.enter_agent(s, &req.token)),
+        };
         let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if same_context {
                 (*batch).finish(s, result)
@@ -838,7 +874,8 @@ impl Relay {
                 if let Some(layers) = layers {
                     self.leave_agent(s, &req.token, layers, batch.picked());
                 }
-                *lock(&self.owner.shared.archive) = Some(Archive { req, batch, started, opened: s.opened, map: s.map().instance_id() });
+                *lock(&self.owner.shared.archive) =
+                    Some(Archive { req, batch, started, opened: s.opened, map: s.map().instance_id(), entered: None });
                 self.owner.shared.notify();
                 return;
             }
@@ -899,6 +936,11 @@ impl Relay {
     /// Sets the app's policy for connected agents, independent of client flags and ACP grants.
     pub fn set_connected_access(&self, level: AssistantAccess) {
         *lock(&self.owner.shared.connected_access) = Some(level);
+    }
+
+    /// What [`Relay::set_connected_access`] set.
+    pub fn connected_access(&self) -> Option<AssistantAccess> {
+        *lock(&self.owner.shared.connected_access)
     }
 
     /// Requests using the desktop relay's token, excluding requests shown in agent windows.
@@ -1089,7 +1131,8 @@ impl Relay {
                 crate::mcp::ArchiveStep::Done(out, picked) => (out, picked),
                 crate::mcp::ArchiveStep::Read(batch) => {
                     self.leave_agent(s, &req.token, layers, batch.picked());
-                    *lock(&self.owner.shared.archive) = Some(Archive { req, batch, started, opened: s.opened, map: s.map().instance_id() });
+                    *lock(&self.owner.shared.archive) =
+                        Some(Archive { req, batch, started, opened: s.opened, map: s.map().instance_id(), entered: None });
                     let mut queue = lock(&self.owner.shared.requests);
                     for rest in pending.rev() {
                         queue.push_front(rest);
@@ -1355,10 +1398,11 @@ struct Handshake {
 }
 
 impl Read for Handshake {
-    /// Reads under the handshake deadline (or [`IDLE_TIMEOUT`] once attached), so a slow client
-    /// cannot hold a connection open byte by byte; an expired deadline surfaces as a timeout.
+    /// Reads under the handshake deadline (or the relay's idle timeout once attached), so a slow
+    /// client cannot hold a connection open byte by byte; an expired deadline surfaces as a timeout.
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let deadline = self.deadline.unwrap_or_else(|| Instant::now() + IDLE_TIMEOUT);
+        let idle = Duration::from_millis(self.shared.idle_ms.load(SeqCst)).min(IDLE_TIMEOUT);
+        let deadline = self.deadline.unwrap_or_else(|| Instant::now().checked_add(idle).unwrap_or_else(Instant::now));
         loop {
             if self.shared.stopped.load(SeqCst) {
                 return Err(std::io::Error::from(std::io::ErrorKind::ConnectionAborted));
@@ -1824,25 +1868,25 @@ mod tests {
         };
         let path = root.path().join("allowed.png");
         let (id, rx, _) = queue(export(&path));
-        assert_eq!(relay.poll(&mut s), 0);
+        assert_eq!(polled(&relay, &mut s), 0);
         assert!(!path.exists());
         assert!(rx.try_recv().is_err());
         assert_eq!(grant.pending().len(), 1);
         assert!(grant.pending()[0].summary.contains("share.exportMap"));
         other.decide(id, true);
-        assert_eq!(relay.poll(&mut s), 0, "another run cannot approve this request");
+        assert_eq!(polled(&relay, &mut s), 0, "another run cannot approve this request");
         grant.decide(id, true);
-        assert_eq!(relay.poll(&mut s), 1);
+        assert_eq!(polled(&relay, &mut s), 1);
         assert!(path.exists());
         let reply: Value = serde_json::from_str(&rx.recv().unwrap().unwrap()).unwrap();
         assert_ne!(reply["result"]["isError"], true, "{reply}");
         let changed = root.path().join("changed.png");
         let (id, rx, _) = queue(export(&changed));
-        assert_eq!(relay.poll(&mut s), 0);
+        assert_eq!(polled(&relay, &mut s), 0);
         assert!(grant.pending().iter().any(|p| p.id == id)); // Freeze the actual first card.
         s.run("layer.select", &json!({"layer":"Cities"})).unwrap();
         grant.decide(id, true);
-        assert_eq!(relay.poll(&mut s), 1);
+        assert_eq!(polled(&relay, &mut s), 1);
         assert!(rx.recv().unwrap().unwrap().contains("changed"));
         assert!(!changed.exists());
         // A load replaced while the actual relay card is shown cannot inherit its consent.
@@ -1858,30 +1902,30 @@ mod tests {
         let (id, rx, _) = queue(
             json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"plugin:relay-policy-load/f","params":{"op":"layer.rename","params":{"layer":"Cities","name":"stale load"}}}}}),
         );
-        assert_eq!(relay.poll(&mut s), 0);
+        assert_eq!(polled(&relay, &mut s), 0);
         assert!(grant.pending().iter().any(|p| p.id == id));
         rustgis_engine::plugins::unload("relay-policy-load");
         load();
         grant.decide(id, true);
-        assert_eq!(relay.poll(&mut s), 1);
+        assert_eq!(polled(&relay, &mut s), 1);
         assert!(rx.recv().unwrap().unwrap().contains("changed"));
         assert!(s.map().layer_by_name("stale load").is_none());
         rustgis_engine::plugins::unload("relay-policy-load");
         let denied = root.path().join("denied.png");
         let (id, rx, _) = queue(export(&denied));
-        assert_eq!(relay.poll(&mut s), 0);
+        assert_eq!(polled(&relay, &mut s), 0);
         grant.decide(id, false);
         grant.set_auto(true); // An explicit decline wins even if auto approval is then enabled.
-        assert_eq!(relay.poll(&mut s), 1);
+        assert_eq!(polled(&relay, &mut s), 1);
         assert!(rx.recv().unwrap().unwrap().contains("declined"));
         assert!(!denied.exists());
         grant.set_auto(false);
         let batch_path = root.path().join("batch.png");
         let (id, rx, _) = queue(json!([{"jsonrpc":"2.0","id":0,"method":"tools/call"},export(&batch_path)]));
-        assert_eq!(relay.poll(&mut s), 0, "malformed earlier entries cannot bypass batch approval");
+        assert_eq!(polled(&relay, &mut s), 0, "malformed earlier entries cannot bypass batch approval");
         assert!(grant.pending().iter().any(|p| p.id == id && p.summary.contains("share.exportMap")));
         grant.decide(id, false);
-        assert_eq!(relay.poll(&mut s), 1);
+        assert_eq!(polled(&relay, &mut s), 1);
         assert!(rx.recv().unwrap().unwrap().contains("declined"));
         assert!(!batch_path.exists());
         // Repeated wire ids must not let a read consume the export's approval.
@@ -1890,10 +1934,10 @@ mod tests {
             {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_layers","arguments":{}}},
             export(&duplicate_path)
         ]));
-        assert_eq!(relay.poll(&mut s), 0);
+        assert_eq!(polled(&relay, &mut s), 0);
         assert!(!duplicate_path.exists());
         grant.decide(id, true);
-        assert_eq!(relay.poll(&mut s), 1);
+        assert_eq!(polled(&relay, &mut s), 1);
         let reply: Value = serde_json::from_str(&rx.recv().unwrap().unwrap()).unwrap();
         let replies = reply.as_array().unwrap();
         assert_eq!(replies.len(), 2, "{reply}");
@@ -1901,23 +1945,23 @@ mod tests {
         assert!(duplicate_path.exists());
         let expired = root.path().join("expired.png");
         let (id, _, state) = queue(export(&expired));
-        assert_eq!(relay.poll(&mut s), 0);
+        assert_eq!(polled(&relay, &mut s), 0);
         state.store(CANCELLED, SeqCst);
         grant.decide(id, true);
-        assert_eq!(relay.poll(&mut s), 0, "an expired request cannot be revived");
+        assert_eq!(polled(&relay, &mut s), 0, "an expired request cannot be revived");
         assert!(!expired.exists());
         grant.set_auto(true);
         let auto = root.path().join("auto.png");
         let (_, rx, _) = queue(export(&auto));
-        assert_eq!(relay.poll(&mut s), 1);
+        assert_eq!(polled(&relay, &mut s), 1);
         assert!(auto.exists());
         assert!(rx.recv().unwrap().is_some());
         grant.set_auto(false);
         let revoked = root.path().join("revoked.png");
         let (_, _, state) = queue(export(&revoked));
-        assert_eq!(relay.poll(&mut s), 0);
+        assert_eq!(polled(&relay, &mut s), 0);
         drop(grant);
-        assert_eq!(relay.poll(&mut s), 0);
+        assert_eq!(polled(&relay, &mut s), 0);
         assert_eq!(state.load(SeqCst), CANCELLED);
         assert!(!revoked.exists());
         relay.stop();
@@ -1949,10 +1993,23 @@ mod tests {
         client.flush().unwrap();
     }
 
+    /// [`Relay::poll`], with the work it leaves for the app's queue done here as the app does it.
+    fn polled(relay: &Relay, s: &mut Session) -> usize {
+        let mut ran = relay.poll(s);
+        while let Some(ahead) = relay.take_archive_read() {
+            let read = ahead.run(&rustgis_engine::analysis::control::Control::new());
+            relay.begin_archive_landing(s);
+            let result = read.and_then(|read| rustgis_engine::cmd::reads::read_land(s, read));
+            relay.finish_archive_read(s, result);
+            ran += 1;
+        }
+        ran
+    }
+
     /// Lets the connection thread hand the request to the app's frame, which runs it.
     fn settle(relay: &Relay, s: &mut Session) {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while relay.poll(s) == 0 {
+        while polled(relay, s) == 0 {
             assert!(std::time::Instant::now() < deadline, "the relay never handed the request to the app");
             std::thread::sleep(Duration::from_millis(5)); // test-wait: legacy polling for relay dispatch
         }
@@ -3158,5 +3215,15 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(matches!(s.review(&scope, &engine), Outcome::Refused(e) if e.contains("too long to show in full")));
+    }
+
+    #[test]
+    fn set_idle_timeout_clamps_to_idle_timeout() {
+        let relay = Relay::start(0).unwrap();
+        relay.set_idle_timeout(Duration::MAX);
+        assert_eq!(relay.owner.shared.idle_ms.load(SeqCst), IDLE_TIMEOUT.as_secs() * 1000);
+        relay.set_idle_timeout(Duration::from_millis(250));
+        assert_eq!(relay.owner.shared.idle_ms.load(SeqCst), 250);
+        relay.stop();
     }
 }

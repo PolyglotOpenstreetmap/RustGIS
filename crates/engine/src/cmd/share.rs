@@ -67,12 +67,12 @@ pub fn commands() -> Vec<C> {
         }).inputs(map_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .export("Export Map", map_work)
         .view()
-            .params(r#"{"path": "*.png|*.tif|*.tiff", "width"?: "points (pixels at 96 dpi), the view fitted in it", "height"?: "points (pixels at 96 dpi)", "dpi"?: "48..600 (default 96)", "fit"?: "true to lower the dpi until a side fits 8192 pixels, saying so", "cog"?: "true for a cloud-optimised GeoTIFF"}"#),
+            .params(r#"{"path": "*.png|*.tif|*.tiff|*.pdf (one page of the view's size, as vectors, with rasters and tiles at the dpi)", "width"?: "points (pixels at 96 dpi), the view fitted in it", "height"?: "points (pixels at 96 dpi)", "dpi"?: "48..600 (default 96)", "fit"?: "true to lower the dpi until a side fits 8192 pixels, saying so (a PDF always does)", "cog"?: "true for a cloud-optimised GeoTIFF"}"#),
         C::new("share.exportLayer", "Export Features", "Publish › Output", |s, p| super::exports::write_here(s, p, "share.exportLayer")).inputs(layer_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .export("Export Features", layer_work)
             .view()
             .when(need_layer)
-            .params(r#"{"layer"?, "path": "*.geojson|*.csv|*.fgb|*.gpkg|*.parquet|*.shp|*.zip|*.kml|*.kmz|*.gpx", "crs"?: "EPSG:… (or WKT) for a GeoPackage, Shapefile or FlatGeobuf, EPSG:… for a GeoParquet (default: the system the layer was read in, else EPSG:4326), or for a CSV's coordinate columns, x and y in a projected one (default: EPSG:4326)", "mode"?: "newFile (default: refuses an existing file) | addTable | replaceTable, for a GeoPackage", "tableName"?: "the GeoPackage table (default: the layer's name)", "geoparquet"?: "1.1 (default, read by more programs) | 2.0 (Parquet's own geometry type, whose row-group statistics let readers skip the parts of the file outside an area), for a GeoParquet", "covering"?: "true to keep the bbox column with each row's box, false to leave it out, for a GeoParquet (default: kept in 1.1, left out in 2.0)", "spatialOrder"?: "true to write the rows reordered by location (a Hilbert curve through their boxes' centres), so reads of an area skip more of the file, false to keep the layer's order, for a GeoParquet (default: reordered in 2.0, kept in 1.1; kept, with a notice, for a layer written from its source a chunk at a time or a definition query that reads @row_number)"} Applies the layer's definition query and reports how many features it leaves out."#),
+            .params(r#"{"layer"?, "path": "*.geojson|*.csv|*.fgb|*.gpkg|*.parquet|*.shp|*.zip|*.kml|*.kmz|*.gpx", "selectedOnly"?: "true to write only the selected features the definition query keeps, refused when there are none (default: false, every feature it keeps)", "crs"?: "EPSG:… (or WKT) for a GeoPackage, Shapefile or FlatGeobuf, EPSG:… for a GeoParquet (default: the layer's system; only for a layer without one, the project's, omitting its vertical part if the layer's heights aren't known to match; EPSG:4326 if no usable system), or for a CSV's coordinate columns, x and y in a projected one (default: EPSG:4326)", "mode"?: "newFile (default: refuses an existing file) | addTable | replaceTable, for a GeoPackage", "tableName"?: "the GeoPackage table (default: the layer's name)", "geoparquet"?: "1.1 (default, read by more programs) | 2.0 (Parquet's own geometry type, whose row-group statistics let readers skip the parts of the file outside an area), for a GeoParquet", "covering"?: "true to keep the bbox column with each row's box, false to leave it out, for a GeoParquet (default: kept in 1.1, left out in 2.0)", "spatialOrder"?: "true to write the rows reordered by location (a Hilbert curve through their boxes' centres), so reads of an area skip more of the file, false to keep the layer's order, for a GeoParquet (default: reordered in 2.0, kept in 1.1; kept, with a notice, for a layer written from its source a chunk at a time or a definition query that reads @row_number)"} Applies the layer's definition query and reports how many features it leaves out."#),
         C::new("share.exportTable", "Export Table", "Publish › Output", |s, p| super::exports::write_here(s, p, "share.exportTable")).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .export("Export Table", table_work)
         .params(
@@ -106,6 +106,62 @@ pub fn parquet_layout(p: &Value, ext: &str) -> Result<ParquetLayout, String> {
     Ok(ParquetLayout { version, covering, spatial_order })
 }
 
+/// Whether `share.exportLayer` writes the selected features of layer `l` alone (`selectedOnly`),
+/// refused when there are none; the front end checks a request with it before asking for a file.
+pub fn selected_only(p: &Value, l: &rustgis_map::Layer) -> Result<bool, String> {
+    let only = match p.get("selectedOnly") {
+        None | Some(Value::Null) => false,
+        Some(v) => super::bool_value(v).ok_or("selectedOnly must be true or false")?,
+    };
+    if only && l.selected_count() == 0 {
+        return Err(nothing_selected(l));
+    }
+    Ok(only)
+}
+
+fn nothing_selected(l: &rustgis_map::Layer) -> String {
+    format!("{}: no features are selected, so there is nothing to export", l.name)
+}
+
+/// The ids of the selected features of layer `l` (one read in place shares them with its source),
+/// gathered on the export's thread within the planned memory budget.
+fn ids_to_export(l: &rustgis_map::Layer) -> Result<std::collections::HashSet<u64>, String> {
+    // HashSet<u64> keeps one u64 plus control bytes and hash-table load slack (~24 bytes per entry
+    // at capacity). Charge against the planned memory budget before allocating so overcommitting
+    // systems refuse with a way out instead of exhausting memory.
+    const BYTES_PER_ID: usize = 24;
+    let way_out = format!(
+        "{}: the selection is too large to hold in memory for export; select fewer features or export all features instead",
+        l.name
+    );
+    let kept = rustgis_data::memory::Kept::new();
+    let mut ids = std::collections::HashSet::new();
+    let count = l.selected_count();
+    let mut charged = count.saturating_mul(BYTES_PER_ID);
+    kept.charge(charged, &way_out)?;
+    ids.try_reserve(count).map_err(|_| way_out.clone())?;
+    let cap_bytes = ids.capacity().saturating_mul(BYTES_PER_ID);
+    if cap_bytes > charged {
+        kept.charge(cap_bytes - charged, &way_out)?;
+        charged = cap_bytes;
+    }
+    for (n, id) in l.iter_selected_ids().enumerate() {
+        if n.is_multiple_of(4096) {
+            rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        }
+        if ids.len() == ids.capacity() {
+            let next = ids.capacity().max(1).saturating_mul(2).saturating_mul(BYTES_PER_ID);
+            if next > charged {
+                kept.charge(next - charged, &way_out)?;
+                charged = next;
+            }
+            ids.try_reserve(1).map_err(|_| way_out.clone())?;
+        }
+        ids.insert(id);
+    }
+    if ids.is_empty() { Err(nothing_selected(l)) } else { Ok(ids) }
+}
+
 /// The GeoParquet options of a layer's export (`share.exportLayer`).
 pub const PARQUET_KEYS: [&str; 3] = ["geoparquet", "covering", "spatialOrder"];
 
@@ -114,11 +170,14 @@ pub fn parquet_keys_given(p: &Value) -> bool {
     PARQUET_KEYS.iter().any(|k| p.get(k).is_some_and(|v| !v.is_null()))
 }
 
-/// Refuses the GeoParquet options for a table's export, which writes plain Parquet, rather than
-/// dropping them without a word.
-pub fn refuse_parquet_keys_for_table(p: &Value) -> Result<(), String> {
+/// Refuses the options of a layer's export for a table's, which writes plain Parquet and has no
+/// `selectedOnly`, rather than dropping them without a word.
+pub fn refuse_layer_keys_for_table(p: &Value) -> Result<(), String> {
     if parquet_keys_given(p) {
         return Err("geoparquet, covering and spatialOrder are for a layer's GeoParquet export: a table is written as plain Parquet".into());
+    }
+    if p.get("selectedOnly").is_some_and(|v| !v.is_null()) {
+        return Err("selectedOnly is for a layer's export: a table's writes every row its definition query keeps".into());
     }
     Ok(())
 }
@@ -389,10 +448,10 @@ pub fn map_png_fitted(s: &mut Session, dpi: f64) -> Result<Vec<u8>, String> {
         );
     }
     if let Some(lower) = fitted {
-        s.notify(
+        s.say(Note::loss(
+            LossCode::ApproximatedResolution,
             format!("The map is drawn at {lower} DPI, the most an image of this view holds ({} pixels a side)", rustgis_render::MAX_SIDE),
-            false,
-        );
+        ));
     }
     Ok(png)
 }
@@ -406,18 +465,32 @@ pub fn map_png(s: &mut Session, width: Option<f64>, height: Option<f64>, dpi: Op
     // (A size that isn't a number asks for none, as in `export_view`.)
     let sized = [width, height].iter().flatten().any(|v| v.is_finite());
     let draw = |s: &mut Session| saying_shadows(s, "The map image", |s| png_of(s.map_mut(), view_size, width, height, dpi, &Limit::none()));
-    if sized { keeping_label_lock(s, draw) } else { draw(s) }
+    if sized || s.live_view { keeping_label_lock(s, draw) } else { draw(s) }
 }
 
-/// Runs `draw`, which draws the live map at a size of its own, and leaves the map's label lock as it
-/// was, taken or not, whether it drew or failed (#5115).
+/// Runs `draw`, which draws live maps without changing their label locks, leaving every map's lock
+/// as it was, taken or not, whether `draw` succeeds, fails or unwinds (#5115). Every map, as a
+/// layout's or a presentation's frames can show any (#6002). `draw` adds and removes none.
 pub(super) fn keeping_label_lock<T>(s: &mut Session, draw: impl FnOnce(&mut Session) -> T) -> T {
-    let (lock, anchors) = (s.map().label_lock.clone(), s.map().label_lock_line_anchors.clone());
-    let drawn = draw(s);
-    let map = s.map_mut();
-    map.label_lock = lock;
-    map.label_lock_line_anchors = anchors;
-    drawn
+    type Held = (
+        Option<Vec<(rustgis_map::LabelKey, rustgis_map::LockedPlace)>>,
+        std::collections::HashMap<rustgis_map::LabelKey, rustgis_geom::Coord>,
+    );
+    struct Restore<'a> {
+        session: &'a mut Session,
+        held: Vec<Held>,
+    }
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            for (map, (lock, anchors)) in self.session.project.maps.iter_mut().zip(std::mem::take(&mut self.held)) {
+                map.label_lock = lock;
+                map.label_lock_line_anchors = anchors;
+            }
+        }
+    }
+    let held = s.project.maps.iter().map(|m| (m.label_lock.clone(), m.label_lock_line_anchors.clone())).collect();
+    let guard = Restore { session: s, held };
+    draw(guard.session)
 }
 
 /// [`map_png`] for a caller that draws several frames inside one [`saying_shadows`], which says
@@ -664,42 +737,96 @@ fn export_view(
     View { width: w, height: h, pixels_per_point: ppp, camera, sky: false }
 }
 
-/// The map view on one PDF page (for printing): the page is the view's shape at 96 points per
-/// inch of screen, kept as vectors with what is pixels by nature drawn at `dpi`.
-pub fn map_pdf(s: &mut Session, dpi: f64) -> Result<Vec<u8>, String> {
-    let revisions = rustgis_render::archive_revisions([s.map()]);
-    let name = format!("{}.pdf", s.map().name);
-    let out = super::exports::Output::here(s, &name)?;
-    let result = saying_shadows(s, "The map PDF", |s| map_pdf_inner(s, dpi, out));
-    revisions.finish_revision(rustgis_render::archive_revisions([s.map()]), Some(result), "could not draw the map")?
-}
-
-fn map_pdf_inner(s: &mut Session, dpi: f64, out: super::exports::Output<'_>) -> Result<Vec<u8>, String> {
-    let (vw, vh) = s.view_size;
-    let ppp = (dpi / 96.0).clamp(0.5, 6.0);
-    let view =
-        View { width: vw.clamp(16.0, 8000.0), height: vh.clamp(16.0, 8000.0), pixels_per_point: ppp, camera: s.map().camera, sky: false };
-    let drawing = rustgis_render::render_drawing(s.map_mut(), &view)?;
+/// `view` of `map` on one PDF page named after the map: the page is the view's shape at 96 points per
+/// inch of screen, kept as vectors with what is pixels by nature drawn at the view's resolution.
+/// With what it couldn't keep so, to say of the file at `path`.
+fn pdf_of(map: &mut rustgis_map::Map, view: &View, path: &str, limit: &Limit) -> Result<(Vec<u8>, Option<Note>), String> {
+    // Snapshot the lock before recording so an overflowed fallback draws with the same lock state
+    // (preserving tile labels on a first headless locked export).
+    let had_lock = (map.label_lock.clone(), map.label_lock_line_anchors.clone());
+    let drawing = rustgis_render::render_drawing(map, view)?;
     let mm = |pt: f64| pt * 25.4 / 96.0;
     let (w, h) = (mm(view.width), mm(view.height));
+    let mut said = None;
     let page = if drawing.overflowed() {
         // Too large for vectors: the map as one picture, as it is drawn on screen.
-        let pm = rustgis_render::render_pixmap(s.map_mut(), &view)?;
+        drop(drawing);
+        (map.label_lock, map.label_lock_line_anchors) = had_lock;
+        let pm = rustgis_render::render_pixmap(map, view)?;
         // Said once the picture is drawn. The budget counts the drawing's pictures (rasters,
         // tiles) as well as its shapes.
         let (mb, items) = (rustgis_render::vector::MAX_COST >> 20, rustgis_render::vector::MAX_ITEMS / 1_000_000);
-        s.warn(format!(
-            "The map is drawn as one picture, not vectors: kept as vectors, it would pass the drawing limit ({mb} MB or {items} million items)"
+        said = Some(Note::loss(
+            LossCode::ApproximatedPictured,
+            format!(
+                "{path}: the map is drawn as one picture at {:.0} dpi, not vectors: kept as vectors, it would pass the drawing limit ({mb} MB or {items} million items)",
+                view.pixels_per_point * 96.0
+            ),
         ));
         rustgis_render::pdf::Page::new(&pm, w, h)
     } else {
         rustgis_render::pdf::Page::drawing(drawing, w, h)
     };
-    out.held_to(|limit| rustgis_render::pdf::write_within(&[page], &s.map().name, limit))
+    let bytes = rustgis_render::pdf::write_within(&[page], &map.name, limit).map_err(|e| e.to_string())?;
+    Ok((bytes, said))
 }
 
-/// `share.exportMap`: draws the active map as it is now to a PNG, or a GeoTIFF for a `.tif` or
-/// `.tiff` path ([`geotiff_work`]). It draws a copy of the map, so
+/// The live map as an export that may keep its label lock found it.
+struct FirstLock {
+    map: u64,
+    revision: u64,
+    camera: rustgis_map::Camera,
+}
+
+/// Where no front end draws the map ([`Session::live_view`]) and Lock is on with no lock held, what
+/// the export about to be drawn must still find to keep its lock (#5115).
+fn first_export_lock(s: &Session) -> Option<FirstLock> {
+    let m = s.map();
+    let open = !s.live_view && m.label_display.locked && !m.label_display.paused && m.label_lock.is_none();
+    open.then(|| FirstLock { map: m.instance_id(), revision: s.revision, camera: m.camera })
+}
+
+/// Keeps the lock `drawn` took for the exports that follow, once the file is written: not where the
+/// map or anything else in the session changed while it was drawn. Missing-label notices are judged
+/// at `drawn_camera` and `drawn_height` (the export's own view), while `first.camera` guards the
+/// live session.
+fn keeping_first_lock(
+    mut wrote: Wrote,
+    first: Option<FirstLock>,
+    drawn: rustgis_map::Map,
+    drawn_camera: rustgis_map::Camera,
+    drawn_height: f64,
+) -> Wrote {
+    if let Some(first) = first {
+        let prev = wrote.then.take();
+        wrote.then = Some(Box::new(move |s, answer| {
+            if let Some(prev) = prev {
+                prev(s, answer)?;
+            }
+            if s.revision == first.revision
+                && let Some(live) = s.project.maps.iter_mut().find(|m| m.instance_id() == first.map && m.camera == first.camera)
+                && live.adopt_label_lock(&drawn)
+            {
+                let loading = super::labels::labels_still_loading(&drawn, &drawn_camera, Some(drawn_height));
+                if !loading.is_empty() {
+                    s.say(Note::loss(
+                        LossCode::DroppedLockedLabel,
+                        format!(
+                            "Labels were locked while these layers were not fully drawn: still loading, unreadable or sampled ({}): {}. Features that appear later have no label; turn Lock off and on once they are drawn (move the view or fix the source of an unreadable one).",
+                            loading.len(),
+                            loading.join(", ")
+                        ),
+                    ));
+                }
+            }
+            Ok(())
+        }));
+    }
+    wrote
+}
+
+/// `share.exportMap`: draws the active map as it is now to a PNG, a GeoTIFF for a `.tif` or
+/// `.tiff` path ([`geotiff_work`]), or a PDF page for a `.pdf` one ([`pdf_of`]). It draws a copy of the map, so
 /// the map can move meanwhile; a cancelled export stops waiting for tiles and writes nothing.
 pub(crate) fn map_work(s: &Session, p: &Value) -> Result<Work, String> {
     let path = ps(p, "path").ok_or("path is required")?.to_string();
@@ -710,6 +837,7 @@ pub(crate) fn map_work(s: &Session, p: &Value) -> Result<Work, String> {
         Some(v) => v.as_bool().ok_or("cog must be true or false")?,
     };
     let tif = matches!(ext.as_str(), "tif" | "tiff");
+    let pdf = ext == "pdf";
     let fit = match p.get("fit") {
         None | Some(Value::Null) => false,
         Some(v) => v.as_bool().ok_or("fit must be true or false")?,
@@ -718,16 +846,23 @@ pub(crate) fn map_work(s: &Session, p: &Value) -> Result<Work, String> {
     sized.extend(dpi_note(&path, dpi));
     // `fit`: a view too large for the DPI asked is drawn at the most that fits, and says so.
     let asked = dpi.filter(|d| d.is_finite()).unwrap_or(96.0).clamp(DPI_RANGE.0, DPI_RANGE.1);
-    let dpi = match fit.then(|| fitted_dpi(&export_view(s.map().camera, s.view_size, width, height, Some(asked)), asked, tif)).flatten() {
-        Some(lower) => {
-            sized.push((
-                rustgis_data::diagnostics::Severity::Info,
-                format!("{path}: drawn at {lower} DPI, the most an export of this view holds ({} pixels a side)", rustgis_render::MAX_SIDE),
-            ));
-            Some(lower)
-        }
-        None => dpi,
-    };
+    // A PDF is always fitted: its page is recorded at that size too, and past it would be cut off.
+    let mut lowered = None;
+    let dpi =
+        match (fit || pdf).then(|| fitted_dpi(&export_view(s.map().camera, s.view_size, width, height, Some(asked)), asked, tif)).flatten()
+        {
+            Some(lower) => {
+                let most = format!("the most a view of this size holds ({} pixels a side)", rustgis_render::MAX_SIDE);
+                let text = if pdf {
+                    format!("{path}: its rasters, tiles and the detail of its vectors are drawn at {lower} dpi, not {asked}, {most}")
+                } else {
+                    format!("{path}: drawn at {lower} dpi, not {asked}, {most}")
+                };
+                lowered = Some(Note::loss(LossCode::ApproximatedResolution, text));
+                Some(lower)
+            }
+            None => dpi,
+        };
     // A size too small for the map's farthest zoom holds only the middle of the view (#4600).
     let middle = {
         let (vw, vh) = s.view_size;
@@ -741,35 +876,52 @@ pub(crate) fn map_work(s: &Session, p: &Value) -> Result<Work, String> {
         }
     };
     if tif {
-        return geotiff_work(s, path, export_view(s.map().camera, s.view_size, width, height, dpi), cog, (sized, middle));
+        return geotiff_work(
+            s,
+            path,
+            export_view(s.map().camera, s.view_size, width, height, dpi),
+            cog,
+            (sized, lowered.into_iter().chain(middle).collect()),
+        );
     }
     if cog {
         return Err("cog is for a GeoTIFF (.tif or .tiff) export".into());
     }
     let (mut map, view_size) = (s.map().detached(), s.view_size);
+    let export = export_view(map.camera, view_size, width, height, dpi);
+    let first_lock = first_export_lock(s);
     let download = s.download_room()?;
     Ok(Box::new(move || {
         let mut shadows = Vec::new();
         let mut held = None;
         let written = (|| {
-            let (png, said) = rustgis_render::shadows_said(|| {
+            let mut as_picture = None;
+            let (drawn, said) = rustgis_render::shadows_said(|| {
                 super::exports::held_to(download.map(|room| (room, path.as_str())), |limit| {
-                    png_of(&mut map, view_size, width, height, dpi, limit)
+                    if pdf {
+                        let (bytes, note) = pdf_of(&mut map, &export, &path, limit)?;
+                        as_picture = note;
+                        Ok(bytes)
+                    } else {
+                        png_of(&mut map, view_size, width, height, dpi, limit)
+                    }
                 })
             });
-            let png = png?;
+            let drawn = drawn?;
             shadows = shadow_warnings(&path, said);
+            shadows.extend(lowered);
+            shadows.extend(as_picture);
             shadows.extend(middle);
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            let bytes = png.len();
-            held = super::exports::place(download.is_some(), &path, png)?;
+            let bytes = drawn.len();
+            held = super::exports::place(download.is_some(), &path, drawn)?;
             Ok(json!({"path": path, "bytes": bytes}))
         })();
         // What the size limit did, and layers drawn without their cast shadows, are said of a
         // file written.
         let sized = if written.is_ok() { sized } else { Vec::new() };
         super::exports::drawn_with_notes(std::slice::from_ref(&map), sized, shadows, written, path)
-            .map(|wrote| Wrote { download: held, ..wrote })
+            .map(|wrote| keeping_first_lock(Wrote { download: held, ..wrote }, first_lock, map, export.camera, export.height))
     }))
 }
 
@@ -777,7 +929,7 @@ pub(crate) fn map_work(s: &Session, p: &Value) -> Result<Work, String> {
 /// scale bar and credits, which sit on the screen), RGB (a drawn view is opaque), placed on the
 /// ground in the map's projection, the credits in its Copyright tag. What may have left gaps in
 /// it (tiles still on their way, tile layers that failed) is said: on the ground a gap looks like
-/// data; so is a size that holds only the middle of the view (`middle`, #4600). A turned view is
+/// data; so is a size that holds only the middle of the view (`middle`, #4600), or a lowered dpi. A turned view is
 /// drawn north up over the box around it, and says so; a tilted view, the globe and a map of
 /// another body are refused, as no grid of square pixels in one coordinate system holds them.
 fn geotiff_work(
@@ -785,7 +937,7 @@ fn geotiff_work(
     path: String,
     view: View,
     cog: bool,
-    (sized, middle): (Vec<(rustgis_data::diagnostics::Severity, String)>, Option<Note>),
+    (sized, middle): (Vec<(rustgis_data::diagnostics::Severity, String)>, Vec<Note>),
 ) -> Result<Work, String> {
     let m = s.map();
     let crs = map_crs(m)?;
@@ -810,6 +962,7 @@ fn geotiff_work(
     fits_pixels(&view, turned)?;
     let name = m.name.clone();
     let mut map = m.detached();
+    let first_lock = first_export_lock(s);
     let download = s.download_room()?;
     Ok(Box::new(move || {
         let mut notices = notices;
@@ -871,7 +1024,7 @@ fn geotiff_work(
             if let Some(note) = copyright_loss {
                 wrote.notes.insert(0, note);
             }
-            Wrote { download: held, ..wrote }
+            keeping_first_lock(Wrote { download: held, ..wrote }, first_lock, map, view.camera, view.height)
         })
     }))
 }
@@ -948,7 +1101,8 @@ fn placed_raster(name: &str, pm: tiny_skia::Pixmap, view: &View, crs: Crs) -> Re
     rustgis_data::raster::Raster::new(name, w, h, bands, transform, crs, None, color, "UInt8").map_err(|e| e.to_string())
 }
 
-/// `share.exportLayer`: writes the features the definition query keeps to a file by its extension.
+/// `share.exportLayer`: writes the features the definition query keeps (with `selectedOnly`, those
+/// of them that are selected) to a file by its extension.
 /// A streamed export reads the whole source, a chunk at a time where the source and format allow. Says
 /// what the file couldn't hold: features without drawable geometry, a missing `.prj`, Z or M
 /// values dropped on import, positions that are approximate or aren't longitude/latitude, field
@@ -969,6 +1123,8 @@ pub(crate) fn layer_work(s: &Session, p: &Value) -> Result<Work, String> {
     let (boxes, map) = (s.constructions.clone(), s.map().instance_id());
     let project = s.project.coordinate_system;
     let download = s.download_room()?;
+    let only = selected_only(p, &l)?;
+    let unused = if only { 0 } else { l.selected_count() };
     // The browser downloads the file: nothing is written over a source.
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -981,8 +1137,18 @@ pub(crate) fn layer_work(s: &Session, p: &Value) -> Result<Work, String> {
         refuse_own_source(s, &path, &gpkg, download.is_some(), &own)?;
     }
     Ok(Box::new(move || {
-        let note = boxes.export_notes(map, &l)?;
-        let mut wrote = write_layer(&l, &path, &path, asked, project, (gpkg, layout, parquet_given), download)?;
+        let only = only.then(|| ids_to_export(&l)).transpose()?;
+        let note = match &only {
+            Some(ids) => boxes.export_notes_of(map, &l, ids)?,
+            None => boxes.export_notes(map, &l)?,
+        };
+        let mut wrote = write_layer((&l, only.as_ref()), &path, &path, asked, project, (gpkg, layout, parquet_given), download)?;
+        if unused > 0 {
+            wrote.notes.push(Note::plain(format!(
+                "{path}: the selection on {} ({unused} selected) was not used: selectedOnly exports the selected features alone",
+                l.name
+            )));
+        }
         wrote.notes.extend(note);
         if let Some(note) = compatibility {
             wrote.notes.insert(0, note.prefixed("crs"));
@@ -1045,13 +1211,14 @@ pub fn gpkg_dates_note(ds: &rustgis_data::Dataset, ext: &str, path: &str) -> Vec
         .collect()
 }
 
-/// Writes layer `l` to `path`, in `asked` or the system the format defaults to (the project's,
-/// `project`, for a layer with none of its own); a GeoPackage's table goes where `gpkg` says.
-/// With `download`, the file is made in memory, within that room, and given back instead
-/// ([`Wrote::download`]). What it says once it lands calls the file `shown`: `path`, or the name
-/// of a temporary file's upload.
+/// Writes layer `l` to `path` in `asked`, or in the format's default system (using `project` for a
+/// layer with no system of its own). When `ids` is `Some`, only features with those ids that pass
+/// the definition query are written (`None` writes every feature the query keeps; see
+/// [`rustgis_data::export::Keep`]). A GeoPackage table goes where `gpkg` says. With `download`,
+/// the file is built in memory within that room and returned instead ([`Wrote::download`]).
+/// Notices name the output `shown` (either `path`, or the temporary file's upload name).
 pub(crate) fn write_layer(
-    l: &rustgis_map::Layer,
+    (l, ids): (&rustgis_map::Layer, Option<&std::collections::HashSet<u64>>),
     path: &str,
     shown: &str,
     asked: Option<Crs>,
@@ -1059,6 +1226,12 @@ pub(crate) fn write_layer(
     (gpkg, layout, parquet_given): (GpkgTable, ParquetLayout, bool),
     download: Option<Room>,
 ) -> Result<Wrote, String> {
+    if ids.is_some() && l.unstable_selection_ids()? {
+        return Err(format!(
+            "{}: this keyless source numbers rows per query, so selected features can't be matched against the full source; export all features instead",
+            l.name
+        ));
+    }
     let ext = Path::new(&path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     // A layer read in place from the GeoPackage it goes into is read whole first: SQLite can't
     // write a file while the same export is reading it.
@@ -1081,20 +1254,21 @@ pub(crate) fn write_layer(
         (Cow::Borrowed(&l.dataset), rustgis_map::Unreadable::default())
     };
     let query = l.definition_query.as_deref();
-    // An in-memory layer with a definition query streams through a bounded chunk adapter on
-    // desktop formats that support chunked writing, avoiding a ~1x dataset clone in `filter_dataset`.
-    // Keep `.shp` on the whole-layer path so `shapefile_geometry_notes` still inspects kept rows,
-    // and keep untyped layers on the whole-layer path so `first_kind` never infers a geometry type
-    // from an excluded row before the definition query runs.
+    let keep = rustgis_data::export::Keep { query, ids, unread: unreadable.rows };
+    // An in-memory layer with a definition query or selected-id filter streams through a bounded
+    // chunk adapter on desktop formats that support chunked writing, avoiding a ~1x dataset clone
+    // in `filter_dataset`. Keep `.shp` on the whole-layer path so `shapefile_geometry_notes` still
+    // inspects kept rows, and keep untyped layers on the whole-layer path so `first_kind` never
+    // infers a geometry type from an excluded row before the definition query runs.
     let stream_in_memory = download.is_none()
         && !l.is_streamed()
         && chunks.is_none()
         && rustgis_data::export::streams(&ext)
         && ext != "shp"
         && l.dataset.geometry_type != rustgis_data::GeometryType::None
-        && query.is_some_and(|q| !q.trim().is_empty());
+        && (ids.is_some() || query.is_some_and(|q| !q.trim().is_empty()));
     let mut query_report = if chunks.is_none() && !stream_in_memory {
-        rustgis_data::export::filter_dataset(&mut whole, query).map_err(|e| e.to_string())?
+        rustgis_data::export::filter_dataset(&mut whole, keep).map_err(|e| e.to_string())?
     } else {
         Default::default()
     };
@@ -1131,12 +1305,12 @@ pub(crate) fn write_layer(
     let (written, left_out, skipped, table, unfit, null_numbers, moved, format_notes, dates) = if streamed_export {
         let ((e, table), layer) = match &chunks {
             Some((src, layer)) => (
-                rustgis_data::export::write_source_filtered(src.as_ref(), layer, Path::new(&path), crs, &gpkg, layout, query)
+                rustgis_data::export::write_source_filtered(src.as_ref(), layer, Path::new(&path), crs, &gpkg, layout, keep)
                     .map_err(|e| super::exports::data_error(&e, path))?,
                 layer,
             ),
             None => (
-                rustgis_data::export::write_dataset_filtered(&l.dataset, Path::new(&path), crs, &gpkg, layout, query)
+                rustgis_data::export::write_dataset_filtered(&l.dataset, Path::new(&path), crs, &gpkg, layout, keep)
                     .map_err(|e| super::exports::data_error(&e, path))?,
                 &l.dataset,
             ),
@@ -1234,8 +1408,8 @@ pub(crate) fn write_layer(
         meta
     });
     let notes_ds = streamed_meta.as_ref().unwrap_or(ds);
-    let mut notes: rustgis_data::loss::Notes =
-        rustgis_data::export_notes_holding([(notes_ds, extent)], path, crs, rustgis_data::ZmHeld::of(&ext));
+    let zm_held = if parquet { layout.zm_held() } else { rustgis_data::ZmHeld::of(&ext) };
+    let mut notes: rustgis_data::loss::Notes = rustgis_data::export_notes_holding([(notes_ds, extent)], path, crs, zm_held);
     coalesce_read_zm(&mut notes, path, notes_ds, &unreadable);
     if stream_zm_noted && let Some(generic) = rustgis_data::zm_export_note([notes_ds], path) {
         notes.retain(|note| *note != generic);
@@ -1304,7 +1478,16 @@ pub(crate) fn write_layer(
     if let Some(note) = null_numbers_note(&path, null_numbers) {
         refused_notes.push(Note::loss(LossCode::DroppedValue, note.english()));
     }
-    let query_note = query_export_note(&path, &l.name, &query_report);
+    let query_note = match ids {
+        Some(_) if query_report.filtered > 0 => Some(QueryExportNote {
+            text: NoticeText::format(
+                "{path}: the definition query on {layer} left out {count} of the selected features",
+                [("path", path.clone().into()), ("layer", l.name.clone().into()), ("count", query_report.filtered.to_string().into())],
+            ),
+            loss: None,
+        }),
+        _ => query_export_note(&path, &l.name, &query_report),
+    };
     if let Some(note) = &query_note {
         refused_notes.push(note.note());
     }

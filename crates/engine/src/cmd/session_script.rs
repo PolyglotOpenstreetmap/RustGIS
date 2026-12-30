@@ -75,6 +75,9 @@ struct Walk {
     /// The script no longer makes the same undo steps the session did (a step it leaves out, or
     /// makes in parts): an undo or redo from here on would take back a different one.
     diverged: bool,
+    /// A step before this was omitted or failed (not just flattened from a succeeding script),
+    /// so a later restore could bring back a different checkpoint than the session did.
+    checkpoint_diverged: bool,
 }
 
 /// `project.sessionScript`. It runs on the thread that calls it: the log holds at most
@@ -102,7 +105,9 @@ fn script(s: &mut Session, p: &Value) -> CmdResult {
     let turned_off = s.log.turned_off();
     let off_entries = turned_off_in_entries(s.log.entries());
     let off = turned_off > 0;
-    let mut walk = Walk { format, gone: Files::default(), made: HashSet::new(), diverged: s.log.dropped() > 0 || turned_off > off_entries };
+    let initial_diverged = s.log.dropped() > 0 || turned_off > off_entries;
+    let mut walk =
+        Walk { format, gone: Files::default(), made: HashSet::new(), diverged: initial_diverged, checkpoint_diverged: initial_diverged };
     let mut cleared = false;
     let mut on = true;
     let mut steps = Vec::with_capacity(s.log.len());
@@ -114,6 +119,7 @@ fn script(s: &mut Session, p: &Value) -> CmdResult {
                 match (was, on) {
                     (true, false) => {
                         walk.diverged = true;
+                        walk.checkpoint_diverged = true;
                         Step::Note("The session log was turned off here: what ran until it was turned on again isn't in it.".into())
                     }
                     (false, true) => Step::Note("The session log was turned on here.".into()),
@@ -123,6 +129,7 @@ fn script(s: &mut Session, p: &Value) -> CmdResult {
             "project.clearLog" => {
                 cleared = true;
                 walk.diverged = true;
+                walk.checkpoint_diverged = true;
                 Step::Note("The session log was cleared here: what ran before isn't in it.".into())
             }
             _ => walk.step(e),
@@ -282,13 +289,11 @@ impl Walk {
     fn step(&mut self, e: &LogEntry) -> Step {
         let step = self.step_of(e);
         // A step the session made and the script doesn't, as it made it.
-        let made_differently = match &step {
-            // A command that failed may have changed the project part way.
-            Step::Comment { .. } => (e.ok || changes_project(&e.command)) && !NOT_WORK.contains(&e.command.as_str()),
-            Step::Lines { .. } => true,
-            Step::Run { .. } | Step::Note(_) => false,
-        };
+        let omitted =
+            matches!(&step, Step::Comment { .. }) && (e.ok || changes_project(&e.command)) && !NOT_WORK.contains(&e.command.as_str());
+        let made_differently = omitted || matches!(&step, Step::Lines { .. });
         self.diverged |= made_differently;
+        self.checkpoint_diverged |= omitted;
         step
     }
 
@@ -316,6 +321,10 @@ impl Walk {
             return with(
                 "a step before it isn't made here as it was made then, so this would take back or bring back a different one".into(),
             );
+        }
+        // As it ran, not as its parameters read: a task may be another one since, or gone.
+        if e.restored && self.checkpoint_diverged {
+            return with("a step before it isn't made here as it was made then, so this would restore a different state".into());
         }
         if e.partial {
             return with(

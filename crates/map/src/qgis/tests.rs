@@ -1481,6 +1481,7 @@ fn raster_renderers_read_as_rustgis_raster_styles() {
             adapt: 0.0,
             z_adjust: None,
             tones: None,
+            rock_hachures: None,
         }
     );
     assert!(report.notes.iter().any(|n| n.text.contains("saturation")));
@@ -3971,6 +3972,7 @@ fn a_categorized_renderer_by_an_expression_classes_by_it() {
         keep_order: false,
         off: Default::default(),
         other_off: false,
+        heading: None,
     };
     assert!(!rename_class(&mut r, "true", "x") && !rename_class(&mut r, "nosuch", "y"));
     assert!(rename_class(&mut r, "true", "True"));
@@ -4721,6 +4723,9 @@ fn blending_modes_read_by_the_numbers_qgis_saves() {
         (0, Blend::Normal, false),
         (1, Blend::Lighten, false),
         (2, Blend::Screen, false),
+        (4, Blend::Add, false),
+        // Dodge, beside it, isn't one of them.
+        (3, Blend::Normal, true),
         (5, Blend::Darken, false),
         (6, Blend::Multiply, false),
         (8, Blend::Overlay, false),
@@ -4732,6 +4737,11 @@ fn blending_modes_read_by_the_numbers_qgis_saves() {
         let s = read_style(&format!("<qgis><blendMode>{number}</blendMode></qgis>"), "L", &mut report).unwrap();
         assert_eq!(s.blend, Some(blend), "{number}");
         assert_eq!(report.notes.iter().any(|n| n.text.contains("blending mode")), noted, "{number}");
+        // The same numbers for its features' (#2521).
+        let mut report = Report::default();
+        let s = read_style(&format!("<qgis><featureBlendMode>{number}</featureBlendMode></qgis>"), "L", &mut report).unwrap();
+        assert_eq!((s.blend, s.feature_blend), (None, Some(blend)), "{number}");
+        assert_eq!(report.notes.iter().any(|n| n.text.contains("its features' blending mode")), noted, "{number}");
     }
 }
 

@@ -444,8 +444,8 @@ fn handed(s: &mut Session, p: &Value) -> Result<Option<(u64, Vec<u8>)>, String> 
         return Err("internal read results are reserved for the app".into());
     }
     let Some(id) = f(p, "ran").filter(|v| *v >= 0.0 && v.fract() == 0.0).map(|v| v as u64) else { return Ok(None) };
-    let i = s.downloaded.iter().position(|(d, _)| *d == id).ok_or("no such read (it was dropped when another project opened)")?;
-    Ok(Some((id, std::sync::Arc::unwrap_or_clone(s.downloaded.remove(i).1))))
+    let i = s.work.downloaded.iter().position(|(d, _)| *d == id).ok_or("no such read (it was dropped when another project opened)")?;
+    Ok(Some((id, std::sync::Arc::unwrap_or_clone(s.work.downloaded.remove(i).1))))
 }
 
 /// Earth Index's points in the view, coloured by their principal components.
@@ -521,6 +521,7 @@ pub(crate) fn style_points(s: &mut Session, id: u32) {
         keep_order: false,
         off: Default::default(),
         other_off: false,
+        heading: None,
     };
 }
 
@@ -775,7 +776,8 @@ fn layer_points(mut l: rustgis_map::Layer) -> Result<Taken, String> {
         if k.is_multiple_of(4096) {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
         }
-        let coords: &[_] = match ds.features.geometry(row) {
+        let shape = ds.features.geometry(row);
+        let coords: &[_] = match shape.as_deref() {
             Some(Geometry::Point(c)) => std::slice::from_ref(c),
             Some(Geometry::MultiPoint(c)) => c,
             Some(_) => {
@@ -1384,7 +1386,7 @@ mod tests {
         let id = s.download_started();
         assert!(s.download_landed(id, vec![0xff, 0xfe]));
         assert!(s.run("embeddings.add", &json!({"dataset": "earth-index", "ran": id})).is_err());
-        assert!(!s.downloaded.iter().any(|(d, _)| *d == id));
+        assert!(!s.work.downloaded.iter().any(|(d, _)| *d == id));
     }
 
     /// A 2 × 2 raster of quantised embeddings (one value a band, as AlphaEarth stores them), in

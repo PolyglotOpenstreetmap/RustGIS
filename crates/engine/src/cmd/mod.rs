@@ -39,12 +39,16 @@ pub mod imagery;
 pub(crate) mod in_blocks;
 mod info_chart;
 pub mod items;
+pub(crate) mod join;
 pub(crate) mod kept_read;
 pub(crate) mod label_report;
 pub mod labels;
 pub mod layer;
 pub mod layer_copy;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod layer_picks;
 pub mod layout;
+mod missing_codes;
 pub mod navigate;
 pub mod nldi;
 pub mod notebook;
@@ -80,10 +84,12 @@ pub mod stac_area;
 pub mod stac_bands;
 pub mod stac_download;
 pub mod stac_mosaic;
+pub mod stac_script;
 pub mod surface;
 pub mod symbology_copy;
 pub mod table_stats;
 pub(crate) mod terrain_blocks;
+pub(crate) mod themes;
 pub mod tile_export;
 pub mod tiles;
 pub mod time;
@@ -110,6 +116,7 @@ pub fn all() -> Vec<CommandSpec> {
     v.extend(qgis::commands());
     v.extend(geolibre::commands());
     v.extend(navigate::commands());
+    v.extend(themes::commands());
     v.extend(geocode::commands());
     v.extend(directions::commands());
     v.extend(search::commands());
@@ -119,6 +126,7 @@ pub fn all() -> Vec<CommandSpec> {
     v.extend(sources::commands());
     v.extend(connections::commands());
     v.extend(layer::commands());
+    v.extend(join::commands());
     v.extend(diagram::commands());
     v.extend(group::commands());
     v.extend(layer_copy::commands());
@@ -163,6 +171,7 @@ pub fn all() -> Vec<CommandSpec> {
     v.extend(stac_area::commands());
     v.extend(stac_bands::commands());
     v.extend(stac_download::commands());
+    v.extend(stac_script::commands());
     v.extend(stac_mosaic::commands());
     v.extend(portals::commands());
     v.push(osm_routes::command());
@@ -275,37 +284,31 @@ pub(crate) fn saved_target(layer: &str, table: &str) -> String {
     if layer == table { layer.to_string() } else { format!("{layer}: {table}") }
 }
 
-/// The rows of `changes` with heights or measures, which Save Edits leaves out: it writes places in
-/// x and y, to a table that holds no more (one that does is refused).
+/// What a save to `target`'s table says of the `n` features whose heights or measures it left out,
+/// as the table holds none, or only its `z` or its `m`, or (both true) one of the two in each row.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn unsaved_zm(changes: &rustgis_map::source::RowChanges) -> usize {
-    let written = changes.updates.iter().map(|(f, _)| f).chain(&changes.inserts);
-    rustgis_data::ZmHeld::Neither.left_out(written.map(|f| f.as_row()))
-}
-
-/// What a save to `target`'s table says of the `n` features whose heights and measures it left out.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn saved_zm_note(n: usize, target: &str) -> Option<rustgis_data::loss::Note> {
+pub(crate) fn saved_zm_note(n: usize, (z, m): (bool, bool), target: &str) -> Option<rustgis_data::loss::Note> {
+    let (what, holds) = match (z, m) {
+        (true, true) => ("Z or M values (heights or measures)", "one of the two in each row"),
+        (true, false) => ("M values (measures)", "x, y and heights only"),
+        (false, true) => ("Z values (heights)", "x, y and measures only"),
+        (false, false) => ("Z or M values (heights or measures)", "x and y only"),
+    };
     (n > 0).then(|| {
         rustgis_data::loss::Note::loss(
             rustgis_data::loss::LossCode::DroppedZm,
-            format!("{target}: {n} feature(s) had Z or M values (heights or measures), which weren't saved and stay in the project's layer: the table holds x and y only"),
+            format!("{target}: {n} feature(s) had {what}, which weren't saved and stay in the project's layer: the table holds {holds}"),
         )
     })
 }
 
 /// An opaque colour under `k`: absent `None`, null `Some(None)`, `"#RRGGBB"` `Some(Some(colour))`;
-/// anything else, a translucent `#RRGGBBAA` included, refused. Six hex digits exactly: `from_hex`
-/// alone would take a sign in a pair ("#+F0000").
+/// anything else, a translucent `#RRGGBBAA` included, refused.
 pub(crate) fn opaque_color(p: &Value, k: &str) -> Result<Option<Option<rustgis_map::Rgba>>, String> {
     match p.get(k) {
         None => Ok(None),
         Some(Value::Null) => Ok(Some(None)),
-        Some(Value::String(c)) => c
-            .trim()
-            .strip_prefix('#')
-            .filter(|h| h.len() == 6 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-            .and_then(rustgis_map::Rgba::from_hex)
+        Some(Value::String(c)) => rustgis_map::Rgba::from_opaque_hex(c)
             .map(|rgba| Some(Some(rgba)))
             .ok_or_else(|| ErrorCode::InvalidParameter.message(format!("{k} must be \"#RRGGBB\" (opaque), not '{c}'"))),
         Some(_) => Err(ErrorCode::InvalidParameter.message(format!("{k} must be \"#RRGGBB\" or null"))),
@@ -856,6 +859,9 @@ pub enum Unlisted {
 pub(crate) struct Inputs {
     pub layers: Vec<(u64, u32)>,
     pub maps: Vec<u64>,
+    /// What drawing the maps selected by [`tiles::render_inputs`] reads: from each map as it is
+    /// drawn, which a frame that follows a map theme shows with other layers than the map (#4887).
+    pub reach: crate::policy::Effects,
     pub tables: Vec<u32>,
     pub future_layers: Vec<String>,
     pub state: serde_json::Value,
@@ -880,6 +886,7 @@ impl Inputs {
         Self {
             layers: layers.into_iter().map(|(m, l)| (m.instance_id(), l.id)).collect(),
             maps: Vec::new(),
+            reach: crate::policy::Effects::NONE,
             tables: Vec::new(),
             future_layers: Vec::new(),
             state: serde_json::Value::Null,
@@ -937,6 +944,7 @@ impl Inputs {
         Ok(Self {
             layers: vec![(s.map().instance_id(), id)],
             maps: Vec::new(),
+            reach: crate::policy::Effects::NONE,
             tables: Vec::new(),
             future_layers: Vec::new(),
             state: serde_json::Value::Null,
@@ -975,6 +983,7 @@ impl Inputs {
     pub fn extend(&mut self, other: Self) {
         self.layers.extend(other.layers);
         self.maps.extend(other.maps);
+        self.reach = self.reach.union(other.reach);
         self.tables.extend(other.tables);
         self.future_layers.extend(other.future_layers);
         self.unresolved |= other.unresolved;

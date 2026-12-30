@@ -84,6 +84,7 @@ pub(in crate::cmd::layout) fn landscape_suits(aspect: f64, short: f64, long: f64
 enum PublicationOutcome {
     Done(Value),
     RetrySources(Vec<String>),
+    RetryGrid(Option<MeasuredSaid>),
 }
 
 /// Default Sources for a publication sheet at `scales` (or all shown layers when `None`), capped at
@@ -169,23 +170,32 @@ fn push_credit_warnings(warnings: &mut Vec<String>, info: &crate::render::MapCre
 /// (#5081), fitting reconciles credits before `sync_to_frame` or `frame_coverage` runs (pure
 /// layout math); only if legend placement shifts scale across a layer's scale threshold (or a
 /// cold local archive finishes reading during layout) does a second full render pass run (at most
-/// twice total, roughly doubling the single-pass cost in that rare case; tile credit lookups
-/// themselves are non-blocking).
+/// two source retries; tile credit lookups themselves are non-blocking). A measured grid that the
+/// fitted frame draws with another step or system than estimated takes up to two more passes, for
+/// at most five passes total (#4530).
 pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResult {
-    let mut settled = None;
-    for pass in 0..3 {
-        match publication_inner(s, p, settled, pass < 2)? {
+    let (mut settled, mut grid, mut retries) = (None, None, 0);
+    for _ in 0..5 {
+        match publication_inner(s, p, settled.clone(), grid.clone(), retries < 2)? {
             PublicationOutcome::Done(out) => return Ok(out),
-            PublicationOutcome::RetrySources(credits) => settled = Some(credits),
+            PublicationOutcome::RetrySources(credits) => {
+                settled = Some(credits);
+                retries += 1;
+            }
+            // (Comes twice at most: the second says to name no grid, which is then accepted.)
+            PublicationOutcome::RetryGrid(said) => grid = Some(said),
         }
     }
-    Err("layout.publication could not settle its default Sources: give \"sources\"".into())
+    Err("layout.publication could not settle its layout".into())
 }
 
 fn publication_inner(
     s: &mut Session,
     p: &Value,
     settled_sources: Option<Vec<String>>,
+    // What the texts say of a measured grid, when a pass found the frame draws it otherwise than
+    // estimated; `Some(None)` names no grid.
+    settled_grid: Option<Option<MeasuredSaid>>,
     can_retry_sources: bool,
 ) -> Result<PublicationOutcome, String> {
     let (auto, profile) = publication_profile(p)?;
@@ -363,11 +373,34 @@ fn publication_inner(
     let ring = |on: bool, room: f64| if on { room } else { 0.0 };
     let (ring_l, ring_r) = (ring(labelled.left, ring_side), ring(labelled.right, ring_side));
     let (ring_t, ring_b) = (ring(labelled.top, ring_end), ring(labelled.bottom, ring_end));
-    let reference = reference.unwrap_or_else(|| language.reference(step.is_some()).map(Into::into).to_vec());
+    // The frame as it is likely to come out (mirrors Classic/Panel/Edge margins below), for what
+    // the texts say before it is fitted: its centre, scale and size.
+    let estimated_frame = |map: &rustgis_map::Map| {
+        let texts_h = if style == Style::Panel { 50.0 } else { 100.0 } * k;
+        let sides_w = if style == Style::Edge { 0.0 } else { 30.0 * k };
+        let est_w =
+            (if style.has_column() { 0.68 * (page_w - sides_w) } else { page_w - sides_w } - ring_l - ring_r - 2.0 * room_side).max(1.0);
+        let est_h = (page_h - texts_h - ring_t - ring_b - 2.0 * room_end).max(1.0);
+        fit_frame(map, &extent, rectangle.as_ref(), whole_globe, (est_w, est_h))
+            .map(|(c, fitted)| (c, fixed_scale.unwrap_or(fitted), (est_w + 2.0 * room_side, est_h + 2.0 * room_end)))
+    };
+    // A measured grid's step is the one the frame draws (#4530): estimated here, checked against
+    // the frame once it is settled.
+    let measured = settled_grid.clone().unwrap_or_else(|| {
+        let g = grid.as_ref().filter(|g| g.kind == GridKind::Measured)?;
+        let (center, scale, size) = estimated_frame(s.map())?;
+        measured_drawn(s.map(), Some(g), center, scale, size).map(|drawn| drawn.said(s.map(), g, language, comma))
+    });
+    let reference_default = reference.is_none();
+    let reference = reference.unwrap_or_else(|| match &measured {
+        Some(m) => vec![language.projection.into(), format!("{} · {}: {{grid}}", language.datum, m.name)],
+        None => language.reference(step.is_some()).map(Into::into).to_vec(),
+    });
     // Without an explicit `sources` key, a sheet fills Sources from the visible layers' distinct
     // credits (tile basemap and overlay attributions last) and warns about visible layers without
     // a credit (#5081).
     let sources_auto = sources_given.is_none() && sheet;
+    let sources_uses_grid = sources_given.as_ref().is_some_and(|lines| lines.iter().any(|l| l.contains("{grid}")));
     let sources = match sources_given {
         Some(given) => given,
         None if !sheet => Vec::new(),
@@ -380,29 +413,26 @@ fn publication_inner(
                 Vec::new()
             }
             None => {
-                // Initial frame estimate for the first page-layout pass (mirrors Classic/Panel/Edge
-                // margins below); reconciled against the fitted frame right after `fit_frame` and
-                // again after surround placement settles.
-                let texts_h = if style == Style::Panel { 50.0 } else { 100.0 } * k;
-                let sides_w = if style == Style::Edge { 0.0 } else { 30.0 * k };
-                let est_w =
-                    (if style.has_column() { 0.68 * (page_w - sides_w) } else { page_w - sides_w } - ring_l - ring_r - 2.0 * room_side)
-                        .max(1.0);
-                let est_h = (page_h - texts_h - ring_t - ring_b - 2.0 * room_end).max(1.0);
-                let sources_scale = fit_frame(s.map(), &extent, rectangle.as_ref(), whole_globe, (est_w, est_h))
-                    .map(|(c, fitted)| crate::render::layout::frame_render_scale(s.map(), c, fixed_scale.unwrap_or(fitted)));
+                // Initial frame estimate for the first page-layout pass; reconciled against the
+                // fitted frame right after `fit_frame` and again after surround placement settles.
+                let sources_scale =
+                    estimated_frame(s.map()).map(|(c, scale, _)| crate::render::layout::frame_render_scale(s.map(), c, scale));
                 collect_default_sources(s.map(), sources_scale.as_ref().map(std::slice::from_ref)).0.credits
             }
         },
     };
+    let grid_in_text = reference_default
+        || sources_uses_grid
+        || [&kicker, &title, &subtitle, &note, &author].into_iter().filter_map(|t| t.as_deref()).any(|t| t.contains("{grid}"))
+        || reference.iter().chain(&headings).any(|t| t.contains("{grid}"))
+        || headlines.iter().flat_map(|(v, l)| [Some(v), l.as_ref()]).flatten().any(|t| t.contains("{grid}"))
+        || panels.iter().filter_map(|panel| panel.label.as_deref()).any(|t| t.contains("{grid}"));
     let mut sources_cut_loss = None;
-    let step_said = step.map_or_else(
-        || "—".to_string(),
-        |x| match step_y {
-            Some(y) => format!("{} × {}", step_text(x), step_text(y)),
-            None => step_text(x),
-        },
-    );
+    let graticule_said = step.map(|x| match step_y {
+        Some(y) => format!("{} × {}", step_text(x), step_text(y)),
+        None => step_text(x),
+    });
+    let step_said = measured.as_ref().map(|m| m.step.clone()).or(graticule_said).unwrap_or_else(|| "—".to_string());
     let fill = |t: &str| t.replace("{projection}", &projection).replace("{datum}", &datum).replace("{grid}", &step_said);
     // Text is measured as it is drawn: bold as bold, and the tokens the layout fills only when it
     // draws (`{date}`, `{scale}`…) as wide as a typical value of theirs.
@@ -413,7 +443,7 @@ fn publication_inner(
         let texts: Vec<&str> = [&kicker, &title, &subtitle, &note, &author]
             .into_iter()
             .filter_map(|t| t.as_deref())
-            .chain(sources.iter().chain(&reference).chain(&headings).map(String::as_str))
+            .chain(sources.iter().filter(|_| !sources_auto).chain(&reference).chain(&headings).map(String::as_str))
             .chain(headlines.iter().flat_map(|(value, label)| [Some(value), label.as_ref()]).flatten().map(String::as_str))
             .chain(panels.iter().filter_map(|panel| panel.label.as_deref()))
             .collect();
@@ -447,10 +477,17 @@ fn publication_inner(
     // sized by the lines the page draws it in, which measures a line's ink.
     let broken_inner = |t: &str, w: f64, pt: f64, bold: bool, align: TextAlign, font: FontFamily, expand_sheet: bool| {
         let (t, w) = (if expand_sheet { fill(t) } else { t.to_string() }, w.max(1.0));
-        let width = |x: &str| match font {
-            FontFamily::Serif => crate::render::report::serif_width_mm(&drawn(x), pt as f32, bold),
-            FontFamily::Sans => crate::render::report::width_mm(&drawn(x), pt as f32, bold),
+        let width = |x: &str| {
+            let x = if expand_sheet { drawn(x) } else { x.to_string() };
+            match font {
+                FontFamily::Serif => crate::render::report::serif_width_mm(&x, pt as f32, bold),
+                FontFamily::Sans => crate::render::report::width_mm(&x, pt as f32, bold),
+            }
         };
+        // A credit is drawn as written (#5303): its braces are its own.
+        if !expand_sheet {
+            return Broken::from(crate::render::report::wrap_with(&t, w, width));
+        }
         // A line with `{map}`, too wide for its box with the name in it, is kept whole and wrapped by
         // the page, so it still follows a rename of the map. So is any line with a layer statistic
         // (#2853): its figure is as wide as its data makes it, which is only known when the page is
@@ -465,6 +502,21 @@ fn publication_inner(
     let broken = |t: &str, w: f64, pt: f64, bold: bool, align: TextAlign, font: FontFamily| broken_inner(t, w, pt, bold, align, font, true);
     let wrap_as = |t: &str, w: f64, pt: f64, bold: bool| broken(t, w, pt, bold, TextAlign::Left, FontFamily::Sans);
     let wrap = |t: &str, w: f64, pt: f64| wrap_as(t, w, pt, false);
+    // A layer's credit, not the author's text: drawn as written, whatever braces it holds (#5303).
+    // Only a text with dynamic text in it needs saying so, so that other layouts open in an older
+    // reader.
+    let dynamic = |t: &String| {
+        let tokens = rustgis_map::graphics::TOKENS.iter().chain(rustgis_map::layout::PAGE_TOKENS);
+        tokens.into_iter().any(|(token, _)| t.contains(token)) || !rustgis_map::layout::stat_tokens(t).is_empty()
+    };
+    let literal_sources = sources_auto && sources.iter().any(dynamic);
+    let section_text = |name: &str, lines: Broken, pt: f64, color: Rgba| {
+        let mut kind = pub_text(lines, pt, color, false, TextAlign::Left);
+        if let ElementKind::Text { literal, .. } = &mut kind {
+            *literal = literal_sources && name == "Sources";
+        }
+        kind
+    };
     let wrap_auto_source = |t: &str, w: f64, pt: f64| broken_inner(t, w, pt, false, TextAlign::Left, FontFamily::Sans, false);
     let pitch = crate::render::layout::line_pitch_mm;
     let ink = Rgba::rgb(0x2B, 0x26, 0x20);
@@ -687,7 +739,7 @@ fn publication_inner(
                             ));
                             if !lines.lines.is_empty() {
                                 let body = (tx, foot + inner + head_h, tw, lines.lines.len() as f64 * pitch(body_pt));
-                                around.push((name.to_string(), body, pub_text(lines, body_pt, look.body, false, TextAlign::Left)));
+                                around.push((name.to_string(), body, section_text(name, lines, body_pt, look.body)));
                             }
                         }
                     }
@@ -790,6 +842,7 @@ fn publication_inner(
                                         dir: LineDir::Vertical,
                                         head: LineHead::None,
                                         dash: None,
+                                        points: Vec::new(),
                                     },
                                 ));
                             }
@@ -933,7 +986,14 @@ fn publication_inner(
                         around.push((
                             "Footer Rule".into(),
                             (x0, rule, iw, 1.0),
-                            ElementKind::Line { color: soft, width: 0.5, dir: LineDir::Horizontal, head: LineHead::None, dash: None },
+                            ElementKind::Line {
+                                color: soft,
+                                width: 0.5,
+                                dir: LineDir::Horizontal,
+                                head: LineHead::None,
+                                dash: None,
+                                points: Vec::new(),
+                            },
                         ));
                         // The headline figures, in columns of one width between the map and the rule,
                         // as tall as the tallest.
@@ -1006,7 +1066,14 @@ fn publication_inner(
                             around.push((
                                 "Panel Rule".into(),
                                 (ix, y + 1.5 * k, tw, 1.0),
-                                ElementKind::Line { color: accent, width: 1.0, dir: LineDir::Horizontal, head: LineHead::None, dash: None },
+                                ElementKind::Line {
+                                    color: accent,
+                                    width: 1.0,
+                                    dir: LineDir::Horizontal,
+                                    head: LineHead::None,
+                                    dash: None,
+                                    points: Vec::new(),
+                                },
                             ));
                             y += 4.0 * k;
                         }
@@ -1041,11 +1108,7 @@ fn publication_inner(
                                 pub_text(head, head_pt, accent, true, TextAlign::Left),
                             ));
                             if !lines.lines.is_empty() {
-                                around.push((
-                                    name.to_string(),
-                                    (ix, yb + hh, tw, bh),
-                                    pub_text(lines, body_pt, soft, false, TextAlign::Left),
-                                ));
+                                around.push((name.to_string(), (ix, yb + hh, tw, bh), section_text(name, lines, body_pt, soft)));
                             }
                             yb -= 3.0 * k;
                         }
@@ -1100,7 +1163,14 @@ fn publication_inner(
                         around.push((
                             "Column Rule".into(),
                             (cx, cy, cw, 1.0),
-                            ElementKind::Line { color: accent, width: 1.5, dir: LineDir::Horizontal, head: LineHead::None, dash: None },
+                            ElementKind::Line {
+                                color: accent,
+                                width: 1.5,
+                                dir: LineDir::Horizontal,
+                                head: LineHead::None,
+                                dash: None,
+                                points: Vec::new(),
+                            },
                         ));
                         cy += 3.0 * k;
                         if let Some(hd) = headings.get(2).filter(|h| !h.trim().is_empty()) {
@@ -1385,6 +1455,7 @@ fn publication_inner(
             more_extents: Vec::new(),
             extent_numbers: false,
             hide_graticule: false,
+            theme: None,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             // A map that runs to the page's edges has no border.
             border_width: if edge { 0.0 } else { rustgis_map::layout::FRAME_BORDER_WIDTH },
@@ -1523,6 +1594,8 @@ fn publication_inner(
                     // (Sharing the rows: `Features` is copy-on-write, replaced just below.)
                     let mut layer = l.clone();
                     layer.renew_instance_id();
+                    // The joined values stay as fields: the joined side isn't in this map (#4161).
+                    layer.joins.clear();
                     // Simplified sketches aren't the source's rows: saving them would overwrite it.
                     layer.gpkg = None;
                     layer.postgis = None;
@@ -1535,7 +1608,7 @@ fn publication_inner(
                     // Sized once: the layer keeps these rows, so no spare capacity is left behind.
                     let mut features = rustgis_data::Features::from(Vec::with_capacity(lonlat.features.len()));
                     for f in lonlat.features.rows() {
-                        features.push_parts(f.id(), f.geometry().map(sketch), f.values().map(|v| v.to_value()).collect());
+                        features.push_parts(f.id(), f.geometry().map(|g| sketch(&g)), f.values().map(|v| v.to_value()).collect());
                     }
                     layer.dataset.features = features;
                     layer.touch_geometry();
@@ -1603,8 +1676,9 @@ fn publication_inner(
     // Nothing, without a scale bar.
     let scale_box = |ground_per_pt: f64, scale: f64| {
         let Some(bar) = &scale_kind else { return (0.0, 0.0) };
-        let text = ("{scale}", small_pt, false);
-        (scale_box_width(ground_per_pt, scale, fw, bar, comma, text), sh + nh)
+        let ratio = crate::render::layout::scale_ratio_text(scale, comma);
+        let text = scale_text_mm(&ratio, small_pt, false);
+        (scale_box_width(ground_per_pt, fw, bar, comma, text), sh + nh)
     };
     let ground_per_pt = |s: &Session, center: Coord, scale: f64| {
         s.map().ground_res_at(&rustgis_map::layout::frame_camera(s.map(), center, scale, 0.0, 0.0))
@@ -2030,6 +2104,22 @@ fn publication_inner(
             }
         }
     }
+    let grid_drawn = measured_drawn(s.map(), grid.as_ref(), center, scale, (fw, fh));
+    if grid_in_text {
+        if settled_grid != Some(None) {
+            let actual = grid_drawn.as_ref().zip(grid.as_ref()).map(|(d, g)| d.said(s.map(), g, language, comma));
+            let changed =
+                if reference_default { actual != measured } else { actual.as_ref().map(|m| &m.step) != measured.as_ref().map(|m| &m.step) };
+            if changed {
+                // Once with what the frame draws; a layout that then draws otherwise names no grid.
+                return Ok(PublicationOutcome::RetryGrid(if settled_grid.is_none() { actual } else { None }));
+            }
+        } else if grid_drawn.is_some() {
+            warnings.push(
+                "the reference names no grid: the measured grid's step changes with the length of its text; give it a \"step\"".into(),
+            );
+        }
+    }
     if sources_auto {
         // Re-collect unconditionally at the settled frame scales so both legend-driven scale
         // changes and background local archive metadata reads that completed during layout are
@@ -2243,8 +2333,15 @@ fn publication_inner(
     if let Some(columns) = legend.as_ref().and_then(|l| l.columns) {
         legend_cols = columns;
     }
-    if let Some(ElementKind::MapFrame { center: at, scale: drawn_at, .. }) = l.element_mut(frame).map(|e| &mut e.kind) {
+    if let Some(ElementKind::MapFrame { center: at, scale: drawn_at, grid, .. }) = l.element_mut(frame).map(|e| &mut e.kind) {
         (*at, *drawn_at) = (center, scale);
+        // A measured grid given no step keeps the one picked for the frame, which the texts say.
+        // One wider than a layout keeps stays unset: stored, it would be cut and draw other lines.
+        if let (Some(g), Some(d)) = (grid.as_mut().filter(|g| g.step <= 0.0), &grid_drawn)
+            && d.step <= rustgis_map::layout::MAX_MEASURED_STEP
+        {
+            g.step = d.step;
+        }
     }
     // The veil over the frame and under its surrounds, in four bands around the extent, and the
     // extent's outline: it covers what the map draws there, which is said. It stops at the
@@ -2356,6 +2453,7 @@ fn publication_inner(
                     more_extents: Vec::new(),
                     extent_numbers: false,
                     hide_graticule: false,
+                    theme: None,
                     border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
                     border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
                     bearing: 0.0,
@@ -2504,6 +2602,8 @@ fn publication_inner(
                     patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
                     patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
                     patch_shape: Default::default(),
+                    line_patch: Default::default(),
+                    scaling: Default::default(),
                     wrap_width: None,
                     font: Default::default(),
                     font_name: None,
@@ -2656,8 +2756,9 @@ fn publication_inner(
     // One locator's map by name; two, both names, the inset's first.
     let mut named_maps: Vec<String> = locator_maps.into_iter().map(|(_, (map, ..))| map).collect();
     let locator = if named_maps.len() > 1 { json!(named_maps) } else { json!(named_maps.pop()) };
+    let grid_said = grid_drawn.map_or_else(|| json!(step), |d| d.answer());
     Ok(PublicationOutcome::Done(
-        json!({"layout": i, "name": name, "profile": profile.id, "page": [w, h], "scale": scale, "grid": step, "locator": locator, "style": style.code(), "arrangement": arrangement_used, "legendColumns": legend.as_ref().map(|_| legend_cols), "mapShift": [map_shift.0, map_shift.1], "veiled": veiled.is_some(), "legendBox": legend_rect.is_some() && !legend_bare, "elements": elements, "moved": moved, "coverage": coverage_written, "warnings": warnings}),
+        json!({"layout": i, "name": name, "profile": profile.id, "page": [w, h], "scale": scale, "grid": grid_said, "locator": locator, "style": style.code(), "arrangement": arrangement_used, "legendColumns": legend.as_ref().map(|_| legend_cols), "mapShift": [map_shift.0, map_shift.1], "veiled": veiled.is_some(), "legendBox": legend_rect.is_some() && !legend_bare, "elements": elements, "moved": moved, "coverage": coverage_written, "warnings": warnings}),
     ))
 }
 

@@ -6,9 +6,11 @@
 //! drawing's layers (layout elements, map layers, their labels) become optional content groups,
 //! which vector editors open as layers ([`Options::layers`]).
 
+use std::collections::BTreeSet;
 use std::io::Write;
 
 use rustgis_data::capped::Limit;
+use rustgis_map::effects::Blend;
 use tiny_skia::Pixmap;
 
 use crate::vector::{Drawing, Item, deflate_rows};
@@ -166,6 +168,8 @@ pub(crate) struct Doc<'a> {
     at: usize,
     /// Why a write was refused, as by a file passing its limit: nothing more is written then.
     failed: Option<std::io::Error>,
+    /// How often [`Doc::refused`] was asked, so that it looks at Cancel now and then.
+    asked: u32,
     offsets: Vec<Option<usize>>,
     /// Shared pictures' image objects, by their pixels' address and whether smoothed (see
     /// [`crate::vector::Image::shared`]): written once, placed wherever drawn. The pixels are
@@ -182,7 +186,7 @@ impl<'a> Doc<'a> {
 
     /// A document of PDF version `version` with only its header written to `out`.
     fn of_version(out: &'a mut dyn Write, version: &str) -> Doc<'a> {
-        let mut doc = Doc { out, at: 0, failed: None, offsets: Vec::new(), images: std::collections::HashMap::new() };
+        let mut doc = Doc { out, at: 0, failed: None, asked: 0, offsets: Vec::new(), images: std::collections::HashMap::new() };
         doc.write(format!("%PDF-{version}\n").as_bytes());
         doc.write(b"%\xE2\xE3\xCF\xD3\n");
         doc
@@ -198,8 +202,17 @@ impl<'a> Doc<'a> {
         }
     }
 
-    /// Whether a write was refused, so that nothing more is written.
-    pub(crate) fn refused(&self) -> bool {
+    /// Whether a write was refused, or the export cancelled, so that nothing more is written.
+    pub(crate) fn refused(&mut self) -> bool {
+        self.asked = self.asked.wrapping_add(1);
+        if self.asked % 64 == 1 { self.stopped() } else { self.failed.is_some() }
+    }
+
+    /// [`Doc::refused`], looking at Cancel each time.
+    fn stopped(&mut self) -> bool {
+        if self.failed.is_none() {
+            self.failed = rustgis_data::progress::check().err().map(|e| std::io::Error::other(e.to_string()));
+        }
         self.failed.is_some()
     }
 
@@ -228,8 +241,9 @@ impl<'a> Doc<'a> {
     /// Writes object `id` as a stream of `data`, its dictionary's other entries `dict`,
     /// compressed unless it already is (`deflated`).
     pub(crate) fn stream(&mut self, id: usize, dict: &str, data: &[u8], deflated: bool) {
-        // Nothing more is written, so nothing is compressed for it.
-        if self.refused() {
+        // Nothing more is written, so nothing is compressed for it. Cancel is looked at before
+        // each stream, as compressing one (a page's drawing, at most) runs to its end.
+        if self.stopped() {
             return;
         }
         let z;
@@ -362,6 +376,46 @@ fn has_layer(items: &[Item]) -> bool {
     items.iter().any(|i| matches!(i, Item::Group(g) if g.layer.is_some() || has_layer(&g.items)))
 }
 
+/// What is blended additively: the layer (a map layer, a layout element) it is in, by its id, if it
+/// has one, and its name; None for the web tile layers of a map alone, which a recording doesn't name.
+type Blended<'a> = Option<(Option<u64>, &'a str)>;
+
+/// What in `items`, themselves in `layer`, is blended additively, added to `found`.
+fn additive<'a>(items: &'a [Item], layer: Blended<'a>, found: &mut BTreeSet<Blended<'a>>) {
+    for item in items {
+        let Item::Group(g) = item else { continue };
+        let layer = g.layer.as_deref().map(|name| (g.layer_id, name)).or(layer);
+        if g.blend == Blend::Add {
+            found.insert(layer);
+        }
+        additive(&g.items, layer, found);
+    }
+}
+
+/// Says what the pages' vectors blend additively, as a PDF has no such blend mode and
+/// [`content`] writes Screen for it: one notice, however many layers and pages.
+fn say_additive(pages: &[Page]) {
+    let mut found = BTreeSet::new();
+    for p in pages {
+        if let Content::Vector { items, .. } = &p.content {
+            additive(items, None, &mut found);
+        }
+    }
+    if found.is_empty() {
+        return;
+    }
+    let mut named: Vec<String> =
+        found.iter().take(10).map(|l| l.map_or("web tile layers".to_string(), |(_, name)| format!("'{name}'"))).collect();
+    if found.len() > 10 {
+        named.push(format!("{} more", found.len() - 10));
+    }
+    crate::approximations::note_loss(
+        "\0pdf additive blend".to_string(),
+        rustgis_data::loss::LossCode::ApproximatedPdfBlend,
+        format!("{}: a PDF has no additive blend mode, so what is blended so is drawn with Screen, which can be darker", named.join(", ")),
+    );
+}
+
 /// Writes the pages as a PDF document, with their layers, its text in outlines
 /// ([`Text::Outlines`]).
 pub fn write(pages: &[Page], title: &str) -> Vec<u8> {
@@ -378,12 +432,15 @@ const OUTLINED: Options = Options { layers: true, text: Text::Outlines };
 
 /// Writes the pages as a PDF document, as `options` say, and the faces set in outlines though
 /// fonts were asked for. Each face is subset in one step; between faces it looks at Cancel
-/// (`rustgis_data::progress`), and once cancelled sets the faces left in outlines, unsaid: a
-/// cancelled export writes nothing.
+/// (`rustgis_data::progress`), and once cancelled sets the faces left in outlines, unsaid; as it
+/// writes the pages' items it looks too, and stops there: a cancelled export writes nothing.
 pub fn write_with(pages: &[Page], title: &str, options: Options) -> (Vec<u8>, Vec<Outlined>) {
     let mut out = Vec::new();
-    // Writing into memory isn't refused.
-    let outlined = write_to(&mut out, pages, title, options).unwrap_or_default();
+    // Writing into memory is refused only once cancelled: part of a document is no document.
+    let outlined = write_to(&mut out, pages, title, options).unwrap_or_else(|_| {
+        out.clear();
+        Vec::new()
+    });
     (out, outlined)
 }
 
@@ -400,6 +457,7 @@ pub fn write_with_within(pages: &[Page], title: &str, options: Options, limit: &
 
 /// [`write_with`]'s document written to `out` as it is made, up to the first write refused.
 fn write_to(out: &mut dyn Write, pages: &[Page], title: &str, options: Options) -> std::io::Result<Vec<Outlined>> {
+    say_additive(pages);
     // Every face's glyphs, gathered before any is written: a face is embedded or not as a whole,
     // and its glyphs' codes are the subset's.
     let mut used: Vec<(&'static ab_glyph::FontRef<'static>, Vec<ab_glyph::GlyphId>)> = Vec::new();

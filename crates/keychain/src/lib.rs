@@ -79,6 +79,38 @@ fn map_error(e: keyring_core::Error) -> SecretError {
     }
 }
 
+/// The OS store belongs to the user, not a particular RustGIS settings directory. Keep the
+/// empty lock file in place: unlinking it could let another process lock a different file.
+/// `None` means locking is unavailable. Ordinary saves and deletes still work as before,
+/// but creating a login conditionally requires a held lock. Contention refuses all three.
+fn connection_lock(home: &std::path::Path) -> Result<Option<std::fs::File>, SecretError> {
+    let path = home.join(".rustgis-connections.lock");
+    let file = match rustgis_data::io::open_lock_file(&path, true, 0o600) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Err(busy()),
+        Err(_) => return Ok(None),
+    };
+    // Another writer may be waiting for an OS prompt. Never wait for it on the UI thread.
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Err(busy()),
+        Err(std::fs::TryLockError::Error(_)) => Ok(None),
+    }
+}
+
+fn busy() -> SecretError {
+    SecretError::Failed("another copy of RustGIS is updating a connection login".into())
+}
+
+fn writer(account: &str) -> Result<Option<std::fs::File>, SecretError> {
+    check_account(account)?;
+    if !account.starts_with("connection/") {
+        return Ok(None);
+    }
+    let Some(home) = std::env::home_dir().filter(|p| p.is_absolute()) else { return Ok(None) };
+    connection_lock(&home)
+}
+
 impl SecretStore for Keychain {
     fn load(&self, account: &str) -> Result<Option<Secret>, SecretError> {
         match self.entry(account)?.get_password() {
@@ -89,10 +121,22 @@ impl SecretStore for Keychain {
     }
 
     fn save(&self, account: &str, value: &Secret) -> Result<(), SecretError> {
+        let _held = writer(account)?;
         self.entry(account)?.set_password(value.expose()).map_err(map_error)
     }
 
+    fn save_new_connection(&self, account: &str, value: &Secret) -> Result<bool, SecretError> {
+        let Some(_held) = writer(account)? else { return Ok(false) };
+        let entry = self.entry(account)?;
+        match entry.get_password() {
+            Ok(_) => Ok(false),
+            Err(keyring_core::Error::NoEntry) => entry.set_password(value.expose()).map(|()| true).map_err(map_error),
+            Err(e) => Err(map_error(e)),
+        }
+    }
+
     fn delete(&self, account: &str) -> Result<(), SecretError> {
+        let _held = writer(account)?;
         match self.entry(account)?.delete_credential() {
             Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
             Err(e) => Err(map_error(e)),
@@ -103,6 +147,41 @@ impl SecretStore for Keychain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unusable_lock_file_is_not_contention_or_permission_to_create_conditionally() {
+        let home = std::env::temp_dir().join(format!("rustgis-unlockable757-{}", std::process::id()));
+        let path = home.join(".rustgis-connections.lock");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let lock = connection_lock(&home);
+        std::fs::remove_dir(path).unwrap();
+        std::fs::remove_dir(home).unwrap();
+        assert!(lock.unwrap().is_none());
+    }
+
+    #[test]
+    fn competing_connection_writer_cannot_enter_until_the_other_process_exits_the_lock() {
+        const CHILD: &str = "RUSTGIS_TEST_CONNECTION_LOCK_757";
+        if let Some(home) = std::env::var_os(CHILD) {
+            assert_eq!(connection_lock(std::path::Path::new(&home)).unwrap_err(), busy());
+            return;
+        }
+        let home = std::env::temp_dir().join(format!("rustgis-lock757-{}", std::process::id()));
+        std::fs::create_dir(&home).unwrap();
+        let held = connection_lock(&home).unwrap().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::competing_connection_writer_cannot_enter_until_the_other_process_exits_the_lock"])
+            .env(CHILD, &home)
+            .env("RUSTGIS_CONFIG_DIR", home.join("other-profile"))
+            .output()
+            .unwrap();
+        drop(held);
+        drop(connection_lock(&home).unwrap().unwrap());
+        std::fs::remove_file(home.join(".rustgis-connections.lock")).unwrap();
+        std::fs::remove_dir(home).unwrap();
+        assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"), "{output:?}");
+    }
 
     #[test]
     fn errors_never_show_the_secret() {
@@ -123,13 +202,38 @@ mod tests {
     #[ignore = "needs the system keychain; run with --ignored"]
     fn keychain_round_trip() {
         let keychain = Keychain::default();
-        let account = "test/keychain-smoke";
-        keychain.delete(account).unwrap();
-        keychain.save(account, &Secret::new("rustgis-smoke-1")).unwrap();
-        assert_eq!(keychain.load(account).unwrap(), Some(Secret::new("rustgis-smoke-1")));
-        keychain.save(account, &Secret::new("rustgis-smoke-2")).unwrap();
-        assert_eq!(keychain.load(account).unwrap(), Some(Secret::new("rustgis-smoke-2")));
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let account = &format!("test/keychain-{}-{stamp}", std::process::id());
+        assert_eq!(keychain.load(account).unwrap(), None);
+        struct Cleanup<'a>(&'a Keychain, &'a str);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                if self.0.delete(self.1).is_err() {
+                    eprintln!("Could not clean up RustGIS fixture {}", self.1);
+                }
+            }
+        }
+        let _cleanup = Cleanup(&keychain, account);
+        let first = Secret::new("synthetic-Å-東京");
+        keychain.save(account, &first).unwrap();
+        assert_eq!(Keychain::default().load(account).unwrap(), Some(first));
+        #[cfg(windows)]
+        {
+            // Read the stored attribute, not the modifier passed to build().
+            let attributes = Keychain::default().entry(account).unwrap().get_attributes().unwrap();
+            assert_eq!(attributes["persistence"], "Local");
+            // The Windows store library caps UTF-16 at 2560 bytes. Refusing a larger replacement
+            // must leave the previous credential usable.
+            let full = Secret::new("x".repeat(1280));
+            keychain.save(account, &full).unwrap();
+            assert!(keychain.save(account, &Secret::new("x".repeat(1281))).is_err());
+            assert_eq!(keychain.load(account).unwrap(), Some(full));
+        }
+        let second = Secret::new("synthetic-replacement");
+        keychain.save(account, &second).unwrap();
+        assert_eq!(keychain.load(account).unwrap(), Some(second));
         keychain.delete(account).unwrap();
         assert_eq!(keychain.load(account).unwrap(), None);
+        keychain.delete(account).unwrap();
     }
 }

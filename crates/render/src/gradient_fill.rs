@@ -109,18 +109,17 @@ pub(crate) fn draw(
             let burst =
                 Burst { ramp: &ramp, distance: distance.map(|d| d * ppp), blur: f32::from(blur) * ppp, outer_only: edges.is_some() };
             let edges = edges.as_ref().unwrap_or(path);
-            let pad = pm.pad();
-            if pad.is_none() {
-                shapeburst(pm.pixels(), part, edges, &burst);
-                return true;
-            }
-            // On a padded canvas (a layer casting a drop shadow), moved onto its map.
-            let (dx, dy) = (pad.left as f32, pad.top as f32);
-            let onto = Transform::from_translate(dx, dy);
-            if let (Some(path), Some(edges)) = (path.clone().transform(onto), edges.clone().transform(onto)) {
-                let clip = part.clip.and_then(|c| Rect::from_ltrb(c.left() + dx, c.top() + dy, c.right() + dx, c.bottom() + dy));
-                shapeburst(pm.pixels(), &Part { path: &path, clip, ..*part }, &edges, &burst);
-            }
+            pm.on_pixels(Some(path.bounds()), |pm, (dx, dy)| {
+                if (dx, dy) == (0.0, 0.0) {
+                    return shapeburst(pm, part, edges, &burst);
+                }
+                // On a padded canvas (a layer casting a drop shadow) or a feature's own picture, moved onto it.
+                let onto = Transform::from_translate(dx, dy);
+                if let (Some(path), Some(edges)) = (path.clone().transform(onto), edges.clone().transform(onto)) {
+                    let clip = part.clip.and_then(|c| Rect::from_ltrb(c.left() + dx, c.top() + dy, c.right() + dx, c.bottom() + dy));
+                    shapeburst(pm, &Part { path: &path, clip, ..*part }, &edges, &burst);
+                }
+            });
             true
         }
         _ => false,
@@ -530,7 +529,9 @@ pub(crate) fn blur(s: &mut [f32], w: usize, h: usize, radius: usize) {
     if s.len() != w * h {
         return;
     }
-    let r = (radius / 3).max(1);
+    // A box wider than the grid's longer side is held to it: its cost would grow with a radius
+    // nothing bounds. Such a blur comes out a little less even than it would have.
+    let r = (radius / 3).clamp(1, w.max(h).max(1));
     let mut line = Vec::new();
     for _ in 0..3 {
         for row in s.chunks_exact_mut(w) {
@@ -763,6 +764,11 @@ mod tests {
         let mut s: Vec<f32> = (0..w * h).map(|i| if i % w < 4 { 0.0 } else { 1.0 }).collect();
         blur(&mut s, w, h, 3);
         assert!(s[3] > 0.0 && s[4] < 1.0, "{s:?}");
+        // One far wider than the grid is one as wide as it.
+        let mut held = s.clone();
+        blur(&mut s, w, h, usize::MAX / 2);
+        blur(&mut held, w, h, w.max(h) * 3);
+        assert_eq!(s, held);
     }
 
     #[test]

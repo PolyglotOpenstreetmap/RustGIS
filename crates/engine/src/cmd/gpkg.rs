@@ -125,6 +125,7 @@ fn add_layer(s: &mut Session, p: &Value) -> CmdResult {
         let read = editable.versions.iter().copied().collect();
         let versions = versions_of(editable.features.iter().map(rustgis_data::Feature::as_row), &Default::default(), &read);
         ds.features = editable.features.into();
+        ds.record_vertical(info.crs_block.clone());
         for note in &info.notes {
             s.say(note.clone().prefixed(&name));
         }
@@ -146,11 +147,15 @@ fn add_layer(s: &mut Session, p: &Value) -> CmdResult {
         if let Some(note) = rustgis_data::source::part_kept_note(editable.part_kept) {
             s.say(note.map_text(|note| format!("{name}: {note}; {PARTS_KEPT}")));
         }
+        for note in editable.notes {
+            s.say(note.prefixed(&name));
+        }
         if !editable.writable {
             s.notify(format!("{name}: the file is read-only, so edits can't be saved to it"), false);
         }
         let empty_before = super::map_is_empty(s);
         let id = super::layer::add_dataset(s, ds);
+        super::layer::say_missing_codes(s, Some(id));
         if let Some(l) = s.map_mut().layer_mut(id) {
             let (geometry_type, z, m) = src.declaration();
             l.gpkg = Some(rustgis_map::source::GpkgEdit {
@@ -299,13 +304,13 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
         {
             return Err(format!("{name}: {table} changed shape since it was loaded, so nothing was saved. Discard Edits loads it again"));
         }
-        let mut without_zm = super::unsaved_zm(&changes);
         let rows = changes.insert_rows;
         let edits = rustgis_data::source::edits::Edits { updates: changes.updates, deletes: changes.deletes, inserts: changes.inserts };
         // In the system the layer holds its geometry in: the table's own, longitude/latitude for
         // a layer a project saved before RustGIS kept a table's own coordinates, or another,
         // converted straight to the table's; the rows read back come in that system too.
-        let held = s.map().layer(id).ok_or("no such layer")?.dataset.coord_crs();
+        // Its heights are converted too where the two say they are in different systems.
+        let held = rustgis_data::source::edits::HeldIn::of(&s.map().layer(id).ok_or("no such layer")?.dataset);
         let saved_rows = match src.save(&edits, &fields, edit.versions.iter().map(|(key, _)| key), &edit.revision, held).map_err(err)? {
             Ok(saved) => saved,
             Err(conflicts) => {
@@ -323,17 +328,28 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
         };
         let saved = saved_rows.changes;
         let utc_dates = saved_rows.utc_dates;
+        // The fields whose zone the save left out, as a table without rows for the note.
+        let left_out = fields.iter().zip(&saved_rows.zone_left_out).filter(|(_, n)| **n > 0).map(|(f, _)| f.clone()).collect();
+        let without_zones = rustgis_data::Dataset::new(&name, rustgis_data::GeometryType::None, left_out);
         let fine_dates = saved_rows.fine_dates;
         let rounded_dates = saved_rows.rounded_dates;
         let not_utf8 = saved_rows.not_utf8;
         let unread_dates = saved_rows.unread_dates;
         let part_kept = saved_rows.part_kept;
+        let zm_written_over = saved_rows.zm_written_over;
+        let read_back = saved_rows.notes;
         let rows_written = (saved_rows.rows_added, saved_rows.rows_removed);
+        let mut without_zm = saved_rows.zm_left_out;
         let mut stored: std::collections::HashMap<_, _> = saved_rows.features.into_iter().map(|f| (f.as_row().id(), f)).collect();
         let versions = saved.versions.iter().copied().collect();
         let mut moved_zm = 0usize;
         let mut removed_zm = 0usize;
         let mut replaced_zm = 0usize;
+        // Whether a row has a height or measure of a kind the table is declared without.
+        let only_here = |row: rustgis_data::RowRef<'_>| {
+            let any = |values: Option<&[f64]>| values.is_some_and(|v| v.iter().any(|v| !v.is_nan()));
+            row.zm().is_some_and(|zm| z == 0 && any(zm.z()) || m == 0 && any(zm.m()))
+        };
         if let Some(l) = s.map_mut().layer_mut(id) {
             for (row, (_, key)) in rows.iter().zip(&saved.inserted) {
                 l.dataset.features.set_id(*row, *key);
@@ -346,11 +362,12 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
                 let selected: std::collections::HashSet<_> =
                     l.selection.iter().filter_map(|&row| l.dataset.features.row(row).map(|f| f.id())).collect();
                 let before = l.dataset.features.len();
-                // A row a trigger removed leaves the layer with it, its heights and measures too:
-                // said here, unlike the rows the save itself deletes, which were asked for.
-                removed_zm = rustgis_data::ZmHeld::Neither.left_out(
-                    l.dataset.features.rows().filter(|r| saved_rows.removed.binary_search(&r.id()).is_ok() && !deleted.contains(&r.id())),
-                );
+                // A row a trigger removed leaves the layer with it, and heights and measures the
+                // table has no place for were only there: said here, unlike the rows the save itself
+                // deletes, which were asked for.
+                let removed = |id| saved_rows.removed.binary_search(&id).is_ok() && !deleted.contains(&id);
+                removed_zm = l.dataset.features.rows().filter(|r| removed(r.id()) && only_here(*r)).count();
+                without_zm.retain(|id, _| saved_rows.removed.binary_search(id).is_err());
                 l.dataset.features.retain_rows(|f| saved_rows.removed.binary_search(&f.id()).is_err());
                 if l.dataset.features.len() != before {
                     geometry_changed = true;
@@ -362,18 +379,22 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
                 let Some(local) = l.dataset.features.row(i) else { continue };
                 let Some(mut row) = stored.remove(&local.id()) else { continue };
                 geometry_changed |= row.as_row().geometry() != local.geometry();
-                // Heights and measures the table doesn't hold stay in the layer, as values it has
-                // no column for do. A row a trigger replaced under the same key, or whose vertices
-                // a trigger moved, loses them.
-                if saved_rows.replaced.binary_search(&local.id()).is_ok() {
-                    let had_zm = rustgis_data::ZmHeld::Neither.left_out(std::iter::once(local));
-                    if had_zm > 0 {
-                        replaced_zm += had_zm;
-                        without_zm = without_zm.saturating_sub(usize::from(submitted.contains(&local.id())));
-                    }
-                } else if row.take_missing_zm(local) {
-                    moved_zm += 1;
-                    without_zm = without_zm.saturating_sub(usize::from(submitted.contains(&local.id())));
+                // Heights and measures the table wasn't given stay in the layer, as values it has no
+                // column for do, where the table's geometry is the one the save wrote or left. A row a
+                // trigger replaced under the same key, or whose geometry one changed, is as the table
+                // has it: a value the layer's row had that is gone or another now is said.
+                let left_out = match submitted.contains(&local.id()) {
+                    true => without_zm.get(&local.id()).copied().unwrap_or_default(),
+                    false => (z == 0, m == 0),
+                };
+                let replaced = saved_rows.replaced.binary_search(&local.id()).is_ok();
+                let as_saved = !replaced && !saved_rows.geometry_by_trigger.contains(&local.id());
+                let zm = row.take_left_out_zm(local, left_out, as_saved);
+                if zm.lost {
+                    *(if replaced { &mut replaced_zm } else { &mut moved_zm }) += 1;
+                }
+                if !zm.stays {
+                    without_zm.remove(&local.id());
                 }
                 if let Ok(old) = l.dataset.features.replace_row(i, row) {
                     let (_, _, mut values) = old.into_parts();
@@ -401,6 +422,7 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
         }
         s.saved_over.retain(rustgis_map::source::Versions::held_elsewhere);
         s.saved_over.push(edit.versions);
+        s.database_saves.push(name.clone());
         reset_sources(s, path, table, Some(rows_written));
         let written = s.notice_mark();
         s.notify(
@@ -420,33 +442,26 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
                 format!("{name}: {table} has no column for {}, so it wasn't saved", saved.skipped_fields.join(", ")),
             ));
         }
-        if let Some(note) = super::saved_zm_note(without_zm, &super::saved_target(&name, table)) {
+        if let Some(note) = super::saved_zm_note(without_zm.len(), (z != 0, m != 0), &super::saved_target(&name, table)) {
             s.say(note);
         }
-        if moved_zm > 0 {
+        let by_trigger: Vec<String> = [
+            (moved_zm, "had their geometry changed"),
+            (removed_zm, "were removed from the table"),
+            (replaced_zm, "were replaced with a new row"),
+            (zm_written_over, "had the values a trigger gave them as another feature was saved written over with the layer's"),
+        ]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("{n} {what}"))
+        .collect();
+        if !by_trigger.is_empty() {
             s.say(rustgis_data::loss::Note::loss(
                 rustgis_data::loss::LossCode::DroppedZm,
                 format!(
-                    "{}: {moved_zm} feature(s) lost the Z or M values (heights or measures) they had in the project's layer: the table changed their vertices as it was saved (a trigger)",
-                    super::saved_target(&name, table)
-                ),
-            ));
-        }
-        if removed_zm > 0 {
-            s.say(rustgis_data::loss::Note::loss(
-                rustgis_data::loss::LossCode::DroppedZm,
-                format!(
-                    "{}: {removed_zm} feature(s) lost the Z or M values (heights or measures) they had in the project's layer: a trigger removed them from the table as it was saved",
-                    super::saved_target(&name, table)
-                ),
-            ));
-        }
-        if replaced_zm > 0 {
-            s.say(rustgis_data::loss::Note::loss(
-                rustgis_data::loss::LossCode::DroppedZm,
-                format!(
-                    "{}: {replaced_zm} feature(s) lost the Z or M values (heights or measures) they had in the project's layer: a trigger replaced them with a new row as it was saved",
-                    super::saved_target(&name, table)
+                    "{}: feature(s) lost Z or M values (heights or measures) to the table's triggers as they were saved: {}",
+                    super::saved_target(&name, table),
+                    by_trigger.join(", ")
                 ),
             ));
         }
@@ -465,7 +480,13 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
         if let Some(note) = rustgis_data::source::part_kept_note(part_kept) {
             s.say(note.map_text(|note| format!("{}: {note}, when read back after the save", super::saved_target(&name, table))));
         }
+        for note in read_back {
+            s.say(note.map_text(|note| format!("{}: {note}, when read back after the save", super::saved_target(&name, table))));
+        }
         if let Some(note) = rustgis_data::io::utc_dates_note(&fields, &utc_dates, &super::saved_target(&name, table)) {
+            s.say(note);
+        }
+        if let Some(note) = rustgis_data::zones_left_out_note([&without_zones], &super::saved_target(&name, table)) {
             s.say(note);
         }
         s.retain_written_notices(written);
@@ -498,6 +519,7 @@ pub(super) fn read_candidate(name: &str, edit: &rustgis_map::source::GpkgEdit) -
     ds.source = Some(edit.path.clone());
     ds.zm_dropped = info.zm_dropped;
     ds.features = editable.features.into();
+    ds.record_vertical(info.crs_block.clone());
     let read = editable.versions.iter().copied().collect();
     let (geometry_type, z, m) = src.declaration();
     let baseline = rustgis_map::source::GpkgEdit {
@@ -531,6 +553,7 @@ pub(super) fn read_candidate(name: &str, edit: &rustgis_map::source::GpkgEdit) -
     if let Some(note) = rustgis_data::source::part_kept_note(editable.part_kept) {
         notes.push(note.map_text(|note| format!("{note}; {PARTS_KEPT}")));
     }
+    notes.extend(editable.notes.into_vec());
     if !editable.writable {
         notes.push("the file is read-only, so edits can't be saved to it");
     }
@@ -569,9 +592,8 @@ fn discard_edits(s: &mut Session, p: &Value) -> CmdResult {
             l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol::default_for(dataset.geometry_type, id));
         }
         notes.extend(l.removed_source_fields_note(&dataset.fields).map(rustgis_data::loss::Note::plain));
-        l.keep_aliases(&mut dataset.fields);
-        // The project's record of the layer, not the file's rows: discarding edits keeps it.
-        dataset.crs_block = l.dataset.crs_block.clone();
+        l.keep_field_settings(&mut dataset.fields);
+        dataset.crs_block = rustgis_data::crs_block::CrsBlock::read_again(l.dataset.crs_block.as_ref(), dataset.crs_block.take());
         l.dataset = dataset;
         l.gpkg = Some(baseline);
         l.selection.clear();

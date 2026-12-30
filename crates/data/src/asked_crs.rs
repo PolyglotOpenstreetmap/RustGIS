@@ -10,8 +10,8 @@
 
 use serde_json::{Value, json};
 
-use crate::Dataset;
 use crate::raster::Crs;
+use crate::{Dataset, Geometry};
 
 /// How many features are reprojected between looks at Cancel.
 const CANCEL_EVERY: usize = 512;
@@ -152,6 +152,8 @@ pub fn features_in(src: &Dataset, rows: &[usize], target: Option<Crs>) -> Result
     // (#2032 C2e-5).
     let own = target.is_some_and(|crs| src.coord_crs().to(crs).is_ok_and(|to| to.is_identity()));
     let mut features = crate::Features::default();
+    // Its heights go straight to the system they are given in.
+    let heights = (!own).then(|| src.heights_to(target.unwrap_or(Crs::LonLat)));
     // Made at the first feature with a geometry, once for the layer.
     let mut conversion = None;
     for (k, r) in rows.iter().filter_map(|&i| src.features.row(i)).enumerate() {
@@ -162,11 +164,17 @@ pub fn features_in(src: &Dataset, rows: &[usize], target: Option<Crs>) -> Result
         features.push_row(r.to_feature());
         let Some(g) = r.geometry().filter(|_| !own) else { continue };
         let failed = |e: String| format!("{}: feature {}: {e}", src.name, r.id());
+        if let Some(heights) = &heights
+            && let Some(zm) = heights.of(&g, r.zm().as_deref()).map_err(failed)?
+        {
+            let shape = crate::Shape::with_zm(Geometry::clone(&g), zm).map_err(|e| failed(e.to_string()))?;
+            features.set_shape(n, Some(shape), &mut crate::ZmDrops::default());
+        }
         let to = match &mut conversion {
             Some(to) => &*to,
             slot @ None => slot.insert(src.lonlat_conversion().map_err(failed)?),
         };
-        if let std::borrow::Cow::Owned(g) = Dataset::geometry_to_lonlat_by(to, g).map_err(failed)? {
+        if let std::borrow::Cow::Owned(g) = Dataset::geometry_to_lonlat_by(to, &g).map_err(failed)? {
             // Converted vertex for vertex: the row keeps its heights and measures, and nothing
             // is counted.
             features.move_geometry(n, g, &mut crate::ZmDrops::default());
@@ -222,7 +230,7 @@ pub fn features_in(src: &Dataset, rows: &[usize], target: Option<Crs>) -> Result
             g.for_each_coord(|c| ok &= c.y.abs() <= rustgis_geom::MAX_LAT || !c.y.is_finite());
         }
         let projected = (ok && !own).then(|| g.map_coords(&|c| t.from_lonlat(c).unwrap_or(rustgis_geom::Coord::new(f64::NAN, f64::NAN))));
-        projected.as_ref().unwrap_or(g).for_each_coord(|c| ok &= c.is_finite());
+        projected.as_ref().unwrap_or(&g).for_each_coord(|c| ok &= c.is_finite());
         if !ok {
             failed += 1;
             first.get_or_insert(f.id());

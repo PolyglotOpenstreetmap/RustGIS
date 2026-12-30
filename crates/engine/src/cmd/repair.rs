@@ -448,7 +448,7 @@ fn install(s: &mut Session, prepared: Prepared, reloading: bool) -> Result<(), S
             let now = u64::try_from(dataset.features.len()).ok();
             let when = if reloading { "before reloading" } else { "before" };
             notes.extend(rustgis_map::source::fewer_features_note(now, before, when));
-            l.keep_aliases(&mut dataset.fields);
+            l.keep_field_settings(&mut dataset.fields);
             let moved = l.labels.in_order().map(|class| class.moved.len()).sum();
             l.labels.default.moved.clear();
             l.labels.classes.iter_mut().for_each(|class| class.moved.clear());
@@ -460,8 +460,7 @@ fn install(s: &mut Session, prepared: Prepared, reloading: bool) -> Result<(), S
                 l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol::default_for(dataset.geometry_type, seed));
             }
             dataset.name.clone_from(&l.dataset.name);
-            // The vertical system of its heights, which the source read doesn't give.
-            dataset.crs_block = l.dataset.crs_block.clone();
+            dataset.crs_block = rustgis_data::crs_block::CrsBlock::read_again(l.dataset.crs_block.as_ref(), dataset.crs_block.take());
             l.dataset = dataset;
             l.touch_replacement();
             l.gpkg = Some(edit);
@@ -473,6 +472,9 @@ fn install(s: &mut Session, prepared: Prepared, reloading: bool) -> Result<(), S
                 s.say(note.prefixed(&name));
             }
         }
+    }
+    if let Some(name) = s.map().layer(id).map(|l| l.name.clone()) {
+        s.database_saves.push(name);
     }
     Ok(())
 }
@@ -730,6 +732,8 @@ fn repair_tiles(s: &mut Session, p: &Value) -> CmdResult {
         }
         let slot = s.map_mut().tiles.get_mut(i).ok_or("the tile layer no longer exists")?;
         *slot = new;
+        let tile_name = slot.name.clone();
+        s.database_saves.push(tile_name);
         Ok(json!({"index": i, "path": full}))
     }
 }
@@ -860,7 +864,9 @@ fn reload_tiles(s: &mut Session, p: &Value) -> CmdResult {
         rustgis_render::rustgis_tiles::cache::reload_archive(&path);
         let slot = s.map_mut().tiles.get_mut(i).ok_or("the tile layer no longer exists")?;
         *slot = new;
-        let message = format!("Reloaded {} from {path}; undo cannot restore overwritten file contents", slot.name);
+        let tile_name = slot.name.clone();
+        let message = format!("Reloaded {tile_name} from {path}; undo cannot restore overwritten file contents");
+        s.database_saves.push(tile_name);
         if cancel_view {
             s.style_view = None;
         }

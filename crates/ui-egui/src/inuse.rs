@@ -124,6 +124,9 @@ pub fn follow(app: &mut RustGisApp, ctx: &egui::Context) {
     let drawn = std::mem::take(&mut app.ui.in_use.drawn);
     let layout_out = crate::layoutview::detached(app) && app.session.active_layout.is_some();
     let table = (app.session.table_layer, app.session.table_standalone);
+    // Only the docked table is behind the points: one in a window of its own (a system window's keys are its own, and the browser's
+    // embedded one is drawn apart from the dock) keeps its keys.
+    let points_front = crate::table::points_in_front(app) && !app.table.window.out;
     let in_use = &mut app.ui.in_use;
     // Another project is nothing the user has worked in yet: Delete must not remove a layer of it
     // because the last project's layer list was in use.
@@ -144,6 +147,8 @@ pub fn follow(app: &mut RustGisApp, ctx: &egui::Context) {
                 Pane::Table => {
                     (app.session.table_layer.is_some() || app.session.table_standalone.is_some())
                         && !(app.table.window.out && !ctx.embed_viewports())
+                        // Behind the control points it takes no keys: Delete would act on rows nobody sees (#6340).
+                        && !points_front
                 }
                 // Only in the browser's window inside the app: a system window takes its own keys.
                 Pane::Layout => layout_out && ctx.embed_viewports(),
@@ -532,6 +537,66 @@ mod tests {
         // In a window of its own, every key is its pane's.
         let mut window_keys = vec![k(a, true, false)];
         assert_eq!(take_keys(h.state(), Some(Pane::Layout), &mut window_keys, |_| true).first().map(|k| k.pane), Some(Pane::Layout));
+    }
+
+    /// The dialogs with no box to type in open with their button focused, so Backspace and Delete
+    /// aren't the layer list's behind them (#6053). Enter runs the dialog, and a refused run
+    /// leaves the button the focus.
+    #[test]
+    fn export_features_takes_the_keys_from_the_layer_list() {
+        let mut app = RustGisApp::with_sample();
+        app.session.project.add_table(rustgis_data::Dataset::new("T", rustgis_data::GeometryType::None, vec![]));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.gpkg");
+        app.run("share.exportLayer", json!({"layer": "Lakes", "path": path})).unwrap();
+        app.run("gpkg.addLayer", json!({"path": path})).unwrap();
+        let mut h = window(app);
+        let before = layer_names(&h);
+        let dialogs = [
+            ("ui.exportLayer", json!({})),
+            ("ui.exportTable", json!({})),
+            ("ui.dialog", json!({"name": "gpkgSave"})),
+            ("ui.dialog", json!({"name": "gpkgDiscard"})),
+        ];
+        for (dialog, params) in dialogs {
+            for delete in [Key::Delete, Key::Backspace] {
+                h.get_by_label("Cities").click();
+                h.run_steps(2);
+                assert_eq!(pane(h.state()), Pane::Layers);
+                h.state_mut().run(dialog, params.clone()).unwrap();
+                h.run_steps(3);
+                assert!(h.state().dialogs.open.is_some(), "{dialog} {params}");
+                key(&mut h, delete);
+                assert_eq!(layer_names(&h), before, "{dialog} {params}, {delete:?}");
+                key(&mut h, Key::Escape);
+                assert_eq!(h.state().dialogs.open, None, "{dialog} {params}: Escape still cancels");
+            }
+        }
+        // Export Features refused, its layer gone: Enter pressed the button, which keeps the focus.
+        h.get_by_label("Cities").click();
+        h.run_steps(2);
+        h.state_mut().run("ui.exportLayer", json!({})).unwrap();
+        h.run_steps(3);
+        h.state_mut().run("layer.remove", json!({"layer": "Cities"})).unwrap();
+        h.run_steps(2);
+        let left = layer_names(&h);
+        key(&mut h, Key::Enter);
+        assert!(h.state().dialogs.error.is_some(), "Enter ran the export");
+        key(&mut h, Key::Delete);
+        assert_eq!((h.state().dialogs.open, layer_names(&h)), (Some("exportLayer"), left));
+        // Into a table of an existing GeoPackage there is a box: a refused export leaves it the
+        // focus, to correct the name in.
+        h.state_mut().dialogs.mode = "gpkg";
+        h.state_mut().dialogs.gpkg_mode = "addTable";
+        h.run_steps(3);
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Table").click();
+        h.run_steps(2);
+        key(&mut h, Key::Enter);
+        assert!(h.state().dialogs.error.is_some());
+        let typed = h.state().dialogs.text.clone();
+        h.event(Event::Text("x".into()));
+        h.run_steps(2);
+        assert_ne!(h.state().dialogs.text, typed, "typing goes on in the table name");
     }
 
     /// Features selected, then a layer clicked in the list: Delete (and Backspace) removes that
@@ -1075,6 +1140,47 @@ mod tests {
             h.key_press(Key::Escape);
             h.run_steps(3);
         }
+    }
+
+    /// #6340: a table in a window drawn inside the app (the browser's) keeps its keys while the control points are in the dock.
+    #[test]
+    fn an_embedded_table_window_keeps_its_keys_with_the_control_points_in_the_dock() {
+        let mut app = RustGisApp::with_sample();
+        app.run("table.open", json!({"layer": "Cities"})).unwrap();
+        app.table.window.out = true;
+        let mut h = window(app);
+        h.ctx.set_embed_viewports(true);
+        let grid = "bmNvbHMgMgpucm93cyAyCnhsbGNvcm5lciAwCnlsbGNvcm5lciAwCmNlbGxzaXplIDEKTk9EQVRBX3ZhbHVlIC05OTk5CjEgMgozIDQK";
+        h.state_mut().run("layer.addDataBytes", json!({"fileName": "grid.asc", "data": grid})).unwrap();
+        h.state_mut().run_ui("ui.georeference", &json!({"layer": "grid"})).unwrap();
+        h.state_mut().workflow.georef.push((true, Default::default()));
+        h.run_steps(4);
+        assert!(h.state().table.points_seen, "the control points are in the dock");
+        h.state_mut().ui.in_use.pane = Pane::Table;
+        h.run_steps(2);
+        assert_eq!(pane(h.state()), Pane::Table, "the embedded window's table is a pane in use");
+    }
+
+    /// #6340: an attribute table behind the control points takes no keys: Delete would act on rows nobody sees.
+    #[test]
+    fn a_table_behind_the_control_points_is_not_the_pane_in_use() {
+        let mut app = RustGisApp::with_sample();
+        app.run("table.open", json!({"layer": "Cities"})).unwrap();
+        let mut h = window(app);
+        h.state_mut().ui.in_use.pane = Pane::Table;
+        h.run_steps(2);
+        assert_eq!(pane(h.state()), Pane::Table, "with no points in the dock, the table is a pane in use");
+        // The Georeference section comes up (a raster to place), and the points come in front of the table.
+        let grid = "bmNvbHMgMgpucm93cyAyCnhsbGNvcm5lciAwCnlsbGNvcm5lciAwCmNlbGxzaXplIDEKTk9EQVRBX3ZhbHVlIC05OTk5CjEgMgozIDQK";
+        h.state_mut().run("layer.addDataBytes", json!({"fileName": "grid.asc", "data": grid})).unwrap();
+        h.state_mut().run_ui("ui.georeference", &json!({"layer": "grid"})).unwrap();
+        // With a point: an empty table has no place under the map.
+        h.state_mut().workflow.georef.push((true, Default::default()));
+        h.run_steps(4);
+        assert_eq!(h.state().table.dock_front, crate::table::DockFront::Points);
+        h.state_mut().ui.in_use.pane = Pane::Table;
+        h.run_steps(2);
+        assert_ne!(pane(h.state()), Pane::Table, "behind the points, the table is no pane in use");
     }
 
     /// What ends the layer list's turn without a press in another pane, and what doesn't: its

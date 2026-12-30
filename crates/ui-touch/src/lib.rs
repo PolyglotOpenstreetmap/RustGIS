@@ -709,7 +709,7 @@ fn views(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         ui.horizontal(|ui| {
             ui.set_min_height(TARGET);
             for (name, view, on) in views {
-                let text = RichText::new(&name).size(15.0).color(if on { t.accent_text } else { t.text });
+                let text = RichText::new(i18n::shaped(&name)).size(15.0).color(if on { t.accent_text } else { t.text });
                 let chip = egui::Button::new(text).fill(if on { t.checked } else { t.input }).min_size(Vec2::new(TARGET, TARGET - 8.0));
                 if !ui.add(chip).clicked() || on {
                     continue;
@@ -1274,7 +1274,7 @@ fn capture_rows(app: &RustGisApp, ctx: &egui::Context) -> usize {
     };
     let layer = app.session.map().layer(target.id);
     let fields = layer
-        .map_or(0, |l| l.dataset.fields.len() + usize::from(!l.design.templates.is_empty()) + usize::from(!form::required(l).is_empty()));
+        .map_or(0, |l| own_fields(l).count() + usize::from(!l.design.templates.is_empty()) + usize::from(!form::required(l).is_empty()));
     // The mode row, then in Edit mode its words, its buttons and the layers; else the form.
     if state.edit_mode {
         let buttons = match (state.editing, target.kind) {
@@ -1376,7 +1376,7 @@ fn add_feature(app: &mut RustGisApp, id: u32, form: &Form, geometry: Value) -> b
     let (instance, kind) = (layer.instance_id(), layer.geometry_type());
     let mut attributes = serde_json::Map::new();
     let mut not_numbers = Vec::new();
-    for field in &layer.dataset.fields {
+    for field in own_fields(layer) {
         let Some(text) = form.values.get(&field.name) else { continue };
         match typed(text, field.ty) {
             Ok(Value::Null) => {}
@@ -1454,6 +1454,11 @@ fn add_feature(app: &mut RustGisApp, id: u32, form: &Form, geometry: Value) -> b
         }
         false
     }
+}
+
+/// The fields a form asks for: the layer's own, as a joined one is read-only (#4161).
+fn own_fields(layer: &rustgis_ui_egui::rustgis_engine::map::Layer) -> impl Iterator<Item = &rustgis_ui_egui::rustgis_engine::data::Field> {
+    layer.dataset.fields.iter().filter(|f| layer.joined_by(&f.name).is_none())
 }
 
 /// Whether the field `name` of a new feature takes a value from what the form chose: the default
@@ -1832,11 +1837,15 @@ fn capture_fields(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, target: &Target
         }
         // Read first: the rows change the form, not the layer.
         let layer = app.session.map().layer(target.id);
+        // A draft typed for a field a join has since added goes: it has no row now.
+        if let Some(l) = layer {
+            state.values.retain(|name, _| l.joined_by(name).is_none());
+        }
         let (fields, templates, lists, required): (Vec<_>, Vec<String>, Vec<Option<Vec<(String, String)>>>, Vec<String>) = match layer {
             Some(l) => (
-                l.dataset.fields.clone(),
+                own_fields(l).cloned().collect(),
                 l.design.templates.iter().map(|template| template.name.clone()).collect(),
-                l.dataset.fields.iter().map(|f| choices(l, f)).collect(),
+                own_fields(l).map(|f| choices(l, f)).collect(),
                 form::required(l),
             ),
             None => Default::default(),
@@ -2430,6 +2439,43 @@ mod tests {
         rustgis_ui_egui::rustgis_engine::cmd::layer::add_dataset(&mut app.session, ds);
         app.session.run("gp.run", &json!({"tool": "checkGeometry", "params": {"input": "Parcels"}})).unwrap();
         assert_eq!(app.session.run("project.needsAttention", &Value::Null).unwrap().as_array().map(Vec::len), Some(2));
+    }
+
+    /// The phone's view chips shape a map's and a layout's name in a right-to-left interface, as
+    /// the desktop's view tabs do (#5183).
+    #[test]
+    fn view_chips_shape_names_in_a_right_to_left_interface() {
+        let mut app = RustGisApp::with_sample();
+        let (map, layout) = ("نقشه GeoPackage", "چیدمان PDF");
+        app.session.map_mut().name = map.into();
+        app.run("layout.new", json!({"name": layout})).unwrap();
+        let fa = || i18n::Lang::from_code("fa").unwrap();
+        let before = i18n::current();
+        let mut h = egui_kittest::Harness::builder().allow_missing_glyphs().with_size(Vec2::new(360.0, 120.0)).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                i18n::set_current(fa());
+                let t = Tokens::get(ui.ctx());
+                views(app, ui, &t);
+            },
+            app,
+        );
+        h.run();
+        let painted: Vec<String> = h
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        i18n::set_current(fa());
+        let shown = [i18n::shaped(map), i18n::shaped(layout)];
+        i18n::set_current(before);
+        assert_ne!(shown[0], map);
+        for name in &shown {
+            assert!(painted.contains(name), "{painted:?}");
+        }
     }
 
     /// The map's badge says how many rows need attention, only while some do, and raises their
@@ -3522,6 +3568,39 @@ mod tests {
         run(&mut app, "project.sample", Value::Null);
         let again = capture_layers(&app).into_iter().find(|l| l.id == cities.id).map(|l| l.instance);
         assert!(again.is_some() && again != Some(cities.instance), "{again:?}");
+    }
+
+    /// A draft typed for a field a join has since added isn't submitted, and is dropped (#4161).
+    #[test]
+    fn a_draft_of_a_joined_field_is_neither_submitted_nor_kept() {
+        let mut app = RustGisApp::with_sample();
+        let id = target(&mut app, GeometryType::Point).id;
+        let layer = app.session.map().layer(id).unwrap();
+        let key = layer.dataset.fields[0].name.clone();
+        let instance = layer.instance_id();
+        let csv = serde_json::json!({"fileName": "notes.csv", "text": "k,note\nx,a\n", "name": "notes"});
+        app.session.run("layer.addDataText", &csv).unwrap();
+        let join = serde_json::json!({"layer": id, "field": key, "joinTable": "notes", "joinField": "k"});
+        app.session.run("layer.addJoin", &join).unwrap();
+        app.session.active_layer = Some(id);
+        let draft = || Form { shown: Some(instance), values: [("notes.note".to_string(), "b".to_string())].into(), ..Form::default() };
+        let before = count(&app, id);
+        assert!(
+            add_point(&mut app, id, &draft()),
+            "{:?}",
+            app.session.notices_since(0).iter().map(|n| n.text.to_string()).collect::<Vec<_>>()
+        );
+        assert_eq!(count(&app, id), before + 1);
+
+        let mut h = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
+            .with_size(egui::vec2(411., 914.))
+            .build_ui_state(|ui, app: &mut RustGisApp| chrome(app, ui), app);
+        let ctx = h.ctx.clone();
+        set_sheet(&ctx, Sheet::Capture);
+        set_form(&ctx, draft());
+        h.run_steps(2);
+        assert!(!form(&ctx).values.contains_key("notes.note"), "{:?}", form(&ctx).values);
     }
 
     #[test]

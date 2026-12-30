@@ -34,7 +34,23 @@ fn ui_commands_handle_hostile_params() {
         json!({"on": [], "name": {}, "layer": [], "url": false, "path": [], "format": {}, "command": []}),
     ];
     let bad_toggle = [json!({"on": []})];
+    let bad_stop = [json!({"stop": []}), json!({"stop": true})];
     let bad_port = [json!({"port": []})];
+    let bad_start = [
+        json!({}),
+        Value::Null,
+        json!({"basemap": [1]}),
+        json!({"basemap": "x".repeat(100_000)}),
+        json!({"basemap": "blank", "color": 7}),
+        json!({"basemap": "blank", "color": "é".repeat(100_000)}),
+    ];
+    let bad_group = [
+        json!({}),
+        Value::Null,
+        json!({"tab": "Home", "group": [1]}),
+        json!({"tab": "Home", "group": "x".repeat(100_000)}),
+        json!({"tab": [], "group": "Add"}),
+    ];
     for id in ui_command_ids() {
         let cases = match id {
             // The native folder chooser bypasses the unit-test picker.
@@ -44,6 +60,10 @@ fn ui_commands_handle_hostile_params() {
             // Default arguments change process-wide settings or start the loopback listener.
             "ui.datumGrids" | "ui.sharpTiles" => &bad_toggle[..],
             "ui.mcpRelay" => &bad_port[..],
+            // Any others start (or download) JupyterLab.
+            "ui.jupyterLab" => &bad_stop[..],
+            "ui.customizeRibbon" => &bad_group[..],
+            "ui.startup" => &bad_start[..],
             _ => &common[..],
         };
         let mut app = RustGisApp::new(Session::new(Project::default()));

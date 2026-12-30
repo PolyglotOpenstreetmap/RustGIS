@@ -6,7 +6,7 @@
 //! transformation matrix) and the EPSG code in the GeoKey directory. A rotated or skewed image is
 //! resampled to a north-up grid as it's read.
 
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, SeekFrom};
 
 use tiff::ColorType;
 use tiff::decoder::{Decoder, DecodingResult, Limits};
@@ -992,6 +992,185 @@ fn lzw<R: Read + Seek>(dec: &mut Decoder<R>) -> bool {
     dec.find_tag_unsigned::<u16>(Tag::Compression).ok().flatten() == Some(5)
 }
 
+/// The Compression tag value of a WebP-compressed chunk.
+const COMPRESSION_WEBP: u16 = 50001;
+
+/// Whether the current image is WebP-compressed.
+fn webp<R: Read + Seek>(dec: &mut Decoder<R>) -> bool {
+    dec.find_tag_unsigned::<u16>(Tag::Compression).ok().flatten() == Some(COMPRESSION_WEBP)
+}
+
+/// The bytes a WebP frame read from a GeoTIFF may hold: the tighter of the decode limit and the
+/// intermediate buffer `limits()` gives the decoder.
+pub(crate) fn webp_budget() -> usize {
+    decoding_limit().min(limits().intermediate_buffer_size)
+}
+
+/// Refuses a WebP image with any frame whose header declares more bytes than `limit` holds:
+/// `WebPReader::new` sizes its output from the WebP header alone, not the TIFF chunk's dimensions
+/// or `Limits`, so a small chunk could ask for gigabytes (#5709).
+pub(crate) fn refuse_oversized_webp_chunks<R: Read + Seek>(dec: &mut Decoder<R>, limit: usize) -> Result<()> {
+    if !webp(dec) {
+        return Ok(());
+    }
+    let (offsets, counts) = webp_chunk_table(dec)?;
+    for (&offset, &count) in offsets.iter().zip(&counts) {
+        webp_frame_within(dec, offset, count, limit)?;
+    }
+    Ok(())
+}
+
+/// The file offsets and byte counts of the current image's strips or tiles.
+fn webp_chunk_table<R: Read + Seek>(dec: &mut Decoder<R>) -> Result<(Vec<u64>, Vec<u64>)> {
+    let (offsets_tag, counts_tag) = match dec.get_chunk_type() {
+        tiff::decoder::ChunkType::Strip => (Tag::StripOffsets, Tag::StripByteCounts),
+        tiff::decoder::ChunkType::Tile => (Tag::TileOffsets, Tag::TileByteCounts),
+    };
+    let offsets = dec.find_tag_unsigned_vec::<u64>(offsets_tag).map_err(err)?.unwrap_or_default();
+    let counts = dec.find_tag_unsigned_vec::<u64>(counts_tag).map_err(err)?.unwrap_or_default();
+    Ok((offsets, counts))
+}
+
+/// The offset and byte count of chunk `index` of the current image, read from the tags.
+fn webp_chunk_range<R: Read + Seek>(dec: &mut Decoder<R>, index: u32) -> Result<(u64, u64)> {
+    let (offsets, counts) = webp_chunk_table(dec)?;
+    match (offsets.get(index as usize), counts.get(index as usize)) {
+        (Some(&offset), Some(&count)) => Ok((offset, count)),
+        _ => Err(err("no such chunk")),
+    }
+}
+
+/// Refuses the WebP frame at `offset` (of `count` bytes) when its dimensions would hold more
+/// bytes than the decode budget.
+fn webp_frame_within<R: Read + Seek>(dec: &mut Decoder<R>, offset: u64, count: u64, limit: usize) -> Result<()> {
+    if count < 12 {
+        // Nothing there to decode (a sparse file's chunk), and reading would ask a `Sparse`
+        // reader for a range it doesn't hold.
+        return Ok(());
+    }
+    let end = offset.saturating_add(count);
+    let mut riff = [0u8; 12];
+    if !read_exact_at(dec, offset, &mut riff) || &riff[0..4] != b"RIFF" || &riff[8..12] != b"WEBP" {
+        return Ok(());
+    }
+    // Walk every RIFF chunk before deciding: WebPReader sizes its output from the decoder's
+    // dimensions, the larger of a VP8X container's canvas and its image frame, and keeps the
+    // canvas from the first VP8X header. Animation keeps its frames in ANMF chunks, whose nested
+    // frames are decoded at their own sizes, so refuse it outright. Real WebP files hold a
+    // handful of chunks; the walk is capped at 256 of them so a strip of zero bytes can't cost
+    // one seek and read per eight bytes.
+    let mut canvas: Option<(u64, u64)> = None;
+    let mut frame: Option<(u64, u64)> = None;
+    let mut lossless = false;
+    let mut pos = offset.saturating_add(12);
+    let mut seen = 0u32;
+    while pos.saturating_add(8) <= end {
+        seen += 1;
+        if seen > 256 {
+            return Err(err("its WebP image has too many RIFF chunks"));
+        }
+        let mut chunk = [0u8; 8];
+        if !read_exact_at(dec, pos, &mut chunk) {
+            break;
+        }
+        let size = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as u64;
+        let payload = pos.saturating_add(8);
+        match &chunk[0..4] {
+            b"VP8X" => {
+                if canvas.is_some() {
+                    return Err(err("its WebP image repeats the VP8X header"));
+                }
+                let mut info = [0u8; 10];
+                if payload.saturating_add(10) <= end && read_exact_at(dec, payload, &mut info) {
+                    let le24 = |b: &[u8]| u64::from(b[0]) | u64::from(b[1]) << 8 | u64::from(b[2]) << 16;
+                    canvas = Some((le24(&info[4..7]) + 1, le24(&info[7..10]) + 1));
+                } else {
+                    break;
+                }
+            }
+            b"ANIM" | b"ANMF" => return Err(err("its WebP image is animated")),
+            b"VP8L" => {
+                let mut header = [0u8; 5];
+                if payload.saturating_add(5) <= end && read_exact_at(dec, payload, &mut header) && header[0] == 0x2f {
+                    let v = u32::from_le_bytes([header[1], header[2], header[3], header[4]]);
+                    let dims = (u64::from(v & 0x3fff) + 1, u64::from((v >> 14) & 0x3fff) + 1);
+                    frame = Some(frame.map_or(dims, |(cols, rows)| (cols.max(dims.0), rows.max(dims.1))));
+                    lossless = true;
+                } else {
+                    break;
+                }
+            }
+            b"VP8 " => {
+                let mut header = [0u8; 10];
+                if payload.saturating_add(10) <= end && read_exact_at(dec, payload, &mut header) && header[3..6] == [0x9d, 0x01, 0x2a] {
+                    let dims = (
+                        u64::from(u16::from_le_bytes([header[6], header[7]]) & 0x3fff),
+                        u64::from(u16::from_le_bytes([header[8], header[9]]) & 0x3fff),
+                    );
+                    frame = Some(frame.map_or(dims, |(cols, rows)| (cols.max(dims.0), rows.max(dims.1))));
+                } else {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        pos = payload.saturating_add(size).saturating_add(size & 1);
+    }
+    if let Some((cols, rows)) = frame {
+        return webp_frame_holds(dec, canvas, cols, rows, limit, lossless);
+    }
+    if let Some((cols, rows)) = canvas {
+        return webp_frame_holds(dec, None, cols, rows, limit, false);
+    }
+    Ok(())
+}
+
+/// Reads `buf` at `offset`.
+fn read_exact_at<R: Read + Seek>(dec: &mut Decoder<R>, offset: u64, buf: &mut [u8]) -> bool {
+    dec.inner().seek(SeekFrom::Start(offset)).is_ok() && dec.inner().read_exact(buf).is_ok()
+}
+
+/// Whether a `cols` × `rows` WebP frame (and the `canvas` of a container, when it has one) fits
+/// the decode budget.
+fn webp_frame_holds<R: Read + Seek>(
+    dec: &mut Decoder<R>,
+    canvas: Option<(u64, u64)>,
+    cols: u64,
+    rows: u64,
+    limit: usize,
+    lossless: bool,
+) -> Result<()> {
+    let (cols, rows) = canvas.map_or((cols, rows), |(cw, ch)| (cols.max(cw), rows.max(ch)));
+    let from_type = match dec.colortype() {
+        Ok(ColorType::RGB(_)) => 3,
+        Ok(ColorType::RGBA(_)) => 4,
+        // `WebPReader` accepts only three or four samples; anything else is refused by the
+        // decoder itself, so hold it to the larger size.
+        _ => 4,
+    };
+    let from_tag = dec.find_tag_unsigned::<u16>(Tag::SamplesPerPixel).ok().flatten().unwrap_or(0);
+    let samples = u64::from(from_tag).max(from_type);
+    // A lossless RGB frame decodes into a four-byte RGBA scratch buffer before it is packed into
+    // the three-byte output buffer, so it peaks at seven bytes a pixel.
+    let peak = if lossless && samples == 3 { samples + 4 } else { samples };
+    let bytes = cols.saturating_mul(rows).saturating_mul(peak);
+    if bytes > limit as u64 {
+        return Err(err(format!("a strip or tile of {cols} × {rows} pixels is too large to read ({} MiB)", bytes >> 20)));
+    }
+    let (w, h) = dec.dimensions().map_err(err)?;
+    let tag = |dec: &mut Decoder<R>, t: Tag| dec.find_tag_unsigned::<u32>(t).ok().flatten();
+    let (cw, ch) = match tag(dec, Tag::TileWidth) {
+        Some(tw) => (tw, tag(dec, Tag::TileLength).unwrap_or(0)),
+        None => (w, tag(dec, Tag::RowsPerStrip).unwrap_or(h).min(h)),
+    };
+    if cols > u64::from(cw) || rows > u64::from(ch) {
+        return Err(err(format!(
+            "a WebP picture of {cols} × {rows} pixels is stored in a strip or tile of {cw} × {ch}: the file is damaged"
+        )));
+    }
+    Ok(())
+}
+
 /// Decodes chunk `index` (a strip or tile) of the current image: its samples, and which of them
 /// its own encoding marks invalid (LERC's validity masks), for the caller to make no-data with
 /// [`super::lerc::blank`]. The `tiff` crate fails on some LZW chunks it should read (issue #350):
@@ -1000,11 +1179,27 @@ fn lzw<R: Read + Seek>(dec: &mut Decoder<R>) -> bool {
 pub(crate) fn read_chunk<R: Read + Seek>(
     dec: &mut Decoder<R>,
     index: u32,
-    table: &mut super::lerc::Table,
+    table: &mut super::lerc::Table<'_>,
+) -> Result<(DecodingResult, Option<Vec<bool>>)> {
+    read_chunk_within(dec, index, table, webp_budget())
+}
+
+/// [`read_chunk`] with the bytes a WebP frame may hold, for callers whose decoder has a tighter
+/// limit than [`webp_budget`] (the COG tile reader's [`super::cog::MAX_TILE_BYTES`]).
+pub(crate) fn read_chunk_within<R: Read + Seek>(
+    dec: &mut Decoder<R>,
+    index: u32,
+    table: &mut super::lerc::Table<'_>,
+    webp_limit: usize,
 ) -> Result<(DecodingResult, Option<Vec<bool>>)> {
     if super::lerc::is_lerc(dec) {
         let c = super::lerc::chunk(dec, index, table)?;
         return Ok((c.samples, c.gaps));
+    }
+    if webp(dec) {
+        let tiled = matches!(dec.get_chunk_type(), tiff::decoder::ChunkType::Tile);
+        let (offset, count) = table.get(dec, tiled, index).or_else(|_| webp_chunk_range(dec, index))?;
+        webp_frame_within(dec, offset, count, webp_limit)?;
     }
     // Refused before decoding, which may fail first with a less telling error (read in place).
     refuse_sub_byte(dec)?;
@@ -1951,7 +2146,7 @@ fn decimate_parallel(
     open: Opener<'_>,
     image: usize,
     limits: Limits,
-    table: &super::lerc::Table,
+    table: &super::lerc::Table<'_>,
     fill: &[f32],
 ) -> Result<(Vec<Vec<f32>>, &'static str, Vec<u64>)> {
     use std::sync::Mutex;
@@ -2153,6 +2348,7 @@ fn unpack_rgba_limits(grey: &Raster, bytes: &[u8], check_limit: usize, split_lim
             "its {w} × {h} pixels are too many to check for packed colours: clip the tool's inputs to a smaller area first"
         )));
     }
+    refuse_oversized_webp_chunks(&mut dec, webp_budget())?;
     let DecodingResult::U32(packed) = dec.read_image().map_err(err)? else { return Ok(None) };
     if packed.len() != n {
         return Err(err(format!("its image holds {} values, not {w} × {h}", packed.len())));
@@ -2336,6 +2532,70 @@ pub fn decoded_bytes<R: Read + Seek>(input: R) -> Option<u64> {
         })
         .unwrap_or(0);
     Some(stored.max(turned))
+}
+
+/// Peak bytes estimated for reading the TIFF's first image into memory, read from the header
+/// alone without decoding pixels; `None` when the header can't be read or has zero pixels.
+///
+/// Accounts for the decoded `f32` output bands (`width × height × bands × 4`) plus the larger of:
+/// - the live decoded chunk buffers held alongside the output bands during `decimate` (including
+///   concurrent workers from `chunk_threads` when the chunk count reaches `PARALLEL_CHUNKS`, tile
+///   padding, raw-to-`f32` conversion and rounded-flag bytes, and full-image single strips);
+/// - the full-image conversion and band-splitting buffers for small images (`width × height < 2^20`)
+///   that can take the whole-image decode path; and
+/// - the north-up `f32` output grid when the TIFF carries a rotated or skewed affine transform,
+///   since [`super::north_up`] keeps the source bands resident while allocating the resampled grid.
+pub fn peak_read_bytes<R: Read + Seek>(input: R) -> Option<u64> {
+    let mut l = Limits::default();
+    l.ifd_value_size = 1 << 20;
+    let mut dec = Decoder::new(reader(input).ok()?).ok()?.with_limits(l);
+    let (w, h) = dec.dimensions().ok()?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let bands = samples(&mut dec);
+    let planar = dec.find_tag_unsigned::<u16>(Tag::PlanarConfiguration).ok().flatten() == Some(2);
+    let f32_bytes = std::mem::size_of::<f32>() as u64;
+    let raw_sample = sample_bytes(&mut dec) as u64;
+    let is_f32 = declared_type(&mut dec) == "Float32";
+    let chunk_per_sample = if is_f32 { f32_bytes } else { raw_sample.saturating_add(f32_bytes).saturating_add(u64::from(raw_sample >= 4)) };
+    let pixels = u64::from(w).saturating_mul(u64::from(h));
+    let output = pixels.saturating_mul(bands as u64).saturating_mul(f32_bytes);
+    let chunks = Chunks::new(&mut dec, w, h, bands, planar);
+    #[cfg(not(target_arch = "wasm32"))]
+    let workers = {
+        let chunk_count = u64::from(chunks.per_plane).saturating_mul(chunks.planes as u64);
+        if chunk_count >= PARALLEL_CHUNKS {
+            chunk_threads(chunks.bytes(), usize::try_from(chunk_count).unwrap_or(usize::MAX)) as u64
+        } else {
+            1
+        }
+    };
+    #[cfg(target_arch = "wasm32")]
+    let workers = 1u64;
+    // Use `chunks.cw` x `chunks.ch` directly so padded edge tiles are bounded above, as in
+    // `Chunks::bytes` and `Chunks::first_bytes`.
+    let chunk_pixels = u64::from(chunks.cw).saturating_mul(u64::from(chunks.ch)).saturating_mul(chunks.samples as u64);
+    let chunk_live = chunk_pixels.saturating_mul(chunk_per_sample).saturating_mul(workers);
+    let whole_peak = if pixels < (1 << 20) {
+        let raw_image = pixels.saturating_mul(bands as u64).saturating_mul(raw_sample);
+        let convert_peak = if is_f32 { output } else { raw_image.saturating_add(output) };
+        let split_peak = if bands > 1 { output.saturating_mul(2) } else { output };
+        convert_peak.max(split_peak)
+    } else {
+        0
+    };
+    let decode_peak = output.saturating_add(chunk_live).max(whole_peak);
+    let resample_peak = geo_tags(&mut dec, None)
+        .ok()
+        .and_then(|g| g.affine)
+        .and_then(|affine| super::north_up_size(w, h, bands, affine, max_samples()).ok())
+        .map(|(ow, oh, ..)| {
+            let turned = u64::from(ow).saturating_mul(u64::from(oh)).saturating_mul(bands as u64).saturating_mul(f32_bytes);
+            output.saturating_add(turned)
+        })
+        .unwrap_or(0);
+    Some(decode_peak.max(resample_peak))
 }
 
 /// [`read`] from a file, decoding its strips or tiles on several threads.
@@ -2732,6 +2992,9 @@ fn read_image(
     let whole = if by_chunk || sparse {
         None
     } else {
+        // Chunk reads check each WebP frame as they decode; a whole-image read does not go
+        // through `read_chunk`, so refuse an oversized frame up front.
+        refuse_oversized_webp_chunks(&mut dec, webp_budget())?;
         let mut buf = DecodingResult::U8(Vec::new());
         match dec.read_image_to_buffer(&mut buf) {
             Ok(_) => Some(buf),
@@ -3271,7 +3534,7 @@ fn put_cells<T: Sync, const N: usize>(
 /// prepare the strips in parallel: interleaving every band of a strip is one step, which for a
 /// row wider than 1,048,576 pixels (a strip holds at least one row) runs that row with no look.
 fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write + std::io::Seek)) -> Result<()> {
-    use super::cogwrite::{Sample, Strips, compressed_as_classes, geo_entries};
+    use super::cogwrite::{Sample, Strips, color_map, compressed_as_classes, geo_entries};
     // A scan's place is only where it was laid on the view: not coordinates to write into a file.
     r.require_coordinates().map_err(missing_georeferencing)?;
     let gt = r.transform;
@@ -3302,15 +3565,28 @@ fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write +
     let nodata_tag = || if nan_tag.get() { Some("nan".to_string()) } else { r.nodata.map(|d| d.to_string()) };
     let image = |written: &[usize], sample: Sample, extra: Vec<u16>| -> Result<Strips> {
         let colour = if rgb { 3 } else { 1 };
+        // The first band's bytes are the colour table's indexes ([`keeps_color_table`]).
+        let palette = match &r.color {
+            ColorHint::Palette(colors) if written == [0] && sample == Sample::UInt8 => Some(colors),
+            _ => None,
+        };
+        let mut tags = geo_entries(r, &geo, written, nodata_tag());
+        tags.extend(palette.map(|colors| color_map(colors)));
         Ok(Strips {
             w,
             h,
             spp: u16::try_from(colour + extra.len()).map_err(|_| err("a TIFF holds at most 65,535 bands"))?,
             sample,
-            photometric: if rgb { 2 } else { u16::from(!r.white_is_zero) },
+            photometric: if rgb {
+                2
+            } else if palette.is_some() {
+                3
+            } else {
+                u16::from(!r.white_is_zero)
+            },
             extra,
             classes: matches!(written, [b] if r.bands.get(*b).is_some_and(|b| compressed_as_classes(r, b, w as usize, sample == Sample::UInt8, r.nodata))),
-            tags: geo_entries(r, &geo, written, nodata_tag()),
+            tags,
         })
     };
     // The fourth sample of a colour file says what it is: alpha, or data (as RGB and near-infrared).
@@ -3416,20 +3692,7 @@ fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write +
         }
     } else {
         let b = r.bands.get(band).ok_or_else(|| err(format!("the raster has no band {}", band + 1)))?;
-        // An 8-bit band is written as bytes when every value is a whole byte and an empty cell is
-        // only where no-data can mark it (as the multiband samples above); otherwise as floats.
-        // A whole number from 0 to 255 is the one value a byte holds that converts back to itself.
-        let byte = |v: &f32| if r.is_valid(*v) { f32::from(*v as u8) == *v } else { r.nodata.is_some() };
-        let all_bytes = || {
-            if r.nodata.is_none() {
-                super::on_runs(&b.data, super::threads_for(b.data.len()), |_, run| run.iter().all(|&v| f32::from(v as u8) == v))
-                    .iter()
-                    .all(|&fits| fits)
-            } else {
-                super::on_runs(&b.data, super::threads_for(b.data.len()), |_, run| run.iter().all(byte)).iter().all(|&fits| fits)
-            }
-        };
-        if r.data_type == "UInt8" && fits_bytes(r, band) && all_bytes() {
+        if band_in_bytes(r, band) {
             crate::progress::check()?;
             if let Some(nd) = r.nodata {
                 let nodata = nd as u8;
@@ -3443,6 +3706,27 @@ fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write +
         }
     }
     Ok(())
+}
+
+/// Whether [`encode`] writes `r`'s one band `band` as bytes: an 8-bit band whose every value is a
+/// whole byte, an empty cell only where no-data can mark it (as its multiband samples); otherwise
+/// it is written as floats. One look over the band, on several threads.
+fn band_in_bytes(r: &Raster, band: usize) -> bool {
+    let Some(b) = r.bands.get(band).filter(|_| r.data_type == "UInt8" && fits_bytes(r, band)) else { return false };
+    // A whole number from 0 to 255 is the one value a byte holds that converts back to itself.
+    let byte = |v: &f32| if r.is_valid(*v) { f32::from(*v as u8) == *v } else { r.nodata.is_some() };
+    let threads = super::threads_for(b.data.len());
+    if r.nodata.is_none() {
+        super::on_runs(&b.data, threads, |_, run| run.iter().all(|&v| f32::from(v as u8) == v)).iter().all(|&fits| fits)
+    } else {
+        super::on_runs(&b.data, threads, |_, run| run.iter().all(byte)).iter().all(|&fits| fits)
+    }
+}
+
+/// Whether [`write`] (or with `every`, [`write_all`]) keeps `r`'s colour table: written with the
+/// first band alone, as bytes, which are its indexes. True of a raster without one.
+pub fn keeps_color_table(r: &Raster, band: usize, every: bool) -> bool {
+    !matches!(r.color, ColorHint::Palette(_)) || (band == 0 && !(every && r.bands.len() > 1) && band_in_bytes(r, 0))
 }
 
 /// Whether [`encode`] keeps `r`'s colour bands (with `band` asked for) as floats for holes nothing
@@ -3518,9 +3802,11 @@ fn encode_as(
 ) -> Result<super::ExportSummary> {
     use super::cogwrite::{Strips, compressed_as_classes, geo_entries, plan_export, rescale_alpha};
     r.require_coordinates().map_err(missing_georeferencing)?;
-    // This writer has no colour table to write: a palette's colours would be lost without a word.
+    // This writer writes no colour table: a palette's colours would be lost without a word.
     if matches!(r.color, ColorHint::Palette(_)) {
-        return Err(err("a palette raster keeps its colour table only in a cloud-optimised GeoTIFF (add cog), as UInt8"));
+        return Err(err(
+            "a palette raster given dataType or noData keeps its colour table only in a cloud-optimised GeoTIFF (add cog), as UInt8",
+        ));
     }
     let gt = r.transform;
     if gt.pixel_height > 0.0 || gt.pixel_width < 0.0 {
@@ -3593,6 +3879,13 @@ fn encode_as(
     let cell = |bi: usize, i: usize| r.bands.get(bi).and_then(|b| b.data.get(i)).copied().unwrap_or(f32::NAN);
     super::cogwrite::write_strips(strips, out, |rows, buf| {
         let width = w as usize;
+        // One Float32 band: its cells as they are, the empty ones the no-data value.
+        if let (super::PixelType::Float32, None, [b]) = (target, alpha_pos, written.as_slice())
+            && let Some(cells) = r.bands.get(*b).and_then(|b| b.data.get(rows.start * width..rows.end * width))
+        {
+            buf.extend(cells.iter().flat_map(|v| if r.is_valid(*v) { *v } else { fill as f32 }.to_le_bytes()));
+            return Ok(());
+        }
         for i in rows.start * width..rows.end * width {
             // A colour with no value is see-through (alpha 0), never a pixel that reads as real.
             let hole =
@@ -4796,6 +5089,85 @@ mod tests {
         assert_eq!(decoded_bytes(std::io::Cursor::new(&bytes)), Some(3 * 3 * 4));
     }
 
+    /// `peak_read_bytes` counts the live chunk buffer for single-strip layouts and both grids for
+    /// skewed GeoTIFFs, while `decoded_bytes` keeps its decoded-grid contract.
+    #[test]
+    fn peak_read_bytes_counts_single_strip_chunk_and_both_skewed_grids() {
+        use tiff::encoder::{TiffEncoder, colortype};
+
+        // Single-strip 8x8 Float32: output (256 B) + one full-image strip (256 B) = 512 B.
+        let mut single = std::io::Cursor::new(Vec::new());
+        {
+            let mut enc = TiffEncoder::new(&mut single).unwrap();
+            let mut img = enc.new_image::<colortype::Gray32Float>(8, 8).unwrap();
+            img.rows_per_strip(8).unwrap();
+            img.write_data(&vec![1.0f32; 64]).unwrap();
+        }
+        let single_bytes = single.into_inner();
+        assert_eq!(decoded_bytes(std::io::Cursor::new(&single_bytes)), Some(8 * 8 * 4));
+        assert_eq!(peak_read_bytes(std::io::Cursor::new(&single_bytes)), Some(2 * 8 * 8 * 4));
+
+        // 1-row-per-strip 8x8 Float32: output (256 B) + one 8-pixel row (32 B) = 288 B.
+        let mut striped = std::io::Cursor::new(Vec::new());
+        {
+            let mut enc = TiffEncoder::new(&mut striped).unwrap();
+            let mut img = enc.new_image::<colortype::Gray32Float>(8, 8).unwrap();
+            img.rows_per_strip(1).unwrap();
+            img.write_data(&vec![1.0f32; 64]).unwrap();
+        }
+        let striped_bytes = striped.into_inner();
+        assert_eq!(peak_read_bytes(std::io::Cursor::new(&striped_bytes)), Some(8 * 8 * 4 + 8 * 4));
+
+        // Skewed 1-row-per-strip 8x8 Float32 with affine (x0=10, xc=2, xr=0.5, y0=20, yc=0.5, yr=-2):
+        // north-up grid is 10x10; both source (8x8) and resampled (10x10) live together during resampling.
+        let mut skewed = std::io::Cursor::new(Vec::new());
+        {
+            let mut enc = TiffEncoder::new(&mut skewed).unwrap();
+            let mut img = enc.new_image::<colortype::Gray32Float>(8, 8).unwrap();
+            img.rows_per_strip(1).unwrap();
+            let matrix = [2.0, 0.5, 0.0, 10.0, 0.5, -2.0, 0.0, 20.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+            img.encoder().write_tag(Tag::ModelTransformationTag, &matrix[..]).unwrap();
+            img.write_data(&vec![1.0f32; 64]).unwrap();
+        }
+        let skewed_bytes = skewed.into_inner();
+        let loaded = read(std::io::Cursor::new(&skewed_bytes), "skew").unwrap();
+        let source = 8u64 * 8 * 4;
+        let turned = u64::from(loaded.width) * u64::from(loaded.height) * 4;
+        assert!(turned > source);
+        assert_eq!(decoded_bytes(std::io::Cursor::new(&skewed_bytes)), Some(turned));
+        assert_eq!(peak_read_bytes(std::io::Cursor::new(&skewed_bytes)), Some(source + turned));
+
+        // Parallel multi-chunk layout: 16 strips of 16x2 Float32 reaches `PARALLEL_CHUNKS`, so
+        // concurrent worker buffers are counted alongside the output.
+        let mut parallel = std::io::Cursor::new(Vec::new());
+        {
+            let mut enc = TiffEncoder::new(&mut parallel).unwrap();
+            let mut img = enc.new_image::<colortype::Gray32Float>(16, 32).unwrap();
+            img.rows_per_strip(2).unwrap();
+            img.write_data(&vec![1.0f32; 16 * 32]).unwrap();
+        }
+        let parallel_bytes = parallel.into_inner();
+        let par_output = 16u64 * 32 * 4;
+        let par_chunk = 16u64 * 2 * 4;
+        #[cfg(not(target_arch = "wasm32"))]
+        let expected_workers = chunk_threads(16 * 2 * 13, 16) as u64;
+        #[cfg(target_arch = "wasm32")]
+        let expected_workers = 1u64;
+        assert_eq!(peak_read_bytes(std::io::Cursor::new(&parallel_bytes)), Some(par_output + par_chunk * expected_workers));
+
+        // Whole-image multiband splitting: small 1-row-per-strip 3-band Float32 takes the
+        // whole-image path, holding both `values` and per-band vectors simultaneously (2x output).
+        let mut rgb = std::io::Cursor::new(Vec::new());
+        {
+            let mut enc = TiffEncoder::new(&mut rgb).unwrap();
+            let mut img = enc.new_image::<colortype::RGB32Float>(8, 8).unwrap();
+            img.rows_per_strip(1).unwrap();
+            img.write_data(&vec![1.0f32; 8 * 8 * 3]).unwrap();
+        }
+        let rgb_bytes = rgb.into_inner();
+        assert_eq!(peak_read_bytes(std::io::Cursor::new(&rgb_bytes)), Some(2 * 8 * 8 * 3 * 4));
+    }
+
     /// An RGBA raster written as floats keeps how see-through each pixel is: its alpha is on the
     /// float scale (1 is opaque) once read back, whatever scale the integer raster had. The
     /// colours stay as they are (a float raster is stretched by its own range when drawn).
@@ -4818,7 +5190,8 @@ mod tests {
             ("Float32", rgba("Float32", [0.1, 0.2, 0.3], [1.0, 0.5, 1.0])),
             ("UInt8, five bands, NaN colour", {
                 let mut r = rgba("UInt8", [1.0, nan, 2.0], [255.0, 128.0, 255.0]);
-                r.bands.push(r.bands[1].clone());
+                let second = r.bands[1].clone();
+                r.bands.push(second);
                 r
             }),
         ];
@@ -5250,6 +5623,202 @@ mod tests {
         }
     }
 
+    /// A 16 × 16 RGB GeoTIFF whose only strip is `webp`, with the strip's byte count set to
+    /// `count`. The TIFF tags fit the read budget.
+    fn webp_geotiff_with_count(webp: &[u8], count: u32) -> Vec<u8> {
+        let entries: [(u16, u16, u32); 9] = [
+            (256, 3, 16),    // ImageWidth
+            (257, 3, 16),    // ImageLength
+            (258, 3, 8),     // BitsPerSample
+            (259, 3, 50001), // Compression: WebP
+            (262, 3, 2),     // PhotometricInterpretation: RGB
+            (273, 4, 128),   // StripOffsets
+            (277, 3, 3),     // SamplesPerPixel
+            (278, 3, 16),    // RowsPerStrip: one strip
+            (279, 4, count), // StripByteCounts
+        ];
+        let mut file = b"II*\0".to_vec();
+        file.extend(8u32.to_le_bytes());
+        file.extend((entries.len() as u16).to_le_bytes());
+        for (tag, kind, value) in entries {
+            file.extend(tag.to_le_bytes());
+            file.extend(kind.to_le_bytes());
+            file.extend(1u32.to_le_bytes());
+            file.extend(if kind == 3 { u32::from(value as u16) } else { value }.to_le_bytes());
+        }
+        file.extend(0u32.to_le_bytes());
+        file.resize(128, 0);
+        file.extend(webp);
+        file
+    }
+
+    fn webp_geotiff(webp: &[u8]) -> Vec<u8> {
+        webp_geotiff_with_count(webp, webp.len() as u32)
+    }
+
+    /// A RIFF/WEBP container holding `chunks`.
+    fn webp_file(chunks: &[Vec<u8>]) -> Vec<u8> {
+        let mut webp = b"RIFF\0\0\0\0WEBP".to_vec();
+        for chunk in chunks {
+            webp.extend_from_slice(chunk);
+        }
+        let riff_size = (webp.len() as u32 - 8).to_le_bytes();
+        webp[4..8].copy_from_slice(&riff_size);
+        webp
+    }
+
+    /// A RIFF chunk with `id` and `payload`, padded to an even length.
+    fn webp_chunk(id: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut chunk = id.to_vec();
+        chunk.extend((payload.len() as u32).to_le_bytes());
+        chunk.extend_from_slice(payload);
+        if payload.len() & 1 == 1 {
+            chunk.push(0);
+        }
+        chunk
+    }
+
+    fn vp8x(width: u32, height: u32) -> Vec<u8> {
+        let mut payload = [0u8; 10];
+        payload[4..7].copy_from_slice(&(width - 1).to_le_bytes()[..3]);
+        payload[7..10].copy_from_slice(&(height - 1).to_le_bytes()[..3]);
+        webp_chunk(b"VP8X", &payload)
+    }
+
+    fn vp8_frame(width: u16, height: u16) -> Vec<u8> {
+        let mut payload = [0u8; 10];
+        payload[3..6].copy_from_slice(&[0x9d, 0x01, 0x2a]);
+        payload[6..8].copy_from_slice(&width.to_le_bytes());
+        payload[8..10].copy_from_slice(&height.to_le_bytes());
+        webp_chunk(b"VP8 ", &payload)
+    }
+
+    fn vp8l_frame(width: u16, height: u16) -> Vec<u8> {
+        let mut payload = [0u8; 5];
+        payload[0] = 0x2f;
+        let v = u32::from(width - 1) | (u32::from(height - 1) << 14);
+        payload[1..5].copy_from_slice(&v.to_le_bytes());
+        webp_chunk(b"VP8L", &payload)
+    }
+
+    /// A 16 × 16 RGB WebP GeoTIFF whose only strip is a 48-byte WebP (a VP8X canvas with a
+    /// `VP8 ` frame inside) declaring a 65,535 × 65,535 canvas — about 12 GB as samples. The TIFF
+    /// tags fit the read budget; the frame doesn't (#5709).
+    fn webp_frame_bomb() -> Vec<u8> {
+        let webp = webp_file(&[vp8x(65_535, 65_535), vp8_frame(16_383, 16_383)]);
+        assert_eq!(webp.len(), 48);
+        webp_geotiff(&webp)
+    }
+
+    #[test]
+    fn a_webp_frame_too_large_to_decode_is_refused_before_the_tiff_crate_allocates_it() {
+        let file = webp_frame_bomb();
+        let e = read(std::io::Cursor::new(&file), "webp-frame.tif").map(|r| (r.width, r.height)).unwrap_err().to_string();
+        assert!(e.contains("a strip or tile of 65535 × 65535 pixels is too large to read"), "{e}");
+
+        // A COG reads its tiles through `read_chunk`, not `read_image`.
+        let mut dec = Decoder::new(std::io::Cursor::new(&file)).unwrap().with_limits(limits());
+        let e = read_chunk(&mut dec, 0, &mut super::super::lerc::Table::default()).unwrap_err().to_string();
+        assert!(e.contains("a strip or tile of 65535 × 65535 pixels is too large to read"), "{e}");
+    }
+
+    #[test]
+    fn a_webp_file_that_repeats_its_vp8x_header_is_refused() {
+        // image-webp keeps the first VP8X canvas, so a second small header must not make the
+        // 65,535 × 65,535 canvas look small.
+        let file = webp_geotiff(&webp_file(&[vp8x(65_535, 65_535), vp8x(16, 16), vp8_frame(16, 16)]));
+        let e = read(std::io::Cursor::new(&file), "webp-two-vp8x.tif").map(|r| (r.width, r.height)).unwrap_err().to_string();
+        assert!(e.contains("repeats the VP8X header"), "{e}");
+    }
+
+    #[test]
+    fn an_animated_webp_geotiff_is_refused_before_its_frame_is_decoded() {
+        // A 16 × 16 canvas whose ANMF frame holds a 16,383 × 16,383 VP8 frame: image-webp decodes
+        // the nested frame at its own size.
+        let mut anmf = vec![0u8; 16];
+        anmf[6..9].copy_from_slice(&15u32.to_le_bytes()[..3]);
+        anmf[9..12].copy_from_slice(&15u32.to_le_bytes()[..3]);
+        anmf.extend(vp8_frame(16_383, 16_383));
+        let file = webp_geotiff(&webp_file(&[vp8x(16, 16), webp_chunk(b"ANIM", &[0u8; 6]), webp_chunk(b"ANMF", &anmf)]));
+        let e = read(std::io::Cursor::new(&file), "webp-animated.tif").map(|r| (r.width, r.height)).unwrap_err().to_string();
+        assert!(e.contains("animated"), "{e}");
+
+        // Refused even when a VP8 frame comes before the ANMF chunk.
+        let file = webp_geotiff(&webp_file(&[vp8x(16, 16), vp8_frame(16, 16), webp_chunk(b"ANMF", &anmf)]));
+        let e = read(std::io::Cursor::new(&file), "webp-anmf-after-vp8.tif").map(|r| (r.width, r.height)).unwrap_err().to_string();
+        assert!(e.contains("animated"), "{e}");
+    }
+
+    #[test]
+    fn a_webp_chunk_whose_next_header_cannot_be_read_still_holds_its_canvas() {
+        // The strip claims 40 bytes but the file ends two bytes into the next chunk header.
+        let mut webp = webp_file(&[vp8x(65_535, 65_535)]);
+        webp.extend([0u8, 0u8]);
+        let file = webp_geotiff_with_count(&webp, 40);
+        let e = read(std::io::Cursor::new(&file), "webp-truncated.tif").map(|r| (r.width, r.height)).unwrap_err().to_string();
+        assert!(e.contains("a strip or tile of 65535 × 65535 pixels is too large to read"), "{e}");
+    }
+
+    #[test]
+    fn a_webp_file_with_too_many_riff_chunks_is_refused() {
+        // 300 empty chunks ahead of the frame: walked uncapped, a strip of zero bytes would cost
+        // a seek and read per eight bytes.
+        let mut chunks: Vec<Vec<u8>> = (0..300).map(|_| webp_chunk(b"JUNK", &[])).collect();
+        chunks.extend([vp8x(16, 16), vp8_frame(16, 16)]);
+        let file = webp_geotiff(&webp_file(&chunks));
+        let e = read(std::io::Cursor::new(&file), "webp-many-chunks.tif").map(|r| (r.width, r.height)).unwrap_err().to_string();
+        assert!(e.contains("too many RIFF chunks"), "{e}");
+    }
+
+    #[test]
+    fn unpack_rgba_refuses_an_oversized_webp_strip_before_decoding() {
+        use tiff::encoder::{TiffEncoder, colortype};
+        // A 16 × 16 UInt32 band of packed colours: splitting reads the band again before the
+        // check, and that read is the one the frame doesn't fit.
+        let mut out = std::io::Cursor::new(Vec::new());
+        let packed = [0xFFFF_FFFFu32; 16 * 16];
+        TiffEncoder::new(&mut out).unwrap().write_image::<colortype::Gray32>(16, 16, &packed).unwrap();
+        let grey = read(std::io::Cursor::new(out.into_inner()), "packed").unwrap();
+        let bytes = webp_frame_bomb();
+        let e = unpack_rgba(&grey, &bytes).unwrap_err().to_string();
+        assert!(e.contains("a strip or tile of 65535 × 65535 pixels is too large to read"), "{e}");
+    }
+
+    #[test]
+    fn a_lossless_rgb_frame_is_held_to_its_four_byte_scratch_buffer() {
+        // 2200 × 2200 RGB lossless: 14.5 MiB as three-byte samples, 33.9 MiB with the four-byte
+        // scratch buffer image-webp decodes into, so over the COG tile budget.
+        let file = webp_geotiff(&webp_file(&[vp8x(2200, 2200), vp8l_frame(2200, 2200)]));
+        let mut dec = Decoder::new(std::io::Cursor::new(&file)).unwrap().with_limits(limits());
+        let e = read_chunk_within(&mut dec, 0, &mut super::super::lerc::Table::default(), 32 << 20).unwrap_err().to_string();
+        assert!(e.contains("a strip or tile of 2200 × 2200 pixels is too large to read"), "{e}");
+    }
+
+    #[test]
+    fn a_webp_picture_larger_than_its_tile_is_refused() {
+        // The unmodified WebP GeoTIFF fixture still reads cleanly.
+        const FILE: &[u8] = include_bytes!("../../tests/data/webp_lossless.tif");
+        let ok = read(std::io::Cursor::new(FILE), "webp").unwrap();
+        assert_eq!((ok.width, ok.height), (16, 16));
+
+        // A tile whose VP8L header claims 16,384 × 16,384 pixels in a 16 × 16 image is refused.
+        let mut bytes = FILE.to_vec();
+        let at = bytes.windows(4).position(|w| w == b"VP8L").unwrap() + 9;
+        bytes[at..at + 3].fill(0xFF);
+        bytes[at + 3] |= 0x0F;
+        let e = read(std::io::Cursor::new(bytes), "webp").unwrap_err().to_string();
+        assert!(e.contains("16384 × 16384"), "{e}");
+
+        // Even when the picture fits the decode byte budget, a WebP picture larger than its TIFF
+        // strip or tile (simple VP8 or nested inside a 16 × 16 VP8X canvas) is refused as libtiff
+        // does.
+        for webp in [webp_file(&[vp8_frame(512, 512)]), webp_file(&[vp8x(16, 16), vp8_frame(512, 512)])] {
+            let file = webp_geotiff(&webp);
+            let e = read(std::io::Cursor::new(&file), "webp-oversized-tile.tif").unwrap_err().to_string();
+            assert!(e.contains("a WebP picture of 512 × 512 pixels is stored in a strip or tile of 16 × 16"), "{e}");
+        }
+    }
+
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn zstd_compressed_files_are_read() {
@@ -5488,6 +6057,32 @@ mod tests {
         let mut r = near_end.reader();
         assert!(std::io::Seek::seek(&mut r, std::io::SeekFrom::End(0)).is_ok());
         let _ = super::super::read_bytes("x.tif", &container(u64::MAX, u64::MAX - 8, b"II*\0"));
+    }
+
+    /// A plain GeoTIFF keeps the colour table of a palette's indexes, by either writer; one whose
+    /// cells need floats, or that holds further bands, can't, and says so (#2008).
+    #[test]
+    fn a_written_palette_keeps_its_colour_table() {
+        let colors: Vec<[u8; 4]> = (0..256u32).map(|i| [i as u8, 255 - i as u8, 7, 255]).collect();
+        let gt = GeoTransform { origin_x: 10.0, origin_y: 45.0, pixel_width: 0.1, pixel_height: -0.1 };
+        let raster = |bands: Vec<Vec<f32>>, nodata| {
+            Raster::new("classes", 2, 2, bands, gt, Crs::LonLat, nodata, ColorHint::Palette(colors.clone()), "UInt8").unwrap()
+        };
+        for r in [raster(vec![vec![0.0, 1.0, 2.0, 255.0]], None), raster(vec![vec![0.0, f32::NAN, 2.0, 3.0]], Some(255.0))] {
+            assert!(keeps_color_table(&r, 0, false) && keeps_color_table(&r, 0, true));
+            for bytes in [write(&r, 0).unwrap(), write_all(&r).unwrap()] {
+                let back = read(std::io::Cursor::new(&bytes), "back").unwrap();
+                assert!(matches!(&back.color, ColorHint::Palette(t) if *t == colors), "{:?}", back.color);
+                assert_eq!((back.data_type.as_str(), back.value(0, 0, 1)), ("UInt8", Some(2.0)));
+            }
+        }
+        let hole = raster(vec![vec![0.0, f32::NAN, 2.0, 3.0]], None);
+        let two = raster(vec![vec![0.0; 4], vec![1.0; 4]], None);
+        assert!(!keeps_color_table(&hole, 0, false) && !keeps_color_table(&two, 0, true) && !keeps_color_table(&two, 1, false));
+        assert!(keeps_color_table(&two, 0, false));
+        for bytes in [write(&hole, 0).unwrap(), write_all(&two).unwrap()] {
+            assert!(!matches!(read(std::io::Cursor::new(&bytes), "back").unwrap().color, ColorHint::Palette(_)));
+        }
     }
 
     #[test]

@@ -72,8 +72,13 @@ pub fn commands() -> Vec<C> {
 /// The layer whose selection is copied: the active layer if it has one, else the first layer
 /// with selected features.
 fn source(s: &Session) -> Option<u32> {
+    source_from(s, s.active_layer)
+}
+
+/// The layer a copy or cut takes from with `active` as the active layer.
+pub(crate) fn source_from(s: &Session, active: Option<u32>) -> Option<u32> {
     let m = s.map();
-    s.active_layer
+    active
         .and_then(|id| m.layer(id))
         .filter(|l| !l.selection.is_empty())
         .or_else(|| m.layers.iter().find(|l| !l.selection.is_empty()))
@@ -116,7 +121,7 @@ fn copied_text(data: &Dataset) -> Result<(String, usize, usize), String> {
     }
     let (lonlat, unplaced) = data.in_lonlat_leaving_out()?;
     let changing = if data.polygon_on_left {
-        (0..lonlat.features.len()).filter_map(|i| lonlat.features.geometry(i)).map(side_changing_rings).sum()
+        (0..lonlat.features.len()).filter_map(|i| lonlat.features.geometry(i)).map(|g| side_changing_rings(&g)).sum()
     } else {
         0
     };
@@ -137,6 +142,7 @@ fn copy(s: &mut Session) -> CmdResult {
     data.crs = l.dataset.crs;
     // What the import lost, Define Projection can't recover in a layer pasted from it either.
     data.crs_incomplete = l.dataset.crs_incomplete;
+    data.zm_dropped = l.dataset.zm_dropped;
     // And the vertical system of its heights.
     data.crs_block = l.dataset.crs_block.clone();
     data.polygon_on_left = l.dataset.polygon_on_left;
@@ -147,6 +153,7 @@ fn copy(s: &mut Session) -> CmdResult {
     let renamed = rustgis_data::io::geojson_names_note(&data, "Copied text");
     // The clipboard keeps the measures its text has no place for.
     let without_zm = rustgis_data::zm_left_out_note([&data], "Copied text", rustgis_data::ZmHeld::Heights);
+    let without_zones = rustgis_data::zones_left_out_note([&data], "Copied text");
     let layer = l.name.clone();
     s.copied_text = Some((text_mark(&text), data.polygon_on_left));
     s.clipboard = Some(Clipboard { data });
@@ -154,7 +161,7 @@ fn copy(s: &mut Session) -> CmdResult {
     if let Some(note) = renamed {
         s.say(note);
     }
-    if let Some(note) = without_zm {
+    for note in without_zm.into_iter().chain(without_zones) {
         s.say(note);
     }
     if let Some(note) = rustgis_data::unplaced_note("Copied text", &layer, unplaced) {
@@ -177,12 +184,9 @@ fn cut(s: &mut Session, _: &Value) -> CmdResult {
     let mut sel = copied.clone();
     sel.sort_unstable();
     sel.dedup();
-    let mut gone = std::collections::HashMap::new();
-    for r in sel.into_iter().rev() {
-        if let Some(before) = l.dataset.features.remove_row(r) {
-            gone.insert(r, before);
-        }
-    }
+    // In one pass over the layer, each removed feature by its row.
+    sel.retain(|&r| r < l.dataset.features.len());
+    let gone: std::collections::HashMap<usize, Feature> = sel.iter().copied().zip(l.dataset.features.remove_rows(&sel)).collect();
     l.touch_geometry();
     // The archive gets the removed features in the order they were copied, as stored, in the
     // layer's own coordinates, as the clipboard holds them.
@@ -247,25 +251,37 @@ fn held_source(s: &Session, p: &Value) -> Result<(u32, Dataset, rustgis_data::lo
     // Into Web Mercator by way of longitude/latitude, where the latitudes it can't hold are found;
     // refused across the line between a local engineering drawing and the globe (#1971).
     let steps = super::clipboard_source::operations(from, own)?;
+    let heights = src.placed_in(own, super::clipboard_source::ellipsoidal(&l.dataset));
     let mut placed = Vec::with_capacity(src.features.len());
     // Converted vertex for vertex, so a copied feature keeps its heights and measures; one that
     // didn't would be counted and said.
     let mut drops = rustgis_data::ZmDrops::default();
     if !steps.is_empty() {
-        for r in 0..src.features.len() {
-            let fits = src.features.row(r).and_then(|x| x.geometry()).is_some_and(|g| want == GeometryType::None || g.kind() == want);
-            let Some(Some(shape)) = fits.then(|| src.features.set_shape(r, None, &mut drops)).flatten() else {
-                placed.push(true);
-                continue;
-            };
-            // Taken out, not copied: a row left out below has no shape to keep.
-            match shape.moved_by(|g| super::clipboard_source::place(g, &steps), &mut drops) {
-                Ok(shape) => {
-                    src.features.set_shape(r, Some(shape), &mut drops);
+        // A piece of storage's rows at a time, written back together (`set_shapes`), so the
+        // vertices after each converted row aren't moved along for every row. A row left out
+        // below is removed with its shape as it was.
+        let mut row = 0;
+        while row < src.features.len() {
+            let end = src.features.rows_stored_with(row).end.max(row + 1);
+            let mut converted = Vec::new();
+            for r in row..end {
+                let fits = |f: &rustgis_data::RowRef<'_>| f.kind().is_some_and(|k| want == GeometryType::None || k == want);
+                let Some(shape) = src.features.row(r).filter(fits).and_then(|f| f.shape()) else {
                     placed.push(true);
+                    continue;
+                };
+                match super::clipboard_source::placed(shape, &steps, &heights, &mut drops) {
+                    Ok(shape) => {
+                        converted.push((r, Some(shape)));
+                        placed.push(true);
+                    }
+                    Err(_) => placed.push(false),
                 }
-                Err(_) => placed.push(false),
             }
+            // What the conversion dropped it counted above; the write itself counts nothing, as
+            // the row's own shape is the one converted.
+            src.features.set_shapes(converted, &mut rustgis_data::ZmDrops::default());
+            row = end;
         }
     }
     let unplaced = placed.iter().filter(|p| !**p).count();
@@ -305,7 +321,7 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
     // Ids for every feature the layer takes (one of another shape is left out below), above every id
     // it has or keeps new rows above, refused before anything changes when they would run past the
     // largest id.
-    let taking = src.features.rows().filter(|r| !r.geometry().is_some_and(|g| want != GeometryType::None && g.kind() != want)).count();
+    let taking = src.features.rows().filter(|r| !r.kind().is_some_and(|k| want != GeometryType::None && k != want)).count();
     let mut next = l
         .dataset
         .features
@@ -343,8 +359,16 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
             }
         }
     }
-    // Fields are matched by name; the rest are left empty.
-    let map: Vec<Option<usize>> = l.dataset.fields.iter().map(|f| src.field_index(&f.name)).collect();
+    // Fields are matched by name; the rest are left empty. A joined field is its join's to fill.
+    let joined = super::join::joined_columns(l);
+    let fields = l.dataset.fields.iter().enumerate();
+    let map: Vec<Option<usize>> = fields.map(|(i, f)| src.field_index(&f.name).filter(|_| !joined.contains(&i))).collect();
+    // The copied columns those fields don't take, compared with the join's once it is worked out.
+    let theirs = joined.iter().filter_map(|&i| l.dataset.fields.get(i));
+    let theirs: Vec<(String, FieldType, usize)> = theirs.filter_map(|f| Some((f.name.clone(), f.ty, src.field_index(&f.name)?))).collect();
+    // The copied rows taken, in the order of their new rows. What they hold for joined fields is
+    // read from the copy then, not kept a second time until it: that doubles a large paste (#4161).
+    let mut taken: Vec<usize> = Vec::new();
     let first = l.dataset.features.len();
     // Per field, what converting the pasted values cut, and the values that aren't null but that
     // the field can't hold.
@@ -352,7 +376,8 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
     let mut wrong_shape = 0usize;
     let (mut changing, mut unchecked) = (0usize, 0usize);
     // Each feature's shape whole, with the heights and measures of its vertices (#726).
-    for (_, shape, values) in src.features.into_iter().map(Feature::into_shape_parts) {
+    for (at_row, row) in src.features.rows().enumerate() {
+        let (_, shape, values) = row.to_feature().into_shape_parts();
         if shape.as_ref().is_some_and(|shape| want != GeometryType::None && shape.geometry().kind() != want) {
             wrong_shape += 1;
             continue;
@@ -366,6 +391,9 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
             }
         }
         next = next.saturating_add(1);
+        if !theirs.is_empty() {
+            taken.push(at_row);
+        }
         let attrs = l
             .dataset
             .fields
@@ -434,6 +462,20 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
     )?;
     s.map_mut().layers.iter_mut().filter(|o| o.id != id).for_each(|o| o.selection.clear());
     s.notify(format!("Pasted {n} features into {name}"), false);
+    if !taken.is_empty() {
+        let pasted = taken.iter().enumerate().flat_map(|(n, &row)| {
+            let copied = &src.features;
+            theirs.iter().filter_map(move |(name, ty, at)| {
+                let value = copied.value(row, *at).to_value();
+                (!value.is_null()).then(|| (first + n, name.as_str(), coerce(&value, *ty).0))
+            })
+        });
+        let lost = super::join::not_given(s, id, pasted);
+        if lost > 0 {
+            let text = format!("Paste: {lost} pasted value(s) of joined fields differ from what the join gives, and were left to the join");
+            notices.push(Note::loss(LossCode::DroppedValue, text));
+        }
+    }
     for notice in said.into_iter().chain(notices) {
         s.say(notice);
     }
@@ -474,6 +516,24 @@ fn copy_path(s: &mut Session, p: &Value) -> CmdResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A copy of a layer whose Z or M values were dropped when it was read keeps that mark, so its
+    /// export says so (#2008); a copy of a whole one has none.
+    #[test]
+    fn a_copy_keeps_the_mark_of_dropped_heights() {
+        for lost in [true, false] {
+            let mut s = Session::new(crate::sample::world_project());
+            let mut ds = Dataset::new("wells", GeometryType::Point, Vec::new());
+            ds.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))), Vec::new());
+            ds.zm_dropped = lost;
+            let id = crate::cmd::layer::add_dataset(&mut s, ds);
+            s.run("select.rows", &json!({"layer": id, "rows": [0]})).unwrap();
+            s.run("edit.copy", &Value::Null).unwrap();
+            assert_eq!(s.clipboard.as_ref().map(|c| c.data.zm_dropped), Some(lost));
+            s.run("select.layerFromSelection", &json!({"layer": id})).unwrap();
+            assert_eq!(s.map().layers.iter().filter(|l| l.dataset.zm_dropped).count(), if lost { 2 } else { 0 });
+        }
+    }
 
     /// Copied features' text has their properties in the layer's fields' order, so what reads it
     /// (a paste as a new layer, GDAL) has them in that order (#4196).

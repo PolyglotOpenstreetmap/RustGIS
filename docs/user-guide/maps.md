@@ -548,6 +548,40 @@ rustgis-cli run --sample --cmd 'map.route={"from":"Brandenburg Gate, Berlin","to
 On the web, plan routes in the Directions pane; `map.route` cannot fetch a route or look up
 place names there. On the desktop, its optional `url` selects another Valhalla server.
 
+## Map themes
+
+A map theme records which of a map's layers, web tile layers and groups are visible, under a name,
+to show the map in several versions from the same layers: relief or satellite under the same
+roads, with or without the land use. There is no menu for themes yet: run the commands from a
+script, the command line, Python or the Assistant.
+
+```
+map.theme.add {"name": "With land use"}
+map.theme.apply {"name": "With land use"}
+map.theme.update {"name": "With land use"}
+map.theme.rename {"name": "With land use", "newName": "Land use"}
+map.theme.remove {"name": "Land use"}
+map.themes
+```
+
+- **Apply** shows and hides what the theme records, as one undo step. A layer, group or tile layer
+  of a new name added after the theme keeps its visibility, and a notice says how many it didn't cover, and how
+  many it records that are no longer in the map. **Update** records the map as it is now.
+- A map frame of a layout can show a theme of its own, whatever the map view shows: see
+  [layouts](layouts.md#layouts). Renaming a theme renames it in the frames that follow it, and
+  removing it leaves them showing what the map shows, which is said.
+- A theme doesn't record the view (use a bookmark for that), the basemap set by `map.basemap`
+  when it isn't a web tile layer, or styles.
+- Web tile layers have no saved id, so they are matched by name, and no order is guessed. Where
+  the map holds more tile layers of a name than the theme records, or the theme records that name
+  both shown and hidden, they are left as they are, and **New**, **Update** and **Apply** say so:
+  give them different names and update the theme. Renaming with `map.setTiles` keeps a tile layer
+  in its themes when no other tile layer has the old or the new name. A plain COG tile layer that
+  a project or map file opens as a raster layer stays in its themes where its name told it apart.
+- Themes belong to their map: they are saved with it in the project and in a map file, and
+  `map.duplicate` copies them. A map takes up to 200. A mobile map package leaves them out, as it
+  drops hidden layers, and publishing to GeoLens leaves them out too; both say so.
+
 ## Basemaps
 
 <figure markdown="span">
@@ -585,6 +619,26 @@ The gallery also offers these tile layers.
   its row in Layers gives
   **Zoom To Layer**. A vector archive that is a basemap is drawn in the built-in style; any other
   is drawn with each of its layers in a colour of its own.
+
+  For a **Protomaps** vector archive, open **Add Tile Layer**, enter the address or choose
+  **Tile Archive File…** on the desktop, and leave **Overlay** off. Under **Protomaps basemap**
+  choose **Light**, **Dark**, **White**, **Grayscale** or **Black**. These are RustGIS styles.
+  Leave **Automatic** for pictures or other schemas. For an address without a `.pmtiles`
+  suffix, choose **PMTiles** as the type first.
+
+  For example, `map.addTiles` with `{"url":"https://example.org/world.pmtiles","flavour":"dark"}`
+  adds a basemap under the data. Use `light`, `dark`, `white`, `grayscale` or `black` instead
+  of `layers` or `styleLayers`. Add the same address with the same name to change the flavour;
+  Undo restores the previous one. The project keeps the editable style rules, including any
+  changes made in Format. **Reset archive style** returns to Automatic.
+  If the header lists a different schema, use **Automatic** instead. To replace basemaps
+  at other addresses, first add the remote archive without `replace`, let the header load,
+  then repeat with `"replace":true`.
+
+  Even without `replace`, adding the **same address** replaces a basemap with the same
+  name **or** the same style rules. If the header is already loaded, RustGIS checks it
+  first and leaves the old layer in place on a mismatch. If it arrives later and the
+  flavour doesn't fit, use **Undo** to restore the previous layer.
 - **MBTiles files** (`.mbtiles`) of raster or vector tiles, drawn as PMTiles archives are: on
   the desktop read in place a tile at a time (**Tile Archive File…**, Add Data, or drop it on the
   window); in the web app added with Add Data and held in memory for the session (a project keeps
@@ -625,7 +679,8 @@ The gallery also offers these tile layers.
 Present PMTiles metadata must be complete, decodable and a JSON object; malformed metadata or a
 stored metadata section over **16 MiB** refuses ordinary loading, repair and reload rather than
 silently losing credits or source-layer information. RustGIS's PMTiles writer enforces the same
-metadata limit. This is not a limit on the archive's total size; absent metadata remains supported.
+metadata limit, and gzips an archive's directories and metadata, as some other readers take no other
+form. This is not a limit on the archive's total size; absent metadata remains supported.
 MBTiles metadata names and values must be text: unreadable or NULL metadata cells also produce an
 error rather than being silently skipped. Native MBTiles loading, repair and reload refuse more
 than **1,000 metadata rows** rather than silently omitting later rows.
@@ -697,7 +752,7 @@ the south. Use `"tms": true` in `map.addTiles` for a direct template. RustGIS re
 it ignores that option on adding a layer, opening a project or importing a map. A GeoLibre
 layer's TMS setting does not override a TileJSON. Without a scheme, the default is XYZ.
 
-A blend mode (Multiply, Screen, Overlay, Darken, Lighten, Difference) combines a tile layer with
+A blend mode (Multiply, Screen, Additive, Overlay, Darken, Lighten, Difference) combines a tile layer with
 what is drawn beneath it (tile layers, the basemap, and map layers when it's placed over them): stack imagery over a hillshade and set it to Multiply to
 let the terrain show through. Overlays stay over the basemaps; choosing a built-in basemap
 removes the web basemaps but keeps the overlays. Tile layers are saved with the project, and
@@ -716,6 +771,35 @@ alone, whichever it is (a WMS layer too). Tiles are not
 selectable or editable; a tile not yet loaded may need another click once it arrives.
 **Reload** in the Basemap gallery (`map.reloadWebLayers`) clears cached tiles and styles and
 fetches them again.
+
+### Taking a region offline
+
+Right-click a PMTiles layer added by web address and choose **Extract PMTiles…**.
+Use the map view or type west, south, east and north in degrees. Choose the first
+and last zoom (0–24). RustGIS requests whole tiles that intersect the box, including
+every source layer, not just visible features. Check that the provider allows
+downloads. Split a box at the antimeridian. For more than 4,096 tile addresses or
+a file too large for memory, take a smaller area or fewer zooms.
+RustGIS reports zoom levels outside the source range and saves only available
+tiles. If the selection has no tiles, it writes no file. The extract keeps the
+archive credit and source layer descriptions, not the original download URLs
+or whole-archive statistics, which would describe the wrong area.
+Use a stable archive URL. An extract compares each range with the header's strong
+ETag or, failing that, Last-Modified, and stops when they differ. If the file changed,
+reload the layer and try again. Drawing the map doesn't compare them. Without a visible validator it cannot detect in-place replacement;
+on the web the server must expose the ETag through CORS for that check.
+
+On desktop choose a `.pmtiles` file, then **Add as basemap**, **Add as overlay**
+or **Save only**. The online layer stays in the map: hide or remove it for offline use.
+Undo removes the added layer, not the file. The web app downloads `extract.pmtiles`;
+open it on desktop or serve it at a web address supporting byte ranges and CORS.
+The web app cannot open a local PMTiles file.
+
+For example, `map.extractTiles` with `{"name":"Atlas","bounds":[10,43,12,45],
+"minZoom":7,"maxZoom":10,"path":"/maps/area.pmtiles"}` writes the file.
+On desktop give a filesystem path, not a `file:` URL. Add it with
+`map.addTiles` using the file path as `url` and `"overlay":true` for an overlay.
+In the browser give only the file name as `path`.
 
 ### Reloading a local tile archive (desktop)
 
@@ -785,6 +869,36 @@ alike); Explore's pop-ups then skip its features too. From scripts, `map.tiles` 
 archive's `sourceLayers` once its header is read, and `map.setTiles` takes `"hiddenLayers":
 ["roads", …]`, the source layers switched off (`[]` or `null` shows them all again). Switching one
 off is an edit to undo, and a project keeps which are off.
+
+Right-click the archive and choose **Format source layers…**. Pick a source layer in **Format**
+to change its polygon fill and outline, line colour and width, point size (diameter in pixels),
+point fill and stroke, and the opacity of each rule. **Varies** means the value depends on
+the feature or zoom: edit it or click **Use value** to replace the expression with the
+fixed value shown. Other settings,
+including filters and labels, stay in place. Add a fill, stroke or points where the style has
+none for that source. **Reset archive style** removes the custom rules for the whole archive
+without switching any layers on or off. Undo reverses an edit; saving the project keeps it.
+
+Open **Attribute filter** to limit that source's features. Enter an attribute name, choose a
+comparison and type a value, then **Apply filter**. For example, `class == park` keeps parks;
+`rank <= 3` compares numbers. Quote text that looks like a number or a boolean, such as `"3"`.
+Features without the attribute are left out, even with `!=`. The condition applies to shapes,
+labels, Identify and pop-ups in addition to the style's own filters. **Clear filter** removes
+only the condition you added. Add a drawing rule first if the source has none.
+
+The sample beside each checkbox in Layers shows the source's fill, line and point colours,
+or **…** when they vary. A dot marks a source with an attribute filter. Hover over the sample
+for its description. Both the sample and filter follow Undo and the saved project.
+
+`map.setTiles` can replace `layers` (up to 64 source names on a vector archive or tile template)
+and `styleLayers` (a MapLibre layer array, at most 256 rules and 64 KiB, on vector tiles).
+As with `map.addTiles`, archive styles can be set before the header arrives. They apply
+only to vector tiles. Once an archive is known to hold pictures, `map.setTiles` refuses
+vector styles. You can still clear an earlier choice with `"layers": null, "styleLayers": null`.
+The style takes precedence: `"styleLayers": null` returns to the named layers or, without those,
+the automatic style. An empty style array draws nothing. An omitted setting stays as it was.
+For example, to draw just one source as blue lines:
+`map.setTiles={"index":0,"styleLayers":[{"id":"roads","source-layer":"roads","type":"line","paint":{"line-color":"#156DB2","line-width":3}}]}`.
 
 Tiles load in the background and the map fills in as they arrive, with coarser tiles standing in
 meanwhile; exports and `rustgis-cli` wait for them. On the globe and in other projections the
@@ -1092,7 +1206,11 @@ the Geostatistical Wizard make a raster from a layer in degrees, or with no syst
 project's when it is projected,
 and say so (`crs: "EPSG:4326"` still makes it in degrees). An export of a layer with no system of
 its own (one drawn in longitude/latitude, say) is written in the project's system where the format
-can hold one (GeoPackage, Shapefile, FlatGeobuf, GeoParquet), and says so. A geocentric project system holds no map
+can hold one (GeoPackage, Shapefile, FlatGeobuf, GeoParquet), and says so. Where that system also
+names what heights are in (`EPSG:7415`, RD New with NAP heights) and the layer's aren't known to be
+in it, only the horizontal part (`EPSG:28992`) comes from the project. The [export](data-formats.md)
+can still record the layer's own named vertical system. Ask for `EPSG:7415` to write that system
+even when the heights don't match. A geocentric project system holds no map
 coordinates, so outputs and exports stay in longitude/latitude in it.
 
 **While it has none, take it from the first layer added**, on in a new project (**New Project**,
@@ -1216,11 +1334,13 @@ Mode** switches it by hand.
 **View › Display › GPU Rendering** (beta) draws supported parts of the flat map on the GPU
 for smoother navigation on large datasets. Unsupported geometry and layer effects fall back
 to the CPU. Raster tiles and opaque vector tile styles can be drawn directly on the GPU on a
-north-up Web Mercator map; translucent or blended tiles use cached pictures during navigation.
+north-up Web Mercator map; translucent tiles use cached pictures during navigation.
 
 GPU Rendering is off by default and remembered across sessions (`ui.map.gpu` is the command;
 `RUSTGIS_GPU=1` forces it on for development). The globe, view effects and colour-vision
-simulation stay on the CPU, and exports are unaffected. A rotated or tilted map uses the GPU
+simulation stay on the CPU, as does a map showing a layer or tile layer with a blend mode other than
+Normal, and exports are unaffected. A layer with a feature blend is drawn on the CPU, as a picture
+among what the GPU draws. A rotated or tilted map uses the GPU
 only when every visible layer can be drawn there: tiles, rasters, terrain, transparency,
 masking, swipe, blending, aggregation, graphics, stacked strokes, fills or labels with icons keep it
 on the CPU. Extrusions use the GPU only on a tilted map. In the desktop app, if the graphics

@@ -54,6 +54,11 @@ pub enum ElementKind {
         /// Left out when not, so layouts saved before keep their bytes.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         hide_graticule: bool,
+        /// The map theme it follows (#4887), by the name its map has it by: the frame shows what
+        /// that theme records, whatever the map view shows ([`super::Layout::with_themes`]). Left
+        /// out when none, so layouts saved before keep their bytes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        theme: Option<String>,
         /// The outline drawn round the frame, along its shape: its colour and width (points), 0
         /// for none (#2557). Dark grey and 0.8 unless set, and left out then, so layouts saved
         /// before keep their bytes.
@@ -206,9 +211,9 @@ pub enum ElementKind {
         color: Option<Rgba>,
         /// The size of its layers' names, in points, within [`LAYOUT_TEXT_SIZE`] (#2581); its
         /// classes' labels and subtitle are drawn at 17/18 of it (#4210). Its title, rows, swatches
-        /// and gaps follow in proportion,
-        /// a point symbol keeping the size the map draws it at. [`LEGEND_TEXT_PT`] unless set,
-        /// and left out then, so layouts saved before keep their bytes.
+        /// and gaps follow in proportion, a point symbol keeping the size the map draws it at unless
+        /// `scaling` says otherwise. [`LEGEND_TEXT_PT`] unless set, and left out then, so layouts
+        /// saved before keep their bytes.
         #[serde(default = "legend_text_pt", skip_serializing_if = "is_legend_text_pt")]
         text_size: f64,
         /// How its rows are fitted into its box: in its columns and at its text size as set
@@ -256,9 +261,9 @@ pub enum ElementKind {
         sizes: LegendSizes,
         /// How wide and how tall the patch of a line or polygon row is (#3559), in points at the
         /// default text size within [`LEGEND_PATCH_WIDTH_RANGE`] and [`LEGEND_PATCH_HEIGHT_RANGE`]:
-        /// they grow with `text_size`, a point symbol keeps the size the map draws it at, and its
-        /// column is as wide as the widest. Each is left out at its default, so layouts saved
-        /// before keep their bytes.
+        /// they grow with `text_size`, a point symbol keeps the size the map draws it at unless
+        /// `scaling` says otherwise, and its column is as wide as the widest. Each is left out at
+        /// its default, so layouts saved before keep their bytes.
         #[serde(default = "legend_patch_width", skip_serializing_if = "is_legend_patch_width")]
         patch_width: f64,
         #[serde(default = "legend_patch_height", skip_serializing_if = "is_legend_patch_height")]
@@ -267,6 +272,14 @@ pub enum ElementKind {
         /// keep their bytes.
         #[serde(default, skip_serializing_if = "LegendPatchShape::is_rectangle")]
         patch_shape: LegendPatchShape,
+        /// How its line rows are drawn (#3736); left out as a zigzag, so layouts saved before keep
+        /// their bytes.
+        #[serde(default, skip_serializing_if = "LegendLinePatch::is_zigzag")]
+        line_patch: LegendLinePatch,
+        /// How large its point symbols are drawn and how far apart its rows are (#3736); left out as
+        /// usual, so layouts saved before keep their bytes.
+        #[serde(default, deserialize_with = "de_legend_scaling", skip_serializing_if = "LegendScaling::is_usual")]
+        scaling: LegendScaling,
         /// The width in mm its layer names and class labels are broken to (#3854), within
         /// [`LEGEND_WRAP_RANGE`]; left out when none, so layouts saved before keep their bytes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -392,6 +405,16 @@ pub enum ElementKind {
         /// bytes.
         #[serde(default, skip_serializing_if = "is_solid_fill")]
         fill: TextFill,
+        /// Its inline marks are read (#5198): `**bold**`, `*italic*` and
+        /// `{color=#A8431F}…{/color}` ([`read_markup`]) draw their part in that look, the marks
+        /// themselves left out; off, they are drawn as typed. Left out when off, so layouts saved
+        /// before keep their bytes.
+        #[serde(default, skip_serializing_if = "is_false")]
+        markup: bool,
+        /// Its dynamic text is drawn as typed (#5303): `{date}` stays `{date}`, as in a credit
+        /// another party wrote. Left out when off, so layouts saved before keep their bytes.
+        #[serde(default, skip_serializing_if = "is_false")]
+        literal: bool,
     },
     Picture {
         /// Base64 PNG or JPEG.
@@ -581,7 +604,7 @@ pub enum ElementKind {
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::symbology::de_dash")]
         dash: Option<Dash>,
     },
-    /// A straight line across the element's box, `width` points wide.
+    /// A line across the element's box, `width` points wide: straight, or a curve through `points`.
     Line {
         color: Rgba,
         width: f64,
@@ -595,6 +618,11 @@ pub enum ElementKind {
         /// when solid, so layouts saved before keep their bytes.
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::symbology::de_dash")]
         dash: Option<Dash>,
+        /// The points a curve goes through from its start to its end (#5199), 0..1 across the
+        /// element's box, so it moves and is resized with it ([`curve_drawn`]). Empty, and left out,
+        /// for a straight line, which runs as `dir` says.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        points: Vec<(f64, f64)>,
     },
     /// A raster's profile along a section line of a map frame, beside the frame (#2863 part 2).
     Profile(Profile),
@@ -831,6 +859,8 @@ impl ElementKind {
             halo: TextHalo::default(),
             outline: None,
             fill: TextFill::Solid,
+            markup: false,
+            literal: false,
         }
     }
 
@@ -886,6 +916,33 @@ impl ElementKind {
         matches!(self, ElementKind::Text { justify: true, .. })
     }
 
+    /// Whether this is a line or an arrow curved through points (#5199): what a layout file needs a
+    /// newer reader for.
+    pub fn line_curves(&self) -> bool {
+        matches!(self, ElementKind::Line { points, .. } if !points.is_empty())
+    }
+
+    /// Whether this is a text whose inline marks are read (#5198): what a layout file needs a
+    /// newer reader for.
+    pub fn text_reads_markup(&self) -> bool {
+        matches!(self, ElementKind::Text { markup: true, .. })
+    }
+
+    /// Whether this is a text whose dynamic text is drawn as typed (#5303): what a layout file
+    /// needs a newer reader for.
+    pub fn text_is_literal(&self) -> bool {
+        matches!(self, ElementKind::Text { literal: true, .. })
+    }
+
+    /// The text whose dynamic text is filled in when it is drawn: none for a literal one (#5303),
+    /// which reads nothing of the map or the page.
+    pub fn dynamic_text(&self) -> Option<&str> {
+        match self {
+            ElementKind::Text { text, literal: false, .. } => Some(text),
+            _ => None,
+        }
+    }
+
     /// Whether this is a legend whose fit is not manual, whose layer names are left off, or whose
     /// columns are more than [`LEGEND_COLUMNS_BEFORE_FIT`], once brought into range as
     /// [`Layout::clamp`] does: what a layout file needs a newer reader for.
@@ -920,11 +977,6 @@ impl ElementKind {
         matches!(self, ElementKind::Legend { class_details, .. } if class_details.any(|d| !d.is_blank()))
     }
 
-    /// Whether this is a legend that gives a class a code or a text (#5196).
-    pub fn legend_has_class_texts(&self) -> bool {
-        matches!(self, ElementKind::Legend { class_details, .. } if class_details.any(ClassDetail::has_texts))
-    }
-
     /// Whether this is a legend that gives a layer or class a patch of its own (#3735).
     pub fn legend_has_patches(&self) -> bool {
         let ElementKind::Legend { patches, .. } = self else { return false };
@@ -948,6 +1000,18 @@ impl ElementKind {
     /// newer reader for (#3835).
     pub fn legend_patch_shape_features(&self) -> bool {
         matches!(self, ElementKind::Legend { patch_shape, .. } if !patch_shape.is_rectangle())
+    }
+
+    /// Whether this is a legend whose line rows aren't zigzags: what a layout file needs a newer
+    /// reader for (#3736).
+    pub fn legend_line_patch_features(&self) -> bool {
+        matches!(self, ElementKind::Legend { line_patch, .. } if !line_patch.is_zigzag())
+    }
+
+    /// Whether this is a legend whose point symbols or rows aren't sized and spaced as usual: what a
+    /// layout file needs a newer reader for (#3736).
+    pub fn legend_scaling_features(&self) -> bool {
+        matches!(self, ElementKind::Legend { scaling, .. } if !scaling.is_usual())
     }
 
     /// Whether this is a legend whose names and labels are broken at a width: what a layout file
@@ -1093,9 +1157,11 @@ impl ElementKind {
     /// text's, north arrow's, scale bar's or legend's `haloColor` (automatic) and `haloWidth`, a
     /// text's `outline` (none) and `fill` (solid, #3459), a table's `sort` (none), a north arrow's `svg` (its
     /// own drawing, the built-in arrow back), and a profile's
-    /// `fill` (none), `min` and `max` (its samples' own), a bivariate key's `xClasses` and `yClasses`
-    /// (the order its classes are found in, #5197), and the weight, colour and size of each of
-    /// a legend's levels (#3676).
+    /// `fill` (none), `min` and `max` (its samples' own) and `scale` (its box's own width, #5194), a bivariate key's `xClasses` and `yClasses`
+    /// (the order its classes are found in, #5197), a curved line's `points` (straight, #5199),
+    /// a legend's `linePatch` (a zigzag), `pointSymbols`, `pointScale` and `rowGap` (the map's size
+    /// and the usual space, #3736) and the weight, colour and size of each of
+    /// its levels (#3676).
     pub fn null_resets(&self, key: &str) -> bool {
         (self.takes_ink() && key == "color")
             || (matches!(self, ElementKind::Chart { .. })
@@ -1115,13 +1181,20 @@ impl ElementKind {
             ) && matches!(key, "haloColor" | "haloWidth"))
             || (matches!(self, ElementKind::Text { .. }) && matches!(key, "outline" | "fill"))
             || (matches!(self, ElementKind::Table { .. }) && key == "sort")
+            || (matches!(self, ElementKind::Profile(_)) && matches!(key, "fills" | "highlight"))
+            || (matches!(self, ElementKind::MapFrame { .. }) && key == "theme")
+            || (self.line_curves() && key == "points")
             || (matches!(self, ElementKind::NorthArrow { .. }) && key == "svg")
-            || (self.is_profile() && matches!(key, "fill" | "min" | "max"))
+            || (self.is_profile() && matches!(key, "fill" | "min" | "max" | "exaggeration" | "scale"))
             || (matches!(self, ElementKind::Bivariate(_)) && matches!(key, "xClasses" | "yClasses"))
             || (matches!(self, ElementKind::Legend { .. })
                 && matches!(
                     key,
-                    "titleBold"
+                    "linePatch"
+                        | "pointSymbols"
+                        | "pointScale"
+                        | "rowGap"
+                        | "titleBold"
                         | "titleColor"
                         | "titleSizeFactor"
                         | "layerNameBold"
@@ -1214,6 +1287,14 @@ impl ElementKind {
     /// Whether a map frame leaves out its map's own graticule (#3261).
     pub fn hides_graticule(&self) -> bool {
         matches!(self, ElementKind::MapFrame { hide_graticule: true, .. })
+    }
+
+    /// The map theme a map frame follows (#4887).
+    pub fn theme(&self) -> Option<&str> {
+        match self {
+            ElementKind::MapFrame { theme, .. } => theme.as_deref(),
+            _ => None,
+        }
     }
 
     /// Whether it is a map frame that numbers its extent indicators (#3394).
@@ -1465,7 +1546,7 @@ impl ElementKind {
         }
         let styler = layer.styler_with(env.clone());
         let colour = |row: usize| {
-            let g = ds.features.geometry(row).map_or(ds.geometry_type, rustgis_data::Geometry::kind);
+            let g = ds.features.row(row).and_then(rustgis_data::RowRef::kind).unwrap_or(ds.geometry_type);
             styler.symbol(row).shown_colour(g)
         };
         self.chart_data_with(ds, kept, Some(&colour))
