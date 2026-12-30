@@ -83,6 +83,21 @@ impl Panel {
         ctx.request_repaint();
     }
 
+    /// Clicks both ends of way 1 with the tool, for the test that its window can be reached.
+    #[cfg(test)]
+    pub(crate) fn cut_first_way(&mut self) {
+        let Some(copy) = self.editor.clone() else { return };
+        self.tool = Tool::Piece;
+        for node in [1, 2] {
+            self.cut_at(&copy.document().snapshot, Some(At::Node(NodeId(node))));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cutting(&self) -> bool {
+        self.tool == Tool::Piece && self.cuts.len() == 2
+    }
+
     /// Splits the selected roundabout for the routes that are loaded, and selects its parts.
     pub(super) fn split_roundabout(&mut self) -> Result<(), String> {
         let selection = self.selection();

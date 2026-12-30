@@ -90,7 +90,8 @@ routes, 98% came back (2,960 of 3,026). It also added 229 that weren't in them.
 - Oneway roads that nothing can drive through one after the other are not in one run.
 - The ways are selected in the order a vehicle passes them, and the route editor adds them in that order. Where
   both directions can be driven, the run goes on from the way selected last when adding, else from the last way
-  of the route, else it follows the way clicked.
+  of the route, else it follows the way clicked. Where part of the run was selected already, the whole run takes
+  its place in that order; a run that was selected whole stays as it is.
 - Only what is loaded counts, so a road can be selected past a fork that isn't. At most 2,000 are selected.
 
 ## Double split
@@ -114,7 +115,7 @@ routes, 98% came back (2,960 of 3,026). It also added 229 that weren't in them.
   order. A route that goes round and out where it came in has all of them. It is one undo step, and the parts
   are selected.
 - A route that starts or ends on the roundabout, has a gap there or a neighbouring way that isn't loaded
-  keeps all parts and is counted, for a look.
+  keeps all parts there and is counted, for a look.
 - Routes that aren't loaded can't be put right: download the roundabout's relations first.
 - It is refused in a turn restriction or another relation that isn't a route, and where no route enters it at
   one place and leaves at another.

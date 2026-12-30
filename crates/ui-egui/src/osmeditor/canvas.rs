@@ -157,6 +157,12 @@ pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui:
         app.osm_editor.drop_now();
         ui.ctx().request_repaint();
     }
+    if std::mem::take(&mut app.osm_editor.basic.ring) {
+        if let Err(e) = app.osm_editor.act("splitRoundabout", [0.; 4]) {
+            app.osm_editor.message = crate::i18n::t(&e).to_owned();
+        }
+        ui.ctx().request_repaint();
+    }
     context::show(app, ui, rect);
 }
 
@@ -827,9 +833,7 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
                     }
                     let ring = |id| data.get(id).is_some_and(rustgis_transit::roundabout::suits);
                     if panel.id.is_some_and(ring) && ui.button(tl!("Split roundabout")).clicked() {
-                        if let Err(e) = panel.act("splitRoundabout", [0.; 4]) {
-                            panel.message = crate::i18n::t(&e).to_owned();
-                        }
+                        panel.basic.ring = true;
                         ui.close();
                     }
                     if panel.basic.request == Some("Move") {
@@ -1267,6 +1271,39 @@ mod tests {
         assert!(selected(&h).len() == 3 && h.state().osm_editor.message.contains("road"), "a miss keeps what is selected");
         key(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
         assert!(h.state().osm_editor.tool == Tool::Select);
+    }
+
+    /// The map's menu splits it too, though the map is drawn from the same copy.
+    #[test]
+    fn the_menu_of_the_map_splits_a_roundabout() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = harness(
+            r#"<osm version="0.6"><node id="1" lat="50" lon="4"/><node id="2" lat="50" lon="4.002"/><node id="3" lat="50.001" lon="4.002"/>
+            <node id="4" lat="49.999" lon="4"/><node id="5" lat="50.002" lon="4.002"/>
+            <way id="1"><nd ref="1"/><nd ref="2"/><nd ref="3"/><nd ref="1"/><tag k="highway" v="primary"/><tag k="junction" v="roundabout"/></way>
+            <way id="2"><nd ref="4"/><nd ref="1"/><tag k="highway" v="primary"/></way><way id="3"><nd ref="3"/><nd ref="5"/><tag k="highway" v="primary"/></way>
+            <relation id="9"><member type="way" ref="2" role=""/><member type="way" ref="1" role=""/><member type="way" ref="3" role=""/>
+            <tag k="type" v="route"/><tag k="route" v="bus"/></relation></osm>"#,
+        );
+        h.state_mut().osm_editor.act("id", [0.; 4]).expect("the profile with a menu");
+        h.state_mut().osm_editor.focus(ObjectId::Way(1));
+        h.run_steps(2);
+        let (rect, _) = h.state().map.view_rect.expect("a view");
+        let on = project(h.state(), rect, Position { lon_e7: 40_010_000, lat_e7: 500_000_000 }).expect("on the map");
+        h.event(egui::Event::PointerMoved(on));
+        for pressed in [true, false] {
+            step(
+                &mut h,
+                egui::Event::PointerButton { pos: on, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE },
+            );
+        }
+        h.run_steps(3);
+        // The toolbar has one too; the menu opens where the click was.
+        let all = h.get_all_by_role_and_label(egui::accesskit::Role::Button, "Split roundabout");
+        all.into_iter().find(|b| (b.rect().min - on).length() < 300.).expect("in the menu").click();
+        h.run_steps(4);
+        let p = &h.state().osm_editor;
+        assert!(p.dirty() && p.selection().len() == 2, "{}", p.message);
     }
 
     /// Two clicks and a choice cut a bridge out of the road, in one step. Z and Undo take back the first.

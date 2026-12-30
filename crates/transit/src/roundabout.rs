@@ -21,6 +21,9 @@ pub fn suits(way: &Object) -> bool {
         && (matches!(tag(way, "junction"), Some("roundabout" | "circular")) || open.forward.open() != open.backward.open())
 }
 
+/// The most members a relation can have in OSM.
+const MEMBERS: usize = 32_000;
+
 /// How a route drives the way, for each visit of it by slot. Nothing for a visit where that isn't plain.
 fn drives(data: &Snapshot, route: i64, way: i64) -> BTreeMap<usize, Drive> {
     let id = ObjectId::Relation(route);
@@ -124,8 +127,16 @@ pub fn split(editor: &mut Editor, way: i64) -> Result<(Vec<ObjectId>, Notes), St
                     }
                     added += driven.len();
                 }
+                let kept = match live(data, ObjectId::Relation(*relation)).map(|o| &o.element) {
+                    Some(Element::Relation { members, .. }) => members.len(),
+                    _ => 0,
+                };
+                if kept + added > MEMBERS {
+                    return Err("Split exceeds relation member limit".into());
+                }
+                // One visit that isn't plain is enough for a look at the route.
                 unsure += usize::from(unknown);
-                fewer += usize::from(less);
+                fewer += usize::from(less && !unknown);
             }
             editor.apply(edits)?;
             Ok(ids)
@@ -218,6 +229,31 @@ mod tests {
             assert_eq!(driven(&e, 90), [vec![1, 2, 3]]);
             assert_eq!(driven(&e, 91).iter().filter(|w| !w.is_empty()).count(), 2);
             assert_eq!(notes.iter().map(|(_, n)| *n).collect::<Vec<_>>(), [2, 1, 1]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_route_with_one_visit_that_is_not_plain_is_only_counted_for_a_look() -> Result<(), String> {
+        let mut e = editor("1 2 3 4 1", &route(90, &[11, 10, 13, 10]))?;
+        let (_, notes) = split(&mut e, 10)?;
+        assert_eq!(driven(&e, 90), [vec![1, 2, 3], vec![1, 2, 3], vec![3, 4, 1]]);
+        assert_eq!(notes, [("Parts", 2), ("Routes that have all parts, as it isn't known which they drive", 1)]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_route_does_not_get_more_members_than_osm_takes() -> Result<(), String> {
+        // Route 91 ends on the ring, so it gets both parts: one member more.
+        let full = |members: usize| {
+            let nodes = "<member type='node' ref='1' role=''/>".repeat(members - 2);
+            route(91, &[13, 10]).replace("<tag k='type'", &format!("{nodes}<tag k='type'"))
+        };
+        for (members, fits) in [(MEMBERS - 1, true), (MEMBERS, false)] {
+            let mut e = editor("1 2 3 4 1", &[route(90, &[11, 10, 13]), full(members)].concat())?;
+            let before = text(&e)?;
+            assert_eq!(split(&mut e, 10).is_ok(), fits, "{members}");
+            assert!(fits || text(&e)? == before && !e.undo());
         }
         Ok(())
     }

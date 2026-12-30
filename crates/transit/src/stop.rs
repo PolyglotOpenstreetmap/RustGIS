@@ -8,7 +8,7 @@ use rustgis_osm_editor::edit::Edit;
 use std::collections::BTreeSet;
 
 /// The vehicles a stop can be for, as their tag.
-pub const VEHICLES: [&str; 9] = ["bus", "coach", "trolleybus", "share_taxi", "tram", "light_rail", "subway", "train", "ferry"];
+pub const VEHICLES: [&str; 10] = ["bus", "coach", "trolleybus", "share_taxi", "tram", "light_rail", "subway", "train", "monorail", "ferry"];
 /// What a stop can have, each `yes` or `no`.
 pub const FEATURES: [&str; 6] = ["shelter", "bench", "bin", "lit", "tactile_paving", "wheelchair"];
 /// The texts of a stop.
@@ -235,7 +235,7 @@ pub fn transfer(data: &Snapshot, node: ObjectId, way: Option<ObjectId>, keep: bo
             plan.edits.push(Edit::Tag(id, "public_transport".into(), None));
             // It is still a platform on the map.
             if tag(object, "highway").is_none() && tag(object, "railway").is_none() {
-                let rail = ["tram", "light_rail", "subway", "train"].iter().any(|v| is(object, v, "yes"));
+                let rail = ["tram", "light_rail", "subway", "train", "monorail"].iter().any(|v| is(object, v, "yes"));
                 plan.edits.push(Edit::Tag(id, if rail { "railway" } else { "highway" }.into(), Some("platform".into())));
             }
         }
@@ -428,6 +428,17 @@ mod tests {
         assert!(transfer(&e.document().snapshot, node(4), Some(WAY), false).is_err());
         let e = town(&[], "")?;
         assert!(transfer(&e.document().snapshot, node(4), None, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_stop_of_a_monorail_can_be_customized() -> Result<(), String> {
+        let mut e = town(&[(node(4), "public_transport=platform|monorail=yes")], "")?;
+        let mut stop = read(&e.document().snapshot, node(4)).ok_or("not read")?;
+        stop.texts[0] = "A".into();
+        let edits = write(&e.document().snapshot, node(4), &stop)?;
+        e.apply(edits)?;
+        assert_eq!(tags(&e, node(4)), "monorail=yes|name=A|public_transport=platform");
         Ok(())
     }
 

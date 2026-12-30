@@ -15,6 +15,8 @@ pub(super) struct State {
     pub accept: bool,
     /// A drag that is applied without a question, once the map is drawn ([`Panel::drop_now`]).
     pub dropped: bool,
+    /// Split roundabout was chosen in the map's menu. It waits until the map is drawn, which holds the copy.
+    pub ring: bool,
     pub outline: Vec<egui::Pos2>,
     pub drag_way: bool,
     pub spin: bool,
@@ -58,6 +60,7 @@ impl State {
     pub fn cancel(&mut self) {
         self.accept = false;
         self.dropped = false;
+        self.ring = false;
         self.moves.clear();
         self.moving = false;
         self.anchor = None;
