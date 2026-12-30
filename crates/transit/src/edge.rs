@@ -2,7 +2,7 @@
 //! doc/PTTOOLS.md. Written from the public description of PT Assistant, not its code.
 use crate::check::{is, live, tag};
 use crate::position::{nodes, path, runs_on, vehicle};
-use crate::stop::VEHICLES;
+use crate::stop::serves;
 use rustgis_data::osm::model::{Element, NodeId, Object, ObjectId, Snapshot};
 use rustgis_data::osm::pt::{Mode, passage};
 
@@ -42,7 +42,7 @@ fn minor(way: &Object) -> bool {
 /// Whether the vehicle stops at the node.
 fn stops(data: &Snapshot, node: NodeId, mode: Mode) -> bool {
     let (Some(node), Some(key)) = (live(data, ObjectId::Node(node)), vehicle(mode)) else { return false };
-    is(node, "public_transport", "stop_position") && (is(node, key, "yes") || !VEHICLES.iter().any(|v| is(node, v, "yes")))
+    is(node, "public_transport", "stop_position") && serves(node, key)
 }
 
 struct Walk<'a> {
@@ -255,6 +255,9 @@ mod tests {
         assert_eq!(ways(&town(roads, &stop("<tag k='bus' v='yes'/>"))?, 10, 0, None), [10]);
         assert_eq!(ways(&town(roads, &stop("<tag k='tram' v='yes'/>"))?, 10, 0, None), [10, 11]);
         assert_eq!(ways(&town(roads, &stop("<tag k='monorail' v='yes'/>"))?, 10, 0, None), [10, 11]);
+        let both = stop("<tag k='highway' v='bus_stop'/><tag k='monorail' v='yes'/>");
+        assert_eq!(ways(&town(roads, &both)?, 10, 0, None), [10], "the old tag tells of the bus");
+        assert_eq!(ways(&town(roads, &stop("<tag k='bus' v='no'/>"))?, 10, 0, None), [10, 11]);
         let rail = "railway=monorail";
         let rails: &[(i64, &[i64], &str)] = &[(10, &[1, 2], rail), (11, &[2, 3], rail)];
         assert_eq!(ways(&town(rails, "")?, 10, 0, None), [10, 11]);

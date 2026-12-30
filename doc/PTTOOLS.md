@@ -92,7 +92,8 @@ routes, 98% came back (2,960 of 3,026). It also added 229 that weren't in them.
   both directions can be driven, the run goes on from the way selected last when adding, else from the last way
   of the route, else it follows the way clicked. Where part of the run was selected already, the whole run takes
   its place in that order; a run that was selected whole stays as it is.
-- Only what is loaded counts, so a road can be selected past a fork that isn't. At most 2,000 are selected.
+- Only what is loaded counts, so a road can be selected past a fork that isn't. At most 2,000 are selected:
+  a road that would make it more isn't added.
 
 ## Double split
 

@@ -74,6 +74,12 @@ impl State {
         self.drop_point = None;
     }
 }
+/// The most objects that can be selected.
+pub(super) const MOST: usize = 2000;
+
+pub(super) fn too_many() -> String {
+    tl!("Select at most 2000 objects.").into()
+}
 
 impl Panel {
     /// Whether a question or running work holds the map's gestures back.
@@ -162,10 +168,10 @@ impl Panel {
                 self.basic.extra.remove(i);
             }
         } else {
-            if self.basic.extra.len() < 1999 {
+            if self.basic.extra.len() + 1 < MOST {
                 self.basic.extra.push(target);
             } else {
-                self.message = tl!("Select at most 2000 objects.").into();
+                self.message = too_many();
             }
         }
     }

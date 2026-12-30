@@ -2,7 +2,7 @@
 //! description of PT Assistant, not its code.
 use crate::check::{Fix, Route, live, sources, stop_tags, tag};
 use crate::line::{east, metres, position};
-use crate::stop::VEHICLES;
+use crate::stop::serves;
 use rustgis_data::osm::model::{Element, Member, Object, ObjectId, Position};
 use rustgis_data::osm::pt::{Access, Direction, Place, roads_near};
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,12 +37,6 @@ struct New {
     at: f64,
     metres: f64,
     unsure: bool,
-}
-
-/// Whether the vehicle of the route stops there, as far as the tags say.
-fn suits(o: &Object, vehicle: &str) -> bool {
-    let yes: Vec<&str> = VEHICLES.into_iter().filter(|v| tag(o, v) == Some("yes")).collect();
-    tag(o, vehicle) != Some("no") && (yes.is_empty() || yes.contains(&vehicle))
 }
 
 fn stop_position(o: &Object) -> bool {
@@ -148,7 +142,7 @@ impl Route<'_> {
         let mut found: Vec<New> = vec![];
         for o in data.objects().filter(|o| !matches!(o.element, Element::Relation { .. }) && stop_tags(o)) {
             let (id, platform) = (o.id(), !stop_position(o));
-            if has.contains(&id) || live(data, id).is_none() || !(if platform { platforms } else { positions }) || !suits(o, vehicle) {
+            if has.contains(&id) || live(data, id).is_none() || !(if platform { platforms } else { positions }) || !serves(o, vehicle) {
                 continue;
             }
             let Some(p) = position(data, id).filter(|p| inside(*p)) else { continue };
