@@ -4,7 +4,7 @@
 //! SQLite's page cache). Desktop only: the writers write files, which the web app hands over as
 //! downloads instead.
 
-use std::{borrow::Cow, path::Path};
+use std::{borrow::Cow, collections::HashSet, path::Path};
 
 use crate::io::{CsvWriter, GeoJsonWriter, GpkgTable, GpkgWritten, check_projected, project_each_leaving_out, write_atomic_with};
 use crate::raster::Crs;
@@ -121,6 +121,59 @@ pub(crate) fn export_query(text: Option<&str>, ds: &Dataset) -> (Option<Query>, 
     }
 }
 
+/// Which features of a layer an export writes: those its definition query keeps, and of these,
+/// when given, only the ones with these ids (a selection's). `unread` counts source features that
+/// a whole read skipped before filtering, so a missing selected id reports unreadable rows rather
+/// than claiming the feature is gone from the source.
+#[derive(Clone, Copy, Default)]
+pub struct Keep<'a> {
+    pub query: Option<&'a str>,
+    pub ids: Option<&'a HashSet<u64>>,
+    pub unread: usize,
+}
+
+impl<'a> From<Option<&'a str>> for Keep<'a> {
+    fn from(query: Option<&'a str>) -> Self {
+        Self { query, ids: None, unread: 0 }
+    }
+}
+
+/// [`Keep`], its query compiled.
+struct Matcher<'a> {
+    query: Option<Query>,
+    ids: Option<&'a HashSet<u64>>,
+    unread: usize,
+}
+
+impl<'a> Matcher<'a> {
+    /// `None` when every row is kept.
+    fn new(keep: Keep<'a>, ds: &Dataset) -> (Option<Self>, QueryReport) {
+        let (query, report) = export_query(keep.query, ds);
+        ((query.is_some() || keep.ids.is_some()).then_some(Self { query, ids: keep.ids, unread: keep.unread }), report)
+    }
+
+    /// Refuses an export of a selection that missed some selected ids (`found` rows had them, with
+    /// `skipped` unreadable rows during chunked traversal), or whose query left out (`filtered`)
+    /// every selected feature.
+    fn check_selection(&self, found: usize, filtered: usize, skipped: usize) -> Result<()> {
+        let Some(ids) = self.ids else { return Ok(()) };
+        let missing = ids.len().saturating_sub(found);
+        if missing > 0 {
+            let unread = self.unread.saturating_add(skipped);
+            if unread > 0 {
+                return Err(DataError::Format(format!(
+                    "{missing} selected feature(s) could not be exported ({unread} feature(s) in the source could not be read)"
+                )));
+            }
+            return Err(DataError::Format("a selected feature is no longer in the source".into()));
+        }
+        if found == filtered {
+            return Err(DataError::Format("the definition query leaves out every selected feature, so there is nothing to export".into()));
+        }
+        Ok(())
+    }
+}
+
 /// Writes every feature of `src` to `path` in the format of its extension, in `crs` (see
 /// [`crate::io::write_path_in`], whose files these are), a chunk at a time. `layer` gives the
 /// layer's name, fields and geometry type; its features aren't read. The file is written
@@ -131,47 +184,48 @@ pub fn write_source_in(src: &dyn FeatureSource, layer: &Dataset, path: &Path, cr
 }
 
 /// As [`write_source_in`], a GeoPackage's table placed as `gpkg` says (see
-/// [`crate::io::write_path_to`]) and a GeoParquet laid out as `layout` says, applying the layer's
-/// query before projecting or serializing each chunk: also returns the table written.
-pub fn write_source_filtered(
+/// [`crate::io::write_path_to`]) and a GeoParquet laid out as `layout` says, leaving out what
+/// `keep` doesn't before projecting or serializing each chunk: also returns the table written.
+pub fn write_source_filtered<'a>(
     src: &dyn FeatureSource,
     layer: &Dataset,
     path: &Path,
     crs: Crs,
     gpkg: &GpkgTable,
     layout: ParquetLayout,
-    definition_query: Option<&str>,
+    keep: impl Into<Keep<'a>>,
 ) -> Result<(Exported, Option<GpkgWritten>)> {
-    let (query, report) = export_query(definition_query, layer);
+    let (query, report) = Matcher::new(keep.into(), layer);
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let (mut exported, table) = write_chunks_as(src, layer, path, crs, (gpkg, layout), &ext, (CHUNK_BYTES, query.as_ref()))?;
     exported.query.parse_error = report.parse_error;
     Ok((exported, table))
 }
 
-/// As [`write_source_filtered`], streaming an in-memory `Dataset` in bounded chunks so a
-/// definition query filters rows while writing instead of cloning the dataset. A GeoParquet in
+/// As [`write_source_filtered`], streaming an in-memory `Dataset` in bounded chunks so what
+/// `keep` leaves out is filtered while writing instead of cloning the dataset. A GeoParquet in
 /// spatial order ([`ParquetLayout::spatial_order`]) takes the rows in Hilbert order
 /// ([`crate::hilbert::order`], 8 bytes a row), unless the query reads `@row_number`, whose rows are
 /// counted in the layer's order ([`spatial_order_kept_by`]).
-pub fn write_dataset_filtered(
+pub fn write_dataset_filtered<'a>(
     ds: &Dataset,
     path: &Path,
     crs: Crs,
     gpkg: &GpkgTable,
     layout: ParquetLayout,
-    definition_query: Option<&str>,
+    keep: impl Into<Keep<'a>>,
 ) -> Result<(Exported, Option<GpkgWritten>)> {
+    let keep = keep.into();
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let mut src = DatasetChunkSource::new(ds);
     if matches!(ext.as_str(), "parquet" | "geoparquet")
         && layout.spatial_order()
         && ds.geometry_type != GeometryType::None
-        && !spatial_order_kept_by(definition_query)
+        && !spatial_order_kept_by(keep.query)
     {
         src.order = Some(crate::hilbert::order(&ds.features)?);
     }
-    write_source_filtered(&src, ds, path, crs, gpkg, layout, definition_query)
+    write_source_filtered(&src, ds, path, crs, gpkg, layout, keep)
 }
 
 /// Whether a definition query keeps a GeoParquet's rows in the layer's order: one that reads
@@ -203,6 +257,7 @@ impl<'a> DatasetChunkSource<'a> {
             indexed: false,
             notes: crate::loss::Notes::new(),
             zm_dropped: false,
+            crs_block: None,
         };
         Self { ds, info, order: None }
     }
@@ -275,7 +330,7 @@ fn write_chunks_to(
     crs: Crs,
     gpkg: &GpkgTable,
     bytes: usize,
-    query: Option<&Query>,
+    query: Option<&Matcher>,
 ) -> Result<(Exported, Option<GpkgWritten>)> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     write_chunks_as(src, layer, path, crs, (gpkg, ParquetLayout::default()), &ext, (bytes, query))
@@ -297,7 +352,7 @@ pub fn write_source_as_filtered(
     definition_query: Option<&str>,
 ) -> Result<Exported> {
     let format = format.to_ascii_lowercase();
-    let (query, report) = export_query(definition_query, layer);
+    let (query, report) = Matcher::new(definition_query.into(), layer);
     let target = (&GpkgTable::default(), ParquetLayout::default());
     let (mut exported, _) = write_chunks_as(src, layer, path, crs, target, &format, (CHUNK_BYTES, query.as_ref()))?;
     exported.query.parse_error = report.parse_error;
@@ -306,28 +361,32 @@ pub fn write_source_as_filtered(
 
 /// Filters export rows in source order, preserving their positions for `@row_number`. A whole
 /// read or an in-memory layer counts its own progress; a chunk's source already counts the read.
+/// Returns `(filtered, found)`: how many candidate rows the definition query excluded, and how
+/// many rows matched `matcher.ids` (every row when `ids` is `None`).
 fn retain_matches(
     ds: &mut Cow<'_, Dataset>,
-    query: &Query,
+    matcher: &Matcher,
     offset: usize,
     count_progress: bool,
     mut observe: impl FnMut(&Dataset, usize, bool),
-) -> Result<usize> {
+) -> Result<(usize, usize)> {
     let len = ds.features.len();
     if count_progress {
         crate::progress::begin(len);
     }
     let mut keep = Vec::new();
     keep.try_reserve_exact(len).map_err(|_| DataError::Format("not enough memory to filter export rows".into()))?;
-    let mut filtered = 0;
+    let (mut found, mut kept) = (0, 0);
     for row in 0..len {
         crate::progress::step(usize::from(count_progress))?;
-        let matches = query.matches_in_chunk(ds, row, offset);
+        let among = matcher.ids.is_none_or(|ids| ds.features.row(row).is_some_and(|f| ids.contains(&f.id())));
+        let matches = among && matcher.query.as_ref().is_none_or(|query| query.matches_in_chunk(ds, row, offset));
         observe(ds, row, matches);
         keep.push(matches);
-        filtered += usize::from(!matches);
+        found += usize::from(among);
+        kept += usize::from(matches);
     }
-    if filtered > 0 {
+    if kept < len {
         match ds {
             Cow::Borrowed(source) => {
                 // The parts that lose no rows stay shared with the layer; the others are copied.
@@ -343,15 +402,17 @@ fn retain_matches(
             }
         }
     }
-    Ok(filtered)
+    Ok((found - kept, found))
 }
 
-/// Applies a layer's definition query to a whole dataset, copying borrowed data only when rows
-/// are excluded. An unreadable query keeps all rows and reports the parse error.
-pub fn filter_dataset(ds: &mut Cow<'_, Dataset>, definition_query: Option<&str>) -> Result<QueryReport> {
-    let (expr, mut report) = export_query(definition_query, ds);
-    if let Some(expr) = expr {
-        report.filtered = retain_matches(ds, &expr, 0, true, |_, _, _| {})?;
+/// Leaves in a whole dataset what `keep` does, copying borrowed data only when rows are excluded.
+/// An unreadable query leaves none out and reports the parse error.
+pub fn filter_dataset<'a>(ds: &mut Cow<'_, Dataset>, keep: impl Into<Keep<'a>>) -> Result<QueryReport> {
+    let (matcher, mut report) = Matcher::new(keep.into(), ds);
+    if let Some(matcher) = matcher {
+        let (filtered, found) = retain_matches(ds, &matcher, 0, true, |_, _, _| {})?;
+        matcher.check_selection(found, filtered, 0)?;
+        report.filtered = filtered;
     }
     Ok(report)
 }
@@ -364,7 +425,7 @@ fn write_chunks_as(
     crs: Crs,
     (gpkg, layout): (&GpkgTable, ParquetLayout),
     ext: &str,
-    (bytes, query): (usize, Option<&Query>),
+    (bytes, query): (usize, Option<&Matcher>),
 ) -> Result<(Exported, Option<GpkgWritten>)> {
     // A destination a run's admission let through is checked again before anything is written
     // beside it or into it (a GeoPackage's database, a Shapefile's parts) (#4005).
@@ -404,7 +465,18 @@ fn write_chunks_as(
     };
     // From the system the source gives its features in.
     let held = src.coord_crs();
-    let t = if crs == held { None } else { Some(held.to(crs).map_err(DataError::Format)?) };
+    // Heights that can't be converted with their places refuse the export once a feature has one.
+    let (t, heights_refused) = if crs == held {
+        (None, None)
+    } else {
+        let to = held.to(crs).map_err(DataError::Format)?;
+        let rows =
+            Dataset { held_in: held, crs_block: layer.crs_block.clone(), ..Dataset::new(layer.name.clone(), layer.geometry_type, vec![]) };
+        match rows.height_conversion_of_rows(crs) {
+            Ok(heights) => (Some(to.at_heights(heights)), None),
+            Err(e) => (Some(to), Some(e)),
+        }
+    };
     // The longitude/latitude of a place, for the count of those Web Mercator can't hold.
     // Counts and an extent only, not the data written: not the missing-grid loss of the export.
     let to_lonlat = if held == Crs::LonLat { None } else { Some(held.to(Crs::LonLat).map_err(DataError::Format)?.unnoted()) };
@@ -417,14 +489,18 @@ fn write_chunks_as(
     let mut lonlat_extent = rustgis_geom::Extent::EMPTY;
     let mut total = 0usize;
     let mut filtered = 0usize;
+    // The rows read before the chunk, for `@row_number`.
+    let mut read = 0usize;
     let mut skipped = 0usize;
     let mut beyond_web_mercator = 0usize;
     let mut unplaced = 0usize;
     let mut null_numbers = 0usize;
-    let zm_held = crate::ZmHeld::of(ext);
+    let zm_held = if matches!(ext, "parquet" | "geoparquet") { layout.zm_held() } else { crate::ZmHeld::of(ext) };
     // Features whose heights or measures the format leaves out, and those with heights at some of
     // their vertices only.
     let (mut zm_left_out, mut in_part) = (0usize, 0usize);
+    // Whether any had a height, whose vertical system the file may have no place for.
+    let mut heights = false;
     let mut csv = crate::io::CsvLosses::default();
     let mut text = crate::io::TextLosses::default();
     let mut unread_dates = Vec::new();
@@ -447,6 +523,8 @@ fn write_chunks_as(
         input.polygon_on_left = layer.polygon_on_left;
         (expr, Cow::<Dataset>::Owned(input))
     });
+    // Which side of a ring is inside isn't in the file: counted of the rings written (#1354).
+    let mut ring_sides = crate::RingSideCount::new(layer, held, crs);
     let mut feed_owned = |writing: bool, add: &mut dyn FnMut(Vec<Feature>) -> Result<()>| -> Result<()> {
         // A pass that only measures the rows needn't place them.
         let (count_read_places, count_extent, count_mercator) =
@@ -454,12 +532,14 @@ fn write_chunks_as(
         // A writer that needs another pass feeds and counts the features again.
         total = 0;
         filtered = 0;
+        read = 0;
+        let mut found = 0usize;
         lonlat_extent = rustgis_geom::Extent::EMPTY;
         let mut read_places = crate::ReadPlaces::default();
         beyond_web_mercator = 0;
         unplaced = 0;
         null_numbers = 0;
-        (zm_left_out, in_part) = (0, 0);
+        (zm_left_out, in_part, heights) = (0, 0, false);
         csv = crate::io::CsvLosses::default();
         text = crate::io::TextLosses::default();
         utc_dates.clear();
@@ -467,6 +547,9 @@ fn write_chunks_as(
         text_in_dates.clear();
         unheld_yes_no.clear();
         written_values.clear();
+        if let Some(count) = &mut ring_sides {
+            count.reset();
+        }
         // The source counts scanned rows; nested writers only check Cancel, so rows count once.
         crate::progress::begin(src.info().count.map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX)));
         // Read-place notices describe the source before filtering. The export statistics
@@ -515,14 +598,18 @@ fn write_chunks_as(
         };
         let batch = src.visit_chunks(None, bytes, &mut |mut chunk| {
             if let Some((expr, input)) = &mut scratch {
+                let rows = chunk.len();
                 input.to_mut().features = chunk.into();
-                filtered += retain_matches(input, expr, total.saturating_add(filtered), false, |ds, row, kept| {
+                let (by_query, among) = retain_matches(input, expr, read, false, |ds, row, kept| {
                     if (count_read_places || (kept && (count_extent || count_mercator)))
                         && let Some(g) = ds.features.geometry(row)
                     {
-                        stats(g, kept, &mut lonlat_extent);
+                        stats(&g, kept, &mut lonlat_extent);
                     }
                 })?;
+                read = read.saturating_add(rows);
+                filtered = filtered.saturating_add(by_query);
+                found = found.saturating_add(among);
                 chunk = std::mem::take(&mut input.to_mut().features).into_vec();
             } else if count_read_places || count_extent || count_mercator {
                 for g in chunk.iter().filter_map(|f| f.geometry.as_ref()) {
@@ -530,8 +617,17 @@ fn write_chunks_as(
                     stats(g, true, &mut lonlat_extent);
                 }
             }
+            if writing && let Some(count) = &mut ring_sides {
+                count.add(&chunk);
+                crate::progress::check()?;
+            }
             // Before the places are converted: a feature without one in `crs` loses its heights with it.
             zm_left_out = zm_left_out.saturating_add(zm_held.left_out(chunk.iter().map(Feature::as_row)));
+            if let Some(e) = &heights_refused
+                && chunk.iter().map(Feature::as_row).any(crate::has_height)
+            {
+                return Err(DataError::Format(e.clone()));
+            }
             if let Some(t) = &t {
                 // The source already counts progress. Leave out a geometry that can't be placed.
                 let (lost, placed) = project_each_leaving_out(&mut chunk, t, false)?;
@@ -542,6 +638,7 @@ fn write_chunks_as(
             }
             // Of the geometries that are written.
             in_part = in_part.saturating_add(zm_held.heights_in_part(chunk.iter().map(Feature::as_row)));
+            heights = heights || (zm_held != crate::ZmHeld::Neither && chunk.iter().map(Feature::as_row).any(crate::has_height));
             total = total.saturating_add(chunk.len());
             null_numbers = null_numbers.saturating_add(numbers_written_as_null(chunk.iter().map(Feature::as_row), &layer.fields, ext));
             if ext == "csv" {
@@ -575,13 +672,18 @@ fn write_chunks_as(
             crate::progress::without_counting(|| add(chunk))
         })?;
         skipped = batch.skipped;
+        if shape_or_xml {
+            skipped = skipped.saturating_add(src.skipped_at_open());
+        }
+        if let Some(matcher) = query {
+            matcher.check_selection(found, filtered, skipped)?;
+        }
         unread_dates = batch.unread_dates;
         rounded_dates = batch.rounded_dates;
         null_text = batch.null_text;
         read_notes = batch.notes;
         not_utf8 = batch.not_utf8;
         if shape_or_xml {
-            skipped = skipped.saturating_add(src.skipped_at_open());
             let mut full_notes = src.info().notes.clone();
             full_notes.extend(std::mem::take(&mut read_notes));
             full_notes.extend(read_places.notes(held));
@@ -593,6 +695,7 @@ fn write_chunks_as(
     };
     let mut feed = |add: &mut dyn FnMut(&[Feature]) -> Result<()>| feed_owned(true, &mut |chunk| add(&chunk));
     let mut table = None;
+    let file_crs = crate::file_crs::FileCrs::of(layer, crs);
     let mut unfit = Vec::new();
     let mut date_messages = Vec::new();
     let (mut format_notes, mut declaration_changes) = (crate::loss::Notes::new(), crate::io::DeclarationChanges::Unchanged);
@@ -614,7 +717,8 @@ fn write_chunks_as(
         #[cfg(not(target_arch = "wasm32"))]
         "gpkg" => {
             // Every feature is written: one of another kind makes the column GEOMETRY.
-            table = Some(crate::source::gpkg::write_features_in(&layer.name, geometry_type, &layer.fields, path, crs, gpkg, &mut feed)?);
+            table =
+                Some(crate::source::gpkg::write_features_in(&layer.name, geometry_type, &layer.fields, path, &file_crs, gpkg, &mut feed)?);
             0
         }
         #[cfg(target_arch = "wasm32")]
@@ -635,11 +739,11 @@ fn write_chunks_as(
             Ok::<_, DataError>(0)
         })?,
         "fgb" => write_atomic_with(path, |out| {
-            crate::source::fgb::write_features(&layer.name, geometry_type, &layer.fields, crs, out, &mut feed)
+            crate::source::fgb::write_features(&layer.name, geometry_type, &layer.fields, file_crs.clone(), out, &mut feed)
         })?,
         _ => write_atomic_with(path, |out| {
             let (_, counts, messages) =
-                crate::source::parquet::write_features_laid(layout, geometry_type, &layer.fields, crs, out, &mut feed)?;
+                crate::source::parquet::write_features_laid(layout, geometry_type, &layer.fields, file_crs.clone(), out, &mut feed)?;
             unfit = counts;
             date_messages = messages;
             Ok::<_, DataError>(0)
@@ -651,8 +755,10 @@ fn write_chunks_as(
     if matches!(ext, "geojson" | "json") {
         format_notes.extend(crate::io::geojson_written_names_note(&layer.fields, written, &path.to_string_lossy()));
     }
+    format_notes.extend(ring_sides.and_then(|count| count.note(&path.to_string_lossy())));
     format_notes.extend(crate::zm_left_out_of(&layer.name, zm_left_out, &path.to_string_lossy(), zm_held));
     format_notes.extend(crate::heights_in_part_of(&layer.name, in_part, &path.to_string_lossy()));
+    format_notes.extend(crate::vertical_left_out_of(layer, usize::from(heights), &path.to_string_lossy(), crs, zm_held));
     Ok((
         Exported {
             written,

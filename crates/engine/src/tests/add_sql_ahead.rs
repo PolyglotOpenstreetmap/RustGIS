@@ -190,6 +190,65 @@ fn add_sql_in_task_and_script_prepares_and_lands_in_step_order() {
     assert!(s_eng.map().layer_by_name("Path").is_some(), "analysis.route must land on bound geographic map");
 }
 
+/// A task whose tools run on a copy keeps its queries by step, whatever stops the copy: the copy's
+/// own run of one, and those it never reached (#5670).
+#[test]
+fn add_sql_of_a_task_with_tools_is_kept_by_step() {
+    let points = r#"{"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [1.0, 2.0]}}]}"#;
+    let buffer = |input: &str| json!({"title": "Buffer", "command": "gp.run", "params": {"tool": "buffer", "params": {"input": input, "distance": 1000}}});
+    let query = json!({"title": "Query", "command": "layer.addSql", "params": {"sql": SAMPLE_SQL, "name": "SqlPts", "stream": false}});
+    let seed = json!({"title": "Seed", "command": "layer.template", "params": {"template": "points", "name": "Seed"}});
+    for (name, steps, kept) in [
+        // The copy stops at the template, before the query.
+        ("stopped", vec![buffer("Pts"), seed, query.clone()], 2),
+        // The copy fails at its first step.
+        ("failed", vec![buffer("Nothing"), query.clone()], 1),
+        // The copy runs the query itself, succeeding only where DuckDB is installed.
+        ("ran", vec![buffer("Pts"), query.clone()], 1),
+    ] {
+        let mut s = Session::new(Project::default());
+        s.run("layer.addDataText", &json!({"fileName": "Pts.geojson", "text": points})).unwrap();
+        s.run("task.new", &json!({"name": name, "steps": steps})).unwrap();
+        let read = read_ahead(&mut s, "task.run", &json!({"task": name})).unwrap().run(&Control::stoppable()).unwrap();
+        let ran = crate::cmd::reads::prepared::<crate::cmd::gp::RanAheads>(&read).expect("run on a copy");
+        assert_eq!(ran.sql_steps.iter().map(|(step, _)| *step).collect::<Vec<_>>(), [kept], "{name}");
+    }
+
+    if !rustgis_data::source::duckdb::test_runs().unwrap() {
+        return;
+    }
+    // A layer a tool reads changes before the run lands: the tools run again, the query doesn't.
+    let mut s = Session::new(Project::default());
+    s.run("layer.addDataText", &json!({"fileName": "Pts.geojson", "text": points})).unwrap();
+    s.run("task.new", &json!({"name": "Both", "steps": [buffer("Pts"), query.clone(), buffer("SqlPts")]})).unwrap();
+    for changed in [false, true] {
+        let taken = s.tools_taken;
+        let read = read_ahead(&mut s, "task.run", &json!({"task": "Both"})).unwrap().run(&Control::stoppable()).unwrap();
+        let ran = crate::cmd::reads::prepared::<crate::cmd::gp::RanAheads>(&read).expect("run on a copy");
+        let rows = ran.sql_steps[0].1.materialized_allocation_key(0).expect("materialized");
+        if changed {
+            let pts = s.map().layer_by_name("Pts").unwrap().id;
+            s.run("select.all", &json!({"layer": pts})).unwrap();
+        }
+        read_land(&mut s, read).unwrap();
+        assert_eq!(s.tools_taken - taken, if changed { 0 } else { 2 }, "changed: {changed}");
+        let landed = s.map().layers.iter().rev().find(|l| l.name.starts_with("SqlPts") && !l.name.contains("buffer")).unwrap();
+        assert!(landed.dataset.features.allocation_key().ptr_eq(&rows), "changed: {changed}: the query ran again");
+        assert!(s.undo());
+    }
+
+    // The queries the copy runs count toward the budget for them (#5201).
+    let mut s = Session::new(Project::default());
+    s.run("layer.addDataText", &json!({"fileName": "Pts.geojson", "text": points})).unwrap();
+    s.run("task.new", &json!({"name": "Capped", "steps": [buffer("Pts"), query.clone(), query]})).unwrap();
+    let read = crate::cmd::workflows::with_sql_prepare_budget(1, || {
+        read_ahead(&mut s, "task.run", &json!({"task": "Capped"})).unwrap().run(&Control::stoppable()).unwrap()
+    });
+    let err = read_land(&mut s, read).unwrap_err();
+    assert_eq!(rustgis_data::error::ErrorCode::from_message(&err), Some(rustgis_data::error::ErrorCode::MemoryBudgetExceeded), "{err}");
+    assert_eq!(s.map().layers.len(), 1, "a refused task adds nothing");
+}
+
 /// A replayed SQL read keeps its read-time name so a notice is renamed to the unique layer name.
 #[test]
 fn add_sql_copy_ahead_rewrites_a_notice_to_the_unique_layer_name() {
@@ -235,11 +294,8 @@ fn add_sql_prepared_result_is_used_only_for_matching_sql_and_database() {
     ds.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![Attr::Int(42)]);
     std::fs::write(&pq, parquet::write(&ds).unwrap()).unwrap();
 
-    let output = duckdb::Output {
-        parts: vec![duckdb::Part { path: pq.clone(), family: Family::Points, count: 1, zm_dropped: 0 }],
-        skipped: 0,
-        other_family: 0,
-    };
+    let output =
+        duckdb::Output { parts: vec![duckdb::Part { path: pq.clone(), family: Family::Points, count: 1 }], skipped: 0, other_family: 0 };
 
     // 1. Exact SQL + database match consumes the prepared result without running DuckDB.
     let mut s = Session::new(Project::default());
@@ -250,7 +306,7 @@ fn add_sql_prepared_result_is_used_only_for_matching_sql_and_database() {
     .unwrap();
     assert_eq!(res["features"], 1);
     let layer = s.map().layer_by_name("Matched").expect("layer added from prepared output");
-    assert_eq!(layer.dataset.features.geometry(0), Some(&Geometry::Point(Coord::new(1.0, 2.0))));
+    assert_eq!(layer.dataset.features.geometry(0).as_deref(), Some(&Geometry::Point(Coord::new(1.0, 2.0))));
 
     // 2. SQL mismatch must be refused rather than reusing stale output or running DuckDB inline.
     let mut s_sql = Session::new(Project::default());
@@ -299,7 +355,7 @@ fn add_sql_prepared_result_is_used_only_for_matching_sql_and_database() {
     assert!(s_script.map().layer_by_name("Seed").is_some());
     assert!(s_script.map().layer_by_name("SqlPts").is_none());
     let renamed = s_script.map().layer_by_name("RenamedSql").expect("step 3 renamed step 2's SQL layer");
-    assert_eq!(renamed.dataset.features.geometry(0), Some(&Geometry::Point(Coord::new(1.0, 2.0))));
+    assert_eq!(renamed.dataset.features.geometry(0).as_deref(), Some(&Geometry::Point(Coord::new(1.0, 2.0))));
     assert!(s_script.undo());
     assert!(s_script.map().layers.is_empty());
 
@@ -339,7 +395,7 @@ fn add_sql_prepared_result_is_used_only_for_matching_sql_and_database() {
     assert!(s_task.map().layer_by_name("Seed").is_some());
     assert!(s_task.map().layer_by_name("SqlPts").is_none());
     let renamed = s_task.map().layer_by_name("RenamedSql").expect("step 3 renamed step 2's SQL layer");
-    assert_eq!(renamed.dataset.features.geometry(0), Some(&Geometry::Point(Coord::new(1.0, 2.0))));
+    assert_eq!(renamed.dataset.features.geometry(0).as_deref(), Some(&Geometry::Point(Coord::new(1.0, 2.0))));
     assert!(s_task.undo());
     assert!(s_task.map().layers.is_empty());
 
@@ -492,11 +548,8 @@ fn add_sql_background_materializes_non_streamed_before_landing() {
     );
     std::fs::write(&pq_poly, parquet::write(&ds_poly).unwrap()).unwrap();
 
-    let single_output = duckdb::Output {
-        parts: vec![duckdb::Part { path: pq_pt.clone(), family: Family::Points, count: 1, zm_dropped: 0 }],
-        skipped: 0,
-        other_family: 0,
-    };
+    let single_output =
+        duckdb::Output { parts: vec![duckdb::Part { path: pq_pt.clone(), family: Family::Points, count: 1 }], skipped: 0, other_family: 0 };
 
     // 1. Direct `"stream": false` offline: prepared result carries the materialized dataset before
     // landing, and landing reuses the exact same `Arc<Table>` allocation (moved, not re-read/cloned).
@@ -516,15 +569,15 @@ fn add_sql_background_materializes_non_streamed_before_landing() {
         "landing must move the worker-materialized dataset without re-reading or cloning rows"
     );
     assert_eq!(layer.dataset.fields, ds_pt.fields);
-    assert_eq!(layer.dataset.features.geometry(0), Some(&Geometry::Point(Coord::new(1.0, 2.0))));
+    assert_eq!(layer.dataset.features.geometry(0).as_deref(), Some(&Geometry::Point(Coord::new(1.0, 2.0))));
     assert_eq!(layer.dataset.features.value(0, 0).to_owned(), Attr::Int(1));
 
     // 2. Mixed-geometry multi-part output (`[Points, Polygons]`): worker sorts by `bottom_first`
     // (`Polygons` then `Points`) so each materialized dataset lands in the right layer.
     let mixed_output = duckdb::Output {
         parts: vec![
-            duckdb::Part { path: pq_pt.clone(), family: Family::Points, count: 1, zm_dropped: 0 },
-            duckdb::Part { path: pq_poly.clone(), family: Family::Polygons, count: 1, zm_dropped: 0 },
+            duckdb::Part { path: pq_pt.clone(), family: Family::Points, count: 1 },
+            duckdb::Part { path: pq_poly.clone(), family: Family::Polygons, count: 1 },
         ],
         skipped: 0,
         other_family: 0,
@@ -595,7 +648,7 @@ fn add_sql_background_materializes_non_streamed_before_landing() {
         read_land(&mut s_live, read).unwrap();
         let landed = s_live.map().layer_by_name("SqlPts").unwrap();
         assert!(landed.dataset.features.allocation_key().ptr_eq(&live_key));
-        assert_eq!(landed.dataset.features.geometry(0), Some(&Geometry::Point(Coord::new(1.0, 2.0))));
+        assert_eq!(landed.dataset.features.geometry(0).as_deref(), Some(&Geometry::Point(Coord::new(1.0, 2.0))));
 
         let mut s_live_task = Session::new(Project::default());
         s_live_task
@@ -670,6 +723,7 @@ fn add_sql_background_materializes_engineering_crs_before_landing() {
                 notes
             },
             zm_dropped: false,
+            crs_block: None,
         },
     };
 
@@ -705,7 +759,7 @@ fn add_sql_background_materializes_engineering_crs_before_landing() {
             layer.dataset.features.allocation_key().ptr_eq(&key),
             "landing must move the pre-materialized Engineering dataset without re-reading rows"
         );
-        assert_eq!(layer.dataset.features.geometry(0), Some(&Geometry::Point(Coord::new(100.0, 200.0))));
+        assert_eq!(layer.dataset.features.geometry(0).as_deref(), Some(&Geometry::Point(Coord::new(100.0, 200.0))));
         assert_eq!(layer.dataset.features.value(0, 0).to_owned(), Attr::Int(7));
         assert!(
             s.notices_since(mark).iter().any(|n| n.loss == Some(rustgis_data::loss::LossCode::AssumedEngineeringCrs)
@@ -732,11 +786,8 @@ fn add_sql_background_keeps_streamed_result_unchanged() {
     ds.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![Attr::Int(1)]);
     std::fs::write(&pq, parquet::write(&ds).unwrap()).unwrap();
 
-    let output = duckdb::Output {
-        parts: vec![duckdb::Part { path: pq.clone(), family: Family::Points, count: 1, zm_dropped: 0 }],
-        skipped: 0,
-        other_family: 0,
-    };
+    let output =
+        duckdb::Output { parts: vec![duckdb::Part { path: pq.clone(), family: Family::Points, count: 1 }], skipped: 0, other_family: 0 };
 
     let stream_params = json!({"sql": SAMPLE_SQL, "name": "StreamPts", "stream": true});
     let spec = crate::cmd::layer::sql_spec_from_params(&stream_params).unwrap();
@@ -792,11 +843,8 @@ fn add_sql_background_materialization_stops_on_cancel() {
     ds.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![Attr::Int(1)]);
     let pq_bytes = parquet::write(&ds).unwrap();
 
-    let output = duckdb::Output {
-        parts: vec![duckdb::Part { path: pq.clone(), family: Family::Points, count: 1, zm_dropped: 0 }],
-        skipped: 0,
-        other_family: 0,
-    };
+    let output =
+        duckdb::Output { parts: vec![duckdb::Part { path: pq.clone(), family: Family::Points, count: 1 }], skipped: 0, other_family: 0 };
 
     let params = json!({"sql": SAMPLE_SQL, "name": "CancelPts", "stream": false});
     let mut cancelled_checks = 0u64;
@@ -872,11 +920,8 @@ fn add_sql_worker_open_error_does_not_materialize_at_landing() {
     // 1. Single-part: corrupt during worker preparation, replaced with a valid Parquet before
     // landing. Landing must fail with the worker's open error and never materialize rows.
     std::fs::write(&pq_pt, b"not a parquet file").unwrap();
-    let single_output = duckdb::Output {
-        parts: vec![duckdb::Part { path: pq_pt.clone(), family: Family::Points, count: 1, zm_dropped: 0 }],
-        skipped: 0,
-        other_family: 0,
-    };
+    let single_output =
+        duckdb::Output { parts: vec![duckdb::Part { path: pq_pt.clone(), family: Family::Points, count: 1 }], skipped: 0, other_family: 0 };
     let single_params = json!({"sql": SAMPLE_SQL, "name": "BadSingle", "stream": false});
     let spec = crate::cmd::layer::sql_spec_from_params(&single_params).unwrap();
     let prepared = crate::cmd::layer::finish_sql_spec_for_test(spec, single_output);
@@ -895,8 +940,8 @@ fn add_sql_worker_open_error_does_not_materialize_at_landing() {
     std::fs::write(&pq_pt, b"not a parquet file").unwrap();
     let mixed_output = duckdb::Output {
         parts: vec![
-            duckdb::Part { path: pq_pt.clone(), family: Family::Points, count: 1, zm_dropped: 0 },
-            duckdb::Part { path: pq_poly.clone(), family: Family::Polygons, count: 1, zm_dropped: 0 },
+            duckdb::Part { path: pq_pt.clone(), family: Family::Points, count: 1 },
+            duckdb::Part { path: pq_poly.clone(), family: Family::Polygons, count: 1 },
         ],
         skipped: 0,
         other_family: 0,
@@ -1087,11 +1132,7 @@ fn make_sql_budget_fixture(tag: &str) -> (std::path::PathBuf, rustgis_data::sour
     ds.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![Attr::Int(1)]);
     std::fs::write(&pq, parquet::write(&ds).unwrap()).unwrap();
 
-    let output = duckdb::Output {
-        parts: vec![duckdb::Part { path: pq, family: Family::Points, count: 1, zm_dropped: 0 }],
-        skipped: 0,
-        other_family: 0,
-    };
+    let output = duckdb::Output { parts: vec![duckdb::Part { path: pq, family: Family::Points, count: 1 }], skipped: 0, other_family: 0 };
     let probe_params = json!({"sql": SAMPLE_SQL, "name": "Probe", "stream": false});
     let probe =
         crate::cmd::layer::finish_sql_spec_for_test(crate::cmd::layer::sql_spec_from_params(&probe_params).unwrap(), output.clone());
@@ -1103,6 +1144,21 @@ fn make_sql_budget_fixture(tag: &str) -> (std::path::PathBuf, rustgis_data::sour
 /// Builds indexed `SqlSpec` items starting at `first_index` for queued SQL preparation tests (#5201).
 fn make_sql_step_specs(params: &[&serde_json::Value], first_index: usize) -> Vec<(usize, crate::cmd::layer::SqlSpec)> {
     params.iter().enumerate().map(|(i, p)| (i + first_index, crate::cmd::layer::sql_spec_from_params(p).unwrap())).collect()
+}
+
+/// The rows of a query read ahead are counted in what the process holds until they land, so other
+/// work's limits plan for them; those of one read in place aren't (#6242).
+#[test]
+fn add_sql_rows_waiting_to_land_are_counted() {
+    let (dir, output, one_bytes) = make_sql_budget_fixture("held");
+    for (stream, counted) in [(false, one_bytes as u64), (true, 0)] {
+        let p = json!({"sql": SAMPLE_SQL, "name": "Q", "stream": stream});
+        let spec = crate::cmd::layer::sql_spec_from_params(&p).unwrap();
+        let waiting = crate::cmd::layer::finish_sql_spec_for_test(spec, output.clone());
+        assert!(!waiting.is_err());
+        assert_eq!(waiting.counted_bytes(), counted, "stream={stream}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A `"stream": true` step queued after a budget-reaching non-streamed step still prepares ahead
@@ -1329,11 +1385,7 @@ fn add_sql_says_that_st_read_of_a_kml_may_leave_out_extended_data() {
     let mut ds = Dataset::new("Kml", GeometryType::Point, vec![]);
     ds.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![]);
     std::fs::write(&pq, parquet::write(&ds).unwrap()).unwrap();
-    let output = duckdb::Output {
-        parts: vec![duckdb::Part { path: pq, family: Family::Points, count: 1, zm_dropped: 0 }],
-        skipped: 0,
-        other_family: 0,
-    };
+    let output = duckdb::Output { parts: vec![duckdb::Part { path: pq, family: Family::Points, count: 1 }], skipped: 0, other_family: 0 };
 
     for (sql, said) in [("SELECT * FROM ST_Read('big.kml')", true), ("SELECT * FROM ST_Read('big.gpkg')", false)] {
         let mut s = Session::new(Project::default());

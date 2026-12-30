@@ -10,11 +10,6 @@ use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderMethod};
 use super::*;
 use crate::progress::tests::Counted;
 
-thread_local! {
-    /// The free and total bytes [`disk_space`] gives on this thread, instead of the disk's.
-    pub(super) static DISK_SPACE: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
-}
-
 const PKINFO_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <pkinfo Culture="en-US">
 <ID>00000000-0000-0000-0000-000000000000</ID>
@@ -401,24 +396,29 @@ fn a_package_the_disk_has_no_room_for_is_refused_before_anything_is_written() {
     let bytes: u64 = sample_entries().iter().map(|e| e.data.as_ref().map_or(0, |d| d.len() as u64)).sum();
     let gib = 1u64 << 30;
     // Free space for the package and less than the spare 1 GiB: refused, with nothing made.
-    DISK_SPACE.with(|d| d.set(Some((bytes + gib - 1, 10 * gib))));
-    let e = unpack(&package).unwrap_err().to_string();
+    let e = dirs::with_disk_space((bytes + gib - 1, 10 * gib), || unpack(&package)).unwrap_err().to_string();
     assert!(e.contains("Sample.ppkx: unpacking needs") && e.contains(dirs::PACKAGES_ENV), "{e}");
     assert_eq!(names(dir.path()), ["Sample.ppkx"], "not even the packages folder");
     // On a large disk the spare is 5% of it.
-    DISK_SPACE.with(|d| d.set(Some((bytes + 2 * gib, 60 * gib))));
-    assert!(unpack(&package).unwrap_err().to_string().contains("3.0 GiB of which is kept spare"));
+    assert!(
+        dirs::with_disk_space((bytes + 2 * gib, 60 * gib), || unpack(&package))
+            .unwrap_err()
+            .to_string()
+            .contains("3.0 GiB of which is kept spare")
+    );
     // On a very large disk, no more than 4 GiB: a small package on a 2 TB disk with 12 GiB free.
-    DISK_SPACE.with(|d| d.set(Some((bytes + 3 * gib, 2048 * gib))));
-    assert!(unpack(&package).unwrap_err().to_string().contains("4.0 GiB of which is kept spare"));
+    assert!(
+        dirs::with_disk_space((bytes + 3 * gib, 2048 * gib), || unpack(&package))
+            .unwrap_err()
+            .to_string()
+            .contains("4.0 GiB of which is kept spare")
+    );
     // With room, it unpacks.
-    DISK_SPACE.with(|d| d.set(Some((bytes + 12 * gib, 2048 * gib))));
-    let unpacked = unpack(&package);
-    DISK_SPACE.with(|d| d.set(None));
+    let unpacked = dirs::with_disk_space((bytes + 12 * gib, 2048 * gib), || unpack(&package));
     assert!(!unpacked.unwrap().reused);
     // The disk's own space is read here: this folder's disk has room for a small package.
     // On every system the tests run on (Windows too, where the path's resolved form differs).
-    assert!(disk_space(dir.path()).is_some_and(|(free, total)| free <= total), "the disk holding a folder is found");
+    assert!(dirs::disk_space(dir.path()).is_some_and(|(free, total)| free <= total), "the disk holding a folder is found");
 }
 
 #[test]
@@ -1001,6 +1001,33 @@ fn a_citygml_xml_is_a_dataset_and_other_xml_stays_counted() {
     let found = contents(clean.path()).unwrap();
     assert_eq!(found.items, [PathBuf::from("p30/a.geojson"), PathBuf::from("p30/city.xml")]);
     assert!(found.left_out.is_empty(), "{:?}", found.left_out);
+}
+
+/// A folder or an extensionless file isn't a dataset an `.xml` describes: a model sharing its name
+/// is added, and other XML beside it is still passed over (#5183).
+#[test]
+fn a_citygml_model_named_like_a_folder_beside_it_is_added() {
+    let dir = folder_of(&[
+        "p30/a.geojson",
+        "p30/city/b.geojson",
+        "p30/v1.0/c.geojson",
+        "p30/town",
+        "p30/notes.v2",
+        "p30/list.txt",
+        "p30/other/d.geojson",
+    ]);
+    for model in ["p30/city.xml", "p30/v1.0.xml", "p30/town.xml", "p30/notes.v2.xml", "p30/list.txt.xml"] {
+        fs::write(dir.path().join(model), CITY_MODEL).unwrap();
+    }
+    fs::write(dir.path().join("p30/other.xml"), "<metadata/>").unwrap();
+    let found = contents(dir.path()).unwrap();
+    let names: Vec<String> = found.items.iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect();
+    for model in ["p30/city.xml", "p30/v1.0.xml", "p30/town.xml", "p30/notes.v2.xml", "p30/list.txt.xml"] {
+        assert!(names.iter().any(|n| n == model), "{model}: {names:?}");
+    }
+    assert!(!names.iter().any(|n| n == "p30/other.xml"), "{names:?}");
+    // The two files no reader opens and the text file are counted.
+    assert_eq!(found.left_out, [(LeftOut::Unrecognised, 2), (LeftOut::Text, 1)]);
 }
 
 #[test]

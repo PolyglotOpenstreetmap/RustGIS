@@ -146,13 +146,17 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
         let src = postgis::PostgisSource::open_for_editing(std::sync::Arc::clone(&conn), t, edit.origin.family, edit.origin.crs.as_deref())
             .map_err(err)?;
         let rows = changes.insert_rows.clone();
-        let without_zm = super::saved_zm_note(super::unsaved_zm(&changes), &super::saved_target(&name, &table));
         let edits = rustgis_data::source::edits::Edits { updates: changes.updates, deletes: changes.deletes, inserts: changes.inserts };
         // In the system the layer holds its geometry in: the table's own, longitude/latitude for
         // a layer a project saved before RustGIS kept a table's own coordinates, or another (the
         // column given another SRID since), converted straight to the table's.
-        let held = s.map().layer(id).ok_or("no such layer")?.dataset.coord_crs();
-        let saved = match src.save(&edits, &fields, held).map_err(err)? {
+        // Its heights are converted too where the two say they are in different systems.
+        let held = rustgis_data::source::edits::HeldIn::of(&s.map().layer(id).ok_or("no such layer")?.dataset);
+        // Runs synchronously on the UI thread with the rest of `pg.saveEdits` (matching
+        // `gpkg.saveEdits`) so the layer features, `PostgisEdit` baseline, and `saved_over` state
+        // update atomically inside `Session`; moving database edit saves off the UI thread is
+        // separate work.
+        let mut saved = match src.save(&edits, &fields, held).map_err(err)? {
             Ok(saved) => saved,
             Err(conflicts) => {
                 let mut said: Vec<String> = conflicts.iter().take(20).map(ToString::to_string).collect();
@@ -170,13 +174,61 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
         // take the keys they were saved with.
         let key_field = fields.iter().position(|f| f.name == edit.key);
         let versions: std::collections::HashMap<u64, i64> = saved.versions.iter().copied().collect();
+        let mut changed = 0usize;
+        let mut drops = rustgis_data::ZmDrops::default();
         if let Some(l) = s.map_mut().layer_mut(id) {
+            use rustgis_data::source::edits::SavedRow;
+            let needs_updated = saved.moments.iter().any(|(r, ..)| matches!(r, SavedRow::Updated(_)))
+                || saved.read_back.keys().any(|r| matches!(r, SavedRow::Updated(_)));
+            let updated: std::collections::HashMap<u64, usize> = if needs_updated {
+                // The first row of an id is the loaded one, as `Versions::changes` tells them apart.
+                let mut wanted: std::collections::HashSet<u64> = saved
+                    .moments
+                    .iter()
+                    .filter_map(|(r, ..)| if let SavedRow::Updated(id) = r { Some(*id) } else { None })
+                    .chain(saved.read_back.keys().filter_map(|r| if let SavedRow::Updated(id) = r { Some(*id) } else { None }))
+                    .collect();
+                l.dataset.features.rows().enumerate().filter(|(_, f)| wanted.remove(&f.id())).map(|(row, f)| (f.id(), row)).collect()
+            } else {
+                std::collections::HashMap::new()
+            };
+            let row_index = |saved_row: SavedRow| match saved_row {
+                SavedRow::Updated(id) => updated.get(&id).copied(),
+                SavedRow::Inserted(n) => rows.get(n).copied(),
+            };
+            for &(saved_row, field, moment) in &saved.moments {
+                if let Some(row) = row_index(saved_row) {
+                    l.dataset.features.set_value(row, field, rustgis_data::Value::DateTime(moment));
+                }
+            }
             for (row, (_, key)) in rows.iter().zip(&saved.inserted) {
                 if l.dataset.features.set_id(*row, *key).is_some()
                     && let Some(i) = key_field
                 {
                     l.dataset.features.set_value(*row, i, rustgis_data::Value::Int(key.cast_signed()));
                 }
+            }
+            let mut shapes = Vec::new();
+            for (saved_row, change) in saved.read_back.drain() {
+                let Some(i) = row_index(saved_row) else { continue };
+                let mut different = change.shape.is_some();
+                if let Some(shape) = change.shape {
+                    shapes.push((i, shape));
+                }
+                for (field, value) in change.values {
+                    // The moments taken back above already have their own notices.
+                    if !rustgis_data::source::edits::same_value(l.dataset.features.value(i, field), value.view()) {
+                        l.dataset.features.set_value(i, field, value);
+                        different = true;
+                    }
+                }
+                changed += usize::from(different);
+            }
+            if !shapes.is_empty() {
+                // Read back in no order: in the rows' order, each piece of storage is built again once.
+                shapes.sort_unstable_by_key(|(row, _)| *row);
+                l.dataset.features.set_shapes(shapes, &mut drops);
+                l.touch_geometry();
             }
             let baseline = rustgis_map::source::versions_of(l.dataset.features.rows(), &edit.versions, &versions);
             if let Some(pg) = l.postgis.as_mut() {
@@ -186,11 +238,41 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
         // The versions saved over, while an undo step can bring them back.
         s.saved_over.retain(rustgis_map::source::Versions::held_elsewhere);
         s.saved_over.push(edit.versions);
+        s.database_saves.push(name.clone());
         let written = s.notice_mark();
         s.notify(
             format!("{name}: saved to {table}: {} new, {} changed, {} deleted", saved.inserted.len(), saved.updated, saved.deleted),
             false,
         );
+        // One notice for what the database did to the rows saved: only one of the last two is above 0.
+        let mut database = Vec::new();
+        if changed > 0 {
+            database.push(format!("{table} stored different values for {changed} feature(s). The layer now shows the saved values"));
+        }
+        if saved.changed_unread > 0 {
+            database.push(format!(
+                "{} saved feature(s) couldn't be read back from {table} after the save was committed, and may have been changed or deleted there. {LOAD_AGAIN}",
+                saved.changed_unread
+            ));
+        }
+        if saved.unchecked > 0 {
+            database.push(format!(
+                "the edits were saved to {table}, but {} feature(s) couldn't be checked for changes it made as the save was committed. {LOAD_AGAIN}",
+                saved.unchecked
+            ));
+        }
+        if !database.is_empty() {
+            s.say(rustgis_data::loss::Note::loss(
+                rustgis_data::loss::LossCode::ChangedDatabase,
+                format!("{name}: {}", database.join("; ")),
+            ));
+        }
+        if let Some(note) = drops.note(&super::saved_target(&name, &table)) {
+            s.say(note);
+        }
+        for note in std::mem::take(&mut saved.read_notes) {
+            s.say(note.prefixed(&super::saved_target(&name, &table)));
+        }
         if !saved.skipped_fields.is_empty() {
             // Their values aren't in the table: lost from the save, as a GeoPackage save says.
             s.say(rustgis_data::loss::Note::loss(
@@ -198,11 +280,26 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
                 format!("{name}: {table} has no column for {}, so it wasn't saved", saved.skipped_fields.join(", ")),
             ));
         }
-        if let Some(note) = without_zm {
+        if let Some(note) = super::saved_zm_note(saved.zm_left_out, saved.zm_held, &super::saved_target(&name, &table)) {
             s.say(note);
+        }
+        if saved.zm_kept > 0 {
+            s.notify(
+                format!(
+                    "{}: {} feature(s) without heights or measures here have some in the table, which were kept: Discard Edits loads them",
+                    super::saved_target(&name, &table),
+                    saved.zm_kept
+                ),
+                false,
+            );
         }
         for note in postgis::saved_dates_notes(&fields, &saved, &super::saved_target(&name, &table)) {
             s.say(note);
+        }
+        // The last says which were taken as UTC: a zone set on their field settles it.
+        let taken = saved.assumed_utc.iter().zip(&fields).find(|(n, f)| **n > 0 && f.ty == rustgis_data::FieldType::DateTime);
+        if let Some((_, field)) = taken {
+            s.offer_time_zone(id, &field.name);
         }
         s.retain_written_notices(written);
         Ok(json!({
@@ -215,6 +312,16 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
             "skippedFields": saved.skipped_fields,
         }))
     }
+}
+
+/// What to do about rows saved but not read back since.
+#[cfg(not(target_arch = "wasm32"))]
+const LOAD_AGAIN: &str = "Editing them again gives a conflict until Discard Edits loads the rows as they are now";
+
+/// The system of a layer of `src`'s table: that of its SRID, unless it is longitude/latitude.
+#[cfg(not(target_arch = "wasm32"))]
+fn table_crs(src: &rustgis_data::source::postgis::PostgisSource) -> Option<rustgis_data::raster::Crs> {
+    u32::try_from(src.srid()).ok().filter(|&c| c != 0 && c != 4326).and_then(rustgis_data::raster::Crs::from_epsg)
 }
 
 /// Whether two field lists have the same column names and types in the same order.
@@ -237,7 +344,7 @@ pub(crate) fn schema_change_notes(
         return Vec::new();
     }
     let mut notes = Vec::new();
-    let label_losses = super::service::group::reloaded_label_losses(layer, Some(old_fields), partial);
+    let label_losses = super::service::group::reloaded_label_losses(layer, Some(old_fields), partial, &[]);
     if label_losses.lost_by > 0 {
         notes.push(Note::plain(format!(
             "{} label expression(s) don't read against the reloaded fields and are kept but left out when drawing",
@@ -357,12 +464,16 @@ fn discard_edits(s: &mut Session, p: &Value) -> CmdResult {
         // `limit` (not `features.len()`) avoids treating skipped undecodable geometries as a cut.
         let partial = editable.matched > limit as u64;
         let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
-        let old_fields = std::mem::replace(&mut l.dataset.fields, src.info().fields.clone());
+        let mut fields = src.info().fields.clone();
+        l.keep_field_settings(&mut fields);
+        let old_fields = std::mem::replace(&mut l.dataset.fields, fields);
         l.dataset.features = editable.features.into();
         // Read again as the table holds it now, which a layer a project saved before RustGIS
         // kept a table's own coordinates takes too.
         l.dataset.held_in = src.coord_crs();
-        l.dataset.zm_dropped = editable.zm_dropped > 0;
+        l.dataset.crs = table_crs(&src);
+        l.dataset.zm_dropped = false;
+        l.dataset.record_vertical(src.info().crs_block.clone());
         l.selection.clear();
         l.touch_geometry();
         let baseline = rustgis_map::source::versions_of(l.dataset.features.rows(), &Default::default(), &read);
@@ -370,12 +481,12 @@ fn discard_edits(s: &mut Session, p: &Value) -> CmdResult {
             pg.versions = baseline;
             pg.writable = editable.writable;
         }
-        l.postgis_server_id = postgis::server_identity(&conn);
+        l.postgis_server_id = Some(editable.server_id);
         let schema_notes = schema_change_notes(l, &old_fields, partial);
         s.notify(format!("{name}: edits discarded; {n} rows loaded again from {}", edit.origin.table), false);
-        emit_source_notes(s, &name, &src, editable.zm_dropped, editable.other_srid);
+        emit_source_notes(s, &name, &src, editable.other_srid);
         emit_load_limit_notice(s, &name, n as u64, editable.matched, limit);
-        emit_editable_read_notes(s, &name, editable.skipped, unread, parts);
+        emit_editable_read_notes(s, &name, editable.skipped, unread, parts, editable.notes);
         for note in schema_notes {
             s.say(note);
         }
@@ -583,23 +694,24 @@ fn add_layer(s: &mut Session, p: &Value) -> CmdResult {
             };
             let info = src.info();
             let mut ds = rustgis_data::Dataset::new(layer_name.clone(), info.geometry_type, info.fields.clone());
-            ds.crs = u32::try_from(src.srid()).ok().filter(|&c| c != 0 && c != 4326).and_then(rustgis_data::raster::Crs::from_epsg);
+            ds.crs = table_crs(&src);
             // Held as the table holds it, when RustGIS converts its system itself.
             ds.held_in = src.coord_crs();
-            ds.zm_dropped = editable.zm_dropped > 0;
             let n = editable.features.len() as u64;
             let read: std::collections::HashMap<u64, i64> = editable.versions.iter().copied().collect();
             let versions =
                 rustgis_map::source::versions_of(editable.features.iter().map(rustgis_data::Feature::as_row), &Default::default(), &read);
             ds.features = editable.features.into();
+            ds.record_vertical(info.crs_block.clone());
             let id = super::layer::add_dataset(s, ds);
+            super::layer::say_missing_codes(s, Some(id));
             // The name it has on the map, which numbers one already taken.
             let layer_name = s.map().layer(id).map_or(layer_name, |l| l.name.clone());
-            emit_source_notes(s, &layer_name, &src, editable.zm_dropped, editable.other_srid);
+            emit_source_notes(s, &layer_name, &src, editable.other_srid);
             emit_load_limit_notice(s, &layer_name, n, editable.matched, limit);
             let unread = rustgis_data::source::unread_dates_note(&info.fields, &editable.unread_dates);
             let parts = rustgis_data::source::part_kept_note(editable.part_kept);
-            emit_editable_read_notes(s, &layer_name, editable.skipped, unread, parts);
+            emit_editable_read_notes(s, &layer_name, editable.skipped, unread, parts, editable.notes);
             if !editable.writable {
                 s.notify(format!("{layer_name}: this user can't insert, update or delete its rows, so edits can't be saved to it"), false);
             }
@@ -618,7 +730,7 @@ fn add_layer(s: &mut Session, p: &Value) -> CmdResult {
                     limit,
                     versions,
                 });
-                l.postgis_server_id = postgis::server_identity(&conn);
+                l.postgis_server_id = Some(editable.server_id);
             }
             ids.push(id);
             loaded += n;
@@ -651,29 +763,19 @@ fn emit_load_limit_notice(s: &mut Session, layer_name: &str, loaded: u64, matche
     }
 }
 
-/// Emits what opening the table noted, such as a coordinate system assumed, the rows left out for
-/// being in another one, and the Z and M values the rows read lost.
+/// Emits what opening the table noted, such as a coordinate system assumed, and the rows left out for
+/// being in another one.
 #[cfg(not(target_arch = "wasm32"))]
-fn emit_source_notes(
-    s: &mut Session,
-    name: &str,
-    src: &rustgis_data::source::postgis::PostgisSource,
-    zm_dropped: u64,
-    other_srid: Option<u64>,
-) {
-    use rustgis_data::loss::{LossCode, Note};
+fn emit_source_notes(s: &mut Session, name: &str, src: &rustgis_data::source::postgis::PostgisSource, other_srid: Option<u64>) {
     for note in src.notes_beside_rows() {
         s.say(note.clone().prefixed(name));
     }
     if let Some(note) = src.other_srid_note(other_srid) {
         s.say(note.prefixed(name));
     }
-    if zm_dropped > 0 {
-        s.say(Note::loss(LossCode::DroppedZm, rustgis_data::zm_note(Some(zm_dropped))).prefixed(name));
-    }
 }
 
-/// Emits row-skip, unread-date, and partial-geometry notices shared by `pg.addLayer` and
+/// Emits row-skip, unread-date, partial-geometry and other read notices shared by `pg.addLayer` and
 /// `pg.discardEdits`.
 #[cfg(not(target_arch = "wasm32"))]
 fn emit_editable_read_notes(
@@ -682,6 +784,7 @@ fn emit_editable_read_notes(
     skipped: u64,
     unread: Option<rustgis_data::loss::Note>,
     parts: Option<rustgis_data::loss::Note>,
+    others: rustgis_data::loss::Notes,
 ) {
     if let Some(note) = rustgis_data::source::postgis::skipped_editable_note(skipped) {
         s.say(note.prefixed(name));
@@ -691,6 +794,9 @@ fn emit_editable_read_notes(
     }
     if let Some(note) = parts {
         s.say(note.map_text(|note| format!("{name}: {note}; {}", super::gpkg::PARTS_KEPT)));
+    }
+    for note in others.into_vec() {
+        s.say(note.prefixed(name));
     }
 }
 
@@ -753,7 +859,9 @@ fn origin_reads_table(
 #[cfg(all(test, not(target_arch = "wasm32")))]
 fn reads_table_with_server(l: &rustgis_map::Layer, label: &str, target_server_id: Option<&str>, schema: &str, table: &str) -> bool {
     let origin = l.postgis.as_ref().map(|edit| &edit.origin).or_else(|| l.source.as_ref().and_then(|src| src.postgis.as_ref()));
-    origin.is_some_and(|origin| origin_reads_table(origin, l.postgis_server_id.as_deref(), label, target_server_id, schema, table))
+    origin.is_some_and(|origin| {
+        origin_reads_table(origin, l.postgis_server_id.as_ref().and_then(|id| id.as_deref()), label, target_server_id, schema, table)
+    })
 }
 
 /// Offline convenience wrapper for [`reads_table_with_server`].
@@ -772,7 +880,7 @@ fn require_geometry(layer_name: &str, ds: &rustgis_data::Dataset) -> Result<(), 
             if i.is_multiple_of(4096) {
                 rustgis_data::progress::check().map_err(|e| e.to_string())?;
             }
-            if r.geometry().is_some() {
+            if r.has_geometry() {
                 return Ok(());
             }
         }
@@ -813,6 +921,13 @@ fn resolve_origin_server_id(
     rustgis_data::source::postgis::connect(&dsn, false).ok().and_then(|conn| rustgis_data::source::postgis::server_identity(&conn))
 }
 
+/// The servers `layer`'s PostGIS table is read from, `None` for one not known: those of its source
+/// where it is read in place, else the one its rows were loaded from.
+#[cfg(not(target_arch = "wasm32"))]
+fn layer_servers(layer: &rustgis_map::Layer) -> Vec<Option<String>> {
+    layer.source.as_ref().map_or_else(|| vec![layer.postgis_server_id.clone().flatten()], rustgis_map::source::SourceLayer::postgis_servers)
+}
+
 /// Pre-resolves missing `postgis_server_id` values for restored layers whose table matches
 /// `schema.table`, before `export_new_table_filtered` acquires `LOCK TABLE ... IN ACCESS EXCLUSIVE
 /// MODE` (so network connects never run while holding the table lock).
@@ -826,8 +941,8 @@ fn preresolve_origin_server_ids(
     table: &str,
 ) -> std::collections::HashMap<String, String> {
     let mut resolved = std::collections::HashMap::new();
-    let mut resolve = |origin: &rustgis_map::source::PostgisOrigin, cached: Option<&str>| {
-        if cached.is_some() || resolved.contains_key(&origin.database) {
+    let mut resolve = |origin: &rustgis_map::source::PostgisOrigin, servers: &[Option<String>]| {
+        if servers.iter().all(Option::is_some) || resolved.contains_key(&origin.database) {
             return;
         }
         if let Some(id) = resolve_origin_server_id(origin, None, db_label, target_server_id, schema, table, true) {
@@ -836,14 +951,12 @@ fn preresolve_origin_server_ids(
     };
     let layer_origin =
         layer.postgis.as_ref().map(|edit| &edit.origin).or_else(|| layer.source.as_ref().and_then(|src| src.postgis.as_ref()));
-    let layer_server_id = if let Some(src) = layer.source.as_ref() { src.postgis_server_id() } else { layer.postgis_server_id.clone() };
     if let Some(origin) = layer_origin {
-        resolve(origin, layer_server_id.as_deref());
+        resolve(origin, &layer_servers(layer));
     }
     for entry in live_layers {
         if entry.instance_id != layer.instance_id() {
-            let entry_sid = entry.current_server_id();
-            resolve(&entry.origin, entry_sid.as_deref());
+            resolve(&entry.origin, &entry.servers());
         }
     }
     resolved
@@ -870,38 +983,32 @@ fn check_replace_readers_with_resolved(
 ) -> Result<(), String> {
     let layer_origin =
         layer.postgis.as_ref().map(|edit| &edit.origin).or_else(|| layer.source.as_ref().and_then(|src| src.postgis.as_ref()));
-    let layer_has_live_source = layer.source.as_ref().and_then(rustgis_map::source::SourceLayer::source_handle).is_some();
-    let layer_server_id = if let Some(src) = layer.source.as_ref() { src.postgis_server_id() } else { layer.postgis_server_id.clone() };
-    if let Some(origin) = layer_origin {
-        // For a live source handle, never fall back to pre-resolved identity when live identity is
-        // `None` (cleared on reconnect), preserving fail-closed behavior.
-        let sid = if layer_has_live_source {
-            layer_server_id.as_deref()
-        } else {
-            layer_server_id.as_deref().or_else(|| resolved.get(&origin.database).map(String::as_str))
-        };
-        if origin_reads_table(origin, sid, db_label, target_server_id, schema, table)
-            || (strict_unverified && (target_server_id.is_none() || sid.is_none()) && matches_table(&origin.table, schema, table))
-        {
-            return Err(format!(
-                "{}: the layer reads {schema}.{table}, so it can't be exported over it: export to another table name",
-                layer.name
-            ));
-        }
+    // Read in this session, whether or not its server said which it is.
+    let layer_read =
+        layer.postgis_server_id.is_some() || layer.source.as_ref().and_then(rustgis_map::source::SourceLayer::source_handle).is_some();
+    // Whether a reader of `origin` on any of `servers` reads the table.
+    let reads = |origin: &rustgis_map::source::PostgisOrigin, servers: &[Option<String>], read: bool| {
+        servers.iter().any(|server| {
+            // Only for rows not read in this session does the server its connection reaches now stand
+            // in: rows read from one that didn't say, or a live source whose identity a reconnect
+            // cleared, may be another server's.
+            let known = || resolved.get(&origin.database).filter(|_| !read).map(String::as_str);
+            let sid = server.as_deref().or_else(known);
+            origin_reads_table(origin, sid, db_label, target_server_id, schema, table)
+                || (strict_unverified && (target_server_id.is_none() || sid.is_none()) && matches_table(&origin.table, schema, table))
+        })
+    };
+    if layer_origin.is_some_and(|origin| reads(origin, &layer_servers(layer), layer_read)) {
+        return Err(format!(
+            "{}: the layer reads {schema}.{table}, so it can't be exported over it: export to another table name",
+            layer.name
+        ));
     }
     for entry in live_layers {
         if entry.instance_id == layer.instance_id() {
             continue;
         }
-        let entry_sid = entry.current_server_id();
-        let sid = if entry.live_source.is_some() {
-            entry_sid.as_deref()
-        } else {
-            entry_sid.as_deref().or_else(|| resolved.get(&entry.origin.database).map(String::as_str))
-        };
-        if origin_reads_table(&entry.origin, sid, db_label, target_server_id, schema, table)
-            || (strict_unverified && (target_server_id.is_none() || sid.is_none()) && matches_table(&entry.origin.table, schema, table))
-        {
+        if reads(&entry.origin, &entry.servers(), entry.server_id.is_some() || entry.live_source.is_some()) {
             return Err(format!(
                 "{}: another open layer ({}) reads {schema}.{table}, so it can't be replaced: remove that layer or export to another table name",
                 layer.name, entry.name
@@ -1042,7 +1149,7 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<Work, String> {
             }
             notes.extend(postgis::saved_dates_notes(&ds.fields, &done.saved, &super::saved_target(&layer.name, &shown)));
             notes.extend(rustgis_data::zm_export_note([ds.as_ref()], &shown));
-            notes.extend(rustgis_data::zm_left_out_of(&layer.name, done.zm_left_out, &shown, rustgis_data::ZmHeld::Neither));
+            notes.extend(rustgis_data::vertical_left_out_of_table(&ds, usize::from(done.heights), &shown, ds.coord_crs()));
             notes.extend(super::share::read_notes(&shown, &layer.name, &unreadable));
             let query_note = super::share::query_export_note(&shown, &layer.name, &query);
             let refused_notes: Notes = query_note.as_ref().map(|n| n.note()).into_iter().collect();
@@ -1078,6 +1185,15 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<Work, String> {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use serde_json::json;
+
+    /// Its "table" is the one to make: with no layer, the refusal is that there is none to
+    /// export, not that the project has no such standalone table (#5183).
+    #[test]
+    fn exporting_with_no_layer_says_there_is_none_to_export() {
+        let mut s = crate::Session::new(crate::Project::default());
+        let e = s.run("pg.exportLayer", &serde_json::json!({"table": "roads"})).unwrap_err();
+        assert!(e.contains(crate::cmd::NO_ACTIVE_LAYER) && !e.contains("standalone table"), "{e}");
+    }
 
     #[test]
     fn connections_are_built_from_their_parts_without_the_password() {
@@ -1250,7 +1366,7 @@ mod tests {
     #[test]
     fn server_identity_and_live_readers_guard_replace_targets() {
         let mut aliased = reading("postgres:host=db-alias.internal dbname=gis", "parcels", true);
-        aliased.postgis_server_id = Some("7001:gis".into());
+        aliased.postgis_server_id = Some(Some("7001:gis".into()));
         // Offline DSNs differ, but matching server identities still refuse replacing the source.
         assert!(super::reads_table_with_server(
             &aliased,
@@ -1273,7 +1389,7 @@ mod tests {
                 family: None,
                 crs: None,
             },
-            server_id: Some("7001:gis".into()),
+            server_id: Some(Some("7001:gis".into())),
             live_source: None,
             reservation_id: None,
         }];
@@ -1289,19 +1405,109 @@ mod tests {
         assert!(err.contains("LiveParcels") && err.contains("public.parcels"), "{err}");
     }
 
+    /// A layer read in place reads both the server its rows came from and the one its connection is on
+    /// now: neither one's table is replaced under it, and another server's is (#6087).
+    #[test]
+    fn a_layer_read_in_place_guards_each_server_it_reads() {
+        use rustgis_data::source::{Batch, FeatureSource, Request, RowsServer, SourceInfo};
+        struct Moved(SourceInfo, RowsServer);
+        impl FeatureSource for Moved {
+            fn info(&self) -> &SourceInfo {
+                &self.0
+            }
+            fn read(&self, _: &Request) -> rustgis_data::Result<Batch> {
+                Ok(Batch::default())
+            }
+            fn postgis_server_id(&self) -> Option<String> {
+                Some("7002:gis".into())
+            }
+            fn postgis_rows_server(&self) -> Option<RowsServer> {
+                Some(self.1.clone())
+            }
+        }
+        let mut ds = rustgis_data::Dataset::new("parcels", rustgis_data::GeometryType::Point, Vec::new());
+        ds.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))), Vec::new());
+        let bytes = std::sync::Arc::new(rustgis_data::source::fgb::write(&ds).unwrap());
+        let info = rustgis_data::source::open_shared("parcels.fgb", bytes, None).unwrap().info().clone();
+        let rows = RowsServer::default();
+        let other = rustgis_map::Layer::new(9, rustgis_data::Dataset::new("Exported", rustgis_data::GeometryType::Point, Vec::new()));
+        let live = [crate::LivePostgisLayer {
+            instance_id: other.instance_id().wrapping_add(1),
+            name: "LiveParcels".into(),
+            origin: rustgis_map::source::PostgisOrigin {
+                database: "postgres:host=a.internal,b.internal dbname=gis".into(),
+                table: "parcels".into(),
+                family: None,
+                crs: None,
+            },
+            server_id: None,
+            live_source: Some(std::sync::Arc::new(Moved(info, rows.clone()))),
+            reservation_id: None,
+        }];
+        let refused = |server: &str| {
+            let label = "postgres:host=c.internal dbname=gis";
+            let none = std::collections::HashMap::new();
+            super::check_replace_readers_with_resolved(&other, &live, &none, label, Some(server), "public", "parcels", true).is_err()
+        };
+        assert!(!refused("7001:gis") && refused("7002:gis"), "nothing read yet");
+        rows.note(Some("7001:gis".into()));
+        assert!(refused("7001:gis") && refused("7002:gis") && !refused("7003:gis"));
+        // Rows from two servers: none can be ruled out.
+        rows.note(Some("7003:gis".into()));
+        assert!(refused("7004:gis"));
+    }
+
+    /// Rows read from a server that didn't say which it is are never taken for those of the server
+    /// their connection reaches later; only a layer reopened from a project is asked for that way.
+    #[test]
+    fn rows_of_a_server_that_did_not_say_are_guarded() {
+        let mut layer = reading("postgres:host=alias.internal dbname=gis", "parcels", true);
+        let origin = layer.postgis.as_ref().unwrap().origin.clone();
+        let other = rustgis_map::Layer::new(9, rustgis_data::Dataset::new("Exported", rustgis_data::GeometryType::Point, Vec::new()));
+        let resolved = std::collections::HashMap::from([(origin.database.clone(), "7002:gis".to_string())]);
+        let refused = |layer: &rustgis_map::Layer, live: &[crate::LivePostgisLayer]| {
+            let label = "postgres:host=primary.internal dbname=gis";
+            super::check_replace_readers_with_resolved(layer, live, &resolved, label, Some("7001:gis"), "public", "parcels", true).is_err()
+        };
+        for (server, guarded) in [(None, false), (Some(None), true), (Some(Some("7002:gis".to_string())), false)] {
+            layer.postgis_server_id = server.clone();
+            assert_eq!(refused(&layer, &[]), guarded, "the layer itself: {server:?}");
+            let live = crate::LivePostgisLayer {
+                instance_id: other.instance_id().wrapping_add(1),
+                name: "Parcels".into(),
+                origin: origin.clone(),
+                server_id: server.clone(),
+                live_source: None,
+                reservation_id: None,
+            };
+            assert_eq!(refused(&other, &[live]), guarded, "another layer: {server:?}");
+        }
+        // A layer a project reopened, read in place and not open yet, is asked for as well.
+        let mut unopened = rustgis_map::Layer::new(3, rustgis_data::Dataset::new("Parcels", rustgis_data::GeometryType::Point, Vec::new()));
+        let mut source = rustgis_map::source::SourceLayer::default();
+        source.postgis = Some(origin.clone());
+        unopened.source = Some(source);
+        let mut s = crate::Session::new(crate::Project::default());
+        s.map_mut().layers.push(unopened);
+        s.sync_live_postgis();
+        let live = s.live_postgis.lock().unwrap().clone();
+        assert_eq!(live.len(), 1);
+        assert!(!refused(&other, &live), "its connection reaches another server");
+    }
+
     #[test]
     fn editable_read_notes_report_skipped_rows_without_false_limit_notice() {
         let mut s = crate::Session::new(crate::Project::default());
         // Clean read emits nothing.
         let mark = s.notice_mark();
         super::emit_load_limit_notice(&mut s, "Parcels", 5, 5, 100);
-        super::emit_editable_read_notes(&mut s, "Parcels", 0, None, None);
+        super::emit_editable_read_notes(&mut s, "Parcels", 0, None, None, Default::default());
         assert!(s.notices_since(mark).is_empty());
 
         // Rows skipped below LIMIT emit DroppedFeature without the misleading LIMIT notice.
         let mark = s.notice_mark();
         super::emit_load_limit_notice(&mut s, "Parcels", 3, 5, 100);
-        super::emit_editable_read_notes(&mut s, "Parcels", 2, None, None);
+        super::emit_editable_read_notes(&mut s, "Parcels", 2, None, None, Default::default());
         let said = s.notices_since(mark);
         assert_eq!(said.len(), 1, "{said:?}");
         assert_eq!(said[0].loss(), Some(rustgis_data::loss::LossCode::DroppedFeature));
@@ -1310,12 +1516,20 @@ mod tests {
         // Rows exceeding LIMIT emit both the DroppedOverLimit notice and the DroppedFeature notice.
         let mark = s.notice_mark();
         super::emit_load_limit_notice(&mut s, "Parcels", 99, 150, 100);
-        super::emit_editable_read_notes(&mut s, "Parcels", 1, None, None);
+        super::emit_editable_read_notes(&mut s, "Parcels", 1, None, None, Default::default());
         let said = s.notices_since(mark);
         assert_eq!(said.len(), 2, "{said:?}");
         assert_eq!(said[0].loss(), Some(rustgis_data::loss::LossCode::DroppedOverLimit));
         assert!(said[0].text.contains("loaded 99 of 150 rows"), "{}", said[0].text);
         assert_eq!(said[1].loss(), Some(rustgis_data::loss::LossCode::DroppedFeature));
         assert!(said[1].text.starts_with("Parcels: 1 row"), "{}", said[1].text);
+
+        // What else the read lost is said for the layer, with its code.
+        let mark = s.notice_mark();
+        let infinite = rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedZm, "1 feature had infinite heights");
+        super::emit_editable_read_notes(&mut s, "Parcels", 0, None, None, [infinite].into_iter().collect());
+        let said = s.notices_since(mark);
+        assert!(said.len() == 1 && said[0].loss() == Some(rustgis_data::loss::LossCode::DroppedZm), "{said:?}");
+        assert_eq!(said[0].text, "Parcels: 1 feature had infinite heights");
     }
 }

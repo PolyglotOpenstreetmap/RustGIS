@@ -172,6 +172,7 @@ fn classes_stay_rows_over_a_size_block() {
         keep_order: false,
         off: Default::default(),
         other_off: false,
+        heading: None,
     };
     l.size_by = Some(rustgis_map::symbol_by::SizeBy {
         field: "n".into(),
@@ -222,6 +223,7 @@ fn a_size_of_zero_takes_no_ink_and_gets_no_edge() {
         keep_order: false,
         off: Default::default(),
         other_off: false,
+        heading: None,
     };
     l.size_by = Some(rustgis_map::symbol_by::SizeBy {
         field: "n".into(),
@@ -295,7 +297,7 @@ fn every_mark_stands_on_the_base_and_its_leader_meets_its_top() {
             let mut entry = l.renderer.legend().remove(0);
             entry.strokes = strokes.clone();
             let LegendRow::Sizes(_, block) = block(l, vec![(entry, Default::default())], 1e6) else { panic!() };
-            let (base, _, _) = places(&heights(&block), LINE);
+            let (base, _, _) = places(&heights(&block, 1.0), LINE);
             let height = block[0].1.height();
             for opacity in [1.0, 0.5] {
                 let mut pm = Pixmap::new(800, 800).unwrap();
@@ -305,7 +307,7 @@ fn every_mark_stands_on_the_base_and_its_leader_meets_its_top() {
                         c,
                         (0.0, 0.0, 400.0, 0.0),
                         (l, &block),
-                        (opacity, 1e6),
+                        (opacity, l.size_factor(1e6), 1.0),
                         (1.0, (super::super::Pass::Ink, Default::default(), 4.0)),
                         (500.0, none, none, Default::default(), Default::default()),
                     );
@@ -457,7 +459,7 @@ fn a_nested_blocks_larger_labels_take_taller_lines() {
         let look = Look { styles: LegendStyles { label, ..Default::default() }, ..Look::default() };
         let sizes = RowSizes::of(&rows, &sides, 1.0, look);
         let m = Measured::new(&rows, &sides, &sizes);
-        assert!(m.heights.contains(&places(&heights(block), line).2), "{size}: {:?}", m.heights);
+        assert!(m.heights.contains(&places(&heights(block, 1.0), line).2), "{size}: {:?}", m.heights);
     }
 }
 
@@ -561,7 +563,7 @@ fn an_oversized_nested_block_without_memory_says_so_once() {
                 c,
                 (10.0, 10.0, 40.0, 0.0),
                 (l, &block),
-                (1.0, 1e6),
+                (1.0, 1.0, 1.0),
                 (1.0, (super::super::Pass::Ink, Default::default(), 1.0)),
                 (80.0, none, none, Default::default(), Default::default()),
             );
@@ -675,7 +677,7 @@ fn nested_sizes_leave_out_their_details_and_say_so() {
         crate::canvas::with_canvas(&mut Pixmap::new(300, 300).unwrap(), |c| {
             let r = Rect::from_xywh(0.0, 0.0, 300.0, 300.0).unwrap();
             let head = (("", ""), 1, LegendFit::Manual, (&[][..], Some(&given)));
-            legend_headed(c, r, &map, head, None, options(sizes), INK, 1.0);
+            legend_headed(c, r, &map, head, None, options(sizes), INK, 1.0, false);
         });
         let lines = crate::layout::tests::LINES_DRAWN.take().unwrap_or_default();
         assert!(lines.iter().any(|(t, _)| t == shown), "{lines:?}");

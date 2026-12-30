@@ -73,11 +73,13 @@ pub fn commands() -> Vec<C> {
         }).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
         .view(),
         // Map and layer files.
-        C::new("map.save", "Save Map File", "Publish › Save As", |s, p| save_item(s, "map.save", "map", p)).inputs(map_save_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+        C::new("map.save", "Save Map File", "Publish › Save As", |s, p| super::exports::write_here(s, p, "map.save"))
+            .export("Save Map File", |s, p| item_work(s, "map", p)).inputs(map_save_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
         .view()
         .params(r#"{"path": "*.rgismap", "map"?: name}"#),
         C::new("map.import", "Import", "Command Search", import_maps).roles(&[crate::ParamRole { key: "text", role: crate::Role::Document(crate::Document::Map) }]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(r#"{"path": "*.rgismap|*.rgis|*.rgispkg" | "text": map file JSON | "data": base64 file}"#),
-        C::new("layer.save", "Save Layer File", "Publish › Save As", |s, p| save_item(s, "layer.save", "layer", p)).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+        C::new("layer.save", "Save Layer File", "Publish › Save As", |s, p| super::exports::write_here(s, p, "layer.save"))
+            .export("Save Layer File", |s, p| item_work(s, "layer", p)).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
         .view()
         .when(need_layer_or_group)
         .params(r#"{"layer"?, "group"?: name|id (the group with its subgroups and their layers, in place of a layer), "path": "*.rgislyr"}"#),
@@ -110,7 +112,7 @@ pub fn commands() -> Vec<C> {
             let name = given.map(String::from).unwrap_or_else(|| l.name.clone());
             let (renderer, left_out) = super::layer::renderer_with_fills(l);
             let layer = l.name.clone();
-            let item = StyleItem { name, geometry: l.geometry_type(), renderer, labels: l.labels.clone(), transparency: l.transparency, stroke_repairs: Default::default(), levels_unread: 0 };
+            let item = StyleItem { name, geometry: l.geometry_type(), renderer, labels: l.labels.clone(), transparency: l.transparency, stroke_repairs: Default::default(), levels_unread: Default::default() };
             let (name, cut) = add_style(s, item);
             if cut {
                 s.notify(format!("New Style: the style takes the first {MAX_STYLE_NAME} characters of the layer's name"), false);
@@ -198,6 +200,9 @@ pub fn commands() -> Vec<C> {
                 None => None,
             };
             let file = ps(p, "path").or(ps(p, "file"));
+            if format.unwrap_or_else(|| RampFormat::detect(file, &text)) == RampFormat::Json {
+                crate::project::check_format(text.trim_start_matches('\u{feff}'), "colour ramp file")?;
+            }
             let ramps = read_ramps(&text, file, format, ps(p, "name"), kind)?;
             if let Some(r) = ramps.iter().find(|r| Ramp::from_name(r.name()).is_some()) {
                 return Err(format!("'{}' is the name of a built-in colour scheme; rename the ramp", r.name()));
@@ -259,13 +264,16 @@ pub fn commands() -> Vec<C> {
         .view()
         .params(r#"{"path"?: "*.rgistemplate", "text"?: template JSON, "data"?: base64 file, "name"?: new project name}"#),
         // Packages.
-        C::new("project.package", "Package Project", "Publish › Package", |s, p| save_item(s, "project.package", "projectPackage", p)).inputs(project_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+        C::new("project.package", "Package Project", "Publish › Package", |s, p| super::exports::write_here(s, p, "project.package"))
+            .export("Package Project", |s, p| item_work(s, "projectPackage", p)).inputs(project_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
         .view()
         .params(r#"{"path": "*.rgispkg"}"#),
-        C::new("map.package", "Package Map", "Publish › Package", |s, p| save_item(s, "map.package", if b(p, "mobile").unwrap_or(false) { "mobilePackage" } else { "mapPackage" }, p)).inputs(map_package_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+        C::new("map.package", "Package Map", "Publish › Package", |s, p| super::exports::write_here(s, p, "map.package"))
+            .export("Package Map", |s, p| item_work(s, if b(p, "mobile").unwrap_or(false) { "mobilePackage" } else { "mapPackage" }, p)).inputs(map_package_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
         .view()
         .params(r#"{"path": "*.rgismpk", "mobile"?: bool (simplify geometry for phones and tablets, keeping hidden inputs to terrain, labels and masks), "tolerance"?: degrees}"#),
-        C::new("gp.package", "Package Results", "Publish › Package", |s, p| save_item(s, "gp.package", "gpPackage", p)).inputs(gp_package_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+        C::new("gp.package", "Package Results", "Publish › Package", |s, p| super::exports::write_here(s, p, "gp.package"))
+            .export("Package Results", |s, p| item_work(s, "gpPackage", p)).inputs(gp_package_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
         .view()
         .params(r#"{"path": "*.rgisgpk"}"#),
         // Layer templates.
@@ -443,10 +451,11 @@ pub fn commands() -> Vec<C> {
         }).roles(&[crate::ParamRole { key: "text", role: crate::Role::Document(crate::Document::Task) }]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
         .params(r#"{"path"?: "*.rgistask", "text"?: task JSON, "data"?: base64 file}"#),
         // 3D export.
-        C::new("share.export3d", "Export To 3D File", "Publish › Output", export_3d).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+        C::new("share.export3d", "Export To 3D File", "Publish › Output", |s, p| super::exports::write_here(s, p, "share.export3d"))
+            .export("Export To 3D File", export_3d_work).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .view()
             .when(need_feature_layer)
-            .params(r#"{"layer"?, "path": "*.obj|*.stl" (STL is triangles only: no lines; metres, no CRS), "heightField"?: field (extrusion height in metres), "height"?: metres, "zScale"?: number}"#),
+            .params(r#"{"layer"?, "path": "*.obj|*.stl" (STL is triangles only: no lines; metres, no CRS), "format"?: "obj"|"stl" (default as the path ends), "heightField"?: field (extrusion height in metres), "height"?: metres, "zScale"?: number}"#),
     ]
 }
 
@@ -586,12 +595,37 @@ fn left_linked<'a>(what: &str, maps: impl IntoIterator<Item = &'a Map>) -> Optio
 }
 
 /// `names`, at most [`MAX_LINKED_NAMED`] of them listed and the rest counted.
-fn listed(names: &[&str]) -> String {
+pub(super) fn listed(names: &[&str]) -> String {
     let mut listed = names[..names.len().min(MAX_LINKED_NAMED)].join(", ");
     if names.len() > MAX_LINKED_NAMED {
         listed.push_str(&format!(" and {} more", names.len() - MAX_LINKED_NAMED));
     }
     listed
+}
+
+/// Says the joins of `layers` whose table or layer the file doesn't hold, as `saved` tells
+/// (#4161): the file keeps such a join, not its values.
+pub(super) fn unsaved_joins<'a>(
+    layers: impl Iterator<Item = &'a rustgis_map::Layer>,
+    saved: impl Fn(&rustgis_map::Layer, &rustgis_map::join::Join) -> bool,
+) -> Option<rustgis_data::loss::Note> {
+    said_unsaved(&unsaved(layers, saved))
+}
+
+/// The joins of `layers` that `saved` says the file doesn't hold, as `layer (source)`.
+fn unsaved<'a>(
+    layers: impl Iterator<Item = &'a rustgis_map::Layer>,
+    saved: impl Fn(&rustgis_map::Layer, &rustgis_map::join::Join) -> bool,
+) -> Vec<String> {
+    layers.flat_map(|l| l.joins.iter().filter(|j| !saved(l, j)).map(move |j| format!("{} ({})", l.name, j.from))).collect()
+}
+
+/// One notice for the joins `lost`, with how many.
+fn said_unsaved(lost: &[String]) -> Option<rustgis_data::loss::Note> {
+    let names: Vec<&str> = lost.iter().map(String::as_str).collect();
+    let said =
+        || format!("{} join(s) saved without their values, as what they read isn't saved with them: {}", names.len(), listed(&names));
+    (!names.is_empty()).then(|| rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedJoin, said()))
 }
 
 /// What [`left_linked`] says of the layers `names` left linked to files outside `holder` (the
@@ -626,7 +660,7 @@ const MAX_IMPORTED_MAPS: usize = 100;
 /// Adds maps from a map file, project or package.
 fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
     let text = read_text(p)?;
-    crate::project::check_format(&text, "map file, project or package")?;
+    let names_columns = crate::project::requires(&text, "map file, project or package", crate::project::PARQUET_GEOMETRY_COLUMN)?;
     let dir = ps(p, "path").and_then(|path| std::path::absolute(path).ok()).and_then(|p| p.parent().map(Path::to_path_buf));
     super::connections::clear_active();
     // What they name is held within this before anything they name is read: a map file's before
@@ -636,18 +670,47 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
     // project's do (`connections::resolve_project`).
     let defer_databases = super::project::defer_point_clouds(s);
     let map = crate::project::parsed::<Map>(&text, "map file").inspect_err(|_| super::connections::restore_active(s))?;
+    let mut converted = crate::project::Tally::default();
     let (maps, named): (Vec<Map>, _) = match map {
         Ok(mut m) => {
             if crate::project::ensure_map_imports_complete(&m).is_err() {
                 super::connections::restore_active(s);
                 return Err("a map file cannot contain runtime GeoLibre download reservations".into());
             }
+            if !names_columns {
+                crate::project::clear_legacy_parquet_tables(&mut m.layers);
+            }
             if let Some(d) = dir.as_deref().and_then(Path::to_str) {
                 crate::project::resolve_file_paths(d, m.file_paths_mut());
             }
+            // Bound and normalize themes and all tile names before turning plain COG tile layers
+            // into raster layers, matching project loading so trimmed tile names still match and
+            // ambiguity across COG and non-COG tiles is preserved.
+            let mut theme_repairs = m.repair_themes();
+            let mut tile_names_cut = 0usize;
+            for t in &mut m.tiles {
+                let trimmed = t.name.trim();
+                tile_names_cut += usize::from(trimmed.chars().nth(120).is_some());
+                t.name = trimmed.chars().take(120).collect();
+            }
+            if tile_names_cut > 0 {
+                let text = crate::notice_text::NoticeText::format(
+                    "{n} tile layer name(s) cut to 120 characters while importing the map (in {map})",
+                    [("n", tile_names_cut.to_string().into()), ("map", m.name.clone().into())],
+                );
+                s.notify_loss(rustgis_data::loss::LossCode::ChangedTruncated, text);
+            }
+            // The settings that didn't read of the tile layers about to become raster layers, said with
+            // those of the ones that stay tile layers.
+            for t in m.tiles.iter().filter(|t| super::tiles::cog_tile_is_raster(t)) {
+                converted.add(usize::try_from(t.unread).unwrap_or(usize::MAX), &t.name);
+            }
             // An older map file's plain COG tile layers open as raster layers read in place, as a
             // project's do (a project imported had them opened as it was read).
-            super::tiles::cog_tiles_to_rasters(&mut m, |text| s.notify(text, false));
+            theme_repairs.entries_removed += super::tiles::cog_tiles_to_rasters(&mut m, |text| s.notify(text, false));
+            for notice in crate::project::theme_repair_notices(&s.project.name, &m.name, "while importing the map", theme_repairs) {
+                s.say_read(notice);
+            }
             for notice in crate::project::label_losses::map_notices(&text, &m, true, false) {
                 s.say_read(notice);
             }
@@ -748,6 +811,7 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
     // Repair what was read (rasters reopen, cameras clamp); the sources that read S3 wait for
     // the saved connection that is to read them.
     let when = if s.project.maps.len().saturating_sub(first_map) == 1 { "while importing the map" } else { "while importing the maps" };
+    s.project.converted_tile_settings = converted;
     for notice in s.project.normalize_after(when, defer_databases) {
         s.say_read(notice);
     }
@@ -1206,6 +1270,14 @@ fn package_project(s: &mut Session, notes: &mut rustgis_data::loss::Notes, out: 
     // Offline areas are maps too, and their copies keep a streamed layer's source and the tiles.
     let linked = left_linked("Package Project", p.maps.iter().chain(p.offline_areas.iter().map(|a| &a.data)));
     let name = p.name.clone();
+    let mut lost = Vec::new();
+    for m in p.maps.iter().chain(p.offline_areas.iter().map(|a| &a.data)) {
+        // The package holds the tables, and every layer of the map.
+        let held =
+            |l: &rustgis_map::Layer, join: &rustgis_map::join::Join| super::join::reads_from(&m.layers, &p.tables, l, join).is_some();
+        lost.extend(unsaved(m.layers.iter(), held));
+    }
+    notes.extend(said_unsaved(&lost));
     let readme = format!("{} — a RustGIS project package.\nOpen it with RustGIS (Project › Open), or unzip it for {}.rgis.\n", name, name);
     // The package as unzipped, the README with it, within what a zip and a project may hold.
     let limit = crate::project::max_bytes().min(rustgis_data::zip::MAX_TOTAL as u64);
@@ -1297,7 +1369,32 @@ fn mobile_map(mut m: Map) -> Map {
     let hidden: Vec<u32> = m.layers.iter().filter(|l| !kept(l)).map(|l| l.id).collect();
     m.release_tiles(&hidden);
     m.layers.retain(|l| kept(l));
+    // A theme may show one of the layers just dropped: left out rather than kept in part.
+    m.themes.clear();
     m
+}
+
+/// Every row of `features` simplified within `tol` degrees, in longitude/latitude, for a mobile map
+/// package; what Simplify said of them added to `notes`. A piece of storage's rows at a time,
+/// written together (`set_shapes`), so the layer's vertices after each simplified row aren't moved
+/// along for every row, and no more than a piece's simplified shapes are held.
+fn simplify_rows(features: &mut rustgis_data::Features, tol: f64, notes: &mut rustgis_analysis::SimplifyNotes) -> Result<(), String> {
+    let mut row = 0;
+    while row < features.len() {
+        let end = features.rows_stored_with(row).end.max(row + 1);
+        let mut simple = Vec::new();
+        for r in row..end {
+            let Some(g) = features.geometry(r) else { continue };
+            let zm = features.zm(r);
+            let (shape, said) = rustgis_analysis::simplify_shape(&g, zm.as_deref(), tol * 111_320.0, "Mobile map package")?;
+            notes.add(&said);
+            simple.push((r, shape));
+        }
+        // It has its heights and measures, so there are none to drop.
+        features.set_shapes(simple, &mut rustgis_data::ZmDrops::default());
+        row = end;
+    }
+    Ok(())
 }
 
 /// A package of the active map; `mobile` drops hidden layers that nothing drawn needs and
@@ -1310,16 +1407,35 @@ fn package_map(
     out: Output<'_>,
 ) -> Result<Vec<u8>, String> {
     let mut m = embedded_map(s.map(), &mut MAX_EMBED.clone());
+    let themes = m.themes.len();
+    // Before the joins are said: a mobile package leaves hidden layers out, joins and all.
     if mobile {
         m = mobile_map(m);
     }
+    // A map package holds no standalone tables, so what was joined goes as fields (#4161).
+    let baked: Vec<&str> =
+        m.layers.iter().filter(|l| l.joins.iter().any(|j| !j.applied.fields.is_empty())).map(|l| l.name.as_str()).collect();
+    let baked = (!baked.is_empty()).then(|| {
+        let said = format!("{}: joined fields are packaged as fields of their own, without the join", listed(&baked));
+        rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::ChangedJoin, said)
+    });
+    // A join with no fields now has nothing to bake: said, as its definition goes too.
+    let gone: Vec<String> = m
+        .layers
+        .iter()
+        .flat_map(|l| l.joins.iter().filter(|j| j.applied.fields.is_empty()).map(move |j| format!("{} ({})", l.name, j.from)))
+        .collect();
+    let gone: Vec<&str> = gone.iter().map(String::as_str).collect();
+    let gone = (!gone.is_empty()).then(|| {
+        let said = format!("Joins with no fields now are left out of the package: {}", listed(&gone));
+        rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedJoin, said)
+    });
+    m.layers.iter_mut().for_each(|l| l.joins.clear());
     // What Simplify left alone or changed beyond simplifying (a latitude past a pole taken as the
     // pole, a one-vertex line part left out, a feature left as it was or too intricate, a valid
     // polygon made invalid, #4520), over all the layers: said once the package is made, one notice
     // per kind (#1811).
     let mut notes = rustgis_analysis::SimplifyNotes::default();
-    // The features of the package's copy whose heights and measures simplifying dropped.
-    let mut drops = rustgis_data::ZmDrops::default();
     // Features with a place that can't be given in longitude/latitude, packaged without their
     // geometry: one notice for all the layers.
     let mut unplaced = (0usize, Vec::new());
@@ -1341,13 +1457,7 @@ fn package_map(
                 unplaced.0 += lost;
                 unplaced.1.push(l.name.clone());
             }
-            for row in 0..l.dataset.features.len() {
-                if let Some(g) = l.dataset.features.geometry(row) {
-                    let (simple, said) = rustgis_analysis::simplify_geometry(g, tol * 111_320.0);
-                    notes.add(&said);
-                    l.dataset.features.set_geometry(row, Some(simple), &mut drops);
-                }
-            }
+            simplify_rows(&mut l.dataset.features, tol, &mut notes)?;
             l.touch_geometry();
         }
     }
@@ -1364,11 +1474,16 @@ fn package_map(
     parts.push(format!("{}.rgismap", safe(&name)), bytes)?;
     parts.push("README.txt".into(), readme.into_bytes())?;
     let archive = parts.zip()?;
+    for said in baked.into_iter().chain(gone) {
+        s.say(said);
+    }
     for said in notes.without_polar().notes("Mobile map package, simplifying") {
         s.say(said);
     }
-    if let Some(said) = drops.note("Mobile map package, simplifying") {
-        s.say(said);
+    if mobile && themes > 0 {
+        let text = "Mobile map package: {themes} map theme(s) left out, as it drops the hidden layers they may show";
+        let text = crate::notice_text::NoticeText::format(text, [("themes", themes.to_string().into())]);
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedReference, text);
     }
     if let Some(said) = rustgis_data::unplaced_note("Mobile map package", &unplaced.1.join(", "), unplaced.0) {
         s.say(said);
@@ -1437,10 +1552,12 @@ fn package_gp(s: &mut Session, out: Output<'_>) -> Result<Vec<u8>, String> {
         "Geoprocessing package",
         rustgis_data::ZmHeld::Heights,
     );
+    let without_zones =
+        rustgis_data::zones_left_out_note(gp_result_layers(s).into_iter().map(|(_, l)| &l.dataset), "Geoprocessing package");
     if let Some(note) = renames.geojson_note("Geoprocessing package") {
         s.say(note);
     }
-    if let Some(note) = without_zm {
+    for note in without_zm.into_iter().chain(without_zones) {
         s.say(note);
     }
     if let Some(said) = rustgis_data::unplaced_note("Geoprocessing package", &unplaced.1.join(", "), unplaced.0) {
@@ -1538,6 +1655,33 @@ fn selected_task_steps(s: &Session, p: &Value) -> Result<(Task, Vec<(usize, Task
     Ok((t, steps))
 }
 
+/// How many of `steps` can run on a copy of the session ([`super::workflows::ahead_on_copy`]):
+/// those before the first that runs a task, is unknown, edits a table (a task can't) or may reach
+/// outside the session (#5670).
+#[cfg(not(target_arch = "wasm32"))]
+fn copy_prefix(s: &Session, steps: &[(usize, TaskStep)]) -> usize {
+    steps
+        .iter()
+        .position(|(_, st)| {
+            st.command.starts_with("task.")
+                || s.registry.get(&st.command).is_none()
+                || super::edit::table_edit_in_background(&st.command).is_some()
+                || !super::workflows::runs_on_a_copy(s, &st.command, &st.params)
+        })
+        .unwrap_or(steps.len())
+}
+
+/// The task's name and selected steps, when its prefix on a copy has a step to work out there.
+/// One of only SQL queries is left to [`preparable_task_sql`], which bounds what the queries hold
+/// (#5201).
+#[cfg(not(target_arch = "wasm32"))]
+fn copyable_task(s: &Session, p: &Value) -> Option<(String, Vec<(usize, TaskStep)>)> {
+    let (t, steps) = selected_task_steps(s, p).ok()?;
+    let prefix = copy_prefix(s, &steps);
+    let works = steps.iter().take(prefix).any(|(_, st)| st.command != "layer.addSql");
+    works.then_some((t.name, steps))
+}
+
 /// Collects the task name, selected steps snapshot, and preparable `layer.addSql` steps for a
 /// trusted native `task.run`, stopping before any non-`layer.addSql` step that reaches outside
 /// the project (e.g. writing a file a later query might read), or an invalid/nested task step (#4846).
@@ -1547,8 +1691,15 @@ fn preparable_task_sql(s: &Session, p: &Value) -> Option<(String, Vec<(usize, Ta
     if !s.item_trusted("task", &t.name) {
         return None;
     }
+    let specs = task_sql_specs(s, &steps);
+    (!specs.is_empty()).then_some((t.name, steps, specs))
+}
+
+/// The `layer.addSql` queries among `steps` that can run before the steps do.
+#[cfg(not(target_arch = "wasm32"))]
+fn task_sql_specs(s: &Session, steps: &[(usize, TaskStep)]) -> Vec<(usize, super::layer::SqlSpec)> {
     let mut specs = Vec::new();
-    for &(i, ref st) in &steps {
+    for &(i, ref st) in steps {
         if st.command.starts_with("task.") || s.registry.get(&st.command).is_none() {
             break;
         }
@@ -1562,32 +1713,41 @@ fn preparable_task_sql(s: &Session, p: &Value) -> Option<(String, Vec<(usize, Ta
             break;
         }
     }
-    (!specs.is_empty()).then_some((t.name, steps, specs))
+    specs
 }
 
-/// Whether `task.run` with `p` prepares background `layer.addSql` work on the desktop (#4846).
+/// Whether `task.run` with `p` works on a thread of its own on the desktop (#4846, #5670).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn task_reads_ahead(s: &Session, p: &Value) -> bool {
-    preparable_task_sql(s, p).is_some()
+    copyable_task(s, p).is_some() || preparable_task_sql(s, p).is_some()
 }
 
-/// Prepares `layer.addSql` steps of a native trusted task on a worker thread so DuckDB queries
-/// run off the window with progress and Cancel, then land in step order inside the task's
-/// transaction (#4846).
+/// Works out a native task's steps on a worker thread, with progress and Cancel, then lands them
+/// in step order inside the task's transaction (#4846, #5670). The steps that can run on a copy of
+/// the session do, as a script's lines do ([`super::workflows::ahead_on_copy`]). Its `layer.addSql`
+/// steps are kept by step, run by the copy or else prepared after it, so what stops the copy or a
+/// tool that isn't taken doesn't send them to the window. A task of only SQL queries just prepares
+/// them.
 ///
 /// Steps that must stay inline (and why, per AGENTS.md "Never hold the window"):
 /// 1. Any `layer.addSql` step at or after a file-writing step (`touches_files`) cannot run before
 ///    the earlier step creates or updates its output file; when all SQL steps sit after such a
-///    barrier, `task_reads_ahead` returns `false` and the task runs inline.
+///    barrier and no step runs on a copy, `task_reads_ahead` returns `false` and the task runs
+///    inline.
 /// 2. When a task mixes SQL steps before and after a file-writing barrier, only the pre-barrier
 ///    SQL steps prepare ahead; post-barrier SQL steps run inline inside [`run_task_steps`].
-/// 3. An untrusted task (`!s.item_trusted`) skips preparation because [`run_task_steps`] refuses
+/// 3. An untrusted task (`!s.item_trusted`) prepares no SQL, because [`run_task_steps`] refuses
 ///    every `layer.addSql` step (`touches_files` is true) with `OperationNotPermitted` before
-///    DuckDB ever runs.
+///    DuckDB ever runs. Its other steps still run on a copy, under its narrowed authority.
 #[cfg(not(target_arch = "wasm32"))]
 fn prepare_task(s: &mut Session, p: &Value, ctx: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
     if !ctx.native {
         return Ok(super::reads::Preparation::default());
+    }
+    if let Some((name, steps)) = copyable_task(s, p) {
+        // An untrusted task's queries are refused, so none are run for it.
+        let sql = if s.item_trusted("task", &name) { task_sql_specs(s, &steps) } else { Vec::new() };
+        return Ok(Some(super::workflows::ahead_on_copy_with_sql(s, TASK_AHEAD, p, sql)).into());
     }
     let Some((task_name, selected_steps, specs)) = preparable_task_sql(s, p) else {
         return Ok(super::reads::Preparation::default());
@@ -1613,16 +1773,14 @@ fn run_task(s: &mut Session, p: &Value) -> CmdResult {
     }
     s.task_running = true;
     let mut ignored = Vec::new();
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let name = task_ref(s, p)?.name.clone();
-        if s.item_trusted("task", &name) {
-            run_task_steps(s, p, &mut ignored)
-        } else {
-            s.narrowed(crate::policy::Narrow::Item { kind: "task", name }, |s| run_task_steps(s, p, &mut ignored))?
-        }
-    }))
-    .unwrap_or_else(|payload| Err(crate::bug("The task", payload.as_ref())));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_task_taking(s, p, &mut ignored)))
+        .unwrap_or_else(|payload| Err(crate::bug("The task", payload.as_ref())));
     s.task_running = false;
+    // The copy's stop is read as it is ([`super::workflows::ahead_on_copy`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    if result.as_ref().is_err_and(|e| e == super::gp::NOT_AHEAD) {
+        return result;
+    }
     // A failed task rolls back its notices with its changes, so the error carries the summary.
     let said = crate::model::ignored_summary(&ignored);
     if said.is_empty() {
@@ -1637,13 +1795,78 @@ fn run_task(s: &mut Session, p: &Value) -> CmdResult {
     }
 }
 
+/// The queries a task's run on a copy of the session prepared past its prefix, by step.
+#[cfg(not(target_arch = "wasm32"))]
+type CopiedSql = std::collections::VecDeque<(usize, super::layer::PreparedSql)>;
+
+/// [`run_task_steps`], taking what [`prepare_task`] worked out on a copy of the session, when it
+/// did: its tools' runs, and the queries past them.
+fn run_task_taking(s: &mut Session, p: &Value, ignored: &mut Vec<String>) -> CmdResult {
+    // Looked at before it's taken: the queries of a task of only those are under the same key.
+    #[cfg(not(target_arch = "wasm32"))]
+    if super::reads::peek::<super::gp::RanAheads>(s, TASK_AHEAD).is_some()
+        && let Some(mut ran) = super::reads::take::<super::gp::RanAheads>(s, TASK_AHEAD)
+    {
+        task_ref(s, p)?;
+        if ran.item != super::workflows::item_snapshot(s, TASK_AHEAD, p) {
+            return Err("the task changed since it was prepared: run it again".into());
+        }
+        // Handed to the steps, so a script among them can't take one by its line's number.
+        let sql = std::mem::take(&mut ran.sql_steps);
+        return super::gp::taking(s, ran, |s| run_task_trusted(s, p, ignored, sql));
+    }
+    run_task_trusted(
+        s,
+        p,
+        ignored,
+        #[cfg(not(target_arch = "wasm32"))]
+        CopiedSql::new(),
+    )
+}
+
+/// [`run_task_steps`], under the narrowed authority of a task that isn't the user's own.
+fn run_task_trusted(
+    s: &mut Session,
+    p: &Value,
+    ignored: &mut Vec<String>,
+    #[cfg(not(target_arch = "wasm32"))] copied_sql: CopiedSql,
+) -> CmdResult {
+    let name = task_ref(s, p)?.name.clone();
+    // Written out in both arms: a closure called in one and handed on in the other would have to
+    // be `mut` on wasm32 only.
+    if s.item_trusted("task", &name) {
+        run_task_steps(
+            s,
+            p,
+            ignored,
+            #[cfg(not(target_arch = "wasm32"))]
+            copied_sql,
+        )
+    } else {
+        s.narrowed(crate::policy::Narrow::Item { kind: "task", name }, |s| {
+            run_task_steps(
+                s,
+                p,
+                ignored,
+                #[cfg(not(target_arch = "wasm32"))]
+                copied_sql,
+            )
+        })?
+    }
+}
+
 /// Executes the selected task steps inside the caller's transaction and re-entry guard,
 /// retaining the existing direct task ban and imported-task restrictions. Any `layer.addSql`
 /// step before a file-writing barrier in a native trusted task is prepared off the window thread
 /// by [`prepare_task`] and lands in step order when the task and query are unchanged; SQL steps
 /// after a file-writing barrier run inline because they depend on the written file, and untrusted
 /// tasks refuse `layer.addSql` with `OperationNotPermitted` before running DuckDB (#4846).
-fn run_task_steps(s: &mut Session, p: &Value, ignored: &mut Vec<String>) -> CmdResult {
+fn run_task_steps(
+    s: &mut Session,
+    p: &Value,
+    ignored: &mut Vec<String>,
+    #[cfg(not(target_arch = "wasm32"))] copied_sql: CopiedSql,
+) -> CmdResult {
     let (t, steps) = selected_task_steps(s, p)?;
     #[cfg(not(target_arch = "wasm32"))]
     let (had_prepared, mut prepared_sql) = match super::reads::take::<PreparedTaskSql>(s, TASK_AHEAD) {
@@ -1653,10 +1876,13 @@ fn run_task_steps(s: &mut Session, p: &Value, ignored: &mut Vec<String>) -> CmdR
             }
             (true, ready.steps)
         }
-        None => (false, std::collections::VecDeque::new()),
+        None => (false, copied_sql),
     };
     #[cfg(not(target_arch = "wasm32"))]
     let mut past_barrier = false;
+    // What the queries a copy of the session has run hold (#5201).
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut held_sql = 0usize;
     let mut done = Vec::new();
     for (i, st) in steps {
         if st.command.starts_with("task.") {
@@ -1680,6 +1906,19 @@ fn run_task_steps(s: &mut Session, p: &Value, ignored: &mut Vec<String>) -> CmdR
         })?;
         s.composite_conditions(&spec, &st.params)
             .map_err(|error| ErrorCode::with_context(&error, format!("step {} ({})", i + 1, st.title)))?;
+        // On a copy of the session: from a step that may reach outside it, or a query past the
+        // memory budget for them, the run here runs the rest. Cancel is looked at between steps.
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(s.tools_ahead, Some(super::gp::Ahead::Recording(_))) {
+            rustgis_data::progress::check().map_err(|e| e.to_string())?;
+            let over = st.command == "layer.addSql" && held_sql > 0 && held_sql >= super::workflows::sql_prepare_budget();
+            if over
+                || super::edit::table_edit_in_background(&st.command).is_some()
+                || !super::workflows::runs_on_a_copy(s, &st.command, &st.params)
+            {
+                return Err(super::gp::NOT_AHEAD.into());
+            }
+        }
         #[cfg(not(target_arch = "wasm32"))]
         let step_sql = {
             if st.command != "layer.addSql" && touches_files(s, &st.command, &st.params) {
@@ -1699,6 +1938,8 @@ fn run_task_steps(s: &mut Session, p: &Value, ignored: &mut Vec<String>) -> CmdR
             }
             taken
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let recorded = super::gp::recorded_len(s);
         // A step that panics fails the task instead of the app (the whole task is one undo step).
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut invoke = |s: &mut Session| {
@@ -1715,9 +1956,15 @@ fn run_task_steps(s: &mut Session, p: &Value, ignored: &mut Vec<String>) -> CmdR
                 return super::reads::taking(s, super::layer::ADD_SQL_AHEAD, prepared, invoke);
             }
             invoke(s)
-        }))
-        .unwrap_or_else(|payload| Err(crate::bug(&st.command, payload.as_ref())))
-        .map_err(|e| ErrorCode::with_context(&e, format!("step {} ({})", i + 1, st.title)))?;
+        }));
+        // A failed query is kept by its step too, for the run here to fail with it.
+        #[cfg(not(target_arch = "wasm32"))]
+        if st.command == "layer.addSql" {
+            held_sql = held_sql.saturating_add(super::gp::keep_step_query(s, recorded, i));
+        }
+        let r = r
+            .unwrap_or_else(|payload| Err(crate::bug(&st.command, payload.as_ref())))
+            .map_err(|e| ErrorCode::with_context(&e, format!("step {} ({})", i + 1, st.title)))?;
         done.push(json!({"step": i, "title": st.title, "result": r}));
     }
     // An undo step only when a step edited ([`Session::shared_step`]); run inside a script, the
@@ -1801,13 +2048,21 @@ pub(crate) fn names_place(v: &Value, keys: &[&str], depth: usize) -> bool {
     }
 }
 
-/// Writes a layer as a 3D model: Wavefront OBJ, or binary STL when `path` ends in `.stl`. Polygons
-/// are extruded to a height, lines are polylines (OBJ only), points are small cubes. Coordinates
-/// are metres east and north of the layer's south-west corner.
-fn export_3d(s: &mut Session, p: &Value) -> CmdResult {
-    super::exports::file_command(s, "share.export3d", p, |s, out| {
+/// Writes a layer as a 3D model: Wavefront OBJ, or binary STL when `format` says so or, without
+/// one, `path` ends in `.stl`. Polygons are extruded to a height, lines are polylines (OBJ only),
+/// points are small cubes. Coordinates are metres east and north of the layer's south-west corner.
+fn export_3d_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
+    let l = s.map().layer(s.layer_id(p)?).ok_or("no such layer")?;
+    height_field(l, p)?;
+    let stl = match ps(p, "format") {
+        None => ps(p, "path").is_some_and(|path| path.to_ascii_lowercase().ends_with(".stl")),
+        Some(format) if format.eq_ignore_ascii_case("stl") => true,
+        Some(format) if format.eq_ignore_ascii_case("obj") => false,
+        Some(_) => return Err("format is obj or stl".into()),
+    };
+    super::exports::copied_export(s, p, &[], move |s, p, out| {
         let path = out.path;
-        let (bytes, answer, notes) = if path.to_ascii_lowercase().ends_with(".stl") {
+        let (bytes, answer, notes) = if stl {
             let (bytes, report, notes) = stl_bytes(s, p, out)?;
             let answer = json!({
                 "path": path, "bytes": bytes.len(), "triangles": report.triangles,
@@ -1819,7 +2074,7 @@ fn export_3d(s: &mut Session, p: &Value) -> CmdResult {
             let answer = json!({"path": path, "bytes": obj.len()});
             (obj, answer, notes)
         };
-        Ok(super::exports::Made { notes: notes.into(), done: Some(format!("Exported {path}")), ..super::exports::Made::new(bytes, answer) })
+        Ok(super::exports::Made { notes: notes.into(), ..super::exports::Made::new(bytes, answer) })
     })
 }
 
@@ -1948,7 +2203,7 @@ fn placed_extent(ds: &Dataset, to: &rustgis_data::raster::Reprojection) -> Resul
         if row.is_multiple_of(256) {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
         }
-        match Dataset::geometry_to_lonlat_by(to, g) {
+        match Dataset::geometry_to_lonlat_by(to, &g) {
             Ok(g) => g.for_each_coord(|c| {
                 if c.is_finite() {
                     kept.expand(c);
@@ -1963,12 +2218,17 @@ fn placed_extent(ds: &Dataset, to: &rustgis_data::raster::Reprojection) -> Resul
 /// Why a 3D export past its own limits is refused.
 const TOO_LARGE_3D: &str = "the 3D file would be too large; export fewer features";
 
+/// The field a 3D export's heights are taken from, if one is given.
+fn height_field(l: &Layer, p: &Value) -> Result<Option<usize>, String> {
+    field_param(p, "heightField")?.map(|n| l.dataset.field_index(n).ok_or_else(|| format!("no field '{n}'"))).transpose()
+}
+
 /// A feature layer as a mesh, for the file `out`: one for a download stops once it is estimated
 /// past what a file that fits can be.
 fn layer_mesh(s: &Session, p: &Value, keep_lines: bool, out: Output<'_>) -> Result<Mesh, String> {
     let id = s.layer_id(p)?;
     let l = s.map().layer(id).ok_or("no such layer")?;
-    let hf = field_param(p, "heightField")?.map(|n| l.dataset.field_index(n).ok_or_else(|| format!("no field '{n}'"))).transpose()?;
+    let hf = height_field(l, p)?;
     let base_h = f(p, "height").unwrap_or(1000.0).clamp(0.0, 1e7);
     let zs = f(p, "zScale").unwrap_or(1.0).clamp(0.0, 1e6);
     // A local engineering drawing as its map draws it, its metres on Web Mercator's plane (#1971).
@@ -2020,7 +2280,7 @@ fn layer_mesh(s: &Session, p: &Value, keep_lines: bool, out: Output<'_>) -> Resu
         let Some(g) = ft.geometry().filter(|_| rows.get(row) == Some(&true)) else { continue };
         // Placed from longitude/latitude, whatever system the layer holds its coordinates in.
         // One with a place that can't be given there is left out, and counted.
-        let Ok(g) = rustgis_data::Dataset::geometry_to_lonlat_by(&to, g) else {
+        let Ok(g) = rustgis_data::Dataset::geometry_to_lonlat_by(&to, &g) else {
             mesh.unplaced += 1;
             continue;
         };
@@ -2463,6 +2723,79 @@ pub const ITEMS: &[(&str, &str, &str)] = &[
     ("qgisStyle", "qml", "QGIS layer style"),
 ];
 
+/// The command that saves an item of `kind` to a file in the background, for the kinds that hold
+/// layers' features or are drawn, so grow with the project: the command, its parameters without
+/// the path (the layer named by its id, as the active one may change while the file is asked for)
+/// and a suggested file name. `None` for a small item. Refused as the command would refuse it where
+/// that needs no work.
+pub fn saved_by(s: &Session, kind: &str, p: &Value) -> Option<Result<(&'static str, Value, String), String>> {
+    let command = match kind {
+        "map" => "map.save",
+        "layer" => "layer.save",
+        "projectPackage" => "project.package",
+        "mapPackage" | "mobilePackage" => "map.package",
+        "gpPackage" => "gp.package",
+        "hostedImagery" => "imagery.hostedImagery",
+        "obj" | "stl" => "share.export3d",
+        _ => return None,
+    };
+    let mut params = p.as_object().cloned().unwrap_or_default();
+    params.remove("kind");
+    let name = (|| {
+        Ok::<_, String>(match kind {
+            "map" => saved_map(s, p)?.name.clone(),
+            "layer" if super::group_file::saves_group(p) => super::group_file::saved_name(s, p)?,
+            "projectPackage" => s.project.name.clone(),
+            "mapPackage" => s.map().name.clone(),
+            "mobilePackage" => {
+                params.insert("mobile".into(), json!(true));
+                s.map().name.clone()
+            }
+            "gpPackage" if s.project.gp_history.is_empty() => return Err("no geoprocessing has been run yet".into()),
+            "gpPackage" => "results".to_string(),
+            _ => {
+                let l = s.map().layer(s.layer_id(p)?).ok_or("no such layer")?;
+                params.insert("layer".into(), json!(l.id));
+                if kind == "hostedImagery" {
+                    format!("{}_tiles", l.name)
+                } else {
+                    if command == "share.export3d" {
+                        // Whatever name its file is given.
+                        params.insert("format".into(), json!(kind));
+                    }
+                    l.name.clone()
+                }
+            }
+        })
+    })();
+    let ext = ITEMS.iter().find(|i| i.0 == kind).map_or("json", |i| i.1);
+    Some(name.map(|name| (command, Value::Object(params), format!("{}.{ext}", safe(&name)))))
+}
+
+/// What `command` with `p` would save now, told apart from another of the same name or id: its map,
+/// its layer, or its groups and their layers. Empty for the project's own files, and for what isn't
+/// there.
+pub fn saves(s: &Session, command: &str, p: &Value) -> Vec<u64> {
+    let layer = |id: u32| s.map().layer(id).map(|l| l.instance_id());
+    match command {
+        "map.save" => saved_map(s, p).map(|m| vec![m.instance_id()]).unwrap_or_default(),
+        "layer.save" if super::group_file::saves_group(p) => super::group_file::saved_ids(s, p)
+            .map(|(layers, groups)| {
+                // A group read from a file is told by its id alone, one added since by its instance too.
+                let instances = s.map().group_instances();
+                let mut saved = vec![groups.len() as u64];
+                saved.extend(groups.iter().flat_map(|g| [u64::from(*g), instances.get(g).copied().unwrap_or_default()]));
+                saved.extend(layers.into_iter().filter_map(layer));
+                saved
+            })
+            .unwrap_or_default(),
+        "layer.save" | "share.export3d" | "imagery.hostedImagery" | "imagery.mesh" => {
+            s.layer_id(p).ok().and_then(layer).into_iter().collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// An item as file bytes, with a suggested file name.
 pub fn item_bytes(s: &mut Session, kind: &str, p: &Value) -> Result<(String, Vec<u8>), String> {
     let (name, bytes, notes) = item_output(s, kind, p)?;
@@ -2512,6 +2845,11 @@ fn item_output_within(
             let map = saved_map(s, p)?;
             crate::project::ensure_map_imports_complete(map)?;
             let map = embedded_map(map, &mut MAX_EMBED.clone());
+            let held = |l: &rustgis_map::Layer, join: &rustgis_map::join::Join| {
+                let read = super::join::reads_from(&map.layers, &s.project.tables, l, join).flatten();
+                read.is_some_and(|id| map.layers.iter().any(|x| x.id == id))
+            };
+            construction_notes.extend(unsaved_joins(map.layers.iter(), held));
             let name = map.name.clone();
             (name, durable_bytes_with(s, map, |map| crate::project::map_file_within(map, out))?)
         }
@@ -2527,6 +2865,7 @@ fn item_output_within(
                 return Err("this layer is still downloading; wait for it to finish before saving".into());
             }
             let layer = embed_layer(l, &mut MAX_EMBED.clone());
+            construction_notes.extend(unsaved_joins(std::iter::once(&layer), |_, _| false));
             let name = layer.name.clone();
             (name, durable_bytes_with(s, layer, |layer| crate::project::layer_file_within(layer, out))?)
         }
@@ -2550,6 +2889,8 @@ fn item_output_within(
         }
         "template" => {
             s.project.ensure_imports_complete()?;
+            // A template keeps no rows, of layers or of tables.
+            construction_notes.extend(unsaved_joins(s.project.maps.iter().flat_map(|m| &m.layers), |_, _| false));
             let (mut t, TemplateLosses { label_moves, offline_areas, archived_edits, source_references }) = template(&s.project);
             if let Some(n) = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
                 t.name = super::within("name", "a template's name", n, 200)?;
@@ -2644,7 +2985,18 @@ fn item_output_within(
     Ok((format!("{}.{ext}", safe(&name)), bytes, construction_notes))
 }
 
-/// Writes an item to `path`, or downloads it in the browser, as `command`.
+/// The work of a command that saves an item holding layers' features, which grows with them: made
+/// from a copy of the session ([`super::exports::copied_export`]).
+fn item_work(s: &Session, kind: &'static str, p: &Value) -> Result<super::exports::Work, String> {
+    super::exports::copied_export(s, p, &[], move |s, p, out| {
+        let (_, bytes, notes) = item_output_within(s, kind, p, out)?;
+        let answer = json!({"path": out.path, "bytes": bytes.len()});
+        Ok(super::exports::Made { notes, ..super::exports::Made::new(bytes, answer) })
+    })
+}
+
+/// Writes a small item (one of the project's lists or documents, without layers' features) to
+/// `path`, or downloads it in the browser, as `command`. It is made where the command runs.
 pub(crate) fn save_item(s: &mut Session, command: &str, kind: &str, p: &Value) -> CmdResult {
     super::exports::file_command(s, command, p, |s, out| {
         let (_, bytes, notes) = item_output_within(s, kind, p, out)?;
@@ -2782,5 +3134,51 @@ mod local_style_tests {
         assert_eq!(paths[0].0, "/data/maps/style.json");
         map.tiles[0].url = "https://example.test/style.json".into();
         assert!(left_linked("Package Project", [&map]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod simplify_rows_tests {
+    use super::*;
+    use rustgis_data::{Coord, Feature, Features, Geometry, Shape, Zm, ZmDrops};
+
+    /// A mobile package's rows, simplified a piece of storage at a time, are what simplifying and
+    /// writing each in turn gave, with the same notes: over a layer of several pieces, with heights
+    /// on some lines, rows without a geometry, and lines Simplify leaves as they are.
+    #[test]
+    fn rows_simplified_together_are_those_simplified_one_at_a_time() {
+        let line = |i: usize| {
+            Geometry::Line(vec![
+                (0..50).map(|v| Coord::new(10.0 + v as f64 * 1e-4, 45.0 + (i % 97) as f64 * 1e-3 + ((v * 7) % 5) as f64 * 1e-6)).collect(),
+            ])
+        };
+        let rows: Vec<Feature> = (0..9_000usize)
+            .map(|i| {
+                let shape = match i % 5 {
+                    0 => None,
+                    1 => Some(Shape::with_zm(line(i), Zm::new(Some((0..50).map(|v| v as f64).collect()), None).unwrap()).unwrap()),
+                    // Two vertices: nothing to simplify.
+                    2 => Some(Shape::flat(Geometry::Line(vec![vec![Coord::new(10.0, 45.0), Coord::new(10.1, 45.0)]]))),
+                    _ => Some(Shape::flat(line(i))),
+                };
+                Feature::with_shape(i as u64 + 1, shape, vec![rustgis_data::Value::Int(i as i64)])
+            })
+            .collect();
+        let tol = 1e-5;
+        let mut want = Features::from(rows.clone());
+        let mut want_notes = rustgis_analysis::SimplifyNotes::default();
+        for row in 0..want.len() {
+            let Some(g) = want.geometry(row) else { continue };
+            let zm = want.zm(row);
+            let (simple, said) = rustgis_analysis::simplify_shape(&g, zm.as_deref(), tol * 111_320.0, "Mobile map package").unwrap();
+            want_notes.add(&said);
+            want.set_shape(row, simple, &mut ZmDrops::default());
+        }
+        let mut got = Features::from(rows.clone());
+        let mut notes = rustgis_analysis::SimplifyNotes::default();
+        simplify_rows(&mut got, tol, &mut notes).unwrap();
+        assert_eq!(notes, want_notes);
+        assert_eq!(got.to_rows(), want.to_rows());
+        assert_ne!(got.to_rows(), rows, "simplified");
     }
 }

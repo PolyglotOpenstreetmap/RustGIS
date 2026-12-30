@@ -5,7 +5,8 @@
 //! temporary directory and has the command line turn the point table into FlatGeobuf, whose reader
 //! peaks little above the table it reads (reading CSV briefly holds about twice the table, which
 //! would hide a later copy under the load's peak), and into a zipped Shapefile for the scenario
-//! that reads one. Then it runs `rustgis-cli run` once per scenario, each in its own process under
+//! that reads one; it packs the FlatGeobuf and the join table into a map package for the scenario
+//! that opens one. Then it runs `rustgis-cli run` once per scenario, each in its own process under
 //! GNU `time` (`/usr/bin/time`, which reports the child's peak resident memory), and subtracts the
 //! peak of the scenario that only loads the table from each scenario's: what the workflow adds over
 //! loading, in MiB. That leaves out what every scenario shares (the program's own pages, the loaded
@@ -14,9 +15,12 @@
 //! `xtask/memory-limits.txt`. Each scenario's peak as a multiple of the load's is printed too, for
 //! a pull request to give what a change holds as a multiple of the layer.
 //!
-//! A value over its limit fails the check: something now holds more memory than it did. A value
-//! well under its limit is reported, so the limit can come down with the fix that lowered it
-//! (`--update` writes the measured values plus their headroom). The limits only ever move down.
+//! A value over its limit is measured twice more, and its middle value of the three is checked: one
+//! peak moves by several MiB between runs of the same build, so a value near its limit would
+//! otherwise fail now and then on changes that hold nothing more. A value still over its limit
+//! fails the check: something now holds more memory than it did. One well under its limit is
+//! reported, so the limit can come down with the fix that lowered it (`--update` writes the
+//! measured values plus their headroom). The limits only ever move down.
 //!
 //! Without `--cli`, it builds the dev `rustgis-cli` first, the build CI measures. A release build
 //! adds within 1.5 MiB of it in each scenario, but its load peaks 36 MiB lower, so a local run
@@ -27,8 +31,12 @@
 //! a multiple of its size on disk, for the sizing of an ArcGIS package's datasets
 //! (`crates/engine/src/cmd/packages.rs`, `read_tenths`). It writes two generated tables (the wide
 //! one above and a narrow one of 90,000 bare points) in each format the command line writes
-//! without GDAL, reads each file alone in its own process, and divides the peak above an idle
-//! run's by the file's size on disk. It checks and changes no limit.
+//! without GDAL, and as a File Geodatabase it writes itself (the narrow one there with 900,000
+//! points); and two uncompressed GeoTIFFs, also its own, of bytes and of floats. It reads each
+//! alone in its own process and divides the peak above an idle run's by the size on disk. It checks
+//! and changes no limit.
+
+mod inputs;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -37,12 +45,18 @@ use std::process::{Command, Stdio};
 /// Rows in the generated table: enough that the table dominates the process's own memory, few
 /// enough that every scenario takes a few seconds.
 const ROWS: usize = 60_000;
+/// A number some row of each 2000 has in every numeric field, for "set_null" to change.
+const SET_NULL: u64 = 5000;
 /// Rows in the join table, keyed on every other row of the main table.
 const JOIN_ROWS: usize = ROWS / 2;
 /// Tiles of the generated virtual point cloud, and the points in each (#4900): all of them shown,
 /// as the list holds fewer than its sample's cap.
 const TILES: usize = 4;
 const TILE_POINTS: usize = 60_000;
+/// Lines of the layer with heights, and the vertices in each (#726): 48 MiB of places and 24 MiB of
+/// heights, so that a second copy of the heights alone is past the headroom.
+const TALL_LINES: usize = 1_500;
+const TALL_VERTICES: usize = 2_000;
 /// Attribute fields besides the coordinates: text, whole numbers and decimals in turn.
 const FIELDS: usize = 60;
 /// The memory the command line plans its limits for (`RUSTGIS_MEMORY_BYTES`), whatever the
@@ -68,6 +82,9 @@ const LOAD: &str = "load_mib";
 
 /// The growth from 24 to 32 one-cell edits in MiB, once Undo's memory budget is full (#2431).
 const GROWTH: &str = "edits_growth_mib";
+
+/// The scenario that opens a package, unpacked anew each time it runs.
+const PACKAGE: &str = "package";
 
 /// The name of a scenario's line in [`LIMITS`]: what it adds over loading, in MiB.
 fn key(scenario: &str) -> String {
@@ -161,11 +178,39 @@ fn scenarios(dir: &Path) -> Vec<Scenario> {
         Scenario { name: "edits_24", what: "24 one-cell edits: Undo holds as much as its budget", cmds: edits(24), save: false },
         Scenario { name: "edits_32", what: "32 one-cell edits", cmds: edits(32), save: false },
         Scenario { name: "save", what: "1 one-cell edit, then save the project", cmds: edits(1), save: true },
+        // Every field changes: a copy that shares the points and the text columns (#5911).
+        Scenario {
+            name: "set_null",
+            what: "Set Values To Null in the 40 numeric fields, each with values changed in every part",
+            cmds: vec![
+                r#"gp.run={"tool":"setValuesToNull","params":{"input":"rows","values":SET_NULL,"output":"nulled"}}"#
+                    .replace("SET_NULL", &serde_json::Value::from((0..100).map(|i| SET_NULL + i * 10_000).collect::<Vec<u64>>()).to_string()),
+            ],
+            save: false,
+        },
+        // The output copies every attribute of each point (#5504).
+        Scenario {
+            name: "hot_spot",
+            what: "Hot Spot Analysis of every point",
+            cmds: vec![r#"gp.run={"tool":"getisOrdGiStar","params":{"input":"rows","field":"f1","output":"hot"}}"#.into()],
+            save: false,
+        },
         // What a list of tiles holds once read beside the table, as a multiple of the layer (#4900).
         Scenario {
             name: "vpc",
             what: "add a virtual point cloud of 4 LAS tiles, 240,000 points",
             cmds: vec![format!(r#"layer.addData={{"path":{},"name":"cloud"}}"#, path("cloud.vpc"))],
+            save: false,
+        },
+        // A layer whose vertices have heights holds them once beside its places (#726), through an
+        // edit that Undo can take back too.
+        Scenario {
+            name: "heights",
+            what: "add 1,500 lines with heights, 3,000,000 vertices, and 1 one-cell edit",
+            cmds: vec![
+                format!(r#"layer.addData={{"path":{},"name":"tall","stream":false}}"#, path("tall.fgb")),
+                r#"edit.setValue={"layer":"tall","row":0,"field":"n","value":-1}"#.into(),
+            ],
             save: false,
         },
         // A fifth of the table: a publish in the dev build CI runs takes about a minute for all of it.
@@ -215,6 +260,18 @@ fn scenarios(dir: &Path) -> Vec<Scenario> {
         cmds: vec![format!(r#"layer.addData={{"path":{},"name":"z"}}"#, path("rows.zip"))],
         save: false,
     });
+    // The same table and the join table from a map package: unpacked, then each read (#5088). A
+    // package is added though one of its datasets fails, so each is then used by name.
+    scenarios.push(Scenario {
+        name: PACKAGE,
+        what: "open a map package of the table and the join table",
+        cmds: vec![
+            format!(r#"layer.addData={{"path":{}}}"#, path(inputs::PACKAGE)),
+            r#"table.statistics={"layer":"rows","field":"f1"}"#.into(),
+            r#"table.remove={"table":"join"}"#.into(),
+        ],
+        save: false,
+    });
     scenarios
 }
 
@@ -244,14 +301,16 @@ fn write_tables(dir: &Path) -> Result<(), String> {
     }
     csv.push('\n');
     for row in 0..ROWS {
+        // A row in each part of a column whose numbers are all ones "set_null" looks for.
+        let coded = row % 2000 == 0;
         let x = -93.5 + rng.below(400_000) as f64 / 1e6;
         let y = 44.8 + rng.below(400_000) as f64 / 1e6;
         let _ = write!(csv, "{x:.6},{y:.6},{row}");
         for i in 0..FIELDS {
             let _ = match i % 3 {
                 0 => write!(csv, ",text {}", rng.below(1000)),
-                1 => write!(csv, ",{}", rng.below(1_000_000)),
-                _ => write!(csv, ",{:.3}", rng.below(10_000_000) as f64 / 1000.0),
+                1 => write!(csv, ",{}", if coded { SET_NULL } else { rng.below(1_000_000) }),
+                _ => write!(csv, ",{:.3}", if coded { SET_NULL as f64 } else { rng.below(10_000_000) as f64 / 1000.0 }),
             };
         }
         csv.push('\n');
@@ -263,6 +322,25 @@ fn write_tables(dir: &Path) -> Result<(), String> {
     }
     std::fs::write(dir.join("join.csv"), join).map_err(|e| format!("join.csv: {e}"))?;
     write_tiles(dir, &mut rng)
+}
+
+/// Writes `tall.geojson`, [`TALL_LINES`] lines of [`TALL_VERTICES`] vertices, each with a height,
+/// into `dir`; the scenario reads them from a FlatGeobuf, as the points.
+fn write_tall(dir: &Path) -> Result<(), String> {
+    let mut rng = Rng(2);
+    let mut text = String::from(r#"{"type":"FeatureCollection","features":["#);
+    for line in 0..TALL_LINES {
+        let start = if line == 0 { "" } else { "," };
+        let _ = write!(text, r#"{start}{{"type":"Feature","properties":{{"n":{line}}},"geometry":{{"type":"LineString","coordinates":["#);
+        let y = 44.8 + line as f64 / 1e4;
+        for vertex in 0..TALL_VERTICES {
+            let start = if vertex == 0 { "" } else { "," };
+            let _ = write!(text, "{start}[{:.4},{y:.4},{:.1}]", -93.5 + vertex as f64 / 1e4, rng.below(10_000) as f64 / 10.0);
+        }
+        text.push_str("]}}");
+    }
+    text.push_str("]}");
+    std::fs::write(dir.join("tall.geojson"), text).map_err(|e| format!("tall.geojson: {e}"))
 }
 
 /// Writes [`TILES`] LAS 1.2 tiles of [`TILE_POINTS`] points (format 0, in longitude/latitude) and
@@ -329,6 +407,8 @@ fn isolate(cmd: &mut Command, dir: &Path) -> Result<(), String> {
         cmd.env_remove(var);
     }
     cmd.env("RUSTGIS_MEMORY_BYTES", MEMORY.to_string());
+    // Packages unpack here, not into the folder the person named or their documents.
+    cmd.env("RUSTGIS_PACKAGES_DIR", dir.join("packages"));
     Ok(())
 }
 
@@ -345,6 +425,15 @@ fn peak_kib(cli: &Path, dir: &Path, s: &Scenario) -> Result<u64, String> {
     let saved = dir.join("saved.rgis");
     if s.name == "project_open_embedded" && !saved.exists() {
         return Err(format!("scenario {} opens {}, which the save scenario writes: run save before it", s.name, saved.display()));
+    }
+    // Measured again, the save finds its own earlier project, which `--save` refuses to replace.
+    if s.save && saved.exists() {
+        std::fs::remove_file(&saved).map_err(|e| format!("{}: {e}", saved.display()))?;
+    }
+    // A package unpacked before is reused, which would leave the unpack out of the peak.
+    let unpacked = dir.join("packages");
+    if s.name == PACKAGE && unpacked.exists() {
+        std::fs::remove_dir_all(&unpacked).map_err(|e| format!("{}: {e}", unpacked.display()))?;
     }
     peak_of(cli, dir, s.name, &s.cmds, s.save.then_some(saved.as_path()))
 }
@@ -413,6 +502,48 @@ pub(crate) fn measures(peaks: &[(&str, u64)]) -> Result<Vec<(String, f64)>, Stri
         out.push((GROWTH.into(), (more - full).max(0.0)));
     }
     Ok(out)
+}
+
+/// Measured values by name, in MiB.
+type Values = Vec<(String, f64)>;
+
+/// How many times a value over its limit is measured in all.
+const ROUNDS: usize = 3;
+
+/// The measured values over their limits, which are measured again before they fail.
+fn past_limit(measured: &[(String, f64)], limits: &[(String, f64)]) -> Vec<String> {
+    let over = |name: &str, value: f64| limits.iter().any(|(n, limit)| n == name && value > *limit);
+    measured.iter().filter(|(name, value)| over(name, *value)).map(|(name, _)| name.clone()).collect()
+}
+
+/// Whether the scenario named `scenario` is run again for the values `names`: those it gives, the
+/// load every other value subtracts, both edit runs the growth compares, and every scenario when
+/// the load itself is over its limit (since every added value subtracted that first load).
+fn runs_again(scenario: &str, names: &[String]) -> bool {
+    let load = names.iter().any(|n| n == LOAD);
+    let growth = names.iter().any(|n| n == GROWTH) && matches!(scenario, "edits_24" | "edits_32");
+    scenario == "load" || load || growth || names.contains(&key(scenario))
+}
+
+/// Puts in `measured`, for the values `names` (and every added value when the load itself is in
+/// `names`), the middle of each one's first reading and its `rounds`, and returns what to say of
+/// each.
+fn settle(measured: &mut [(String, f64)], names: &[String], rounds: &[Vec<(String, f64)>]) -> Vec<String> {
+    let load = names.iter().any(|n| n == LOAD);
+    let mut said = Vec::new();
+    for (name, value) in measured.iter_mut().filter(|(n, _)| names.contains(n) || (load && n != GROWTH)) {
+        let again = rounds.iter().filter_map(|round| round.iter().find(|(n, _)| n == name).map(|(_, v)| *v));
+        let mut values: Vec<f64> = std::iter::once(*value).chain(again).collect();
+        let all = values.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>().join(", ");
+        values.sort_by(f64::total_cmp);
+        *value = values.get(values.len() / 2).copied().unwrap_or(*value);
+        if names.contains(name) {
+            said.push(format!("{name}: over its limit at first, so measured {} times: {all} MiB; {value:.1} is checked", values.len()));
+        } else {
+            said.push(format!("{name}: measured {} times with {LOAD}: {all} MiB; {value:.1} is checked", values.len()));
+        }
+    }
+    said
 }
 
 /// Compares measured values with the limits: the failures, and the notes on limits that could
@@ -494,7 +625,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
         return Err("--formats only reports; it changes no limit".into());
     }
     let cli = match cli {
-        Some(c) => c,
+        Some(c) => resolve_cli(c, std::env::var_os("PATH").as_deref()),
         None => build_cli(root)?,
     };
     if formats {
@@ -506,24 +637,28 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
 
     let dir = std::env::temp_dir().join(format!("rustgis-memory-{}", std::process::id()));
     std::fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let result = measure(&cli, &dir);
+    let result = measure(&cli, &dir).and_then(|peaks| {
+        let (measured, said) = checked(&cli, &dir, &peaks, &limits)?;
+        Ok((peaks, measured, said))
+    });
     let _ = std::fs::remove_dir_all(&dir);
-    let peaks = result?;
+    let (peaks, measured, said) = result?;
 
     let named: Vec<(&str, u64)> = peaks.iter().map(|(s, kib)| (s.name, *kib)).collect();
-    let measured = measures(&named)?;
+    let first = measures(&named)?;
     let base = named.iter().find(|(n, _)| *n == "load").map_or(1.0, |(_, kib)| (*kib).max(1) as f64);
     let fmt = |v: Option<f64>| v.map_or("-".to_string(), |v| format!("{v:.1}"));
     let limit_of = |name: &str| limits.iter().find(|(n, _)| n == name).map(|(_, l)| *l);
     // The value checked is the added MiB, or the peak for the load; × load is for pull requests.
+    // The table holds the first reading of each; the lines after it say what was measured again.
     println!("{:<22} {:>8} {:>9} {:>7} {:>8}  what", "scenario", "peak MiB", "added MiB", "× load", "limit");
     for (s, kib) in &peaks {
-        let added = (s.name != "load").then(|| measured.iter().find(|(n, _)| *n == key(s.name)).map_or(0.0, |(_, v)| *v));
+        let added = (s.name != "load").then(|| first.iter().find(|(n, _)| *n == key(s.name)).map_or(0.0, |(_, v)| *v));
         let limit = limit_of(&key(s.name));
         let times = *kib as f64 / base;
         println!("{:<22} {:>8.1} {:>9} {:>7.2} {:>8}  {}", s.name, *kib as f64 / 1024.0, fmt(added), times, fmt(limit), s.what);
     }
-    if let Some((_, g)) = measured.iter().find(|(n, _)| n == GROWTH) {
+    if let Some((_, g)) = first.iter().find(|(n, _)| n == GROWTH) {
         println!(
             "{:<22} {:>8} {:>9.1} {:>7} {:>8}  the peak's growth from 24 to 32 edits",
             "edits_growth",
@@ -534,6 +669,9 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
         );
     }
 
+    for s in &said {
+        println!("memory: {s}");
+    }
     let (mut over, under) = compare(&measured, &limits);
     if update {
         let text = updated(&limits_text, &measured, &limits);
@@ -564,21 +702,29 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
 /// Under 100,000, past which a Shapefile, GeoPackage, FlatGeobuf or GeoJSON is read in place a view
 /// at a time instead of into memory (docs/user-guide/data-formats.md), which would measure no read.
 const NARROW_ROWS: usize = 90_000;
+/// Rows in the narrow table's File Geodatabase, which is read whole however large: 90,000 points
+/// take so little disk that the read's fixed cost would be most of their multiple.
+const GEODATABASE_NARROW_ROWS: usize = 900_000;
 /// How many times each read is measured: the highest peak counts, the lowest idle run.
 const REPEATS: usize = 3;
-/// The formats `--formats` writes and reads back, by extension (all written without GDAL).
-const FORMATS: [&str; 7] = ["csv", "geojson", "shp", "gpkg", "fgb", "parquet", "kml"];
+/// The formats `--formats` writes each table in and reads back, by extension: all written without
+/// GDAL, the File Geodatabase (`gdb`) by [`inputs::write_geodatabase`], the rest by the command
+/// line.
+const FORMATS: [&str; 8] = ["csv", "geojson", "shp", "gpkg", "fgb", "parquet", "kml", "gdb"];
+/// The pixels on a side of each GeoTIFF `--formats` reads: enough that the read's fixed cost is a
+/// small part of the multiple.
+const RASTER_SIDE: u32 = 8000;
 
-/// Writes `narrow.csv`: `NARROW_ROWS` points with a `key`.
-fn write_narrow(dir: &Path) -> Result<(), String> {
+/// Writes the narrow table `name` into `dir`: `rows` points with a `key`.
+fn write_narrow(dir: &Path, name: &str, rows: usize) -> Result<(), String> {
     let mut rng = Rng(2);
     let mut csv = String::from("x,y,key\n");
-    for row in 0..NARROW_ROWS {
+    for row in 0..rows {
         let x = -93.5 + rng.below(400_000) as f64 / 1e6;
         let y = 44.8 + rng.below(400_000) as f64 / 1e6;
         let _ = writeln!(csv, "{x:.6},{y:.6},{row}");
     }
-    std::fs::write(dir.join("narrow.csv"), csv).map_err(|e| format!("narrow.csv: {e}"))
+    std::fs::write(dir.join(name), csv).map_err(|e| format!("{name}: {e}"))
 }
 
 /// The bytes of the files in `folder`, which holds one dataset (a Shapefile's parts together).
@@ -616,8 +762,12 @@ fn read_formats(cli: &Path) -> Result<(), String> {
 
 fn read_formats_in(cli: &Path, dir: &Path) -> Result<(), String> {
     write_tables(dir)?;
-    write_narrow(dir)?;
-    // Idle: the process with nothing to do, the baseline each read's peak is over.
+    write_narrow(dir, "narrow.csv", NARROW_ROWS)?;
+    write_narrow(dir, "narrow-gdb.csv", GEODATABASE_NARROW_ROWS)?;
+    // Idle: the process with nothing to do, the baseline each read's peak is over. A first run of
+    // a program not yet in the page cache peaks some 9 MiB lower, which as the lowest would raise
+    // every multiple, so one run comes before those counted.
+    peak_of(cli, dir, "idle", &[], None)?;
     let mut idle = u64::MAX;
     for _ in 0..REPEATS {
         idle = idle.min(peak_of(cli, dir, "idle", &[], None)?);
@@ -625,13 +775,35 @@ fn read_formats_in(cli: &Path, dir: &Path) -> Result<(), String> {
     println!("idle process: {:.0} MiB (lowest of {REPEATS} runs); each read's highest of {REPEATS}", idle as f64 / 1024.0);
     println!("{:<8} {:<7} {:>9} {:>9} {:>8}", "shape", "format", "disk MiB", "peak MiB", "x disk");
     let mut highest: Vec<(&str, f64, usize)> = Vec::new();
+    // Reads `file` (of `disk` bytes) alone, says what it took and keeps its format's highest.
+    let mut read = |shape: &str, ext: &'static str, file: &Path, disk: u64| -> Result<(), String> {
+        let cmds = [format!(r#"layer.addData={{"path":{},"name":"t"}}"#, quoted(file))];
+        let mut peak = 0;
+        for _ in 0..REPEATS {
+            peak = peak.max(peak_of(cli, dir, "read", &cmds, None)?);
+        }
+        let multiple = read_multiple(peak, idle, disk);
+        println!("{shape:<8} {ext:<7} {:>9.1} {:>9.0} {multiple:>8.2}", disk as f64 / (1 << 20) as f64, peak as f64 / 1024.0);
+        match highest.iter_mut().find(|(e, _, _)| *e == ext) {
+            Some((_, h, n)) => {
+                *h = h.max(multiple);
+                *n += 1;
+            }
+            None => highest.push((ext, multiple, 1)),
+        }
+        Ok(())
+    };
     for (shape, stem) in [("wide", "rows"), ("narrow", "narrow")] {
-        let source = quoted(&dir.join(format!("{stem}.csv")));
+        let csv = dir.join(format!("{stem}.csv"));
+        let source = quoted(&csv);
         for ext in FORMATS {
             let folder = dir.join(format!("{stem}-{ext}"));
             std::fs::create_dir(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
             let file = folder.join(format!("t.{ext}"));
-            if ext != "csv" {
+            if ext == "gdb" {
+                let table = if shape == "narrow" { dir.join("narrow-gdb.csv") } else { csv.clone() };
+                inputs::write_geodatabase(&table, &file)?;
+            } else if ext != "csv" {
                 let mut write = Command::new(cli);
                 isolate(&mut write, dir)?;
                 let out = write
@@ -649,24 +821,20 @@ fn read_formats_in(cli: &Path, dir: &Path) -> Result<(), String> {
                     continue;
                 }
             } else {
-                std::fs::copy(dir.join(format!("{stem}.csv")), &file).map_err(|e| format!("{}: {e}", file.display()))?;
+                std::fs::copy(&csv, &file).map_err(|e| format!("{}: {e}", file.display()))?;
             }
-            let disk = folder_bytes(&folder)?;
-            let read = [format!(r#"layer.addData={{"path":{},"name":"t"}}"#, quoted(&file))];
-            let mut peak = 0;
-            for _ in 0..REPEATS {
-                peak = peak.max(peak_of(cli, dir, "read", &read, None)?);
-            }
-            let multiple = read_multiple(peak, idle, disk);
-            println!("{shape:<8} {ext:<7} {:>9.1} {:>9.0} {multiple:>8.2}", disk as f64 / (1 << 20) as f64, peak as f64 / 1024.0);
-            match highest.iter_mut().find(|(e, _, _)| *e == ext) {
-                Some((_, h, n)) => {
-                    *h = h.max(multiple);
-                    *n += 1;
-                }
-                None => highest.push((ext, multiple, 1)),
-            }
+            // A geodatabase is the files in its folder; every other dataset, those beside `file`.
+            let disk = folder_bytes(if ext == "gdb" { &file } else { &folder })?;
+            read(shape, ext, &file, disk)?;
         }
+    }
+    // Three bands of bytes, as imagery is, and one of floats, as an elevation grid is.
+    for (shape, bands, float) in [("byte", 3, false), ("float32", 1, true)] {
+        let folder = dir.join(format!("{shape}-tif"));
+        std::fs::create_dir(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        let file = folder.join("t.tif");
+        inputs::write_geotiff(&file, RASTER_SIDE, bands, float)?;
+        read(shape, "tif", &file, folder_bytes(&folder)?)?;
     }
     println!("highest of the two shapes, rounded up to 0.5 (tenths for read_tenths):");
     for (ext, multiple, shapes) in highest {
@@ -682,6 +850,7 @@ fn read_formats_in(cli: &Path, dir: &Path) -> Result<(), String> {
 /// Runs every scenario on freshly written tables.
 fn measure(cli: &Path, dir: &Path) -> Result<Vec<(Scenario, u64)>, String> {
     write_tables(dir)?;
+    write_tall(dir)?;
     let mut convert = Command::new(cli);
     isolate(&mut convert, dir)?;
     let out = convert
@@ -692,14 +861,27 @@ fn measure(cli: &Path, dir: &Path) -> Result<Vec<(Scenario, u64)>, String> {
         .arg(format!(r#"share.exportLayer={{"layer":"rows","path":{}}}"#, quoted(&dir.join("rows.fgb"))))
         .arg("--cmd")
         .arg(format!(r#"share.exportLayer={{"layer":"rows","path":{}}}"#, quoted(&dir.join("rows.zip"))))
+        .arg("--cmd")
+        .arg(format!(r#"layer.addData={{"path":{},"name":"tall","stream":false}}"#, quoted(&dir.join("tall.geojson"))))
+        .arg("--cmd")
+        .arg(format!(r#"share.exportLayer={{"layer":"tall","path":{}}}"#, quoted(&dir.join("tall.fgb"))))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .output()
         .map_err(|e| format!("{}: {e}", cli.display()))?;
     if !out.status.success() {
-        return Err(format!("writing rows.fgb and rows.zip failed ({}): {}", out.status, String::from_utf8_lossy(&out.stderr).trim()));
+        return Err(format!(
+            "writing rows.fgb, rows.zip and tall.fgb failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
     }
-    echo_notices("rows.fgb and rows.zip", &out.stderr);
+    echo_notices("rows.fgb, rows.zip and tall.fgb", &out.stderr);
+    inputs::write_package(dir)?;
+    // As before each later round ([`checked`]), so that their readings compare.
+    if let Err(e) = evict(cli) {
+        println!("memory: measuring with the program in the page cache: {e}");
+    }
     let mut out = Vec::new();
     for s in scenarios(dir) {
         let kib = peak_kib(cli, dir, &s)?;
@@ -708,9 +890,183 @@ fn measure(cli: &Path, dir: &Path) -> Result<Vec<(Scenario, u64)>, String> {
     Ok(out)
 }
 
+/// The values of `peaks` to check, those over their limits measured again ([`ROUNDS`] in all), and
+/// what to say of these.
+fn checked(cli: &Path, dir: &Path, peaks: &[(Scenario, u64)], limits: &[(String, f64)]) -> Result<(Values, Vec<String>), String> {
+    let named: Vec<(&str, u64)> = peaks.iter().map(|(s, kib)| (s.name, *kib)).collect();
+    let mut measured = measures(&named)?;
+    let names = past_limit(&measured, limits);
+    if names.is_empty() {
+        return Ok((measured, Vec::new()));
+    }
+    let mut rounds = Vec::new();
+    for _ in 1..ROUNDS {
+        // The load runs first in each round, the first one's too with the program's pages dropped
+        // from the page cache. With them all there its peak comes out some 3 MiB higher (115 to
+        // 116 MiB against 112 to 113), which would lower every value of the round. Where they
+        // can't be dropped the first readings are checked.
+        if let Err(e) = evict(cli) {
+            return Ok((measured, vec![format!("{}: over the limit and not measured again: {e}", names.join(", "))]));
+        }
+        let mut round = Vec::new();
+        for (s, _) in peaks.iter().filter(|(s, _)| runs_again(s.name, &names)) {
+            round.push((s.name, peak_kib(cli, dir, s)?));
+        }
+        rounds.push(measures(&round)?);
+    }
+    let said = settle(&mut measured, &names, &rounds);
+    Ok((measured, said))
+}
+
+/// Whether `meta` is a regular file the OS can execute.
+fn is_executable(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
+}
+
+/// Resolves a bare executable name (`--cli rustgis-cli`) against `path` once, so both execution
+/// and `dd`'s page-cache eviction open the same file. Paths with a directory component stay as
+/// given.
+fn resolve_cli(cli: PathBuf, path: Option<&std::ffi::OsStr>) -> PathBuf {
+    let mut parts = cli.components();
+    if !matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(_)), None)) {
+        return cli;
+    }
+    let Some(path) = path else { return cli };
+    std::env::split_paths(path)
+        .map(|dir| if dir.as_os_str().is_empty() { Path::new(".").join(&cli) } else { dir.join(&cli) })
+        .find(|candidate| std::fs::metadata(candidate).is_ok_and(|m| is_executable(&m)))
+        .unwrap_or(cli)
+}
+
+/// GNU `dd`, as [`peak_of`] runs GNU time: by its own path.
+const DD: &str = "/usr/bin/dd";
+
+/// Drops `file` from the page cache, through GNU `dd`, which needs no rights for it.
+/// A file system kept in memory (tmpfs) keeps its pages, the same before every round.
+fn evict(file: &Path) -> Result<(), String> {
+    let mut from = std::ffi::OsString::from("if=");
+    from.push(file);
+    let out = Command::new(DD).arg(from).args(["iflag=nocache", "count=0"]).output().map_err(|e| format!("{DD}: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!("{DD} (GNU coreutils is needed): {}", String::from_utf8_lossy(&out.stderr).trim()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_value_over_its_limit_is_judged_by_the_middle_of_three_rounds() {
+        let v = |vpc: f64, growth: f64| vec![(LOAD.to_string(), 108.0), ("vpc_added_mib".to_string(), vpc), (GROWTH.to_string(), growth)];
+        let limits = [(LOAD.to_string(), 125.0), ("vpc_added_mib".to_string(), 65.0), (GROWTH.to_string(), 10.0)];
+        // One high reading of a build that holds no more: what CI measured, 65.2 among 56 to 63.
+        let mut measured = v(65.2, 0.1);
+        let names = past_limit(&measured, &limits);
+        assert_eq!(names, ["vpc_added_mib"]);
+        let said = settle(&mut measured, &names, &[v(57.0, 40.0), v(58.8, 40.0)]);
+        assert_eq!(measured, v(58.8, 0.1), "a value within its limit keeps its first reading");
+        assert_eq!(said, ["vpc_added_mib: over its limit at first, so measured 3 times: 65.2, 57.0, 58.8 MiB; 58.8 is checked"]);
+        assert!(compare(&measured, &limits).0.is_empty());
+        // One that holds more fails still, though one reading comes out under the limit.
+        let mut measured = v(70.0, 0.1);
+        settle(&mut measured, &names, &[v(64.0, 0.1), v(69.0, 0.1)]);
+        let (over, _) = compare(&measured, &limits);
+        assert_eq!(over, ["vpc_added_mib: 69.0 MiB, over its limit of 65.0 MiB by 4.0 MiB"]);
+    }
+
+    #[test]
+    fn a_round_runs_the_load_and_what_its_values_need() {
+        let ran = |names: &[&str]| -> Vec<&str> {
+            let names: Vec<String> = names.iter().map(ToString::to_string).collect();
+            scenarios(Path::new("/x")).iter().map(|s| s.name).filter(|s| runs_again(s, &names)).collect()
+        };
+        assert_eq!(ran(&["vpc_added_mib"]), ["load", "vpc"]);
+        assert_eq!(ran(&[GROWTH]), ["load", "edits_24", "edits_32"]);
+        let all: Vec<&str> = scenarios(Path::new("/x")).iter().map(|s| s.name).collect();
+        assert_eq!(ran(&[LOAD]), all);
+    }
+
+    #[test]
+    fn remeasuring_load_also_settles_added_values() {
+        let v = |load: f64, vpc: f64, growth: f64| {
+            vec![(LOAD.to_string(), load), ("vpc_added_mib".to_string(), vpc), (GROWTH.to_string(), growth)]
+        };
+        let limits = [(LOAD.to_string(), 125.0), ("vpc_added_mib".to_string(), 65.0), (GROWTH.to_string(), 10.0)];
+        // A high first load reading lowers every added value computed against it; rerunning load
+        // alone would let a real regression in vpc_added_mib pass once load settles down.
+        let mut measured = v(126.0, 55.0, 0.1);
+        let names = past_limit(&measured, &limits);
+        assert_eq!(names, [LOAD]);
+        let said = settle(&mut measured, &names, &[v(110.0, 71.0, 40.0), v(110.0, 71.0, 40.0)]);
+        assert_eq!(measured, v(110.0, 71.0, 0.1), "added values settle with load; edits_growth_mib keeps its first reading");
+        assert_eq!(
+            said,
+            [
+                "load_mib: over its limit at first, so measured 3 times: 126.0, 110.0, 110.0 MiB; 110.0 is checked",
+                "vpc_added_mib: measured 3 times with load_mib: 55.0, 71.0, 71.0 MiB; 71.0 is checked",
+            ]
+        );
+        let (over, _) = compare(&measured, &limits);
+        assert_eq!(over, ["vpc_added_mib: 71.0 MiB, over its limit of 65.0 MiB by 6.0 MiB"]);
+    }
+
+    #[test]
+    fn a_bare_cli_name_is_resolved_against_path() {
+        let dir = std::env::temp_dir().join(format!("rustgis-memory-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir_entry = dir.join("dir_entry");
+        let nonexec = dir.join("nonexec");
+        let exec = dir.join("exec");
+        std::fs::create_dir_all(dir_entry.join("tool")).unwrap();
+        std::fs::create_dir_all(&nonexec).unwrap();
+        std::fs::create_dir_all(&exec).unwrap();
+        std::fs::write(nonexec.join("tool"), b"nope").unwrap();
+        let target = exec.join("tool");
+        std::fs::write(&target, b"ok").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(nonexec.join("tool"), std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(unix)]
+        let search = std::env::join_paths([&dir_entry, &nonexec, &exec]).unwrap();
+        #[cfg(not(unix))]
+        let search = std::env::join_paths([&dir_entry, &exec]).unwrap();
+
+        assert_eq!(resolve_cli(PathBuf::from("tool"), Some(search.as_os_str())), target);
+        assert_eq!(resolve_cli(PathBuf::from("./tool"), Some(search.as_os_str())), PathBuf::from("./tool"));
+        assert_eq!(resolve_cli(PathBuf::from("sub/tool"), Some(search.as_os_str())), PathBuf::from("sub/tool"));
+        assert_eq!(resolve_cli(PathBuf::from("missing"), Some(search.as_os_str())), PathBuf::from("missing"));
+        assert_eq!(resolve_cli(PathBuf::from("tool"), None), PathBuf::from("tool"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A package is opened by a scenario of its own, so CI sees what unpacking and reading one
+    /// holds (#5088). Each dataset is then used by name, so one that didn't load fails the run
+    /// rather than leaving it to measure less.
+    #[test]
+    fn a_scenario_opens_a_package() {
+        let all = scenarios(Path::new("/x"));
+        let package = all.iter().find(|s| s.name == "package");
+        let cmds = package.map(|s| s.cmds.as_slice()).unwrap_or_default();
+        assert!(cmds.first().is_some_and(|c| c.starts_with("layer.addData=") && c.contains(".mpkx")), "no scenario opens a package");
+        // The join table has no coordinates, so it is a standalone table: named by `"table"`.
+        for used in [r#""layer":"rows""#, r#""table":"join""#] {
+            assert!(cmds.iter().skip(1).any(|c| c.contains(used)), "nothing needs {used} to have loaded: {cmds:?}");
+        }
+    }
 
     #[test]
     fn the_committed_limits_cover_every_scenario() {

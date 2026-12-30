@@ -1,6 +1,8 @@
 //! The Layout view's page: drawn, with what is said of it worked out alongside, so whoever draws
 //! it only has to show it and say it (#3253).
 
+use std::borrow::Cow;
+
 use rustgis_map::Map;
 use rustgis_map::layout::Layout;
 use rustgis_render::ShadowsSaid;
@@ -21,10 +23,23 @@ pub struct PageMaps {
 }
 
 impl PageMaps {
+    /// The maps of `copy`, a copy of the session made when it was at `made`
+    /// ([`Session::opened`] and [`Session::revision`]), whose shared rows `retained` counts.
+    pub(crate) fn of_copy(mut copy: Session, made: (u64, u64), retained: ReadRows) -> PageMaps {
+        PageMaps { maps: std::mem::take(&mut copy.project.maps), made, _retained: retained }
+    }
+
     /// The copy's maps, for the page to draw on. What the reads on them note goes back with
     /// [`Session::land_noted`].
     pub fn maps_mut(&mut self) -> &mut [Map] {
         &mut self.maps
+    }
+
+    /// `layout` as its page is drawn, and the copy's maps to draw it on: a frame that follows a map
+    /// theme shows what the theme records ([`Layout::with_themes`]).
+    pub fn for_page<'l>(&mut self, layout: &'l Layout) -> (Cow<'l, Layout>, &mut [Map]) {
+        let page = layout.with_themes(&mut self.maps).map_or(Cow::Borrowed(layout), Cow::Owned);
+        (page, &mut self.maps)
     }
 
     /// Whether a layer's rows are read in place (a streamed vector source): drawing the copy
@@ -43,13 +58,7 @@ impl Session {
     /// stays with the session.
     pub fn page_maps(&self) -> PageMaps {
         let retained = self.undo_memory.readers().retain(crate::undo_memory::allocations(&self.project));
-        let mut maps = self.project.maps.clone();
-        for m in &mut maps {
-            m.detach_reads();
-            for source in m.layers.iter_mut().filter_map(|l| l.source.as_mut()) {
-                source.leave_unsaid();
-            }
-        }
+        let maps = self.project.maps.iter().map(Map::page_copy).collect();
         PageMaps { maps, made: (self.opened, self.revision), _retained: retained }
     }
 
@@ -72,18 +81,49 @@ impl Session {
         if copy.made != (self.opened, self.revision) {
             return;
         }
-        self.take_noted(copy.maps.iter_mut().flat_map(|m| &mut m.layers));
-        for layer in copy.maps.iter().flat_map(|m| &m.layers) {
+        self.take_drawn(&mut copy.maps);
+        // Then what the copy's reads noted, now the layers hold it.
+        self.notice_landed_pixels();
+        // And the places its drawing couldn't give.
+        self.say_unplaced();
+    }
+
+    /// Takes what drawing `copies` of the project's maps noted in their layers' sources, and the
+    /// geometry it projected, to the live layers.
+    fn take_drawn(&mut self, copies: &mut [Map]) {
+        self.take_noted(copies.iter_mut().flat_map(|m| &mut m.layers));
+        for layer in copies.iter().flat_map(|m| &m.layers) {
             let instance = layer.instance_id();
             let live = self.project.maps.iter_mut().flat_map(|m| &mut m.layers).find(|l| l.instance_id() == instance);
             if let Some(live) = live {
                 live.adopt_cache(layer);
             }
         }
-        // Then what the copy's reads noted, now the layers hold it.
-        self.notice_landed_pixels();
-        // And the places its drawing couldn't give.
-        self.say_unplaced();
+    }
+
+    /// Runs `draw` on `layout` as its page is drawn and on the project's maps, with those its
+    /// frames' map themes show among them ([`Layout::with_themes`]): for a page drawn, or checked,
+    /// here rather than on a copy ([`PageMaps::for_page`]). The project's maps are its own again
+    /// after it, whatever became of it.
+    pub fn on_page<R>(&mut self, layout: &Layout, draw: impl FnOnce(&Layout, &mut [Map]) -> R) -> R {
+        let themed = Themed { own: self.project.maps.len(), layouts: Vec::new(), s: self };
+        let page = layout.with_themes(&mut themed.s.project.maps);
+        draw(page.as_ref().unwrap_or(layout), &mut themed.s.project.maps)
+    }
+
+    /// [`Session::on_page`] for what draws the project's layouts `drawn` from the session: while
+    /// `draw` runs, those are as their pages are drawn. Any change `draw` makes to them goes.
+    pub fn on_pages<R>(&mut self, drawn: &[usize], draw: impl FnOnce(&mut Session) -> R) -> R {
+        let mut themed = Themed { own: self.project.maps.len(), layouts: Vec::new(), s: self };
+        for &li in drawn {
+            let project = &mut themed.s.project;
+            if let Some(layout) = project.layouts.get_mut(li)
+                && let Some(page) = layout.with_themes(&mut project.maps)
+            {
+                themed.layouts.push((li, std::mem::replace(layout, page)));
+            }
+        }
+        draw(themed.s)
     }
 
     /// Takes what the reads of `layers`, drawn on a copy of their map, noted in their sources to the
@@ -109,6 +149,29 @@ impl Session {
     }
 }
 
+/// A session whose maps end with copies showing map themes, for a page being drawn. Dropped, by a
+/// bug in the drawing too, it takes them away and puts the project's layouts back.
+struct Themed<'s> {
+    s: &'s mut Session,
+    /// How many maps are the project's own.
+    own: usize,
+    /// The layouts replaced, as they were.
+    layouts: Vec<(usize, Layout)>,
+}
+
+impl Drop for Themed<'_> {
+    fn drop(&mut self) {
+        let project = &mut self.s.project;
+        for (li, layout) in self.layouts.drain(..) {
+            if let Some(page) = project.layouts.get_mut(li) {
+                *page = layout;
+            }
+        }
+        let mut copies = project.maps.split_off(self.own.min(project.maps.len()));
+        self.s.take_drawn(&mut copies);
+    }
+}
+
 /// A page drawn for the Layout view.
 pub struct ViewPage {
     pub pixmap: tiny_skia::Pixmap,
@@ -123,11 +186,11 @@ pub struct ViewPage {
     /// What is said of those texts; none when no text is cut off.
     pub text_note: Option<String>,
     /// The section lines its frames don't draw.
-    pub section_note: Option<String>,
+    pub section_note: Option<rustgis_data::loss::Note>,
     /// The pictures drawn as a grey box, when asked for.
     pub pictures: Option<Vec<rustgis_data::loss::Note>>,
     /// The profiles it doesn't draw, or draws from fewer samples than cells or with gaps.
-    pub profiles: Vec<String>,
+    pub profiles: Vec<rustgis_data::loss::Note>,
 }
 
 /// A page that couldn't be drawn: why, and its texts, which are looked at all the same.

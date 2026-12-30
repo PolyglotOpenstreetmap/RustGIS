@@ -40,7 +40,8 @@ A layer is held in WGS 84 longitude/latitude when:
 
 A project can have a coordinate system of its own. New empty layers from **Layer Templates**, and
 the results of tools that work in longitude/latitude, are then held in it instead, and exports of a
-layer with no system of its own write in it ([Maps](maps.md#the-projects-coordinate-system)).
+layer with no system of its own use it for x and y, not to assign a vertical system to the layer's
+heights ([Maps](maps.md#the-projects-coordinate-system)).
 
 [Define Projection](data-formats.md#define-projection) keeps a layer's coordinate numbers and
 changes the system they are read in, so the layer moves to where those numbers belong.
@@ -199,16 +200,45 @@ tool's rule.
 
 These are known limits. Where RustGIS can tell one applies, it says so:
 
-- **Heights and measures.** Z and M values of vector coordinates are dropped on import
-  ([`dropped.zm`](loss-codes.md#dropped.zm)); city models keep heights as fields. There are no
-  vertical or compound coordinate systems yet (a compound system is read by its horizontal part),
-  so heights that are kept carry no vertical datum. A Shapefile or raster `.prj`, a GDAL
-  `.aux.xml`, a GeoPackage, FlatGeobuf, File Geodatabase, PDF, LAS or LAZ WKT record, or Zarr
-  store whose coordinate system gives heights says their vertical system isn't kept
-  ([`dropped.vertical-crs`](loss-codes.md#dropped.vertical-crs)), on another body than the Earth
-  too, where a vertical system written after the body's own (`…],VERTCS[…]`, as Esri writes it)
-  is refused instead, with the reason. Other readers don't say it yet, such as a GeoTIFF or LAS
+- **Heights and measures.** A GeoPackage, Shapefile, FlatGeobuf, GeoParquet, File Geodatabase,
+  PostGIS or SQL Server table, ArcGIS layer, GML, CSV or workbook WKT column, or source read
+  through GDAL or DuckDB can keep Z and M ([`dropped.zm`](loss-codes.md#dropped.zm)). A File
+  Geodatabase's multipatches hold heights in fields and lose measures. SQL Server loses the
+  values of curves and geographies larger than a hemisphere. GDAL loses the measures and some
+  heights of [layers with curves](data-formats.md). GeoJSON, TopoJSON and KML keep vertex
+  heights. GML boxes and envelopes become flat rings and report the loss of their ordinates.
+  LandXML, supported DXF entities and city-model lines keep vertex heights. City-model footprints
+  keep their height ranges as fields. A compound system places data by its horizontal part.
+  Layer Properties › Source shows whether none, some or all of a layer's features have heights
+  and measures. Features without a geometry aren't counted, and a layer read in place answers for
+  the features loaded.
+- **Vertical systems.** A layer read from a format whose heights are kept (above) records the
+  vertical system its file gives them in: in a GeoPackage's, FlatGeobuf's or GeoParquet's system, in
+  a Shapefile's `.prj` or a File Geodatabase's definition (a compound system, or after its own,
+  `,VERTCS[…]`), in an ArcGIS layer's description (not when it is read in GeoJSON, which says so),
+  or by a compound EPSG code. Heights without one are recorded as in an unknown one. It is only
+  recorded: changing the horizontal system or exporting never converts them. Exports to GeoPackage,
+  FlatGeobuf and GeoParquet write it beside the horizontal system, as one compound system: EPSG's
+  when it has one for the two (`EPSG:7415` for RD New with NAP heights), otherwise a compound
+  definition without a code (GeoParquet still needs an EPSG code for the horizontal system). An
+  export to GeoJSON, a Shapefile or a PostGIS table can't, and says so, unless the Shapefile's
+  coordinate system or the table's own SRID is a compound one that gives it. So does any export when
+  the system exported to names another vertical one. A vertical system EPSG doesn't have can't be
+  recorded, and other readers don't keep theirs: a raster `.prj`, a GDAL `.aux.xml`, a raster
+  GeoPackage, a File Geodatabase layer without heights, PDF, LAS or LAZ WKT record, or a Zarr store.
+  Each says so ([`dropped.vertical-crs`](loss-codes.md#dropped.vertical-crs)), on another body than
+  the Earth too, where a vertical system written after the body's own (`…],VERTCS[…]`, as Esri
+  writes it) is refused instead, with the reason. Some don't say it yet, such as a GeoTIFF or LAS
   vertical GeoKey, imported QGIS projects and a tool's coordinate system given as WKT.
+- **Heights above the ellipsoid**, as GPS gives them, are recorded for a layer in a geographic 3D
+  system (`EPSG:4979` for WGS 84), and for a Shapefile whose `.prj` gives them on its own datum
+  (`,VERTCS["WGS_1984",DATUM[…]…]`). They are converted with the coordinates when the layer goes to
+  another datum, where they can differ by tens of metres, or refused, with the reason, when RustGIS
+  has no transformation between the two. In a 3D system it can't convert to WGS 84, such as
+  CGCS2000 (`EPSG:4480`) or IGS20 (`EPSG:10177`), nothing is recorded and heights keep their numbers.
+  Nor is it for a layer that a project saved with 0.13.0 has: add its file again to record it.
+  Those of an ArcGIS layer, in feet, or on another datum than the coordinates are recorded as in an
+  unknown system, which is said ([`dropped.vertical-crs`](loss-codes.md#dropped.vertical-crs)).
 - **Coordinate epochs.** In a system that moves with the ground (ITRF, a WGS 84 realisation), the
   date the coordinates are valid at isn't kept, so positions are read as if the system didn't
   change over time. GeoParquet and GeoPackage files that give an epoch say so

@@ -158,6 +158,44 @@ pub(crate) fn write_polygons<S: Serializer>(v: &[Vec<Vec<Coord>>], s: S) -> Resu
     v.serialize(s)
 }
 
+/// [`write_parts`] of parts given as runs of coordinates (a column chunk's, read in place):
+/// counted and written to the byte as the parts' vectors would be.
+pub(crate) fn write_runs<'a, S: Serializer>(runs: impl ExactSizeIterator<Item = &'a [Coord]> + Clone, s: S) -> Result<S::Ok, S::Error> {
+    if limited() && !take(runs_bytes(runs.clone())) {
+        return Err(S::Error::custom("the geometry takes too much memory"));
+    }
+    s.collect_seq(runs)
+}
+
+/// [`write_polygons`] of polygons given as runs of coordinates, as [`write_runs`] writes parts.
+pub(crate) fn write_polygon_runs<'a, S, R>(polygons: impl ExactSizeIterator<Item = R> + Clone, s: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+    R: ExactSizeIterator<Item = &'a [Coord]> + Clone,
+{
+    if limited() {
+        let bytes =
+            polygons.clone().fold(list_bytes::<Vec<Vec<Coord>>>(polygons.len()), |acc, rings| acc.saturating_add(runs_bytes(rings)));
+        if !take(bytes) {
+            return Err(S::Error::custom("the geometry takes too much memory"));
+        }
+    }
+    /// One polygon's rings, written as a list of lists.
+    struct Rings<R>(R);
+    impl<'a, R: ExactSizeIterator<Item = &'a [Coord]> + Clone> Serialize for Rings<R> {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            s.collect_seq(self.0.clone())
+        }
+    }
+    s.collect_seq(polygons.map(Rings))
+}
+
+/// What the vectors of `runs` take as read: the list of them and each run's.
+fn runs_bytes<'a>(runs: impl ExactSizeIterator<Item = &'a [Coord]>) -> usize {
+    let n = runs.len();
+    runs.fold(list_bytes::<Vec<Coord>>(n), |acc, run| acc.saturating_add(list_bytes::<Coord>(run.len())))
+}
+
 /// A height or a measure as saved: a number, or `null` for a vertex that has none (NaN, which
 /// JSON has no number for).
 #[derive(Clone, Copy)]
@@ -227,7 +265,7 @@ mod tests {
         assert_eq!(within(geometry, || read(&flat).is_ok()), Ok(true));
         assert!(matches!(within(geometry + lists - 1, || read(&tall).is_err()), Err(TooMuch)));
         let features = within(geometry + lists, || read(&tall).unwrap()).unwrap();
-        assert_eq!(features.zm(0).and_then(crate::Zm::z).map(<[f64]>::len), Some(64));
+        assert_eq!(features.zm(0).as_deref().and_then(crate::Zm::z).map(<[f64]>::len), Some(64));
         assert!(within(geometry + lists, || serde_json::to_string(&features).unwrap()).is_ok());
         assert!(matches!(within(geometry + lists - 1, || serde_json::to_string(&features).is_err()), Err(TooMuch)));
     }

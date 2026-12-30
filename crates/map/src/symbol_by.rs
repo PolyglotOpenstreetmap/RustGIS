@@ -4,7 +4,7 @@
 //! `scale_linear(…)`). The text is stored; it is compiled against the layer's fields once per
 //! drawing ([`Layer::styler`]), so a project never holds a parsed tree.
 
-use crate::fills::FillLayer;
+use crate::fills::{FillLayer, counted_if_read, kept_or_unread};
 use crate::symbology::{LineStroke, Symbol};
 use crate::{Layer, Rgba};
 use rustgis_data::query::{self, Env, Expr};
@@ -150,12 +150,13 @@ impl SizeBy {
                 strokes: if self.width(v) == 0.0 {
                     vec![LineStroke { color: Some(Rgba([0, 0, 0, 0])), width: Some(0.0), markers: None, ..Default::default() }]
                 } else {
-                    strokes.iter().map(|st| if grey { LineStroke { color: None, ..*st } } else { *st }).collect()
+                    strokes.iter().map(|st| if grey { LineStroke { color: None, gradient: None, ..*st } } else { *st }).collect()
                 },
                 fills: Vec::new(),
                 fallback: false,
                 count: None,
                 sized: true,
+                numbers_from: Some(self.field.len() + 1),
             })
             .collect()
     }
@@ -188,6 +189,7 @@ impl SizeBy {
                     fallback: false,
                     count: None,
                     sized: true,
+                    numbers_from: Some(self.field.len() + 1),
                 }
             })
             .collect()
@@ -266,8 +268,10 @@ pub fn de_size_by<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<SizeB
 /// Reads one expression leniently: text up to [`query::MAX_LEN`], blank or anything else none.
 fn de_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     Ok(match serde_json::Value::deserialize(d)? {
-        serde_json::Value::String(s) if !s.trim().is_empty() && s.chars().count() <= query::MAX_LEN => Some(s),
-        _ => None,
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) if s.trim().is_empty() => None,
+        serde_json::Value::String(s) if s.chars().count() <= query::MAX_LEN => Some(s),
+        _ => kept_or_unread(true, None),
     })
 }
 
@@ -275,7 +279,8 @@ fn de_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::
 /// the layer still reads.
 pub fn de_symbol_by<'de, D: serde::Deserializer<'de>>(d: D) -> Result<SymbolBy, D::Error> {
     let v = serde_json::Value::deserialize(d)?;
-    Ok(serde_json::from_value(v).unwrap_or_default())
+    let given = !v.is_null();
+    Ok(kept_or_unread(given, counted_if_read(|| serde_json::from_value(v)).ok()).unwrap_or_default())
 }
 
 /// A layer's expressions compiled against its fields for one drawing.
@@ -856,6 +861,7 @@ mod tests {
             keep_order: false,
             off: Default::default(),
             other_off: false,
+            heading: None,
         };
         let by = SizeBy { field: "pop".into(), min: 0.0, max: 4e6, min_size: 2.0, max_size: 22.0, scaling: SizeScaling::Radius };
         l.size_by = Some(by.clone());
@@ -1017,9 +1023,10 @@ mod tests {
         let shown: Vec<_> = rows.iter().map(|e| (e.label.as_str(), e.symbol.stroke_width, e.symbol.stroke)).collect();
         assert_eq!(shown, [("order 1", 0.5, base.stroke), ("order 3", 2.5, base.stroke), ("order 5", 4.5, base.stroke)]);
         assert!(rows.iter().all(|e| e.sized && e.strokes == strokes));
-        let red = LineStroke { color: Some(Rgba::rgb(200, 0, 0)), ..strokes[0] };
+        let gradient = Some(crate::LineGradient { from: Rgba::rgb(200, 0, 0), to: base.stroke });
+        let red = LineStroke { color: Some(Rgba::rgb(200, 0, 0)), gradient, ..strokes[0] };
         let grey = by.width_legend(base, &[red], true);
-        assert!(grey.iter().all(|e| e.symbol.stroke == crate::symbology::OTHER_FILL && e.strokes[0].color.is_none()), "strokes grey too");
+        assert!(grey.iter().all(|e| e.symbol.stroke == crate::symbology::OTHER_FILL && e.strokes == strokes), "strokes grey too");
         // A row drawn zero wide draws no strokes either, as the map's line.
         let zero = SizeBy { min_size: 0.0, ..by.clone() }.width_legend(base, &strokes, false);
         assert_eq!(zero.iter().map(|e| e.strokes.len()).collect::<Vec<_>>(), [1, 1, 1]);

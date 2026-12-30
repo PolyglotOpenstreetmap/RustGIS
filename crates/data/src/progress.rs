@@ -20,6 +20,8 @@ pub trait Probe: Send + Sync {
     fn begin(&self, total: u64);
     /// Counts `n` more items of the step done.
     fn advance(&self, n: u64);
+    /// Starts a step with nothing to count, such as waiting for a server's work, called `name`.
+    fn wait(&self, _name: &'static str) {}
 }
 
 thread_local! {
@@ -67,9 +69,45 @@ pub fn also_stop_when(stop: Arc<std::sync::atomic::AtomicBool>) -> Installed {
                 p.advance(n);
             }
         }
+        fn wait(&self, name: &'static str) {
+            if let Some(p) = &self.0 {
+                p.wait(name);
+            }
+        }
     }
     let before = CURRENT.with(|c| c.borrow().clone());
     install(Some(Arc::new(Either(before, stop))))
+}
+
+/// Makes the run on this thread stop also once `outer`, the probe of the run that started it, is
+/// cancelled, its own progress counted as before, until the guard is dropped.
+pub fn also_stop_with(outer: Option<Arc<dyn Probe>>) -> Installed {
+    struct Within(Option<Arc<dyn Probe>>, Arc<dyn Probe>);
+    impl Probe for Within {
+        fn cancelled(&self) -> bool {
+            self.1.cancelled() || self.0.as_ref().is_some_and(|p| p.cancelled())
+        }
+        fn begin(&self, total: u64) {
+            if let Some(p) = &self.0 {
+                p.begin(total);
+            }
+        }
+        fn advance(&self, n: u64) {
+            if let Some(p) = &self.0 {
+                p.advance(n);
+            }
+        }
+        fn wait(&self, name: &'static str) {
+            if let Some(p) = &self.0 {
+                p.wait(name);
+            }
+        }
+    }
+    let own = current();
+    install(match outer {
+        Some(outer) => Some(Arc::new(Within(own, outer))),
+        None => own,
+    })
 }
 
 /// Starts counting a step of `total` items for the progress.
@@ -77,6 +115,16 @@ pub fn begin(total: usize) {
     CURRENT.with(|c| {
         if let Some(p) = c.borrow().as_ref() {
             p.begin(total as u64);
+        }
+    });
+}
+
+/// Starts a step with nothing to count, called `name` for the user (in English): the count before
+/// it is over.
+pub fn wait(name: &'static str) {
+    CURRENT.with(|c| {
+        if let Some(p) = c.borrow().as_ref() {
+            p.wait(name);
         }
     });
 }

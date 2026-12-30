@@ -42,6 +42,17 @@ fn answer(a: &mut Agent, allow: bool, always: bool, s: &mut Session) -> Step {
     a.decide(&asked, allow, always, s).expect("the approval shown is the one waiting")
 }
 
+/// `step`, with the work it leaves for a thread (an export's file) done here and landed.
+fn landed(a: &mut Agent, mut step: Step, s: &mut Session) -> Step {
+    while step == Step::Read
+        && let Some(ahead) = a.take_read()
+    {
+        let read = ahead.run(&rustgis_engine::analysis::control::Control::new());
+        step = a.finish_read(a.generation(), read, s);
+    }
+    step
+}
+
 /// Deterministic provider defaults with a synthetic key and private routing enabled.
 fn cfg(provider: &str) -> Config {
     let p = preset(provider).unwrap_or(&PRESETS[0]);
@@ -1584,7 +1595,8 @@ fn always_allow_is_per_command_and_never_for_reserved_actions() {
     assert!(a.pending(&s).is_some_and(|p| p.2));
     // Allowing the export for the conversation allows that file only: the next export (another
     // file) asks again, and so do the tiles.
-    assert_eq!(answer(&mut a, true, true, &mut s), Step::Confirm);
+    let step = answer(&mut a, true, true, &mut s);
+    assert_eq!(landed(&mut a, step, &mut s), Step::Confirm);
     assert!(a.pending(&s).is_some_and(|p| p.0.starts_with("share.exportLayer") && p.2));
     assert_eq!(answer(&mut a, false, false, &mut s), Step::Confirm);
     assert!(a.pending(&s).is_some_and(|p| p.0.starts_with("map.addTiles")));
@@ -1984,6 +1996,32 @@ fn mcp_snapshot_draws_offscreen_and_saves_with_access() {
     assert!(tools::gate(&s, &call).is_some_and(|w| w.contains("writes a file")));
     let plain = ToolCall { id: String::new(), name: "snapshot".into(), args: json!({}) };
     assert!(tools::gate(&s, &plain).is_none());
+}
+
+/// An offscreen `snapshot` carries what its render said, and a render that says nothing adds
+/// nothing.
+#[test]
+fn mcp_snapshot_gives_what_the_render_said() {
+    use rustgis_engine::map::{LineStroke, symbology::Dash};
+    let mut s = sample();
+    s.view_size = (1000.0, 500.0);
+    let meta = |s: &mut Session| -> Value {
+        let r = rpc(&mcp::Server::default(), s, "tools/call", json!({"name": "snapshot", "arguments": {"max_width": 400}}));
+        serde_json::from_str(r["content"][1]["text"].as_str().unwrap()).unwrap()
+    };
+    let clean = meta(&mut s);
+    assert!(clean["notices"].is_null() && clean["losses"].is_null(), "{clean}");
+    // Dashes under a pixel a round are drawn solid, which the render says.
+    let id = s.map().layer_by_name("Rivers").unwrap().id;
+    let stroke = LineStroke { dash: Dash::new(&[0.2, 0.2]), ..Default::default() };
+    s.map_mut().layer_mut(id).unwrap().line_strokes = vec![stroke];
+    let said = meta(&mut s);
+    assert!(said["notices"].as_array().is_some_and(|n| n.iter().any(|t| t.as_str().is_some_and(|t| t.contains("Rivers")))), "{said}");
+    assert_eq!(said["losses"], json!([]), "{said}");
+    // A credit the picture's credit line can't hold is a loss, given with its code.
+    s.map_mut().layer_mut(id).unwrap().credit = Some("x".repeat(rustgis_engine::map::MAX_CREDIT + 1));
+    let lost = meta(&mut s);
+    assert!(lost["losses"].as_array().is_some_and(|l| l.iter().any(|l| l["code"] == "dropped.copyright")), "{lost}");
 }
 
 /// Image adapters share map-render source reach and exact private routes with command exports.
@@ -2485,6 +2523,14 @@ fn view_map_draws_a_layout_page_and_a_closer_look_at_it() {
     s.run("layout.addElement", &text).unwrap();
     let (_, caption) = look(&server, &mut s, json!({"layout": "Page", "width": 300})).unwrap();
     assert!(caption.contains("Drawing it said:") && caption.contains("cut off"), "{caption}");
+    // A program has it apart, beside the losses; a model's reply is as before.
+    let args = json!({"layout": "Page", "width": 300});
+    let r = rpc(&server, &mut s, "tools/call", json!({"name": "view_map", "arguments": args, "_meta": {"rustgis/program": true}}));
+    let said = &r["structuredContent"];
+    assert!(said["notices"][0].as_str().is_some_and(|t| t.contains("cut off")), "{said}");
+    assert_eq!(said["losses"], json!([]), "a cut text isn't a loss");
+    let r = rpc(&server, &mut s, "tools/call", json!({"name": "view_map", "arguments": args}));
+    assert!(r.get("structuredContent").is_none());
     // A region says it of the texts in it alone.
     let (_, caption) = look(&server, &mut s, json!({"layout": "Page", "region": [180, 10, 30, 40]})).unwrap();
     assert!(caption.contains("cut off"), "{caption}");
@@ -6159,6 +6205,44 @@ fn list_layers_includes_web_tile_layers() {
     assert!(ctx.contains("characters in all)\" (index ") && ctx.contains("raster, overlay, over \"Cities\", hidden)"), "{ctx}");
 }
 
+/// The model is told of a layer's heights and measures, and nothing of a layer without them.
+#[test]
+fn map_context_says_which_layers_have_heights_and_measures() {
+    let fixture = include_str!("../../../schema/fixtures/feature_heights.rgis");
+    let mut s = Session::new(rustgis_engine::Project::from_json(fixture).unwrap());
+    let ctx = tools::context(&s);
+    assert!(ctx.contains(", heights (Z) on some, measures (M) on some"), "{ctx}");
+
+    // Read in place: says "of those loaded", and nothing when none are loaded.
+    let zm_rows = s.map().layers[0].dataset.features.clone();
+    let dir = std::env::temp_dir().join(format!("rustgis-assistant-zm-stream-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("pts.geojson");
+    std::fs::write(
+        &path,
+        json!({"type": "FeatureCollection", "features": [{"type": "Feature", "geometry": {"type": "Point", "coordinates": [0, 0]}, "properties": {}}]})
+            .to_string(),
+    )
+    .unwrap();
+    let mut streamed = Session::new(Project::default());
+    streamed.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true, "name": "pts"})).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+    streamed.map_mut().layers[0].dataset.features = Default::default();
+    let ctx = tools::context(&streamed);
+    assert!(!ctx.contains("heights") && !ctx.contains("measures"), "{ctx}");
+    streamed.map_mut().layers[0].dataset.features = zm_rows;
+    let ctx = tools::context(&streamed);
+    assert!(ctx.contains(", heights (Z) on some of those loaded, measures (M) on some of those loaded"), "{ctx}");
+
+    let rows = &mut s.map_mut().layers[0].dataset.features;
+    for row in 0..rows.len() {
+        let geometry = rows.row(row).and_then(|r| r.geometry()).map(|g| g.into_owned());
+        rows.set_geometry(row, geometry, &mut Default::default());
+    }
+    let ctx = tools::context(&s);
+    assert!(!ctx.contains("heights") && !ctx.contains("measures"), "{ctx}");
+}
+
 #[test]
 fn map_context_lists_standalone_tables_when_present() {
     use rustgis_engine::data::{Dataset, Field, FieldType, GeometryType, Value as V};
@@ -7115,7 +7199,8 @@ fn full_access_applies_from_the_next_call_to_the_assistant_and_its_subagent() {
     let export = |name: &str| calls("run_command", json!({"command": "share.exportMap", "params": {"path": map(name)}}));
     assert!(matches!(a.ask("export maps", &s), Step::Send(_)));
     a.set_access(crate::AssistantAccess::Full);
-    assert!(matches!(a.receive(a.generation(), ok(export("a.png")), &mut s), Step::Send(_)));
+    let step = a.receive(a.generation(), ok(export("a.png")), &mut s);
+    assert!(matches!(landed(&mut a, step, &mut s), Step::Send(_)));
     assert!(map("a.png").is_file());
     let install = calls("run_command", json!({"command": "plugin.install", "params": {"path": map("plugin.zip")}}));
     assert_eq!(a.receive(a.generation(), ok(install), &mut s), Step::Confirm);
@@ -7123,7 +7208,8 @@ fn full_access_applies_from_the_next_call_to_the_assistant_and_its_subagent() {
     // The subagent exports without asking, until the user goes back to asking.
     let delegate = calls("delegate", json!({"task": "Export two maps"}));
     assert!(matches!(a.receive(a.generation(), ok(delegate), &mut s), Step::Send(_)));
-    assert!(matches!(a.receive(a.generation(), ok(export("b.png")), &mut s), Step::Send(_)));
+    let step = a.receive(a.generation(), ok(export("b.png")), &mut s);
+    assert!(matches!(landed(&mut a, step, &mut s), Step::Send(_)));
     assert!(map("b.png").is_file());
     a.set_access(crate::AssistantAccess::Ask);
     assert_eq!(a.receive(a.generation(), ok(export("c.png")), &mut s), Step::Confirm);
@@ -7149,11 +7235,13 @@ fn project_folder_access_says_the_folder_and_runs_new_files_in_it() {
     let Step::Send(req) = a.ask("export maps", &s) else { panic!("expected a request") };
     let sent = body(&req)["messages"][1]["content"].as_str().unwrap_or_default().to_string();
     assert!(sent.contains("Project folder access") && sent.contains(&json!(project.canonicalize().unwrap()).to_string()), "{sent}");
-    assert!(matches!(a.receive(a.generation(), ok(export(project.join("a.png"))), &mut s), Step::Send(_)));
+    let step = a.receive(a.generation(), ok(export(project.join("a.png"))), &mut s);
+    assert!(matches!(landed(&mut a, step, &mut s), Step::Send(_)));
     assert!(project.join("a.png").is_file());
     let delegate = calls("delegate", json!({"task": "Export two maps"}));
     assert!(matches!(a.receive(a.generation(), ok(delegate), &mut s), Step::Send(_)));
-    assert!(matches!(a.receive(a.generation(), ok(export(project.join("b.png"))), &mut s), Step::Send(_)));
+    let step = a.receive(a.generation(), ok(export(project.join("b.png"))), &mut s);
+    assert!(matches!(landed(&mut a, step, &mut s), Step::Send(_)));
     assert!(project.join("b.png").is_file());
     assert_eq!(a.receive(a.generation(), ok(export(dir.path().join("c.png"))), &mut s), Step::Confirm);
     assert!(!dir.path().join("c.png").exists());

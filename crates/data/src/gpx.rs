@@ -1,6 +1,7 @@
 //! GPX: GPS exchange files, split into layers as GPS software shows them — waypoints, routes,
 //! tracks (one line per track, its segments as parts) and track points (with elevation and time,
-//! for profiles and time series).
+//! for profiles and time series). A point's elevation is also the height of its vertex, in the
+//! points, routes and tracks alike.
 //!
 //! The file is hostile: no DTD is read, the node count is capped, and points without valid
 //! coordinates are skipped and counted.
@@ -8,8 +9,8 @@
 use roxmltree::{Node, ParsingOptions};
 use rustgis_geom::Coord;
 
-use crate::xml::{LeftOut, count_elements, left_out_list};
-use crate::{DataError, Dataset, Field, FieldType, Geometry, GeometryType, ReadReport, Result, Value};
+use crate::xml::{LeftOut, Losses, LossesByLayer, count_elements, left_out_list};
+use crate::{DataError, Dataset, Field, FieldType, Geometry, GeometryType, ReadReport, Result, Shape, Value, Zm};
 
 fn local<'a>(n: &Node<'a, '_>) -> &'a str {
     n.tag_name().name()
@@ -31,6 +32,29 @@ fn coord(n: &Node) -> Option<Coord> {
     let x = n.attribute("lon")?.trim().parse::<f64>().ok()?;
     let y = n.attribute("lat")?.trim().parse::<f64>().ok()?;
     crate::io::lon_lat_in_range(x, y).then(|| Coord::new(x, y))
+}
+
+/// A point's height from its `ele`: NaN without one, an error for one that isn't a finite number.
+fn height(n: &Node) -> std::result::Result<f64, ()> {
+    let Some(text) = child_text(n, "ele") else { return Ok(f64::NAN) };
+    text.parse().ok().filter(|z: &f64| z.is_finite()).ok_or(())
+}
+
+/// [`height`], counting in `unread` one that isn't a number.
+fn height_counted(n: &Node, unread: &mut usize) -> f64 {
+    height(n).unwrap_or_else(|()| {
+        *unread += 1;
+        f64::NAN
+    })
+}
+
+/// `geometry` with a height for each of its vertices, or flat when none has one.
+fn with_heights(geometry: Geometry, z: Vec<f64>) -> Result<Shape> {
+    if z.iter().all(|z| z.is_nan()) {
+        return Ok(Shape::flat(geometry));
+    }
+    let zm = Zm::new(Some(z), None).map_err(|e| DataError::Format(e.to_string()))?;
+    Shape::with_zm(geometry, zm).map_err(|e| DataError::Format(e.to_string()))
 }
 
 /// Whether reading keeps a feature that [`crate::interop::to_gpx`] writes with geometry `g`: a
@@ -76,6 +100,91 @@ fn count_left_out(n: &Node, place: &'static str, kept: &[&str], left_out: &mut L
     count_elements(n, place, |c| !kept.contains(&local(c)), left_out);
 }
 
+/// The layers a GPX file gives, a bit each ([`LossesByLayer`]).
+const WAYPOINTS: u8 = 1;
+const ROUTES: u8 = 2;
+const TRACKS: u8 = 4;
+const TRACK_POINTS: u8 = 8;
+
+/// What is left out of a GPX file or of some of its layers.
+#[derive(Default)]
+struct GpxLosses {
+    skipped: usize,
+    short_segments: usize,
+    /// Route points without usable coordinates: vertices left out of their route, not features.
+    route_points: usize,
+    /// Vertices of kept routes and tracks whose `ele` isn't a number. A point's stays in its field.
+    heights: usize,
+    /// Details of features that are kept, left out because this reader doesn't read them.
+    left_out: LeftOut,
+}
+
+impl Losses for GpxLosses {
+    fn add(&mut self, other: &Self) {
+        self.skipped += other.skipped;
+        self.short_segments += other.short_segments;
+        self.route_points += other.route_points;
+        self.heights += other.heights;
+        self.left_out.merge_whole(&other.left_out);
+    }
+
+    fn left_out(&mut self) -> &mut LeftOut {
+        &mut self.left_out
+    }
+}
+
+impl GpxLosses {
+    /// Says each loss, counted, in `report`.
+    fn say(&self, name: &str, report: &mut ReadReport) {
+        if self.short_segments > 0 {
+            let (segment, action) = if self.short_segments == 1 {
+                ("segment", "was left out of tracks; its point remains in track points")
+            } else {
+                ("segments", "were left out of tracks; their points remain in track points")
+            };
+            report.messages.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedGeometry,
+                format!("{name}: {} GPX track {segment} with fewer than two usable points {action}", self.short_segments),
+            ));
+        }
+        if self.route_points > 0 {
+            let what = if self.route_points == 1 {
+                "point without usable coordinates was left out of its route"
+            } else {
+                "points without usable coordinates were left out of their routes"
+            };
+            report.messages.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedGeometry,
+                format!("{name}: {} GPX route {what}", self.route_points),
+            ));
+        }
+        if self.heights > 0 {
+            let what = if self.heights == 1 { "elevation was" } else { "elevations were" };
+            report.messages.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedZm,
+                format!("{name}: {} unreadable GPX {what} left out of routes and tracks", self.heights),
+            ));
+        }
+        if !self.left_out.is_empty() {
+            report.messages.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedElement,
+                format!("{name}: GPX details this reader doesn't keep were left out: {}", left_out_list(&self.left_out)),
+            ));
+        }
+        report.skipped = self.skipped;
+        if self.skipped > 0 {
+            let what = if self.skipped == 1 {
+                "point, route or track without usable geometry was skipped"
+            } else {
+                "points, routes or tracks without usable geometry were skipped"
+            };
+            report
+                .messages
+                .push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, format!("{name}: {} {what}", self.skipped)));
+        }
+    }
+}
+
 fn text(v: Option<String>) -> Value {
     v.map(Value::Text).unwrap_or_default()
 }
@@ -91,12 +200,7 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>>
     if local(&gpx) != "gpx" {
         return Err(DataError::Format(format!("{file_name}: not a GPX file")));
     }
-    let mut skipped = 0usize;
-    let mut short_segments = 0usize;
-    // Route points without usable coordinates: vertices left out of their route, not features.
-    let mut route_points = 0usize;
-    // Details of features that are kept, left out because this reader doesn't read them.
-    let mut left_out = LeftOut::new();
+    let mut lost = LossesByLayer::<GpxLosses>::default();
     let point_fields = |extra: &[(&str, FieldType)]| {
         let mut f: Vec<Field> = extra.iter().map(|(n, t)| Field::new(*n, *t)).collect();
         f.extend(["name", "ele", "time", "desc", "cmt", "sym", "type"].iter().map(|n| Field::new(*n, FieldType::Text)));
@@ -109,10 +213,10 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>>
     for w in children(&gpx, "wpt") {
         match coord(&w) {
             Some(c) => {
-                count_left_out(&w, "waypoint", &POINT_ELEMENTS, &mut left_out);
-                waypoints.push_next(Some(Geometry::Point(c)), point_attrs(&w));
+                lost.leave_out(WAYPOINTS, |left_out| count_left_out(&w, "waypoint", &POINT_ELEMENTS, left_out));
+                waypoints.push_next_shape(Some(with_heights(Geometry::Point(c), vec![height(&w).unwrap_or(f64::NAN)])?), point_attrs(&w));
             }
-            None => skipped += 1,
+            None => lost.of(WAYPOINTS).skipped += 1,
         }
     }
 
@@ -141,17 +245,22 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>>
         }
         let n = pts.len();
         if n >= 2 {
-            routes.push_next(Some(Geometry::Line(vec![pts])), line_attrs(&r, n));
-            route_points += unplaced;
+            let mut unread = 0;
+            let z = placed_pts.iter().map(|p| height_counted(p, &mut unread)).collect();
+            routes.push_next_shape(Some(with_heights(Geometry::Line(vec![pts]), z)?), line_attrs(&r, n));
+            routes.zm_dropped |= unread > 0;
+            let losses = lost.of(ROUTES);
+            losses.route_points += unplaced;
+            losses.heights += unread;
             let mut route_kept = LINE_ELEMENTS.to_vec();
             route_kept.push("rtept");
-            count_left_out(&r, "route", &route_kept, &mut left_out);
+            lost.leave_out(ROUTES, |left_out| count_left_out(&r, "route", &route_kept, left_out));
             for p in placed_pts {
-                count_left_out(&p, "route point", &[], &mut left_out);
+                lost.leave_out(ROUTES, |left_out| count_left_out(&p, "route point", &["ele"], left_out));
             }
         } else {
             // Left out whole, said with the routes; its points aren't also a kept route's loss.
-            skipped += 1;
+            lost.of(ROUTES).skipped += 1;
         }
     }
 
@@ -162,47 +271,57 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>>
         point_fields(&[("track", FieldType::Integer), ("segment", FieldType::Integer)]),
     );
     for (ti, t) in children(&gpx, "trk").enumerate() {
-        let mut parts = Vec::new();
+        let (mut parts, mut heights, mut unread) = (Vec::new(), Vec::new(), 0);
         let mut count = 0;
         for (si, seg) in children(&t, "trkseg").enumerate() {
-            let mut part = Vec::new();
+            let (mut part, mut part_heights, mut part_unread) = (Vec::new(), Vec::new(), 0);
             for p in children(&seg, "trkpt") {
                 let Some(c) = coord(&p) else {
-                    skipped += 1;
+                    // Missing from its track's line and from the track points.
+                    lost.of(TRACKS | TRACK_POINTS).skipped += 1;
                     continue;
                 };
-                count_left_out(&p, "track point", &POINT_ELEMENTS, &mut left_out);
+                lost.leave_out(TRACK_POINTS, |left_out| count_left_out(&p, "track point", &POINT_ELEMENTS, left_out));
+                let z = height_counted(&p, &mut part_unread);
                 part.push(c);
+                part_heights.push(z);
                 let mut attrs = vec![Value::Int(ti as i64 + 1), Value::Int(si as i64 + 1)];
                 attrs.extend(point_attrs(&p));
-                track_points.push_next(Some(Geometry::Point(c)), attrs);
+                track_points.push_next_shape(Some(with_heights(Geometry::Point(c), vec![z])?), attrs);
             }
             count += part.len();
             if part.len() >= 2 {
                 parts.push(part);
+                heights.append(&mut part_heights);
+                unread += part_unread;
             } else if !part.is_empty() {
-                short_segments += 1;
+                lost.of(TRACKS).short_segments += 1;
             }
         }
         if parts.is_empty() {
-            skipped += 1;
+            lost.of(TRACKS).skipped += 1;
         } else {
             let mut track_kept = LINE_ELEMENTS.to_vec();
             track_kept.push("trkseg");
-            count_left_out(&t, "track", &track_kept, &mut left_out);
+            lost.leave_out(TRACKS, |left_out| count_left_out(&t, "track", &track_kept, left_out));
             // A segment's details are the track's: said only when the track is kept.
             for seg in children(&t, "trkseg") {
-                count_left_out(&seg, "track segment", &["trkpt"], &mut left_out);
+                lost.leave_out(TRACKS, |left_out| count_left_out(&seg, "track segment", &["trkpt"], left_out));
             }
-            tracks.push_next(Some(Geometry::Line(parts)), line_attrs(&t, count));
+            tracks.push_next_shape(Some(with_heights(Geometry::Line(parts), heights)?), line_attrs(&t, count));
+            tracks.zm_dropped |= unread > 0;
+            lost.of(TRACKS).heights += unread;
         }
     }
 
     let mut out = Vec::new();
-    for mut ds in [waypoints, routes, tracks, track_points] {
+    let mut given = Vec::new();
+    for (layer, mut ds) in [(WAYPOINTS, waypoints), (ROUTES, routes), (TRACKS, tracks), (TRACK_POINTS, track_points)] {
         if ds.features.is_empty() {
             continue;
         }
+        // GPX gives metres and names no vertical system.
+        ds.record_vertical(Some(crate::crs_block::CrsBlock::unknown()));
         // Elevations are inferred; timestamps are explicitly typed by the GPX schema.
         crate::io::type_text_columns(&mut ds, &["name", "desc", "cmt", "sym", "type", "time", "number"]);
         let mut report = ReadReport::default();
@@ -232,45 +351,9 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>>
             report.messages.extend(report.rounded_dates.clone());
         }
         out.push((ds, report));
+        given.push(layer);
     }
-    if let Some((_, report)) = out.first_mut() {
-        if short_segments > 0 {
-            let (segment, action) = if short_segments == 1 {
-                ("segment", "was left out of tracks; its point remains in track points")
-            } else {
-                ("segments", "were left out of tracks; their points remain in track points")
-            };
-            report.messages.push(crate::loss::Note::loss(
-                crate::loss::LossCode::DroppedGeometry,
-                format!("{name}: {short_segments} GPX track {segment} with fewer than two usable points {action}"),
-            ));
-        }
-        if route_points > 0 {
-            let what = if route_points == 1 {
-                "point without usable coordinates was left out of its route"
-            } else {
-                "points without usable coordinates were left out of their routes"
-            };
-            report
-                .messages
-                .push(crate::loss::Note::loss(crate::loss::LossCode::DroppedGeometry, format!("{name}: {route_points} GPX route {what}")));
-        }
-        if !left_out.is_empty() {
-            report.messages.push(crate::loss::Note::loss(
-                crate::loss::LossCode::DroppedElement,
-                format!("{name}: GPX details this reader doesn't keep were left out: {}", left_out_list(&left_out)),
-            ));
-        }
-        report.skipped = skipped;
-        if skipped > 0 {
-            let what = if skipped == 1 {
-                "point, route or track without usable geometry was skipped"
-            } else {
-                "points, routes or tracks without usable geometry were skipped"
-            };
-            report.messages.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, format!("{name}: {skipped} {what}")));
-        }
-    }
+    lost.say(&given, out.iter_mut().map(|(_, report)| report), |losses, report| losses.say(&name, report));
     if out.is_empty() {
         return Err(DataError::Format(format!("{file_name}: no waypoints, routes or tracks")));
     }
@@ -280,6 +363,29 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A track point without usable coordinates is missing from the tracks and from the track
+    /// points: each says it when taken alone, and the file says it once.
+    #[test]
+    fn an_unplaced_track_point_is_said_by_both_its_layers() {
+        let xml = br#"<gpx><wpt lat="1" lon="2"/><trk><trkseg><trkpt lat="1" lon="2"/><trkpt lat="x" lon="2"/><trkpt lat="3" lon="4"/></trkseg></trk></gpx>"#;
+        let layers = read("a.gpx", xml).unwrap();
+        let skipped: Vec<_> = layers.iter().map(|(ds, r)| (ds.name.as_str(), r.skipped, r.alone.as_ref().unwrap().skipped)).collect();
+        assert_eq!(skipped, [("a waypoints", 1, 0), ("a tracks", 0, 1), ("a track points", 0, 1)]);
+    }
+
+    /// A file with nothing left out says nothing, on any of its layers.
+    #[test]
+    fn a_clean_file_of_several_layers_says_nothing() {
+        let xml = br#"<gpx><wpt lat="1" lon="2"/><trk><trkseg><trkpt lat="1" lon="2"/><trkpt lat="3" lon="4"/></trkseg></trk></gpx>"#;
+        let layers = read("a.gpx", xml).unwrap();
+        assert_eq!(layers.iter().map(|(ds, _)| ds.name.as_str()).collect::<Vec<_>>(), ["a waypoints", "a tracks", "a track points"]);
+        for (ds, report) in &layers {
+            let alone = report.alone.as_ref().unwrap();
+            assert!(report.messages.is_empty() && alone.messages.is_empty(), "{}: {report:?}", ds.name);
+            assert_eq!((report.skipped, alone.skipped), (0, 0), "{}", ds.name);
+        }
+    }
 
     #[test]
     fn xml_loss_short_segments_are_counted_but_their_points_remain() {
@@ -352,6 +458,55 @@ mod tests {
         assert_eq!(tp.value(0, tp.field_index("ele").unwrap()), &Value::Float(1000.5));
         assert_eq!(tp.value(1, tp.field_index("time").unwrap()), &Value::parse("2024-05-01T07:00:10Z", FieldType::DateTime));
         assert_eq!(tp.value(3, tp.field_index("segment").unwrap()), &Value::Int(2));
+    }
+
+    fn heights(ds: &Dataset, row: usize) -> Option<Vec<f64>> {
+        ds.features.zm(row).and_then(|zm| zm.z().map(<[f64]>::to_vec))
+    }
+
+    /// Each point's elevation is its vertex's height, NaN (never 0) where it has none, and lines
+    /// up with the vertices when a point or a short segment is left out.
+    #[test]
+    fn elevations_are_the_heights_of_points_routes_and_tracks() {
+        let xml = br#"<gpx><wpt lat="1" lon="1"><ele>35</ele></wpt><wpt lat="1" lon="2"/>
+  <rte><rtept lat="1" lon="1"><ele>-5.5</ele></rtept><rtept lat="x" lon="1"><ele>7</ele></rtept><rtept lat="2" lon="2"><ele>0</ele></rtept></rte>
+  <trk><trkseg><trkpt lat="1" lon="1"><ele>9</ele></trkpt></trkseg>
+    <trkseg><trkpt lat="1" lon="2"><ele>10</ele></trkpt><trkpt lat="1" lon="3"/><trkpt lat="91" lon="3"><ele>11</ele></trkpt></trkseg>
+    <trkseg><trkpt lat="1" lon="4"/><trkpt lat="1" lon="5"><ele>12</ele></trkpt></trkseg></trk>
+  <trk><trkseg><trkpt lat="1" lon="6"/><trkpt lat="1" lon="7"/></trkseg></trk></gpx>"#;
+        let layers = read("h.gpx", xml).unwrap();
+        let [(wpt, report), (rte, _), (trk, _), (pts, _)] = layers.as_slice() else { panic!("{} layers", layers.len()) };
+        assert_eq!((heights(wpt, 0), heights(wpt, 1)), (Some(vec![35.0]), None));
+        assert_eq!(heights(rte, 0), Some(vec![-5.5, 0.0]));
+        assert_eq!(format!("{:?}", heights(trk, 0)), "Some([10.0, NaN, NaN, 12.0])");
+        assert_eq!(heights(trk, 1), None);
+        assert_eq!((heights(pts, 0), heights(pts, 2)), (Some(vec![9.0]), None));
+        for (ds, _) in &layers {
+            assert_eq!(ds.crs_block, Some(crate::crs_block::CrsBlock::unknown()), "{}", ds.name);
+            assert!(!ds.zm_dropped);
+        }
+        assert!(report.messages.iter().all(|m| m.loss != Some(crate::loss::LossCode::DroppedZm)), "{report:?}");
+        // Without any elevation nothing is recorded.
+        let flat = read("f.gpx", br#"<gpx><wpt lat="1" lon="1"/></gpx>"#).unwrap();
+        assert_eq!((heights(&flat[0].0, 0), &flat[0].0.crs_block), (None, &None));
+    }
+
+    /// An elevation that isn't a number is lost from a route or track, which say it; a point keeps
+    /// it as the text of its field. One in a segment that is left out isn't also a lost height.
+    #[test]
+    fn unreadable_elevations_are_counted_by_the_lines_that_lose_them() {
+        let xml = br#"<gpx><wpt lat="1" lon="1"><ele>high</ele></wpt>
+  <rte><rtept lat="1" lon="1"><ele>12 m</ele></rtept><rtept lat="2" lon="2"><ele>3</ele></rtept></rte>
+  <trk><trkseg><trkpt lat="1" lon="1"><ele>bad</ele></trkpt></trkseg>
+    <trkseg><trkpt lat="1" lon="2"><ele>1e999</ele></trkpt><trkpt lat="1" lon="3"><ele>4</ele></trkpt></trkseg></trk></gpx>"#;
+        let layers = read("u.gpx", xml).unwrap();
+        let said: Vec<_> =
+            layers[0].1.messages.iter().filter(|m| m.loss == Some(crate::loss::LossCode::DroppedZm)).map(|m| m.as_str()).collect();
+        assert_eq!(said, ["u: 2 unreadable GPX elevations were left out of routes and tracks"]);
+        assert_eq!(layers.iter().map(|(ds, _)| ds.zm_dropped).collect::<Vec<_>>(), [false, true, true, false]);
+        let (wpt, _) = &layers[0];
+        assert_eq!(heights(wpt, 0), None);
+        assert_eq!(wpt.value(0, wpt.field_index("ele").unwrap()), &Value::Text("high".into()));
     }
 
     #[test]

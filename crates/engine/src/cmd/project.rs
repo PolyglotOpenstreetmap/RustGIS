@@ -17,8 +17,9 @@ pub fn commands() -> Vec<C> {
         C::new("project.sample", "World Atlas Sample", "Project", sample).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Replaces)).view(),
         C::new("project.open", "Open Project", "Project", open).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Replaces).with(crate::policy::Effect::Files)).key("Mod+O").view().read_ahead("Open Project", true, open_ahead).params(r#"{"path": string}"#),
         C::new("project.openText", "Open Project (from text)", "Project", open_text).roles(&[crate::ParamRole { key: "text", role: crate::Role::Document(crate::Document::Project) }]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Replaces).with(crate::policy::Effect::Network)).view().params(r#"{"text": project JSON, "fileName"?: string, "package"?: "true for package contents: never restore saved layer secrets"}"#),
-        C::new("project.save", "Save Project", "Project", save).inputs(save_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).key("Mod+S").view().export("Save Project", save_work).params(r#"{"path"?: string}"#),
-        C::new("project.saveAs", "Save Project As", "Project", save_as).inputs(save_as_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).key("Mod+Shift+S").view().export("Save Project As", save_as_work).params(r#"{"path": string}"#),
+        // An agent's save is made where it runs: the window allows one save at a time, its own.
+        C::new("project.save", "Save Project", "Project", save).inputs(save_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).key("Mod+S").view().export("Save Project", save_work).scoped_read(crate::ScopedRead::None).params(r#"{"path"?: string}"#),
+        C::new("project.saveAs", "Save Project As", "Project", save_as).inputs(save_as_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).key("Mod+Shift+S").view().export("Save Project As", save_as_work).scoped_read(crate::ScopedRead::None).params(r#"{"path": string}"#),
         C::new("project.rename", "Rename Project", "Project", rename).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"name": string}"#),
         C::new("project.coordinateSystem", "Project Coordinate System", "Project", coordinate_system).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
@@ -31,6 +32,14 @@ pub fn commands() -> Vec<C> {
             .key("Mod+Y")
             .view()
             .when(|s| if s.can_redo() { None } else { Some("nothing to redo") }),
+        C::new("project.checkpoint", "Save Checkpoint", "Project", crate::checkpoints::take).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Edits))
+            .view()
+            .params(r#"{"name": string} → {name, replaced, count} (keeps the project as it is now, in memory until it closes, to go back to with project.restore: layers, styles, labels, layouts, data held in the project and the view; data read from files and databases isn't copied. A name used before is replaced. Up to 10 are kept, within the undoBytes budget: the oldest are dropped, and said)"#),
+        C::new("project.checkpoints", "List Checkpoints", "Project", crate::checkpoints::list).roles(&[]).effects(crate::policy::Effects::NONE)
+            .view()
+            .params(r#"{} → [{name, time: milliseconds since 1970 (UTC), bytes: memory it holds beyond the open project}] (the project's checkpoints, oldest first)"#),
+        C::new("project.restore", "Restore Checkpoint", "Project", crate::checkpoints::restore).roles(&[]).effects(crate::policy::Effects::NONE)
+            .params(r#"{"name": string} → {name, savedSince: [layer name]} (brings the project back to a checkpoint as one Undo step, keeping its file and without saving it. Files written and database edits saved since stay as they are, and the notice names the layers saved to a database or read again since. An agent can't restore a checkpoint the user has changed the project since)"#),
         C::new("tool.set", "Set Map Tool", "Home › Navigate", set_tool).roles(&[]).effects(crate::policy::Effects::NONE)
             .view()
             .params(r#"{"tool": "explore"|"select"|"selectPolygon"|"selectLasso"|"selectRadius"|"zoomIn"|"measure"|"measureArea"|"createPoint"|"createLine"|"createPolygon"|"editVertices"|"rotatedBox"|"circle"|"cutPolygon"|"reshape"|"graphicPoint"|"graphicText"|"graphicLine"|"graphicCurve"|"graphicFreehand"|"graphicPolygon"|"graphicLasso"|"graphicRectangle"|"graphicCircle"|"graphicEllipse"|"graphicPicture"}"#),
@@ -1141,7 +1150,7 @@ pub(crate) fn database_needs_open(layer: &rustgis_map::Layer) -> bool {
 fn new(s: &mut Session, p: &Value) -> CmdResult {
     let mut project = Project::new(super::ps(p, "name").unwrap_or("Untitled"));
     if let Some(basemap) = s.new_map_basemap {
-        project.map_mut().basemap = basemap;
+        super::navigate::set_new_look(project.map_mut(), basemap, s.new_map_paper);
     }
     reset(s, project)?;
     s.path = None;
@@ -1629,6 +1638,7 @@ fn download(s: &mut Session, command: &str, path: PathBuf, rename: bool) -> CmdR
         let done = format!("Download offered: {file}. The browser doesn't say whether it saved the file.");
         let taken: Box<dyn FnOnce(&mut Session) + Send> = Box::new(move |s: &mut Session| {
             if name != old && s.project.name == old {
+                s.name_checkpoints(&old, &name);
                 s.project.name = name;
                 s.mark_unsaved();
             }
@@ -1796,14 +1806,15 @@ pub(crate) struct FirstLayerWatch {
 /// in. `None` for a layer in WGS 84 longitude/latitude, whether its file named it or named nothing
 /// (a reader leaves `Dataset::crs` empty for such a feature layer, and a raster whose coordinates
 /// look like degrees is read as WGS 84), and for a scan not yet placed: as the first layer of a new
-/// project, the ordinary case, it leaves the project as it was. A raster that names another system
-/// in degrees gives that.
+/// project, the ordinary case, it leaves the project as it was. So does a feature layer in EPSG:4979,
+/// which is WGS 84 longitude/latitude with a height: a file with heights names it for the same places.
+/// A raster that names another system in degrees gives that.
 pub fn layer_system(l: &rustgis_map::Layer) -> Option<rustgis_data::raster::Crs> {
     match &l.raster {
         Some(r) => {
             r.drawing_grid().filter(|d| d.georeferenced && !d.crs_assumed && d.crs != rustgis_data::raster::Crs::LonLat).map(|d| d.crs)
         }
-        None => l.dataset.crs,
+        None => l.dataset.crs.filter(|c| *c != rustgis_data::raster::Crs::Epsg(4979)),
     }
 }
 
@@ -1884,7 +1895,7 @@ pub(crate) fn take_first_layer_system(s: &mut Session, FirstLayerWatch { opened,
                             continue;
                         }
                         if projection == rustgis_map::Projection::Engineering {
-                            let tiles = super::navigate::ready_map(m, true);
+                            let tiles = super::navigate::ready_drawing_map(m);
                             if tiles > 0 {
                                 removed_tiles.push((m.name.clone(), tiles));
                             }
@@ -1900,7 +1911,7 @@ pub(crate) fn take_first_layer_system(s: &mut Session, FirstLayerWatch { opened,
                 };
                 format!("{maps}new maps are drawn in it and new layers held in it")
             }
-            Err(why) => format!("new layers are held in it, and maps stay in Web Mercator: {why}"),
+            Err(why) => format!("new layers are held in it, and maps keep their projections: {why}"),
         };
         for (map, tiles) in removed_tiles {
             super::navigate::say_tiles_removed(s, &map, tiles);
@@ -1963,6 +1974,20 @@ fn field_list(fields: &[rustgis_data::Field]) -> Value {
     json!(fields.iter().map(|f| format!("{} ({})", f.name, f.ty.label())).collect::<Vec<_>>())
 }
 
+/// How many of a feature layer's features have heights (Z), and how many measures (M): "none",
+/// "some" or "all" (#726). A layer read in place answers for the features loaded now, and `None`
+/// when none are.
+pub fn heights_and_measures(layer: &rustgis_map::Layer) -> (Option<&'static str>, Option<&'static str>) {
+    let rows = &layer.dataset.features;
+    if layer.is_raster() || (layer.is_streamed() && rows.is_empty()) {
+        return (None, None);
+    }
+    // The first look after a geometry change scans every row on the calling thread, without Cancel:
+    // about 15 ms per million rows, once, then kept (see `panes.rs`, which says the same).
+    let held = rows.layer_zm();
+    (Some(held.z.code()), Some(held.m.code()))
+}
+
 /// The common layer metadata used by the inventory and Assistant mentions.
 pub fn layer_description(layer: &rustgis_map::Layer, include_fields: bool) -> Value {
     layer_description_with_fields(layer, include_fields.then_some(&layer.dataset.fields))
@@ -1977,6 +2002,14 @@ pub fn layer_description_with_fields(layer: &rustgis_map::Layer, fields: Option<
             "id": layer.id, "name": layer.name, "type": layer.geometry_type().label(),
             "features": layer.feature_count(), "extent": bbox(layer.extent()),
         });
+        let (heights, measures) = heights_and_measures(layer);
+        description["heights"] = json!(heights);
+        description["measures"] = json!(measures);
+        // Those two are of the features loaded, where `features` is the source's.
+        if layer.is_streamed() {
+            description["streamed"] = json!(true);
+            description["loaded"] = json!(layer.dataset.features.len());
+        }
         if let Some(fields) = fields {
             description["fields"] = field_list(fields);
         }
@@ -1999,6 +2032,8 @@ pub fn layer_description_with_fields(layer: &rustgis_map::Layer, fields: Option<
 /// whose name holds it (ignoring case); `includeFields: false` leaves out their fields.
 /// A feature layer's `features` is its size: for a layer read in place (`streamed`) its source's
 /// total, `null` when the source doesn't say or isn't open; `loaded` is what is in memory now.
+/// `heights` and `measures` say how many features have heights (Z) and measures (M): "none", "some"
+/// or "all" of those with a geometry; for a layer read in place, of those loaded (null when none are).
 /// With a definition query, `shown` is how many features it lets through and `shownExtent` their
 /// longitude/latitude box (null when it lets none through), by the definition query alone, read
 /// with no map scale (`@map_scale` is null), time window or display filters, as `layer.zoomTo`
@@ -2093,8 +2128,13 @@ fn info_with_archive_metadata(s: &mut Session, p: &Value, archive_metadata: bool
                 .elements
                 .iter()
                 .filter_map(|e| match &e.kind {
-                    rustgis_map::layout::ElementKind::MapFrame { map, scale, .. } => {
-                        Some(json!({"id": e.id, "name": e.name, "map": map, "scale": scale.round()}))
+                    rustgis_map::layout::ElementKind::MapFrame { map, scale, theme, .. } => {
+                        let mut frame = json!({"id": e.id, "name": e.name, "map": map, "scale": scale.round()});
+                        // The map theme it follows, when it follows one (#4887).
+                        if let Some(theme) = theme {
+                            frame["theme"] = json!(theme);
+                        }
+                        Some(frame)
                     }
                     _ => None,
                 })
@@ -2262,11 +2302,6 @@ mod conversion_loss_tests {
         Note::tallied(code, Tally::new(Finder::Gdal, Counted::OtherGeometryType, count))
     }
 
-    fn zm(layer: &str, count: u64) -> Note {
-        Note::loss(LossCode::DroppedZm, format!("GDAL: '{layer}' contains Z or M coordinates on {count} source feature(s)"))
-            .with_tally(Tally::new(Finder::Gdal, Counted::ZmDropped, Some(count)))
-    }
-
     fn texts(notes: &[Note]) -> Vec<&str> {
         notes.iter().map(|n| n.text.as_str()).collect()
     }
@@ -2286,13 +2321,6 @@ mod conversion_loss_tests {
         assert_eq!(
             ConversionLoss::new("First", other(Some(3)), Some(3), false).notice().text,
             "First: GDAL: 3 features of another geometry type were left out"
-        );
-
-        let mut loss = ConversionLoss::new("First", zm("a", 3), Some(3), false);
-        loss.add(Some(5), Some(LossCode::DroppedZm));
-        assert_eq!(
-            loss.notice().text,
-            "2 layers: GDAL: 8 source feature(s) had Z or M coordinates; conversion keeps only XY coordinates; first: First"
         );
     }
 
@@ -2353,14 +2381,14 @@ mod conversion_loss_tests {
                     .into_iter()
                     .zip(1u64..)
                     .map(|(name, n)| {
-                        let notes: Notes = [other(Some(n)), zm(name, n * 10), crs(name), duckdb(n)].into_iter().map(reworded).collect();
+                        let notes: Notes = [other(Some(n)), crs(name), duckdb(n)].into_iter().map(reworded).collect();
                         (name.to_string(), notes)
                     })
                     .collect::<Vec<_>>()
             };
         let said = conversion_notices(layers(false));
         let reworded = conversion_notices(layers(true));
-        assert_eq!(said.len(), 4, "{:?}", texts(&said));
+        assert_eq!(said.len(), 3, "{:?}", texts(&said));
         assert_eq!(said, reworded, "grouped notices are said from their tallies");
         assert!(texts(&said).contains(&"3 layers: GDAL: 6 features of another geometry type were left out; first: A"));
         assert!(texts(&said).contains(&"3 layers: DuckDB: 6 rows of another geometry type were left out; first: A"));

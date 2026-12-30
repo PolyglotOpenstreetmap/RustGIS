@@ -20,6 +20,8 @@ pub mod control;
 pub mod convert;
 pub mod density;
 pub mod dggs;
+mod edge_index;
+pub(crate) mod extent_index;
 pub mod findings;
 pub mod geodesic;
 pub mod georef;
@@ -38,6 +40,7 @@ pub mod rasterops;
 mod repair;
 pub mod selection;
 pub mod sketch_edit;
+mod source_values;
 mod stats;
 pub mod tissot;
 mod tools;
@@ -46,7 +49,7 @@ pub mod trend;
 mod validity;
 pub mod warp;
 
-pub use attribute_join::{DuplicateStrategy, JoinFieldOptions, JoinFieldReport, join_field};
+pub use attribute_join::{DuplicateStrategy, JoinFieldOptions, JoinFieldReport, join_field, join_field_within};
 pub use density::{
     DENSITY_CELLS_FLOOR, KernelType, MAX_DENSITY_WORK, auto_cell_size, kernel_density, max_density_cells, points_extent,
     resolve_grid_extent, silverman_bandwidth,
@@ -57,7 +60,7 @@ pub use tools::{
     DEGREES_HOLD, FieldsRead, PLAUSIBLE_ELEVATION, SimplifyNotes, TOOLS, area_reads, beyond_degrees, fields_read,
     find_field_case_insensitive, holds_coordinates, in_its_units, layer_raster_crs, max_buffer_bytes, mercator_cut, min_pad, padded_around,
     param_applies, past_pole, points_from, points_held_in_degrees, points_in, projected_crs, raster_crs, raster_crs_in, simplify_geometry,
-    whole_u64, zonal_bands,
+    simplify_shape, whole_u64, zonal_bands,
 };
 
 use rustgis_data::Dataset;
@@ -131,7 +134,7 @@ pub enum ParamKind {
     VectorLayers,
     /// On or off.
     Bool,
-    /// A file path typed by the user (for data RustGIS doesn't open as a layer, such as LiDAR).
+    /// A file path, or the name of a file selected in the browser.
     Path,
     /// A file written by the tool, not an input to read. Native callers supply a destination;
     /// browser callers supply a download name (or use the tool's suggested name).
@@ -152,6 +155,84 @@ pub struct ParamSpec {
     pub help: &'static str,
 }
 
+/// The rows a tool selects, a bit a row: about 15.5 MiB for 130 million rows, where their numbers
+/// would take 1 GiB.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RowBitmap {
+    words: Vec<u64>,
+    selected: usize,
+}
+
+impl RowBitmap {
+    /// No rows.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Room for rows `0..new_len`, its growth charged to `kept` when it is kept across a run's
+    /// pieces, or an error when the memory isn't there.
+    pub fn try_grow(&mut self, new_len: usize, kept: Option<&rustgis_data::memory::Kept>) -> Result<(), String> {
+        const NO_ROOM: &str = "not enough memory to hold the selection bitmap; filter or clip the layer first";
+        let need = new_len.div_ceil(64);
+        if let Some(extra) = need.checked_sub(self.words.len()).filter(|&e| e > 0) {
+            match kept {
+                Some(kept) => kept.reserve(&mut self.words, extra, NO_ROOM)?,
+                None => self.words.try_reserve(extra).map_err(|_| NO_ROOM.to_string())?,
+            }
+            self.words.resize(need, 0);
+        }
+        Ok(())
+    }
+
+    /// Selects `row`, which [`Self::try_grow`] made room for (a row past that is ignored).
+    #[inline]
+    pub fn set(&mut self, row: usize) {
+        let word = row >> 6;
+        let mask = 1u64 << (row & 63);
+        if let Some(slot) = self.words.get_mut(word)
+            && (*slot & mask) == 0
+        {
+            *slot |= mask;
+            self.selected += 1;
+        }
+    }
+
+    /// How many rows are selected.
+    #[inline]
+    pub fn count_ones(&self) -> usize {
+        self.selected
+    }
+
+    /// The bytes it holds.
+    #[inline]
+    pub fn storage_bytes(&self) -> usize {
+        self.words.len().saturating_mul(std::mem::size_of::<u64>())
+    }
+
+    /// The selected rows, ascending.
+    pub fn iter_ones(&self) -> impl Iterator<Item = usize> + '_ {
+        self.words.iter().enumerate().flat_map(|(wi, &word)| {
+            let mut w = word;
+            let base = wi << 6;
+            std::iter::from_fn(move || {
+                if w == 0 {
+                    return None;
+                }
+                let tz = w.trailing_zeros() as usize;
+                w &= w - 1;
+                Some(base + tz)
+            })
+        })
+    }
+
+    /// The selected rows' numbers, ascending.
+    pub fn to_vec(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(self.selected);
+        out.extend(self.iter_ones());
+        out
+    }
+}
+
 /// What a tool produced.
 #[derive(Clone, Debug)]
 pub enum Output {
@@ -159,6 +240,9 @@ pub enum Output {
     Layer(Dataset),
     /// Rows to select in an existing layer.
     Selection { layer: String, rows: Vec<usize> },
+    /// Rows to select in an existing layer read in pieces, a bit a row: such a layer can have
+    /// more rows than their numbers would fit in memory.
+    SelectionBitmap { layer: String, rows: RowBitmap },
     /// An existing layer's dataset replaced (e.g. new fields).
     Update { layer: String, dataset: Dataset },
     /// A standalone table.
@@ -208,8 +292,23 @@ pub struct ToolResult {
     pub findings: Option<Box<findings::GeometryFindings>>,
 }
 
+/// A seekable input, such as a browser File read in blocks inside a worker.
+pub trait FileReader: std::io::Read + std::io::Seek {}
+impl<T: std::io::Read + std::io::Seek> FileReader for T {}
+
 /// Access to the map's layers by name.
 pub trait Inputs {
+    /// The id changes on every new selection, even if the file name stays the same.
+    fn file_reader(&self, _key: &str, _name: &str) -> Option<(u64, Box<dyn FileReader>)> {
+        None
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Open a named local input after the host has authorized the tool.
+    fn open_input(&self, _path: &str, what: &str) -> Result<Box<dyn FileReader>, String> {
+        Err(format!("{what} requires local file access"))
+    }
+
     /// A vector layer or table by name, in the system the tool works in: longitude/latitude, or
     /// for a tool that works in its first input's own system ([`ToolSpec::works_in_own_system`]),
     /// that system when it is a projected one. Its outputs are made in the same system.
@@ -226,6 +325,11 @@ pub trait Inputs {
     fn project_crs(&self) -> Option<rustgis_data::raster::Crs> {
         None
     }
+    /// The standalone tables' names. A table output of one of these names replaces that table, so a
+    /// tool naming tables of its own keeps off them.
+    fn table_names(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// A standalone table by its id: an input given as a number, which no name is taken for.
     fn table(&self, _id: u32) -> Option<&Dataset> {
         None
@@ -237,9 +341,22 @@ pub trait Inputs {
     /// The rows of a layer a tool reads: its selection, and the features its definition query
     /// keeps. Empty means every row.
     fn selection(&self, layer: &str) -> &[usize];
+    /// Whether `layer` has a row restriction that admits no rows (such as one input of Merge
+    /// lying wholly outside the environment's extent), so an empty [`Inputs::selection`] means
+    /// no rows rather than every row.
+    fn is_empty_selection(&self, _layer: &str) -> bool {
+        false
+    }
+    /// The rows of `layer` inside the environment's extent, for an input they are kept apart from
+    /// [`Inputs::selection`] for: one read whatever is selected or queried (`countPoints`'s
+    /// `polygons`), or Tabulate Intersection's zones where the same layer is its classes, which stay
+    /// whole. Empty means no environment extent restricts the layer.
+    fn extent_rows(&self, _layer: &str) -> &[usize] {
+        &[]
+    }
     /// The rows of a layer a tool told to read every feature whatever is selected reads (Check
-    /// Geometry's `selectedOnly: false`): those its definition query keeps. Empty means every row,
-    /// as where there is no definition query.
+    /// Geometry's and Export Features' `selectedOnly: false`): those its definition query keeps.
+    /// Empty means every row, as where there is no definition query.
     fn query_rows(&self, _layer: &str) -> &[usize] {
         &[]
     }
@@ -249,6 +366,12 @@ pub trait Inputs {
     /// gives the layer with no features, its fields and system as whole. `None` where the layer
     /// is read whole, as by default. An error of `visit`'s ends the read and is returned.
     fn pieces(&self, _layer: &str, _visit: &mut dyn FnMut(&Dataset) -> Result<(), String>) -> Option<Result<(), String>> {
+        None
+    }
+    /// The one budget a run reading a layer in pieces ([`Inputs::pieces`]) charges what it keeps
+    /// across them to, shared with what the inputs keep of the pieces themselves (the read rows'
+    /// ids). `None` where nothing is read in pieces; a tool then plans its own.
+    fn kept(&self) -> Option<&rustgis_data::memory::Kept> {
         None
     }
     /// The rings that loop around a pole in the pieces [`Inputs::pieces`] gave of `layer`, and the
@@ -323,7 +446,7 @@ pub trait Inputs {
 
     /// Builds a raster tile archive with the layer's existing display style, for the file
     /// `file_name`, which a refusal names.
-    fn raster_to_pmtiles(&self, _layer: &str, _min_zoom: u8, _max_zoom: u8, _file_name: &str) -> Result<Vec<u8>, String> {
+    fn raster_to_pmtiles(&self, _layer: &str, _min_zoom: u8, _max_zoom: u8, _webp: bool, _file_name: &str) -> Result<Vec<u8>, String> {
         Err("raster-to-PMTiles export is unavailable in this input provider".into())
     }
 }
@@ -350,6 +473,7 @@ const OWN_SYSTEM_TOOLS: &[&str] = &[
     "joinField",
     "selectByAttributes",
     "exportFeatures",
+    "setValuesToNull",
     "polygonToLine",
     "splitLineAtVertices",
     "featureEnvelopeToPolygon",
@@ -379,6 +503,8 @@ const OWN_SYSTEM_TOOLS: &[&str] = &[
     "simplify",
     "pointsAlongLines",
     "near",
+    // Arcs drawn in the system's own plane, their height flat there.
+    "bendLines",
     // Grids and zones on rasters, from the system's own coordinates (#2032 C2e-4).
     "lidarGrid",
     "idwInterpolation",
@@ -788,7 +914,7 @@ fn params_for(spec: &ToolSpec, params: &Value, built_in: bool) -> Result<Value, 
     Ok(Value::Object(p))
 }
 
-pub use tools::JOIN_FIELD_ALIASES;
+pub use tools::{JOIN_FIELD_ALIASES, point_inside};
 
 /// Whether a parameter key is declared by `spec` or accepted as a valid parameter alias.
 pub fn is_accepted_param(spec: &ToolSpec, key: &str) -> bool {
@@ -965,8 +1091,9 @@ fn with_pole_loop_notes(result: Result<ToolResult, String>, spec: &ToolSpec, inp
 /// tools work in x and y and build their output from them, so whatever a tool does, heights given
 /// to it are kept or said to be dropped. A tool that keeps them for some of its features, or
 /// that says `dropped.zm` or `approximated.zm` itself, is left to its own account, but for the
-/// polygons it was given without them, read as the area their rings around a pole enclose. A result
-/// without features that have a geometry (a table, a selection, a raster, a file) drops nothing.
+/// polygons it was given without them, read as the area their rings around a pole enclose; so is
+/// one declared to keep them ([`heights::of_tool`]), which made its result of features without any
+/// when it says nothing. A result without features that have a geometry (a table, a selection, a raster, a file) drops nothing.
 fn with_zm_note(result: Result<ToolResult, String>, spec: &ToolSpec, inputs: &LoopsRead<'_>, p: &Value) -> Result<ToolResult, String> {
     use rustgis_data::loss::{LossCode, LossMessage};
     let mut r = result?;
@@ -980,7 +1107,7 @@ fn with_zm_note(result: Result<ToolResult, String>, spec: &ToolSpec, inputs: &Lo
                 OutputLayer::Raster { .. } | OutputLayer::Table(_) => None,
             })
             .collect(),
-        Output::Selection { .. } | Output::Table(_) | Output::File { .. } => Vec::new(),
+        Output::Selection { .. } | Output::SelectionBitmap { .. } | Output::Table(_) | Output::File { .. } => Vec::new(),
     };
     if made.is_empty() {
         return Ok(r);
@@ -1021,16 +1148,24 @@ fn with_zm_note(result: Result<ToolResult, String>, spec: &ToolSpec, inputs: &Lo
                 r.losses.extend(as_areas);
                 return Ok(r);
             }
-            shaped |= row.geometry().is_some();
+            shaped |= row.has_geometry();
         }
     }
     if !shaped {
         return Ok(r);
     }
+    // The outline of what is reached follows no source point or edge, even where a tool's lines do.
+    let outline = matches!(spec.id, "buffer" | "serviceArea")
+        && made.first().is_some_and(|ds| ds.geometry_type == rustgis_data::GeometryType::Polygon);
+    if !outline && spec.heights().is_some_and(|h| h != heights::Heights::Drops) {
+        r.losses.extend(as_areas);
+        return Ok(r);
+    }
+    let reason = if outline { ". The polygon outline follows no source point or edge." } else { ": the tool works in x and y" };
     r.losses.push(LossMessage {
         code: LossCode::DroppedZm,
         text: format!(
-            "{}: {n} feature(s) it read had Z or M values (heights or measures), which its result doesn't have: the tool works in x and y",
+            "{}: {n} feature(s) it read had Z or M values (heights or measures), which its result doesn't have{reason}",
             spec.name
         ),
     });
@@ -1054,26 +1189,30 @@ fn with_vertical_system(
     if contributing.iter().filter_map(|read| read.ds).all(|ds| ds.crs_block.is_none()) {
         return Ok(r);
     }
-    let mut read: Vec<Option<&CrsBlock>> = Vec::new();
+    let mut read: Vec<(Option<&CrsBlock>, rustgis_data::raster::Crs)> = Vec::new();
     for layer in &contributing {
         if let Some(ds) = layer.ds
             && inputs.read_heights(layer)?
-            && !read.contains(&ds.crs_block.as_ref())
         {
-            read.push(ds.crs_block.as_ref());
+            let entry = (ds.crs_block.as_ref(), ds.held_in);
+            let datumless_ellipsoidal = entry.0.is_some_and(CrsBlock::is_ellipsoidal) && entry.1.geographic_code().is_none();
+            if datumless_ellipsoidal || !read.contains(&entry) {
+                read.push(entry);
+            }
         }
     }
     // Each with every other, so the layers' order doesn't matter: a definition without a code can be
     // the same as two others that aren't the same as each other.
-    let Some(first) = read.first().copied() else { return Ok(r) };
-    let same = read.iter().enumerate().all(|(i, a)| {
-        read.iter().skip(i + 1).all(|b| match (a, b) {
+    let Some((first, _)) = read.first().copied() else { return Ok(r) };
+    let same = read.iter().enumerate().all(|(i, &(a, held_a))| {
+        read.iter().skip(i + 1).all(|&(b, held_b)| match (a, b) {
+            (Some(a), Some(b)) if a.is_ellipsoidal() && b.is_ellipsoidal() => same_ellipsoid(held_a, held_b),
             (Some(a), Some(b)) => a.same_system(b),
             (a, b) => a.is_none() && b.is_none(),
         })
     });
     // With its code where any gives it.
-    let known = read.iter().flatten().find(|block| block.has_code()).copied().or(first);
+    let known = read.iter().filter_map(|(block, _)| *block).find(|block| block.has_code()).or(first);
     let block = if same { known.cloned() } else { Some(CrsBlock::unknown()) };
     let made: Vec<&mut Dataset> = match &mut r.output {
         Output::Layer(ds) | Output::Update { dataset: ds, .. } => vec![ds],
@@ -1084,7 +1223,7 @@ fn with_vertical_system(
                 OutputLayer::Raster { .. } | OutputLayer::Table(_) => None,
             })
             .collect(),
-        Output::Selection { .. } | Output::Table(_) | Output::File { .. } => Vec::new(),
+        Output::Selection { .. } | Output::SelectionBitmap { .. } | Output::Table(_) | Output::File { .. } => Vec::new(),
     };
     let mut recorded = false;
     for ds in made {
@@ -1094,7 +1233,7 @@ fn with_vertical_system(
         }
     }
     // (One this version can't use is lost too: the layer it came from keeps it.)
-    if recorded && !same && read.iter().flatten().any(|block| **block != CrsBlock::unknown()) {
+    if recorded && !same && read.iter().filter_map(|(block, _)| *block).any(|block| *block != CrsBlock::unknown()) {
         r.losses.push(rustgis_data::loss::LossMessage {
             code: rustgis_data::loss::LossCode::DroppedVerticalCrs,
             text: format!(
@@ -1106,11 +1245,19 @@ fn with_vertical_system(
     Ok(r)
 }
 
+/// Whether two coordinate systems share one ellipsoid: one geographic datum by EPSG code. A system
+/// with none (an engineering drawing, a definition without a datum) has no known ellipsoid, so it
+/// is the same as no other.
+fn same_ellipsoid(a: rustgis_data::raster::Crs, b: rustgis_data::raster::Crs) -> bool {
+    a.geographic_code().is_some_and(|code| b.geographic_code() == Some(code))
+}
+
 /// Whether any of `rows` of `ds` (`None` for all) has a height at a vertex, not only the lack of one
 /// (NaN), up to the first that does. Checks Cancel every 4096 rows, and every 65,536 vertices of a row.
 fn any_height(ds: &Dataset, rows: Option<&[usize]>) -> Result<bool, String> {
     let has = |row: usize| -> Result<bool, String> {
-        for (i, z) in ds.features.zm(row).and_then(|zm| zm.z()).unwrap_or_default().chunks(1 << 16).enumerate() {
+        let zm = ds.features.zm(row);
+        for (i, z) in zm.as_deref().and_then(rustgis_data::Zm::z).unwrap_or_default().chunks(1 << 16).enumerate() {
             if i > 0 {
                 control::check()?;
             }
@@ -1217,39 +1364,50 @@ impl<'a> LoopsRead<'a> {
 
     /// Each layer or table whose geometry reaches the output of the run of `spec` with `p`
     /// ([`contributes_geometry`]), once, with the rows it reads ([`Inputs::selection`],
-    /// [`Inputs::table_selection`], [`Inputs::query_rows`] when Check Geometry ignores the
-    /// selection, or every row when that is empty or [`reads_all_rows`]): those of both when two
-    /// parameters name it.
+    /// [`Inputs::table_selection`], [`Inputs::query_rows`] when `selectedOnly` is false and it
+    /// ignores the selection, or every row when that is empty or [`reads_all_rows`]): those of both
+    /// when two parameters name it.
     fn contributing(&self, spec: &ToolSpec, p: &Value) -> Vec<Contributing<'a>> {
         let mut reads: Vec<Contributing<'a>> = Vec::new();
-        let ignored_selection = spec.id == "checkGeometry" && p.get("selectedOnly").and_then(Value::as_bool) == Some(false);
-        let mut push = |key: SourceKey, ds: Option<&'a Dataset>, selected: &'a [usize], all_rows: bool| {
-            let these = (!selected.is_empty() && !all_rows).then_some(selected);
-            match reads.iter_mut().find(|read| read.key == key) {
+        let ignored_selection =
+            matches!(spec.id, "checkGeometry" | "exportFeatures") && p.get("selectedOnly").and_then(Value::as_bool) == Some(false);
+        let mut push =
+            |key: SourceKey, ds: Option<&'a Dataset>, these: Option<&'a [usize]>| match reads.iter_mut().find(|read| read.key == key) {
                 Some(read) => match (read.rows.as_mut(), these) {
                     (Some(rows), Some(these)) => rows.to_mut().extend_from_slice(these),
                     (Some(_), None) => read.rows = None,
                     (None, _) => {}
                 },
                 None => reads.push(Contributing { key, ds, rows: these.map(Into::into) }),
+            };
+        let some = |rows: &'a [usize]| (!rows.is_empty()).then_some(rows);
+        let rows_of = |name: &str, all_rows: bool| {
+            if all_rows {
+                some(self.inner.extent_rows(name))
+            } else if ignored_selection {
+                some(self.inner.query_rows(name))
+            } else if self.inner.is_empty_selection(name) {
+                Some(&[][..])
+            } else {
+                some(self.inner.selection(name))
             }
         };
-        let rows_of = |name: &str| if ignored_selection { self.inner.query_rows(name) } else { self.inner.selection(name) };
         for param in spec.params.iter().filter(|param| contributes_geometry(spec, param.name, p)) {
             let Some(val) = p.get(param.name) else { continue };
             let all_rows = reads_all_rows(spec.id, param.name);
             match param.kind {
                 ParamKind::Layer | ParamKind::PolygonLayer | ParamKind::PointLayer | ParamKind::LineLayer | ParamKind::VectorLayer => {
                     if let Some(name) = val.as_str() {
-                        push(SourceKey::Layer(name.to_ascii_lowercase()), self.inner.dataset(name), rows_of(name), all_rows);
+                        push(SourceKey::Layer(name.to_ascii_lowercase()), self.inner.dataset(name), rows_of(name, all_rows));
                     } else if let Some(id) = val.as_u64().and_then(|id| u32::try_from(id).ok()) {
-                        push(SourceKey::Table(id), self.inner.table(id), self.inner.table_selection(id), all_rows);
+                        let these = if all_rows { None } else { some(self.inner.table_selection(id)) };
+                        push(SourceKey::Table(id), self.inner.table(id), these);
                     }
                 }
                 ParamKind::VectorLayers => {
                     if let Ok(names) = layer_list(val) {
                         for name in names {
-                            push(SourceKey::Layer(name.to_ascii_lowercase()), self.inner.dataset(name), rows_of(name), all_rows);
+                            push(SourceKey::Layer(name.to_ascii_lowercase()), self.inner.dataset(name), rows_of(name, all_rows));
                         }
                     }
                 }
@@ -1333,6 +1491,13 @@ impl<'a> LoopsRead<'a> {
 }
 
 impl Inputs for LoopsRead<'_> {
+    fn file_reader(&self, key: &str, name: &str) -> Option<(u64, Box<dyn FileReader>)> {
+        self.inner.file_reader(key, name)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_input(&self, path: &str, what: &str) -> Result<Box<dyn FileReader>, String> {
+        self.inner.open_input(path, what)
+    }
     fn dataset(&self, layer: &str) -> Option<&Dataset> {
         let key = layer.to_ascii_lowercase();
         match self.read.iter().find(|(k, _)| *k == key) {
@@ -1346,6 +1511,9 @@ impl Inputs for LoopsRead<'_> {
     fn project_crs(&self) -> Option<rustgis_data::raster::Crs> {
         self.inner.project_crs()
     }
+    fn table_names(&self) -> Vec<String> {
+        self.inner.table_names()
+    }
     fn table(&self, id: u32) -> Option<&Dataset> {
         self.inner.table(id)
     }
@@ -1354,6 +1522,12 @@ impl Inputs for LoopsRead<'_> {
     }
     fn selection(&self, layer: &str) -> &[usize] {
         self.inner.selection(layer)
+    }
+    fn is_empty_selection(&self, layer: &str) -> bool {
+        self.inner.is_empty_selection(layer)
+    }
+    fn extent_rows(&self, layer: &str) -> &[usize] {
+        self.inner.extent_rows(layer)
     }
     fn query_rows(&self, layer: &str) -> &[usize] {
         self.inner.query_rows(layer)
@@ -1411,6 +1585,9 @@ impl Inputs for LoopsRead<'_> {
         }
         done
     }
+    fn kept(&self) -> Option<&rustgis_data::memory::Kept> {
+        self.inner.kept()
+    }
     fn pieces_pole_loops(&self, layer: &str) -> Option<(usize, usize)> {
         // What the pieces this read left around a pole; the inputs' own count, of the pieces as
         // they were, where none were read here.
@@ -1456,8 +1633,8 @@ impl Inputs for LoopsRead<'_> {
     ) -> Result<(Vec<u8>, Vec<String>), String> {
         self.inner.vector_to_pmtiles(dataset, rows, min_zoom, max_zoom, source_layer, file_name)
     }
-    fn raster_to_pmtiles(&self, layer: &str, min_zoom: u8, max_zoom: u8, file_name: &str) -> Result<Vec<u8>, String> {
-        self.inner.raster_to_pmtiles(layer, min_zoom, max_zoom, file_name)
+    fn raster_to_pmtiles(&self, layer: &str, min_zoom: u8, max_zoom: u8, webp: bool, file_name: &str) -> Result<Vec<u8>, String> {
+        self.inner.raster_to_pmtiles(layer, min_zoom, max_zoom, webp, file_name)
     }
 }
 
@@ -1547,8 +1724,12 @@ fn pole_loop_note(spec: &ToolSpec, inputs: &dyn Inputs, p: &Value, read: impl Fn
         if !read(&ds.name) {
             continue;
         }
-        let selected = inputs.selection(name);
-        let these = if selected.is_empty() || reads_all_rows(spec.id, param.name) { None } else { Some(selected.to_vec()) };
+        let all_rows = reads_all_rows(spec.id, param.name);
+        if !all_rows && inputs.is_empty_selection(name) {
+            continue;
+        }
+        let selected = if all_rows { inputs.extent_rows(name) } else { inputs.selection(name) };
+        let these = if selected.is_empty() { None } else { Some(selected.to_vec()) };
         match reads.iter_mut().find(|(s, ..)| std::ptr::eq(*s, ds)) {
             Some((_, rows, _)) => match (rows.as_mut(), these) {
                 (Some(rows), Some(these)) => rows.extend(these),
@@ -1608,8 +1789,12 @@ fn validate_pole_inputs(spec: &ToolSpec, inputs: &dyn Inputs, p: &Value) -> Resu
             if let Some(name) = p.get(param.name).and_then(Value::as_str)
                 && let Some(ds) = inputs.dataset(name)
             {
-                let selected = inputs.selection(name);
-                if selected.is_empty() || reads_all_rows(spec.id, param.name) {
+                let all_rows = reads_all_rows(spec.id, param.name);
+                if !all_rows && inputs.is_empty_selection(name) {
+                    continue;
+                }
+                let selected = if all_rows { inputs.extent_rows(name) } else { inputs.selection(name) };
+                if selected.is_empty() {
                     validate_latitudes(ds, 0..ds.features.len())?;
                 } else {
                     validate_latitudes(ds, selected.iter().copied())?;
@@ -1630,8 +1815,8 @@ fn latitudes_past(ds: &rustgis_data::Dataset, rows: impl IntoIterator<Item = usi
     rows.into_iter()
         .filter(|&row| {
             let mut invalid = false;
-            if let Some(g) = ds.features.geometry(row) {
-                g.for_each_coord(|c| invalid |= c.y.abs() > 90.0);
+            if let Some(f) = ds.features.row(row) {
+                f.for_each_coord(|c| invalid |= c.y.abs() > 90.0);
             }
             invalid
         })

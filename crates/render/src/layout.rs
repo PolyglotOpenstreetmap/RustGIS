@@ -9,9 +9,10 @@ use rustgis_data::query::{Env, SeriesPage};
 use rustgis_geom::{Coord, Extent};
 use rustgis_map::layout::{
     ArrowStyle, COLORBAR_TEXT_PT, ChartForm, ChartLook, ColorScale, ElementKind, FrameShape, GRID_LABEL_INK, GRID_LABEL_PT, Grid, GridKind,
-    INK, LAYOUT_TEXT_SIZE, LEGEND_TEXT_PT, Layout, LegendFit, LineHead, MAX_LEGEND_COLUMNS, Orientation, PT_PER_MM, SCALE_BAR_TEXT_PT,
-    ScaleBarFit, ScaleBarStyle, ScaleLabelPosition, ScaleUnits, Section, SectionLine, TableRows, TextAlign, TextCase, TextFill, TextHalo,
-    TextOutline, TextVAlign, TickSide, UnitLabelPosition, frame_camera, layout_text_in_range, layout_text_scale, legend_columns_in_range,
+    INK, LAYOUT_TEXT_SIZE, LEGEND_TEXT_PT, Layout, LegendFit, LineHead, MAX_LEGEND_COLUMNS, MAX_SECTION_TICKS, Orientation, PT_PER_MM,
+    SCALE_BAR_TEXT_PT, ScaleBarFit, ScaleBarStyle, ScaleLabelPosition, ScaleUnits, Section, SectionLine, TableRows, TextAlign, TextCase,
+    TextFill, TextHalo, TextOutline, TextVAlign, TickSide, UnitLabelPosition, frame_camera, layout_text_in_range, layout_text_scale,
+    legend_columns_in_range, path_metres, path_points,
 };
 use rustgis_map::symbology::LegendEntry;
 use rustgis_map::{Map, Rgba};
@@ -30,9 +31,11 @@ mod frame;
 mod grid;
 mod legend;
 mod losses;
+mod marked;
 mod north;
 mod picture;
 mod profile;
+mod profile_fills;
 mod scale_bar;
 mod section;
 mod swatch;
@@ -51,9 +54,12 @@ pub use frame::*;
 pub use grid::*;
 pub use legend::*;
 pub use losses::*;
+pub use marked::filled_parts;
+pub(crate) use marked::*;
 use north::*;
 pub use picture::*;
 pub use profile::*;
+pub use profile_fills::{Band, Split};
 pub use scale_bar::*;
 pub use section::*;
 use swatch::*;
@@ -153,7 +159,8 @@ pub fn render(layout: &Layout, maps: &mut [Map], dpi: f64, info: &PageInfo) -> R
 /// left, cut to the page), drawn at `dpi` rather than cut out of a whole page drawn smaller: a
 /// closer look at small text. Its scale is the region's own, lowered only when the region's
 /// picture passes the page budget ([`MAX_SIDE`], `MAX_PIXELS`), not the whole page's. A frame the
-/// region meets is drawn whole and placed, as on the page; one it doesn't meet isn't drawn (its
+/// region meets is drawn whole and placed, as on the page, at a lower scale when its own map would pass
+/// [`crate::MAX_SIDE`] ([`region_scale_notice`] says so); one it doesn't meet isn't drawn (its
 /// view still serves legends and extent indicators), unless a table or chart reads it. The caller checks the region meets the page.
 pub fn render_region(layout: &Layout, maps: &mut [Map], dpi: f64, info: &PageInfo, region: [f64; 4]) -> Result<Pixmap, String> {
     // Tables and charts read their frame's features as its drawing reads them (a streamed
@@ -373,9 +380,9 @@ pub fn page_scale_notice(layout: &Layout, dpi: f64, format: &str) -> Option<Stri
     let asked = asked_scale(dpi);
     let (w, h, k) = page_geometry(layout, dpi);
     // Not `k < asked`: the side limits give `k` back an ulp short on every ordinary page.
-    let turned = turned_scale_notice(layout, k, [0.0, 0.0, layout.width, layout.height], format);
+    let elements = element_scale_notice(layout, k, [0.0, 0.0, layout.width, layout.height], format);
     if !(k.is_finite() && k > 0.0 && k < asked * (1.0 - 1e-6)) {
-        return turned;
+        return elements;
     }
     let dpi_of = |k: f64| k * 96.0 / PT_PER_MM;
     // The dpi drawn at is floored, as Capture To Clipboard says it; the one asked is rounded.
@@ -386,9 +393,9 @@ pub fn page_scale_notice(layout: &Layout, dpi: f64, format: &str) -> Option<Stri
     } else {
         format!("The {format}'s pictures and the detail of its vectors are drawn at {drawn} dpi, not the {wanted} dpi asked: {limits}")
     };
-    // A turned element can be drawn lower still.
-    Some(match turned {
-        Some(turned) => format!("{page}. {turned}"),
+    // A turned element or a map frame can be drawn lower still.
+    Some(match elements {
+        Some(elements) => format!("{page}. {elements}"),
         None => page,
     })
 }
@@ -441,10 +448,65 @@ fn turned_scale_notice(layout: &Layout, k: f64, area: [f64; 4], format: &str) ->
     })
 }
 
+/// The physical pixels a point a map frame of `w` × `h` points is drawn at on a page of `ppp`: the
+/// page's own, lowered for a frame whose picture would pass the page's pixel budget or the longest
+/// side a map is drawn at ([`crate::MAX_SIDE`]), which would cut its map short (#6212). The picture
+/// is then scaled up to the frame.
+fn frame_scale(ppp: f64, w: f64, h: f64) -> f64 {
+    ppp.min((MAX_PIXELS / (w * h).max(1.0)).sqrt()).min(f64::from(crate::MAX_SIDE) / w.max(h).max(1.0)).max(0.01)
+}
+
+/// What drawing `area` of a page, in millimetres, at `k` pixels a millimetre does to its map frames
+/// too large to be drawn at the page's resolution ([`frame_scale`]): each with the dpi it is drawn
+/// at, or `None` when there is none. A map frame doesn't turn ([`rustgis_map::layout::Element::rotation`]),
+/// so [`turned_scale_notice`] never names one. This reads the layout alone, so it can name a frame
+/// whose map is missing from the project, which is drawn as a placeholder.
+fn frame_scale_notice(layout: &Layout, k: f64, area: [f64; 4], format: &str) -> Option<String> {
+    let lowered: Vec<String> = layout
+        .elements
+        .iter()
+        .filter(|e| e.visible && matches!(e.kind, ElementKind::MapFrame { .. }) && meets(e, area, 0.0))
+        .filter_map(|e| {
+            let ppp = k / PT_PER_MM;
+            let drawn = frame_scale(ppp, e.w * PT_PER_MM, e.h * PT_PER_MM);
+            (drawn < ppp * (1.0 - 1e-6)).then(|| format!("\"{}\" ({}) at {:.0} dpi", e.name, e.id, (drawn * 96.0).floor()))
+        })
+        .collect();
+    (!lowered.is_empty()).then(|| {
+        let (n, side) = (lowered.len(), crate::MAX_SIDE);
+        let what = if format == "PNG" { "" } else { "the pictures and the detail of the vectors of " };
+        // On the desktop a map as large as its sides allow is still within the pixel budget.
+        let in_all = if MAX_PIXELS < f64::from(side) * f64::from(side) {
+            format!(" and {:.0} million pixels in all", MAX_PIXELS / 1e6)
+        } else {
+            String::new()
+        };
+        format!(
+            "In the {format}, {what}{n} map frame(s) are drawn at a lower resolution than the page, as a frame's map holds at most {side} pixels a side{in_all}: {}",
+            lowered.join(", ")
+        )
+    })
+}
+
+/// What [`turned_scale_notice`] and [`frame_scale_notice`] say of `area`, in one text.
+fn element_scale_notice(layout: &Layout, k: f64, area: [f64; 4], format: &str) -> Option<String> {
+    let said: Vec<String> =
+        [turned_scale_notice(layout, k, area, format), frame_scale_notice(layout, k, area, format)].into_iter().flatten().collect();
+    (!said.is_empty()).then(|| said.join(". "))
+}
+
 /// [`page_scale_notice`] for the `region` of a page drawn at `dpi` ([`render_region`]), which has a
-/// budget of its own: only the turned elements in it that are drawn below its resolution.
+/// budget of its own: only the turned elements and the map frames in it that are drawn below its
+/// resolution. Its part off the page isn't drawn, so what is only there isn't named.
 pub fn region_scale_notice(layout: &Layout, dpi: f64, region: [f64; 4], format: &str) -> Option<String> {
-    turned_scale_notice(layout, region_scale(dpi, region[2], region[3]), region, format)
+    let [x, y, w, h] = region;
+    let (x0, y0) = (x.max(0.0), y.max(0.0));
+    let (w_on, h_on) = ((x + w).min(layout.width) - x0, (y + h).min(layout.height) - y0);
+    if w_on <= 0.0 || h_on <= 0.0 {
+        return None;
+    }
+    // The scale is the whole region's, as it is drawn.
+    element_scale_notice(layout, region_scale(dpi, w, h), [x0, y0, w_on, h_on], format)
 }
 
 /// How far beyond its box, in millimetres, an element is first drawn for a picture
@@ -902,8 +964,7 @@ fn draw_page(
                 // This frame's fills go under all its outlines, so none hides another's.
                 let fills: Vec<_> = outlines.iter().filter_map(|(_, i, _, globe, ring)| Some((ring.as_slice(), *globe, i.fill?))).collect();
                 let Some(map) = maps.get_mut(mi) else { continue };
-                // A frame larger than the page budget is drawn at a lower resolution and scaled up.
-                let fppp = ppp.min((MAX_PIXELS / (fw * fh).max(1.0)).sqrt()).max(0.01);
+                let fppp = frame_scale(ppp, fw, fh);
                 let view = View { width: fw, height: fh, pixels_per_point: fppp, camera: cam, sky: false };
                 // A frame shaped by a layer's polygons is cut to them as they lie on it (#3457);
                 // when they can't shape it, it is drawn as its rectangle, and that is said.
@@ -917,8 +978,8 @@ fn draw_page(
                 // The grid is drawn with the frame's map, before its attribution, which keeps
                 // clear of the grid's labels.
                 let grids: Vec<Grid> = drawn_grids(e).cloned().collect();
-                let sections: Vec<_> =
-                    sections.iter().filter_map(|s| Some((s, section_ends(map, &cam, (fw, fh), shape, s.line).ok()?))).collect();
+                let traces = section_traces(map, &cam, (fw, fh), outline, sections.iter().map(|s| &s.line), &Default::default());
+                let sections: Vec<_> = sections.iter().zip(traces).filter_map(|(s, trace)| Some((s, trace.ok()?))).collect();
                 let over = FrameOver {
                     grids: &grids,
                     comma: layout.decimal_comma,
@@ -1172,6 +1233,8 @@ fn draw_page(
                 patch_width,
                 patch_height,
                 patch_shape,
+                line_patch,
+                scaling,
                 wrap_width,
                 font,
                 font_name,
@@ -1222,7 +1285,13 @@ fn draw_page(
                         size,
                         text_size: *text_size,
                         sizes: *sizes,
-                        patch: Patch { shape: patch_shape.kept(), ..Patch::new(*patch_width, *patch_height) },
+                        patch: Patch {
+                            shape: patch_shape.kept(),
+                            line: line_patch.kept(),
+                            scaling: scaling.kept(),
+                            paper: paper_under(layout, e),
+                            ..Patch::new(*patch_width, *patch_height)
+                        },
                         wrap: *wrap_width,
                         face: legend_face(*font, font_name.as_deref()),
                         styles: *styles,
@@ -1232,8 +1301,17 @@ fn draw_page(
                     // that drew the legend, not an earlier one a retry or an eviction could outdate.
                     let ink = color.unwrap_or(INK);
                     let rows = (&headings.list[..], Some(class_details));
-                    let (missing, fitted) =
-                        legend_headed(&mut pm, r, map, ((title, subtitle), *columns, *fit, rows), drawn, opts, ink, ppp);
+                    let (missing, fitted) = legend_headed(
+                        &mut pm,
+                        r,
+                        map,
+                        ((title, subtitle), *columns, *fit, rows),
+                        drawn,
+                        opts,
+                        ink,
+                        ppp,
+                        layout.decimal_comma,
+                    );
                     let missing = missing && on_canvas;
                     pending.legends |= missing;
                     // One leaving rows out, for an export to say ([`unfitted_legends`]).
@@ -1292,26 +1370,32 @@ fn draw_page(
                 halo,
                 outline,
                 fill,
+                markup,
+                literal,
             } => {
                 let first = layout.first_frame().and_then(frame);
                 let style = text_style(*bold, *italic, *font, font_name.as_deref(), *align, *letter_spacing)
                     .with_block(*valign, *line_spacing)
                     .justified(*justify);
-                // Its tokens filled in, then its case, then its wrap, and the lines it spreads
-                // ([`drawn_lines`]).
-                let s = expand(t, layout, info, first.and_then(|f| maps.get(f.1).map(|m| (m, f.2))));
-                let (s, spread) = drawn_lines(s, *case, *wrap, e.w, *size, style);
+                // Its marks read (#5198), its tokens filled in, then its case, then its wrap, and
+                // the lines it spreads ([`drawn_text`]).
+                let filled = |t: &str| {
+                    if *literal { t.to_string() } else { expand(t, layout, info, first.and_then(|f| maps.get(f.1).map(|m| (m, f.2)))) }
+                };
+                let drawn = drawn_text(t, *markup, filled, *case, *wrap, e.w, *size, style);
+                let words = drawn.words();
                 let look = TextLook { halo: *halo, outline: *outline, fill: *fill };
                 if *rotation == 0.0 {
-                    text_block(&mut pm, r, &s, &spread, *size as f32, *color, look, style, ppp);
-                } else if let Some(area) = text_area(r, &s, &spread, *size as f32, style, ppp) {
+                    text_block(&mut pm, r, words, *size as f32, *color, look, style, ppp);
+                } else if let Some(area) = text_area(r, words, *size as f32, style, ppp) {
                     // Room for its halo and its outline, which may reach farther than the margin
                     // round its letters.
-                    let halo_reach = halo.drawn(*color).map_or(0.0, |(_, w)| text::halo_reach(w as f32));
+                    let ink = marked::halo_ink(*color, drawn.looks.iter().flatten().map(|(_, look)| look.color));
+                    let halo_reach = halo.drawn(ink).map_or(0.0, |(_, w)| text::halo_reach(w as f32));
                     let reach = halo_reach.max(look.outline_width() / 2.0) * 1.33 * ppp as f32;
                     let area = area.outset(reach, reach).unwrap_or(area);
                     draw_turned_box(&mut pm, r, *rotation as f32, area, |c, r, k| {
-                        text_block(c, r, &s, &spread, *size as f32, *color, look, style, ppp * k)
+                        text_block(c, r, words, *size as f32, *color, look, style, ppp * k)
                     });
                 }
             }
@@ -1392,7 +1476,9 @@ fn draw_page(
                 let read = profile_samples(layout, maps, p);
                 pending.profiles.extend(profile_note(e, &read));
                 match read {
-                    Ok((samples, section)) => draw_profile(&mut pm, r, p, (&samples, &section), layout.decimal_comma, ppp),
+                    Ok((samples, section)) => {
+                        draw_profile(&mut pm, r, p, (&samples, &section), layout.decimal_comma, paper_under(layout, e), ppp)
+                    }
                     Err(_) => placeholder(&mut pm, r, "Profile", ppp),
                 }
             }
@@ -1410,7 +1496,27 @@ fn draw_page(
             ElementKind::Ellipse { fill, outline, width, dash } => {
                 draw_ellipse(&mut pm, r, (*fill, *outline, *width, dash.as_ref()), ppp, Transform::identity());
             }
-            ElementKind::Line { color, width, dir, head, dash } => {
+            ElementKind::Line { color, width, head, dash, points, .. } if !points.is_empty() => {
+                let at = (r.x().into(), r.y().into(), r.width().into(), r.height().into());
+                let c = rustgis_map::layout::curve_drawn(points, at, ppp * PT_PER_MM, *width, *head);
+                let px = |(x, y): (f64, f64)| (x as f32, y as f32);
+                let stroke_w = ((*width as f32) * ppp as f32).max(0.5);
+                let mut pb = PathBuilder::new();
+                for (i, p) in c.shaft.iter().enumerate() {
+                    let (x, y) = px(*p);
+                    if i == 0 { pb.move_to(x, y) } else { pb.line_to(x, y) }
+                }
+                if let Some(p) = pb.finish() {
+                    let stroke = Stroke { width: stroke_w, line_join: tiny_skia::LineJoin::Round, ..Stroke::default() };
+                    let stroke = dashed(stroke, dash.as_ref(), ppp, &p);
+                    pm.stroke_path(&p, &paint(*color, 1.0), &stroke, Transform::identity(), None);
+                }
+                let head_len = c.head_len as f32;
+                for (tip, way) in c.heads {
+                    arrow_head(&mut pm, px(tip), px(way), (head_len, (head_len * 0.45).max(stroke_w)), *color);
+                }
+            }
+            ElementKind::Line { color, width, dir, head, dash, .. } => {
                 let [(x0, y0), (x1, y1)] = dir.ends((r.x().into(), r.y().into(), r.width().into(), r.height().into()));
                 let (a, b) = ((x0 as f32, y0 as f32), (x1 as f32, y1 as f32));
                 let stroke_w = ((*width as f32) * ppp as f32).max(0.5);
@@ -1912,9 +2018,9 @@ fn fill(pm: &mut Canvas, colour: Rgba, x: f32, y: f32, w: f32, h: f32) {
     }
 }
 
-/// The first case-insensitive frame-map name match; a missing reference renders no map.
+/// The first map a frame calls `name` ([`rustgis_map::Map::is_called`]); a missing reference renders no map.
 pub fn map_index(maps: &[rustgis_map::Map], name: &str) -> Option<usize> {
-    maps.iter().position(|map| map.name.eq_ignore_ascii_case(name))
+    maps.iter().position(|map| map.is_called(name))
 }
 
 /// Pages of one text each with none of the block settings, in the combinations main draws: each
@@ -1983,6 +2089,7 @@ fn legend_pin_map() -> Map {
         keep_order: false,
         off: Default::default(),
         other_off: false,
+        heading: None,
     };
     let kind = || vec![Field::new("kind", FieldType::Text)];
     let mut map = Map::new("Pins");
@@ -2088,6 +2195,8 @@ pub(crate) fn legend_pin_pages() -> Vec<(Layout, Vec<Map>)> {
             patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
             patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
             patch_shape: Default::default(),
+            line_patch: Default::default(),
+            scaling: Default::default(),
             wrap_width: None,
             font: Default::default(),
             font_name: None,

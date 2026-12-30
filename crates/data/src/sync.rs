@@ -117,8 +117,8 @@ impl Synced {
     }
 }
 
-/// A row's geometry rewritten for a digest, `None` to keep it as it is.
-pub(crate) type Rewrite<'a> = &'a (dyn Fn(&crate::Geometry) -> Option<crate::Geometry> + Sync);
+/// A row's shape rewritten for a digest, `None` to keep it as it is.
+pub(crate) type Rewrite<'a> = &'a (dyn Fn(crate::RowRef<'_>) -> Option<crate::Shape> + Sync);
 
 /// A hash of what a dataset holds: its fields, coordinate system, and each row's geometry and
 /// attributes in order (FNV-1a over their JSON, written to the hash as it is made). Not its name
@@ -271,8 +271,8 @@ pub(crate) fn same_to_the_bit(a: &crate::Dataset, b: &crate::Dataset) -> crate::
     let mut pace = Pace::default();
     for (f, g) in a.features.rows().zip(b.features.rows()) {
         pace.row(f)?;
-        if !geometry(f.geometry(), g.geometry())
-            || !zm(f.zm(), g.zm())
+        if !geometry(f.geometry().as_deref(), g.geometry().as_deref())
+            || !zm(f.zm().as_deref(), g.zm().as_deref())
             || f.values().len() != g.values().len()
             || !f.values().zip(g.values()).all(|(v, w)| value(v, w))
         {
@@ -298,8 +298,8 @@ impl Pace {
         if self.0 == 0 {
             crate::progress::check()?;
         }
-        let places = f.geometry().map_or(0, crate::Geometry::coord_count);
-        let zm = f.zm().map_or(0, crate::Zm::vertices);
+        let places = f.coord_count();
+        let zm = f.zm().map_or(0, |zm| zm.vertices());
         let work = places.saturating_add(zm).saturating_add(f.values().len()).saturating_add(1);
         self.0 = self.0.saturating_add(work);
         if self.0 >= Self::WORK {
@@ -383,6 +383,96 @@ pub fn native_digest(ds: &crate::Dataset) -> crate::Result<u64> {
     Ok(hashes(ds, false, true, None, None, crate::threads::max())?.1.unwrap_or_default())
 }
 
+/// A hash of `rows` as they are in memory, to compare with another of this run and never saved:
+/// each row's id, geometry, heights, measures and values in order, numbers by their bits. Rows
+/// that hash the same are taken for the same ones, without keeping either beside the other. Made
+/// in pieces on several threads, the same however many there are; it looks at Cancel
+/// between rows, by the vertices and values hashed.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn rows_hash(rows: &crate::Features) -> crate::Result<u64> {
+    rows_hash_on(rows, crate::threads::max())
+}
+
+/// Rows per piece of [`rows_hash`]. Fewer than two pieces are hashed on the calling thread alone.
+#[cfg(not(target_arch = "wasm32"))]
+const HASH_ROWS: usize = 4096;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn rows_hash_on(rows: &crate::Features, threads: usize) -> crate::Result<u64> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let pieces = rows.len().div_ceil(HASH_ROWS);
+    let piece = |k: usize| {
+        let mut h = DefaultHasher::new();
+        let mut pace = Pace::default();
+        let start = k.saturating_mul(HASH_ROWS);
+        for row in (start..start.saturating_add(HASH_ROWS).min(rows.len())).filter_map(|i| rows.row(i)) {
+            pace.row(row)?;
+            hash_row(&mut h, row);
+        }
+        Ok(h.finish())
+    };
+    let mut whole = DefaultHasher::new();
+    rows.len().hash(&mut whole);
+    crate::source::parquet::on_threads(pieces, threads.min(pieces).max(1), &piece)?.hash(&mut whole);
+    Ok(whole.finish())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn hash_row(h: &mut impl std::hash::Hasher, row: crate::RowRef<'_>) {
+    use crate::{Coord, Geometry, ValueRef};
+    use std::hash::Hash;
+    fn places(h: &mut impl std::hash::Hasher, coords: &[Coord]) {
+        h.write_usize(coords.len());
+        for c in coords {
+            h.write_u64(c.x.to_bits());
+            h.write_u64(c.y.to_bits());
+        }
+    }
+    fn parts(h: &mut impl std::hash::Hasher, parts: &[Vec<Coord>]) {
+        h.write_usize(parts.len());
+        parts.iter().for_each(|p| places(h, p));
+    }
+    row.id().hash(h);
+    match row.geometry().as_deref() {
+        None => h.write_u8(0),
+        Some(Geometry::Point(c)) => {
+            h.write_u8(1);
+            places(h, std::slice::from_ref(c));
+        }
+        Some(Geometry::MultiPoint(p)) => {
+            h.write_u8(2);
+            places(h, p);
+        }
+        Some(Geometry::Line(p)) => {
+            h.write_u8(3);
+            parts(h, p);
+        }
+        Some(Geometry::Polygon(p)) => {
+            h.write_u8(4);
+            h.write_usize(p.len());
+            p.iter().for_each(|rings| parts(h, rings));
+        }
+    }
+    let zm = row.zm();
+    for numbers in [zm.as_ref().and_then(|zm| zm.z()), zm.as_ref().and_then(|zm| zm.m())] {
+        numbers.map(<[f64]>::len).hash(h);
+        numbers.into_iter().flatten().for_each(|n| h.write_u64(n.to_bits()));
+    }
+    let values = row.values();
+    h.write_usize(values.len());
+    for value in values {
+        match value {
+            ValueRef::Null => h.write_u8(0),
+            ValueRef::Int(n) => (1u8, n).hash(h),
+            ValueRef::Float(n) => (2u8, n.to_bits()).hash(h),
+            ValueRef::Text(t) => (3u8, t).hash(h),
+            ValueRef::Bool(b) => (4u8, b).hash(h),
+            ValueRef::Date(d) => (5u8, d).hash(h),
+            ValueRef::DateTime(t) => (6u8, t).hash(h),
+        }
+    }
+}
+
 /// The digests of `ds`: its [`rows_digest`] (its geometry in longitude/latitude) when `lonlat`,
 /// and its [`native_digest`] (as held) when `native`, in one pass over the rows; its fields and
 /// values in `order` when one is given ([`Synced::digest_of_in`]), and a row's geometry as `rewrite`
@@ -396,6 +486,7 @@ fn hashes(
     threads: usize,
 ) -> crate::Result<(Option<u64>, Option<u64>)> {
     // Whole Shapefile/GeoJSON reads record fields with no aliases. Clear display-only aliases
+    // and time zones, which only the project holds,
     // when comparing a layer, keeping the serialized form and existing saved digests unchanged.
     let mut fields: Vec<crate::Field> = match order {
         Some(order) => order.iter().filter_map(|&i| ds.fields.get(i).cloned()).collect(),
@@ -403,6 +494,7 @@ fn hashes(
     };
     for field in &mut fields {
         field.alias = None;
+        field.zone = None;
     }
     let (mut a, mut b) = (Fnv(0xcbf2_9ce4_8422_2325), Fnv(0xcbf2_9ce4_8422_2325));
     put(&mut a, &(&fields, &ds.crs));
@@ -453,8 +545,8 @@ fn put(w: &mut impl std::io::Write, value: &impl serde::Serialize) {
 /// The heights and measures of a row's vertices after the row, by their bits, so that a height
 /// its file gave no value (NaN) is told from one it did; nothing for a row without them, so a
 /// digest saved of rows in x and y alone still matches.
-fn heights(w: &mut impl std::io::Write, f: crate::RowRef<'_>) {
-    if let Some(zm) = f.zm() {
+fn heights(w: &mut impl std::io::Write, zm: Option<&crate::Zm>) {
+    if let Some(zm) = zm {
         put(w, &("heights and measures", zm.z().map(Bits), zm.m().map(Bits)));
     }
 }
@@ -521,14 +613,17 @@ fn row_bytes(f: crate::RowRef<'_>, order: Option<&[usize]>) -> usize {
         None => f.values().map(value).fold(0usize, usize::saturating_add),
     };
     // A height or a measure is written as its bits, at most 21 bytes each.
-    let zm = f.zm().map_or(0, |zm| zm.vertices().saturating_mul(48).saturating_add(32));
+    // The lists and the counts are read where the row keeps them: no geometry is built.
+    let (z, m) = f.zm_lists();
+    let zm = z.or(m).map_or(0, |values| values.len().saturating_mul(48).saturating_add(32));
     // Each part and ring opens and closes a list (at most 8 bytes with its comma).
-    let nests = |g: &crate::Geometry| match g {
-        crate::Geometry::Point(_) | crate::Geometry::MultiPoint(_) => 1,
-        crate::Geometry::Line(parts) => parts.len(),
-        crate::Geometry::Polygon(polygons) => polygons.iter().map(|rings| rings.len() + 1).fold(0usize, usize::saturating_add),
+    let (polygons, rings, coords) = f.counts();
+    let nests = match f.kind() {
+        Some(crate::GeometryType::Polyline) => rings,
+        Some(crate::GeometryType::Polygon) => rings.saturating_add(polygons),
+        _ => 1,
     };
-    let geometry = f.geometry().map_or(0, |g| g.coord_count().saturating_mul(64).saturating_add(nests(g).saturating_mul(8)));
+    let geometry = if f.has_geometry() { coords.saturating_mul(64).saturating_add(nests.saturating_mul(8)) } else { 0 };
     geometry.saturating_add(zm).saturating_add(values).saturating_add(64)
 }
 
@@ -560,19 +655,23 @@ impl Pass<'_> {
     /// Writes row `f` to `a` and `b`, the two digests' bytes.
     fn row(&self, f: crate::RowRef<'_>, a: &mut impl std::io::Write, b: &mut impl std::io::Write) {
         // Only a row whose geometry is rewritten is copied, and only for its own hash.
-        let rewritten = self.rewrite.and_then(|r| f.geometry().and_then(r));
-        let geometry = rewritten.as_ref().or(f.geometry());
+        let rewritten = self.rewrite.and_then(|r| r(f));
+        let (geometry, zm) = match &rewritten {
+            Some(shape) => (Some(std::borrow::Cow::Borrowed(shape.geometry())), shape.zm().map(std::borrow::Cow::Borrowed)),
+            None => (f.geometry(), f.zm()),
+        };
+        let (geometry, zm) = (geometry.as_deref(), zm.as_deref());
         if self.lonlat {
             match self.converts {
                 Some(to) => put(a, &(&geometry.map(|g| to.geometry(g)), Saved(f, self.order))),
                 None => put(a, &(geometry, Saved(f, self.order))),
             }
-            heights(a, f);
+            heights(a, zm);
             self.non_finite_in(a, f);
         }
         if self.native {
             put(b, &(geometry, Saved(f, self.order)));
-            heights(b, f);
+            heights(b, zm);
             self.non_finite_in(b, f);
         }
     }
@@ -588,8 +687,8 @@ impl Pass<'_> {
             if i % 64 == 0 {
                 crate::progress::check()?;
             }
-            let rewritten = self.rewrite.and_then(|r| f.geometry().and_then(r));
-            let Some(g) = rewritten.as_ref().or(f.geometry()) else { continue };
+            let rewritten = self.rewrite.and_then(|r| r(f));
+            let Some(g) = rewritten.as_ref().map(|s| std::borrow::Cow::Borrowed(s.geometry())).or_else(|| f.geometry()) else { continue };
             let mut met = false;
             g.for_each_coord(|c| met = met || to.point(c).is_some());
             if met {
@@ -611,7 +710,7 @@ impl Pass<'_> {
     /// write to the digests, read from neither its places nor its values: what a piece is planned
     /// by.
     fn shape_bytes(&self, f: crate::RowRef<'_>) -> usize {
-        let shape = f.geometry().map_or(0, |g| g.coord_count().saturating_mul(48));
+        let shape = f.coord_count().saturating_mul(48);
         let zm = f.zm().map_or(0, |zm| zm.vertices().saturating_mul(32));
         shape
             .saturating_add(zm)
@@ -1357,6 +1456,54 @@ mod tests {
         assert_eq!(sync.unwrap().changed(&path).unwrap(), ["a.geojson"]);
         let ((), sync) = FileSync::around(&path, || ()).unwrap();
         assert!(sync.unwrap().changed(&path).unwrap().is_empty());
+    }
+
+    /// Two layers made apart hash the same, on any number of threads, and any one difference in a
+    /// row, its id included, is told.
+    #[test]
+    fn a_rows_hash_is_the_rows_to_the_bit_on_any_number_of_threads() {
+        use crate::{Coord, Feature, Features, Geometry, Shape, Value, Zm};
+        let n = HASH_ROWS * 2 + 7;
+        let made = |change: Option<(usize, Feature)>| -> Features {
+            let mut rows: Vec<_> = (0..n)
+                .map(|i| {
+                    Feature::new(
+                        i as u64,
+                        Some(Geometry::Point(Coord::new(i as f64, 1.0))),
+                        vec![Value::Int(i as i64), Value::Text("a".into())],
+                    )
+                })
+                .collect();
+            if let Some((i, row)) = change {
+                rows[i] = row;
+            }
+            rows.into()
+        };
+        let whole = rows_hash_on(&made(None), 1).unwrap();
+        for threads in [2, 5] {
+            assert_eq!(rows_hash_on(&made(None), threads).unwrap(), whole);
+        }
+        let at = Coord::new(5000.0, 1.0);
+        let point = || Some(Geometry::Point(at));
+        let values = || vec![Value::Int(5000), Value::Text("a".into())];
+        assert_eq!(rows_hash(&made(Some((5000, Feature::new(5000, point(), values()))))).unwrap(), whole);
+        let high = Shape::with_zm(Geometry::Point(at), Zm::new(Some(vec![2.0]), None).unwrap()).unwrap();
+        for other in [
+            Feature::new(5001, point(), values()),
+            Feature::new(5000, None, values()),
+            Feature::new(5000, Some(Geometry::MultiPoint(vec![at])), values()),
+            Feature::new(5000, Some(Geometry::Point(Coord::new(5000.0, 1.0 + f64::EPSILON))), values()),
+            Feature::with_shape(5000, Some(high), values()),
+            Feature::new(5000, point(), vec![Value::Float(5000.0), Value::Text("a".into())]),
+            Feature::new(5000, point(), vec![Value::Int(5000), Value::Text("b".into())]),
+            Feature::new(5000, point(), vec![Value::Int(5000), Value::Null]),
+        ] {
+            assert_ne!(rows_hash(&made(Some((5000, other.clone())))).unwrap(), whole, "{other:?}");
+        }
+        let mut short = made(None).into_iter().collect::<Vec<_>>();
+        short.pop();
+        assert_ne!(rows_hash(&short.into()).unwrap(), whole);
+        assert!(rows_hash(&Features::default()).is_ok());
     }
 
     #[test]

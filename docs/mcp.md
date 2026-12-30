@@ -21,7 +21,7 @@ agent how to start it (below), and the agent runs it. Each agent gets its own pr
 memory. With `--save <path>`, the standalone server saves that project when the client disconnects
 or stops the server (SIGTERM or SIGINT on Unix, Ctrl+C on Windows). A session started without
 `--sample`, `--project` or `--data` saves only after a project change. The server reports the saved
-path or that there is nothing to save on standard error, and exits with an error if saving fails.
+path or that there is nothing to save on standard error, and exits with an error if saving fails. Once another project has been started in the session (`project.new`, for one), it doesn't save it over an existing file, unless that file is the current project's own.
 It refuses at the start a path that isn't a `.rgis` file, or an existing file other than the one
 `--project` opened. After the save, replies the client hasn't read yet get up to five seconds to reach it. A stop that comes while a request runs takes effect when that request returns.
 `--sample`, `--project` and repeated `--data` options initialize a private project.
@@ -161,27 +161,29 @@ GeoLibre programs.
 ## Managing the open desktop app
 
 By default each agent gets its own project in memory. To drive the project that is open in the
-desktop app instead, open **Analyze › AI Assistant**. If settings opened, click the **Assistant
-settings** gear at the top of the pane to close them. Then click **Connect my agent** under the
-model name and tick **Let your Agents Control RustGIS**. The view is part of the AI Assistant
+desktop app instead, open **Analyze › AI Assistant**, choose **Connect my agent**
+on its first page or in the **AI** menu at the top of the conversation
+(if a page to set up an AI opened, click **Back to choices** first)
+and click **Let your Agents Control RustGIS**. The view is part of the AI Assistant
 pane, so it's there while the
 [AI Assistant extension](user-guide/assistant.md#turning-the-assistant-off) is on
-(the MCP Relay command runs either way). Ticking the box
-starts the relay and shows what an agent needs to connect: the MCP server configuration, and the
+(the MCP Relay command runs either way). The click starts
+the relay and shows what an agent needs to connect: **Copy setup prompt**, a request to paste into
+Claude Code or Codex, and under **Detailed instructions** the MCP server configuration and the
 `claude mcp add` / `codex mcp add` commands. You need no model or API key set up in RustGIS for
 this. The agent's own shell, files and web access follow that agent's permissions; RustGIS
 controls only what it does through RustGIS.
 
 The view also shows who is connected (the name each agent gives itself) and the last call an agent
-made. **Test connection** runs the installed `rustgis-cli` and pings the open app on its active
+made. Under **Not connecting?**, **Test RustGIS** runs the installed `rustgis-cli` and pings the open app on its active
 relay port. It looks beside RustGIS, and on macOS it also checks `~/.local/bin` and the
 standard Homebrew installation of `rustgis-cli`. See [Installation](installation.md) for the CLI.
 A passed test confirms that RustGIS answers through the CLI. Give the copied configuration
-to your agent to connect it.
+to your agent to connect it. If it still can't connect, restart it or set it up again.
 
 RustGIS remembers whether agents can connect and starts the relay with the app. The **MCP Relay**
 command (Help menu, or Command Search with Ctrl+K) also starts the relay.
-The relay is off until the box is ticked or that command runs. While it runs, the status bar shows `MCP relay · n attached`,
+The relay is off until you let agents in or that command runs. While it runs, the status bar shows `MCP relay · n attached`,
 where n is the number of authenticated agents. The connection test is excluded from that count.
 For ten seconds after an attached agent runs a
 tool, the label also names it (`MCP relay · 1 attached · layer.addSample`, in red when it failed);
@@ -285,7 +287,7 @@ name in the undo history, and the token lasts across launches where the relay's 
 
 `rustgis-cli mcp-register --client claude` registers it with Claude Code (`claude mcp add
 --transport http rustgis-live http://127.0.0.1:8768/mcp --header "Authorization: Bearer …"`), and
-the **Connect my agent** view shows that command. Without `--client` it prints the configuration for any
+**Detailed instructions** in the **Connect my agent** view copies that command. Without `--client` it prints the configuration for any
 HTTP client. `--name` and `--port` change the registration's name and port. Either way the token
 leaves its file: `claude mcp add` takes it as an argument (other users of the computer can see a
 running program's arguments for the moment it runs), and the printed configuration shows it, so
@@ -295,6 +297,16 @@ to create and load a new token; each registered client then needs registering ag
 the file alone does not revoke the token already loaded by a running listener. On Windows the
 token file is protected by your user profile's permissions, not by a mode of its own.
 
+Two extras are for programs rather than models (`rustgis.connect()` [in
+Python](python.md#the-open-desktop-app) uses both). A `RustGIS-Timeout` header, 5 to 600 seconds,
+sets how long the app may take to start the request and then to finish it, 60 without it. And
+`"_meta": {"rustgis/program": true}` in the `params` of a `tools/call` request (beside `name` and
+`arguments`) for `run_command` or `run_tool` gives its result whole, as `{"result", "notices",
+"losses"}`, where a model's is cut to its budget; a result of more than 64 MB is left out, with
+`tooLarge` in its place. For `view_map` it adds the `notices` and `losses` of drawing the picture as
+`structuredContent`. A server that reads it lists `rustgis/program` among its `experimental`
+capabilities. Neither changes what a call may do.
+
 An agent the app starts itself gets a run-scoped token instead of the relay's own:
 `rustgis-cli mcp --attach PORT --token-file FILE`. Each such grant carries its own file and network
 permission, and the app revokes it when it's done with the agent; that closes its connections and
@@ -303,12 +315,12 @@ removes its file.
 ### The file bridge
 
 For an agent that can't use MCP, or when the relay's port is taken, the app also runs scripts
-written to a file. It's on while **Let your Agents Control RustGIS** is ticked, even if the relay
+written to a file. It's on while **Let your Agents Control RustGIS** is on, even if the relay
 couldn't start: agents then stay on, and the status bar says only the file bridge is running.
 
 1. Write a script to `bridge-command.txt` in the relay's private folder
    (`$XDG_RUNTIME_DIR/rustgis` on Linux, a `rustgis-mcp-<user>` folder in the temporary folder
-   elsewhere). The **Connect my agent** view shows the full path. The script is in the `script.run` format:
+   elsewhere). **Detailed instructions** in the **Connect my agent** view shows the full path. The script is in the `script.run` format:
    one `command-id {json}` per line, `#` for comments.
 2. Once the file has stopped changing for half a second, RustGIS runs it on the open project. (To be
    sure a half-written script never runs, write it to another file in the folder and rename it to
@@ -330,8 +342,8 @@ also keeps its own active layer.
 
 ### Relay requirements
 
-- **Off until asked.** Only `ui.mcpRelay` starts a listener: run directly, or by ticking **Let your
-  Agents Control RustGIS** (also at launch, when it was left ticked). `ui.mcpRelay` with no parameters
+- **Off until asked.** Only `ui.mcpRelay` starts a listener: run directly, or by clicking **Let your
+  Agents Control RustGIS** (also at launch, when it was left on). `ui.mcpRelay` with no parameters
   or with the same port reports the address it already listens on. A different explicit `port`
   is refused until the relay is stopped. `ui.mcpRelay {"stop": true}` stops it and is
   idempotent. The default port is 8767.
@@ -362,7 +374,10 @@ also keeps its own active layer.
   token uses its run grant's **Agent access**. The legacy `access` flag applies only to
   relays embedded without an access level, where a repeat attach may change it.
 - **Handshake and idle limits.** Attached clients that send nothing for 300 seconds are closed.
-  A reply write that takes longer than 10 seconds closes the connection.
+  `rustgis-cli mcp --attach` sends an empty line every 60 seconds, which the relay ignores, so a
+  pause between calls doesn't end its connection. If the relay closes before a call is answered,
+  or its reply is over 64 MiB or not UTF-8, the call (each call of a batch) gets error `-32003`;
+  it isn't sent again. A reply write that takes longer than 10 seconds closes the connection.
 - **Connection caps.** At most 16 open connections, and at most 4 that have not attached. A
   connection beyond either cap is dropped without a reply.
 - **Queue cap.** Up to 64 ordinary messages wait for the app's frame; messages held for
@@ -437,9 +452,9 @@ These behavioral tests in `crates/assistant/src/relay.rs` check the requirements
 
 | Tool | What it does |
 | --- | --- |
-| `list_layers` | The whole project in one call: path and unsaved changes, the view (centre, longitude/latitude extent, scale, projection), the active layer, layers in table-of-contents order (group, type, source, extent (rounded outwards to six decimals, so it still holds every coordinate), feature count (`extent` and the feature count are the whole table's; a layer with a definition query adds `shown`, the features it lets through, and `shownExtent`, their box (`null` when it lets none through), by the definition query alone (read with no map scale, time window or display filters), as Zoom to Layer frames; for a layer read in place `shown` counts the features loaded now and the entry adds `"shownOf": "loaded"`, and `shownExtent` is the source's whole extent), selection, definition query, renderer, labels, fields, visibility, transparency), web tile layers, basemap, tables and layouts with their page size in millimetres and their map frames. `name_filter` keeps the layers and tables whose name holds it; `include_fields: false` leaves fields out |
+| `list_layers` | The whole project in one call: path and unsaved changes, the view (centre, longitude/latitude extent, scale, projection), the active layer, layers in table-of-contents order (group, type, source, extent (rounded outwards to six decimals, so it still holds every coordinate), feature count (`extent` and the feature count are the whole table's; a layer with a definition query adds `shown`, the features it lets through, and `shownExtent`, their box (`null` when it lets none through), by the definition query alone (read with no map scale, time window or display filters), as Zoom to Layer frames; for a layer read in place `shown` counts the features loaded now and the entry adds `"shownOf": "loaded"`, and `shownExtent` is the source's whole extent), `heights` and `measures` (whether `"none"`, `"some"` or `"all"` of its features with a geometry have Z and M values; for a layer read in place, of those loaded, `null` when none are), selection, definition query, renderer, labels, fields, visibility, transparency), web tile layers, basemap, tables and layouts with their page size in millimetres and their map frames. `name_filter` keeps the layers and tables whose name holds it; `include_fields: false` leaves fields out |
 | `view_map` | The map as a PNG image at the current view; `width` and `height` default to 1024 × 640, each clamped to 64–2048 pixels. A picture over 3.75 MiB (a satellite basemap near 2048 pixels) is drawn again smaller, and its caption gives the size drawn and the size asked. `layout` (a layout's name) draws its page instead, fitted to `width` (and `height` when given); `region` draws part of either at full detail: `[x, y, w, h]` in mm on a layout (up to 600 dpi), `[west, south, east, north]` in degrees on the map. What drawing it said (texts cut off, layers without their cast shadows) follows the caption |
-| `snapshot` | The map as a PNG with JSON metadata: `mode`, `width`, `height`, `extent` (longitude/latitude), `center`, `scale`, `projection`, `render_settled`, `saved` and `note`. `mode: "screen"` captures the RustGIS window through the relay, once the map has finished drawing or after `wait_s` seconds (default 5, clamped to 0–30); `overlays: false` leaves out the map's controls, scale bar, north arrow and sketches. `mode: "render"` draws offscreen at `max_width` (default 1024, clamped to 64–2048 pixels); height follows the view's shape, with each side capped at 2048. It works while the window is hidden. `mode: "auto"` (default) takes the screen when the map is on it. Unavailable screen captures fall back to render. `save_path` also writes the PNG to a file, which needs file access |
+| `snapshot` | The map as a PNG with JSON metadata: `mode`, `width`, `height`, `extent` (longitude/latitude), `center`, `scale`, `projection`, `render_settled`, `saved` and `note`, and, when a render drawn offscreen says something of what it drew, `notices` and `losses` (as `run_command` gives them). `mode: "screen"` captures the RustGIS window through the relay, once the map has finished drawing or after `wait_s` seconds (default 5, clamped to 0–30); `overlays: false` leaves out the map's controls, scale bar, north arrow and sketches. `mode: "render"` draws offscreen at `max_width` (default 1024, clamped to 64–2048 pixels); height follows the view's shape, with each side capped at 2048. It works while the window is hidden. `mode: "auto"` (default) takes the screen when the map is on it. Unavailable screen captures fall back to render. `save_path` also writes the PNG to a file, which needs file access |
 | `search_commands` | Finds RustGIS commands by words (8 by default, `limit` up to 40) and says how many match. Each hit is brief: `id`, `label`, `keys` (the parameter keys, an optional one ending in `?`, cut at about 160 characters with `…`; empty when the help names none) and `changesProject`. A match in a command's id or label ranks above one only in its parameter help. `ids` (up to 5 command ids) gives those commands' full parameter help under `help`, with or instead of `query`; ids that name no command are listed under `unknown` |
 | `run_command` | Runs a command by id with JSON parameters; each run that changes the project is one undo step. The result names the layers it added (`layersAdded`) and what the command said beside it (`notices`). A call with a parameter the command doesn't read is refused and changes nothing: `layer.moveDown doesn't read 'steps', so nothing was run; its parameters: …` lists the parameters it takes, so the agent can correct the call. A notice that reports lost data with a [loss code](user-guide/loss-codes.md) is also in `losses`, as `{code, kind, text, action}`, so an agent can match the code: for an `assumed.*` code it can ask instead of guessing. A loss that has no code yet is only in `notices`. When the list doesn't fit the output budget beside the result, it is shortened (each entry's `code` and `kind`, then one entry per code with its `count`, then the codes alone) and `lossesTrimmed` is `true`; with the tightest budgets `losses` is left out and only `lossesTrimmed` says so. A failed command's error ends with a `losses:` line of JSON: one entry per code with its `kind`, `action` and `count`, then the counts alone, then the codes alone, or `lossesTrimmed: true` |
 | `run` | Runs several commands in one call, as one undo step (none when its lines only read the project, moved the view, exported, left a request, or ran a command that reports it changed nothing, such as a move to where the layers already are; a line that sets a value to the one it has still counts): a script in the `script.run` format (one `command-id {json}` per line, `#` comments). A failing line stops it, nothing it did to the project is kept, and the error names the line; files an earlier line wrote (an export) stay written. Answers `{success, result, lines, layersAdded, notices, losses, error, duration_s}`, where `result` is the last command's. Each line follows `run_command`'s rules, checked before any line runs |

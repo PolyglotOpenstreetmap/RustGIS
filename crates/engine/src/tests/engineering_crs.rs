@@ -48,7 +48,7 @@ fn said_since(s: &Session, mark: u64) -> String {
 
 fn ring_of(s: &Session, layer: &str) -> Vec<rustgis_geom::Coord> {
     let l = s.map().layer_by_name(layer).unwrap();
-    match l.dataset.features.geometry(0) {
+    match l.dataset.features.geometry(0).as_deref() {
         Some(Geometry::Polygon(polys)) => polys[0][0].clone(),
         other => panic!("{other:?}"),
     }
@@ -189,6 +189,10 @@ fn dissolving_engineering_lines_measures_them_in_local_metres() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_plugin_tool_takes_an_engineering_drawing() {
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::tests::isolate_process_test("tests::engineering_crs::a_plugin_tool_takes_an_engineering_drawing") {
+        return;
+    }
     let pkg = rustgis_plugins::Package::from_zip(&rustgis_plugins::testing::package("eng-engineering-tool", &[])).unwrap();
     rustgis_plugins::load(pkg, "test").unwrap();
     let mut s = Session::new(Project::default());
@@ -259,6 +263,50 @@ fn a_scan_on_an_engineering_map_is_not_placed_on_the_globe() {
     assert_eq!(scan.crs, Crs::Engineering);
     assert_eq!(crate::cmd::navigate::placed_system(layer), Some(Crs::Engineering));
     assert_eq!(s.map().projection, Projection::Engineering);
+}
+
+/// An unnamed warp must fit the current map before it can create or replace a file (#6201).
+#[test]
+fn a_warp_refused_by_the_map_leaves_the_file_and_scan_alone() {
+    let dir = Dir::new("warp");
+    for (drawing, why) in [(true, "can't show it placed by longitude/latitude"), (false, "this map shows layers with one")] {
+        let mut s = Session::new(Project::default());
+        add(&mut s, "base", if drawing { SECTION } else { PLACES });
+        super::move_scan::add_scan(&mut s, 1);
+        let map = s.project.active_map;
+        let file = dir.file(if drawing { "new.tif" } else { "existing.tif" });
+        let mut p = json!({
+            "layer": "portrait", "transform": "affine", "path": file,
+            "points": [[0, 0, 10, 22], [40, 0, 14, 22], [0, 20, 10, 20], [40, 20, 14, 20]]
+        });
+        if !drawing {
+            p["pointsCrs"] = json!("ENGINEERING");
+            std::fs::write(&file, b"earlier").unwrap();
+        }
+        let before = crate::cmd::imagery::raster(&s, &p, "test fixture").unwrap();
+        let error = s.run("raster.georeference", &p).unwrap_err();
+        assert!(error.contains(why), "{error}");
+        if drawing {
+            assert!(!std::path::Path::new(&file).try_exists().unwrap(), "the refused warp created a file");
+        } else {
+            assert!(std::fs::read(&file).unwrap() == b"earlier", "the refused warp replaced the file");
+        }
+        assert_eq!(crate::cmd::reads::read_ahead(&mut s, "raster.georeference", &p).err(), Some(error));
+        assert_eq!(s.project.active_map, map);
+        assert!(std::sync::Arc::ptr_eq(&before, &crate::cmd::imagery::raster(&s, &p, "test fixture").unwrap()));
+
+        // A named result can go on its own map; a compatible replacement stays on this one.
+        if drawing {
+            p["name"] = json!("placed");
+        } else {
+            p["pointsCrs"] = json!(4326);
+        }
+        s.run("raster.georeference", &p).unwrap();
+        assert_eq!(s.project.active_map != map, drawing);
+        let layer = s.map().layer_by_name(if drawing { "placed" } else { "portrait" }).unwrap();
+        assert_eq!(layer.raster.as_ref().unwrap().path.as_deref(), Some(file.as_str()));
+        assert_eq!(rustgis_data::raster::read_path(std::path::Path::new(&file)).unwrap().crs, Crs::LonLat);
+    }
 }
 
 /// A GeoPackage table in the undefined Cartesian system (srs_id -1) is read as a drawing now: one
@@ -730,4 +778,214 @@ fn engineering_review_regressions() {
     assert_eq!(echoed["panel"]["changed"], json!(["spot"]), "{echoed}");
     assert_eq!(echoed["panel"]["values"]["spot"], json!({"x": 12.5, "y": 40.0, "crs": "ENGINEERING"}), "{echoed}");
     rustgis_plugins::unload("eng-crs-pick");
+}
+
+/// Each map an add makes is framed once, on all of the add's layers there, whichever map it ends
+/// on, and framing one out of view leaves the extent history of the map in view (#1971).
+#[test]
+fn a_map_an_add_makes_is_framed_once_on_all_its_layers() {
+    use rustgis_data::io::{GpkgMode, GpkgTable};
+    let dir = Dir::new("framed-once");
+    // Tables come in by name: the drawing's last, or first.
+    let gpkg = |drawing: &str| {
+        let path = dir.file(&format!("{drawing}.gpkg"));
+        for (name, x, y, crs) in
+            [("b_west", -60.0, 10.0, Crs::LonLat), ("c_east", 60.0, 40.0, Crs::LonLat), (drawing, 4000.0, 9000.0, Crs::Engineering)]
+        {
+            let mut ds = rustgis_data::Dataset::new(name, GeometryType::Point, vec![]);
+            ds.held_in = crs;
+            ds.push(Some(Geometry::Point(rustgis_geom::Coord::new(x, y))), vec![]);
+            let table = GpkgTable { mode: GpkgMode::AddTable, name: Some(name.into()) };
+            rustgis_data::source::gpkg::write_table_in(&ds, std::path::Path::new(&path), crs, &table).unwrap();
+        }
+        path
+    };
+    for (drawing, ends_on) in [("d_plan", 0), ("a_plan", 1)] {
+        let path = gpkg(drawing);
+        for stream in [true, false] {
+            let mut s = Session::new(Project::default());
+            add(&mut s, "Section", SECTION);
+            s.run("map.zoomIn", &json!({})).unwrap();
+            s.record_extent();
+            let (view, back) = (s.map().camera, s.back.len());
+            assert!(back > 0);
+            s.run("layer.addData", &json!({"path": path, "stream": stream})).unwrap();
+            let way = format!("{drawing}, stream {stream}");
+            assert_eq!((s.project.maps.len(), s.project.active_map), (2, ends_on), "{way}");
+            assert_eq!(s.project.maps[0].camera, view, "the drawing's map keeps its view: {way}");
+            if ends_on == 0 {
+                assert_eq!(s.back.len(), back, "{way}");
+            } else {
+                assert!(s.back.is_empty(), "one framing of the new map, none to go back to: {way}");
+            }
+            // Framed on both: as zooming to them again leaves it.
+            let framed = s.project.maps[1].camera;
+            s.project.active_map = 1;
+            let ids: Vec<u32> = s.map().layers.iter().map(|l| l.id).collect();
+            assert_eq!(ids.len(), 2, "{way}");
+            s.zoom_to_layers(&ids, rustgis_map::ExtentOf::All);
+            assert_eq!(s.map().camera, framed, "{way}");
+        }
+        // Begun on an empty map, the one it takes is framed as well as the one it makes.
+        for stream in [true, false] {
+            let mut s = Session::new(Project::default());
+            s.run("layer.addData", &json!({"path": path, "stream": stream})).unwrap();
+            assert_eq!(s.project.maps.len(), 2, "{drawing}, stream {stream}");
+            for map in 0..2 {
+                let framed = s.project.maps[map].camera;
+                assert_ne!(framed, rustgis_map::Map::new("Made").camera, "map {map}: {drawing}, stream {stream}");
+                s.project.active_map = map;
+                let ids: Vec<u32> = s.map().layers.iter().map(|l| l.id).collect();
+                s.zoom_to_layers(&ids, rustgis_map::ExtentOf::All);
+                assert_eq!(s.map().camera, framed, "map {map}: {drawing}, stream {stream}");
+            }
+        }
+    }
+}
+
+/// `"zoom": false` keeps the view of a map a GeoPackage's tables are given too, read whole or in
+/// place; without it that map is framed (#1971).
+#[test]
+fn zoom_false_leaves_a_map_made_for_a_geopackage_as_made() {
+    use base64::Engine;
+    let dir = Dir::new("zoom-false");
+    let path = dir.file("places.gpkg");
+    let mut places = rustgis_data::Dataset::new("places", GeometryType::Point, vec![]);
+    places.push(Some(Geometry::Point(rustgis_geom::Coord::new(10.0, 50.0))), vec![]);
+    rustgis_data::source::gpkg::write_in(&places, std::path::Path::new(&path), Crs::LonLat).unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(std::fs::read(&path).unwrap());
+    for stream in [false, true] {
+        let camera = |zoom: Value| {
+            let mut s = Session::new(Project::default());
+            add(&mut s, "Section", SECTION);
+            let p = json!({"fileName": "places.gpkg", "data": data, "stream": stream, "zoom": zoom});
+            s.run("layer.addDataBytes", &p).unwrap();
+            assert_eq!((s.project.maps.len(), s.project.active_map), (2, 1), "stream {stream}");
+            // A new map starts where the map in view was.
+            (s.project.maps[0].camera, s.map().camera)
+        };
+        // Its resolution is in its own projection's units, so the centre says whether it moved.
+        let same = |(a, b): (rustgis_map::Camera, rustgis_map::Camera)| {
+            (a.center.x - b.center.x).abs() < 1.0 && (a.center.y - b.center.y).abs() < 1.0
+        };
+        let (kept, framed) = (camera(json!(false)), camera(Value::Null));
+        assert!(same(kept), "stream {stream}: {kept:?}");
+        assert!(!same(framed), "stream {stream}: {framed:?}");
+    }
+}
+
+/// An add of several layers that comes back to a map it made frames it on all of them, not only on
+/// the first (#1971).
+#[test]
+fn an_add_that_comes_back_frames_the_map_it_makes_on_all_its_layers() {
+    let point = |x: f64, crs: &str| {
+        format!(
+            r#"{{"type":"FeatureCollection"{crs},"features":[{{"type":"Feature","properties":{{}},"geometry":{{"type":"Point","coordinates":[{x},{x}]}}}}]}}"#
+        )
+    };
+    let site = r#","crs":{"type":"name","properties":{"name":"ENGINEERING"}}"#;
+    let mut s = Session::new(Project::default());
+    add(&mut s, "Places", PLACES);
+    s.registry.commands.push(crate::CommandSpec::new("test.addAll", "Add All", "Test", |s, p| {
+        let maps_before = s.project.maps.len();
+        for text in p["texts"].as_array().unwrap() {
+            crate::cmd::layer::add_data_text(s, &json!({"fileName": "part.geojson", "text": text}))?;
+        }
+        crate::cmd::layer::frame_made_maps(s, maps_before, None);
+        Ok(Value::Null)
+    }));
+    s.run("test.addAll", &json!({"texts": [point(100.0, site), point(20.0, ""), point(900.0, site)]})).unwrap();
+    assert_eq!((s.project.maps.len(), s.project.active_map), (2, 1));
+    let framed = s.map().camera;
+    assert!((framed.center.x - 500.0).abs() < 1.0 && (framed.center.y - 500.0).abs() < 1.0, "{framed:?}");
+    assert!(s.back.is_empty());
+}
+
+/// A command's record of where its layers went is of the map itself, not its place among the maps
+/// or its name: one moved meanwhile is still gone back to, and a result that names a map another
+/// has the name of is read as the one the layer is on (#1971).
+#[test]
+fn a_commands_maps_are_known_by_themselves_not_by_place_or_name() {
+    fn point(name: &str, crs: Crs) -> rustgis_data::Dataset {
+        let mut ds = rustgis_data::Dataset::new(name, GeometryType::Point, vec![]);
+        ds.held_in = crs;
+        ds.push(Some(Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))), vec![]);
+        ds
+    }
+    let mut s = Session::new(Project::default());
+    add(&mut s, "Places", PLACES);
+    // Two maps of one name, as a file can hold; the add begins on the second.
+    s.project.maps.push(rustgis_map::Map::new(s.project.maps[0].name.clone()));
+    s.project.active_map = 1;
+    add(&mut s, "Start", PLACES);
+    s.registry.commands.push(crate::CommandSpec::new("test.twoMembers", "Two Members", "Test", |s, _| {
+        use crate::cmd::layer::{add_dataset, landed_layers};
+        add_dataset(s, point("first", Crs::LonLat));
+        add_dataset(s, point("plan", Crs::Engineering));
+        // A second member begins and ends on the drawing's map, and goes back to the first's.
+        let began = s.project.active_map;
+        let back = add_dataset(s, point("back", Crs::LonLat));
+        let name = s.map().name.clone();
+        let marks = add_dataset(s, point("marks", Crs::Engineering));
+        let result = json!({"layers": [marks], "onOtherMaps": [{"map": name, "layer": back}]});
+        assert_eq!(landed_layers(s, began, &result), [(2, marks), (1, back)]);
+        // The two maps with a place on the globe change places.
+        s.project.maps.swap(0, 1);
+        add_dataset(s, point("again", Crs::LonLat));
+        Ok(Value::Null)
+    }));
+    s.run("test.twoMembers", &json!({})).unwrap();
+    let landed: Vec<Vec<&str>> = s.project.maps.iter().map(|m| m.layers.iter().map(|l| l.name.as_str()).collect()).collect();
+    assert_eq!(landed, [vec!["again", "back", "first", "Start"], vec!["Places"], vec!["marks", "plan"]]);
+}
+
+/// Every way a map stops being a drawing's puts it on what new maps are drawn on: its only layer
+/// given a place on the globe, a layer with one pasted on it, and one added to it.
+#[test]
+fn a_map_no_longer_a_drawings_takes_the_look_of_new_maps() {
+    use rustgis_map::Rgba;
+    let plum = Rgba::rgb(0x66, 0x33, 0x44);
+    let text =
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#;
+    let add = |s: &mut Session| s.run("layer.addDataText", &json!({"fileName": "Sites.geojson", "text": text})).unwrap();
+    for (chosen, expected) in [
+        ((None, None), (Basemap::Paper, None)),
+        ((Some(Basemap::Ocean), None), (Basemap::Ocean, None)),
+        ((Some(Basemap::Blank), Some(plum)), (Basemap::Blank, Some(plum))),
+    ] {
+        for way in ["define", "paste", "add"] {
+            let mut s = Session::new(Project::default());
+            if way != "add" {
+                add(&mut s);
+            }
+            match way {
+                "define" => {
+                    s.run("layer.defineProjection", &json!({"layer": "Sites", "crs": "ENGINEERING"})).unwrap();
+                }
+                "paste" => {
+                    s.run("layer.copy", &json!({"layer": "Sites"})).unwrap();
+                    s.run("map.new", &json!({})).unwrap();
+                    s.run("map.projection", &json!({"type": "engineering"})).unwrap();
+                }
+                _ => {
+                    s.run("map.projection", &json!({"type": "engineering"})).unwrap();
+                }
+            }
+            assert_eq!(s.map().projection, Projection::Engineering, "{way}");
+            (s.new_map_basemap, s.new_map_paper) = chosen;
+            match way {
+                "define" => {
+                    s.run("layer.defineProjection", &json!({"layer": "Sites", "crs": "EPSG:4326"})).unwrap();
+                }
+                "paste" => {
+                    s.run("layer.paste", &json!({})).unwrap();
+                }
+                _ => {
+                    add(&mut s);
+                }
+            }
+            assert_eq!(s.map().projection, Projection::WebMercator, "{way}");
+            assert_eq!((s.map().basemap, s.map().paper), expected, "{way}");
+        }
+    }
 }

@@ -18,8 +18,9 @@ const PER_SEG_SCRATCH: usize = std::mem::size_of::<UniqSeg>() + 192;
 /// Work units charged to [`crate::control::Pace`] per segment or candidate check inside a group.
 const SEG_PACE_WORK: usize = crate::control::PACE_WORK / 4096;
 
-/// Most segment pairs one group's overlap search compares. Past it (segments whose extents all
-/// meet, too many for the extent grid) the group is refused rather than compared pair by pair.
+/// Most segment pairs one group's overlap search compares, counted as the extent index's
+/// candidates. Past it (segments whose extents all meet) the group is refused rather than
+/// compared pair by pair.
 const MAX_PAIR_CHECKS: u64 = 1 << 28;
 
 /// One unique canonical segment kept from a group's input lines.
@@ -77,20 +78,32 @@ pub(super) fn run_with_budget(inp: &dyn Inputs, p: &Json, ds: &Dataset, budget: 
     let input_rows = each_once(rows(inp, p, "input", ds));
     crate::control::begin(input_rows.len());
     let mut pace = crate::control::Pace::default();
+    let mut lines = Vec::new();
+    let mut has_values = false;
     for (done, r) in input_rows.into_iter().enumerate() {
         crate::control::check()?;
         crate::control::reached(done);
         let valid = match ds.features.geometry(r) {
-            Some(g) => valid_line_paced(g, &mut pace)?,
+            Some(g) => valid_line_paced(&g, &mut pace)?,
             None => false,
         };
         if !valid {
             not_lines += 1;
             continue;
         }
+        has_values |= ds.features.row(r).is_some_and(|f| f.has_zm());
+        lines.push(r);
+    }
+    // Of the lines alone: a feature left out doesn't change how their values compare.
+    let zone = match fi {
+        Some(fi) => crate::stats::checked_mixed_zone(ds, fi, lines.iter().copied(), |_| true)?,
+        None => None,
+    };
+    for r in lines {
+        crate::control::check()?;
         let value = fi.map_or(rustgis_data::ValueRef::Null, |fi| ds.value(r, fi));
         // A NaN equals no value, so each one stays a group of its own; −0 is 0, as it compares.
-        let part = crate::stats::equal_key(value);
+        let part = crate::stats::equal_key(value, zone);
         match part.as_ref().and_then(|k| index.get(k)).and_then(|&g| groups.get_mut(g)) {
             Some(g) => g.1.push(r),
             None => {
@@ -112,6 +125,7 @@ pub(super) fn run_with_budget(inp: &dyn Inputs, p: &Json, ds: &Dataset, budget: 
     (out.crs, out.crs_incomplete, out.zm_dropped) = (ds.crs, ds.crs_incomplete, ds.zm_dropped);
     out.held_in = ds.coord_crs();
 
+    let mut heights = crate::source_values::Notices::with_conflicts();
     let mut rounded = Rounded::new(requests.len());
     let mut no_shape = 0usize;
     let mut unplaced = 0usize;
@@ -159,7 +173,44 @@ pub(super) fn run_with_budget(inp: &dyn Inputs, p: &Json, ds: &Dataset, budget: 
             rounded.count_texts(ds, &records, &requests, false)?;
             attrs.extend(statistic_values(ds, &records, &requests, false, separator, &mut rounded)?);
         }
-        out.push(shape, attrs);
+        if let Some(geometry) = shape {
+            let zm = if has_values {
+                let mut dimensions = [false; 2];
+                let mut source_count = 0usize;
+                for &row in &records {
+                    if pace.stop(1) {
+                        return Err(crate::control::Cancelled.into());
+                    }
+                    if let Some(row) = ds.features.row(row).filter(|row| row.has_zm()) {
+                        let (z, m) = row.zm_lists();
+                        dimensions[0] |= z.is_some();
+                        dimensions[1] |= m.is_some();
+                        source_count = source_count.saturating_add(row.coord_count());
+                    }
+                }
+                let lists = dimensions.into_iter().filter(|active| *active).count();
+                let storage = crate::heights::bytes_for_dimensions(lists, geometry.coord_count());
+                let bytes = retained_bytes.saturating_add(usize::try_from(storage).unwrap_or(usize::MAX));
+                if bytes > budget {
+                    heights.oversized();
+                    None
+                } else {
+                    records.sort_unstable();
+                    let values =
+                        heights.restore_dissolve(&geometry, records.iter().filter_map(|&r| ds.features.row(r)), None, source_count)?;
+                    if values.is_some() {
+                        retained_bytes = bytes;
+                    }
+                    values
+                }
+            } else {
+                None
+            };
+            out.try_push_next_shape(crate::heights::shape(geometry, zm, "Dissolve")?, attrs)
+                .map_err(|e| crate::heights::no_memory("Dissolve", &e))?;
+        } else {
+            out.push(None, attrs);
+        }
     }
 
     let n = out.features.len();
@@ -234,6 +285,7 @@ pub(super) fn run_with_budget(inp: &dyn Inputs, p: &Json, ds: &Dataset, budget: 
     let (said, rounded) = rounded_notice(&rounded, out.fields.get(first_added..).unwrap_or_default());
     messages.extend(said);
     losses.extend(rounded);
+    losses.extend(heights.losses("Dissolve"));
     Ok(ToolResult { findings: None, losses, output: Output::Layer(out), messages })
 }
 
@@ -519,7 +571,8 @@ fn dissolve_group(
 
     // Pass 1: extract non-degenerate segments, dropping exact and reversed duplicates immediately.
     for &r in records {
-        let Some(Geometry::Line(parts)) = ds.features.geometry(r) else { continue };
+        let Some(shape) = ds.features.geometry(r) else { continue };
+        let Geometry::Line(parts) = &*shape else { continue };
         for part in parts {
             if part.len() < 2 {
                 continue;
@@ -883,7 +936,11 @@ mod tests {
             vec![vec![(1.0, 1.0), (1.0, 0.0), (1.0, -1.0)]],
         ]);
         let (out, _) = dissolved(&m, serde_json::json!({"input": "l", "field": "grp", "unsplit": true}));
-        assert!(matches!(out.features.geometry(0), Some(Geometry::Line(parts)) if parts.len() == 3), "{:?}", out.features.geometry(0));
+        assert!(
+            matches!(out.features.geometry(0).as_deref(), Some(Geometry::Line(parts)) if parts.len() == 3),
+            "{:?}",
+            out.features.geometry(0)
+        );
     }
 
     #[test]

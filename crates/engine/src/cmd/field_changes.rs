@@ -279,7 +279,8 @@ impl Serialize for Print<'_> {
             }
         }
         use serde::ser::SerializeStruct;
-        let (z, m) = PerVertex::lists(self.row.zm());
+        let zm = self.row.zm();
+        let (z, m) = PerVertex::lists(zm.as_deref());
         let mut out = s.serialize_struct("BaseRow", 2 + usize::from(z.is_some()) + usize::from(m.is_some()))?;
         out.serialize_field("geometry", &self.geometry)?;
         out.serialize_field("values", &Values(self))?;
@@ -348,7 +349,8 @@ impl GivenRows {
             .into_iter()
             .flat_map(|m| &m.layers)
             .filter(|l| !l.is_raster() && !l.is_streamed())
-            .map(|l| (l.id, l.name.clone(), l.dataset.clone()))
+            // Without joined columns (#4161): they are neither given nor edited in the field.
+            .map(|l| (l.id, l.name.clone(), l.own_dataset().into_owned()))
             .collect();
         GivenRows { package: package.to_string(), layers }
     }
@@ -632,7 +634,7 @@ fn in_system<'a>(
 ) -> Result<Option<std::borrow::Cow<'a, Geometry>>, String> {
     row.geometry()
         .map(|g| {
-            rustgis_data::Dataset::converted_to_lonlat(to, g)
+            rustgis_data::Dataset::converted_row_to_lonlat(to, g)
                 .ok_or_else(|| format!("{layer}: feature {} has a place that can't be given in {}", row.id(), system_name(to.target())))
         })
         .transpose()
@@ -707,7 +709,9 @@ pub(crate) fn list(map: &rustgis_map::Map, package: &str) -> Result<Option<Chang
         // Each row's shape is compared in the copy's system: as it is held, when the layer still is
         // in it; else converted one row at a time.
         let to = layer.dataset.coord_crs().to(g.crs.unwrap_or(Crs::LonLat))?;
-        let ds = &layer.dataset;
+        // Joined columns (#4161) are no edit: the copy was given without them.
+        let own = layer.own_dataset();
+        let ds = &*own;
         // Where the map holds each of the copy's fields, by name, and the fields added since.
         let fields: Vec<Option<usize>> = g.fields.iter().map(|n| ds.field_index(n)).collect();
         let added_fields: Vec<usize> = (0..ds.fields.len()).filter(|j| !fields.contains(&Some(*j))).collect();
@@ -750,7 +754,8 @@ pub(crate) fn list(map: &rustgis_map::Map, package: &str) -> Result<Option<Chang
                 }
             }
             let now = in_system(&to, row, &layer.name)?;
-            let same = now.as_deref() == was_shape.as_ref().map(Shape::geometry) && row.zm() == was_shape.as_ref().and_then(Shape::zm);
+            let same =
+                now.as_deref() == was_shape.as_ref().map(Shape::geometry) && row.zm().as_deref() == was_shape.as_ref().and_then(Shape::zm);
             let shape = (!same).then_some(was_shape);
             if !values.is_empty() || shape.is_some() {
                 edited.push(Given::new(e.id, values, shape));
@@ -796,17 +801,16 @@ pub(crate) fn list(map: &rustgis_map::Map, package: &str) -> Result<Option<Chang
 /// source and of the package's map, the rest as large as the changes.
 pub(crate) fn apply(s: &mut Session, ai: usize, edited: &rustgis_map::Map, changes: &Changes) -> Result<serde_json::Value, String> {
     // The features that lost their heights and measures to a shape from the field without any, and
-    // the versions that lost. Said and kept however it ends, as what was written before a failure
-    // may be kept.
+    // the versions that lost. A return that fails is undone whole, so it has none to say or keep.
     let mut drops = rustgis_data::ZmDrops::default();
     let mut lost = Vec::new();
-    let (name, synced) = s.project.offline_areas.get(ai).map(|a| (a.name.clone(), a.synced)).unwrap_or_default();
-    let done = apply_counting(s, ai, edited, changes, &mut drops, &mut lost);
-    super::workspace::keep_conflicts(s, ai, synced, lost);
+    let name = s.project.offline_areas.get(ai).map(|a| a.name.clone()).unwrap_or_default();
+    let done = apply_counting(s, ai, edited, changes, &mut drops, &mut lost)?;
+    super::workspace::keep_conflicts(s, ai, lost);
     if let Some(said) = drops.note(&format!("Offline area '{name}'")) {
         s.say(said);
     }
-    done
+    Ok(done)
 }
 
 /// [`apply`], counting into `drops` the features whose heights and measures it dropped, and adding
@@ -829,6 +833,15 @@ fn apply_counting(
         .position(|m| m.name.eq_ignore_ascii_case(&source))
         .ok_or_else(|| format!("the source map '{source}' is gone"))?;
     crate::project::ensure_map_imports_complete(s.project.maps.get(si).ok_or("the source map is gone")?)?;
+    // Without joined fields (#4161), as a sync compares and merges: a joined value that differs
+    // is no change made at home.
+    let mut edited = edited.clone();
+    edited.layers.iter_mut().for_each(rustgis_map::Layer::detach_joins);
+    let edited = &edited;
+    if let Some(src) = s.project.maps.get_mut(si) {
+        let returned = |l: &&mut rustgis_map::Layer| changes.layers.iter().any(|c| c.layer == l.id);
+        src.layers.iter_mut().filter(returned).for_each(rustgis_map::Layer::detach_joins);
+    }
     let next_generation =
         s.project.offline_areas.get(ai).is_some_and(|a| !a.generation.is_empty()).then(crate::project::field_id).transpose()?;
     let src = s.project.maps.get(si).ok_or("the source map is gone")?;
@@ -910,7 +923,7 @@ fn apply_counting(
         let lc = if native || listed == Crs::LonLat {
             lc
         } else {
-            in_lonlat = given_in_lonlat(lc, listed).map_err(error)?;
+            in_lonlat = given_in_lonlat(lc, &ol.dataset, listed).map_err(error)?;
             &in_lonlat
         };
         // Converted, a feature with a place that can't be given in longitude/latitude loses its
@@ -937,7 +950,7 @@ fn apply_counting(
         // saved project holds finite): from the layer's own system when it is changed there. One
         // with a place that can't be given there can't be kept, so it refuses the return, naming
         // the feature, and nothing changes (the command puts the project back).
-        let to_lonlat = if native { Some(listed.to(Crs::LonLat).map_err(error)?) } else { None };
+        let to_lonlat = if native { Some(to_lonlat(&ol.dataset, listed).map_err(error)?) } else { None };
         let kept_shape = |id: u64, shape: Option<Option<Shape>>| -> Result<Option<Option<Shape>>, String> {
             let Some(to) = &to_lonlat else { return Ok(shape) };
             let unplaced = || {
@@ -970,6 +983,15 @@ fn apply_counting(
         let mut written = HashSet::new();
         // `shape` as [`kept_shape`] gives it.
         let lost = |kind, id, values, shape| super::workspace::conflict(&changes.package, lc.layer, &name, id, kind, values, shape);
+        // The rows whose shape the field's replaces, and where that is in the field's copy:
+        // written together (`set_shapes`), in row order, so home's vertices after each aren't
+        // moved along for every one. A row is written before it is looked at again.
+        let mut shapes_written: Vec<(usize, usize)> = Vec::new();
+        let mut pending: HashSet<usize> = HashSet::new();
+        let write_shapes = |features: &mut rustgis_data::Features, rows: &mut Vec<(usize, usize)>, drops: &mut rustgis_data::ZmDrops| {
+            rows.sort_by_key(|&(r, _)| r);
+            features.set_shapes(rows.drain(..).map(|(r, p)| (r, theirs.features.row(p).and_then(RowRef::shape))), drops);
+        };
         for g in &lc.edited {
             // An edit naming a feature the package's map hasn't has no values to bring back or keep.
             let Some(&p) = at_field.get(&g.id) else {
@@ -985,10 +1007,14 @@ fn apply_counting(
                 kept.push(lost(ConflictKind::Dropped, g.id, values, kept_shape(g.id, shape)?));
                 continue;
             };
+            if pending.contains(&r) {
+                write_shapes(&mut sl.dataset.features, &mut shapes_written, drops);
+                pending.clear();
+            }
             let (mut changed, mut values, mut shape) = (false, Vec::new(), None);
             // Home's shape is made ready to keep before anything of the feature is written, as one
-            // that can't be kept refuses the return, and a plugin's isn't undone.
-            let mut moved = None;
+            // that can't be kept refuses the return.
+            let mut moved = false;
             if let Some(was) = g.shape()? {
                 let new = theirs.features.row(p).and_then(RowRef::shape);
                 let now = sl.dataset.features.row(r).and_then(RowRef::shape);
@@ -996,7 +1022,7 @@ fn apply_counting(
                     if now != was {
                         shape = kept_shape(g.id, Some(now))?;
                     }
-                    moved = Some(new);
+                    moved = true;
                 }
             }
             for (field, was) in &g.values {
@@ -1012,8 +1038,9 @@ fn apply_counting(
                     changed = true;
                 }
             }
-            if let Some(new) = moved {
-                sl.dataset.features.set_shape(r, new, drops);
+            if moved {
+                shapes_written.push((r, p));
+                pending.insert(r);
                 changed = true;
             }
             if changed {
@@ -1025,6 +1052,7 @@ fn apply_counting(
                 kept.push(lost(ConflictKind::Replaced, g.id, values, shape));
             }
         }
+        write_shapes(&mut sl.dataset.features, &mut shapes_written, drops);
         // A deletion goes in while the feature is as it was given; one changed at home stays.
         let mut gone = HashSet::new();
         // Home's fields by name, once for the layer: the first of a name, whatever its case.
@@ -1035,8 +1063,8 @@ fn apply_counting(
         for g in &lc.deleted {
             let Some(row) = at.get(&g.id).and_then(|r| sl.dataset.features.row(*r)) else { continue };
             let same_place = g.shape()?.is_none_or(|was| match was {
-                Some(was) => row.geometry() == Some(was.geometry()) && row.zm() == was.zm(),
-                None => row.geometry().is_none(),
+                Some(was) => row.geometry().as_deref() == Some(was.geometry()) && row.zm().as_deref() == was.zm(),
+                None => !row.has_geometry(),
             });
             let same_values =
                 g.values.iter().all(|(field, was)| home_fields.get(&field.to_ascii_lowercase()).is_none_or(|j| row.value(*j) == was));
@@ -1103,11 +1131,7 @@ fn apply_counting(
 /// Refuses, naming it, a feature `touched` names whose shape `own` holds but its conversion to
 /// longitude/latitude, `lonlat` (row for row), left out: one of its places can't be given there.
 fn unplaced_touched(own: &rustgis_data::Dataset, lonlat: &rustgis_data::Dataset, touched: &HashSet<u64>) -> Result<(), String> {
-    match own
-        .features
-        .rows()
-        .zip(lonlat.features.rows())
-        .find(|(o, l)| touched.contains(&o.id()) && o.geometry().is_some() && l.geometry().is_none())
+    match own.features.rows().zip(lonlat.features.rows()).find(|(o, l)| touched.contains(&o.id()) && o.has_geometry() && !l.has_geometry())
     {
         Some((o, _)) => {
             Err(format!("feature {} has a place in {} that can't be given in longitude/latitude", o.id(), own.coord_crs().label()))
@@ -1116,19 +1140,37 @@ fn unplaced_touched(own: &rustgis_data::Dataset, lonlat: &rustgis_data::Dataset,
     }
 }
 
-/// `shape` converted by `to`, each vertex keeping its height and measure; `None` when one of its
-/// places can't be, or its heights couldn't stay with it (a conversion only moves vertices, so none
-/// can lose its own).
-fn converted(to: &rustgis_data::raster::Reprojection, shape: Shape) -> Option<Shape> {
-    let moved = |g: Geometry| rustgis_data::Dataset::converted_to_lonlat(to, &g).map(std::borrow::Cow::into_owned).ok_or(());
-    let mut drops = rustgis_data::ZmDrops::default();
-    shape.moved_by(moved, &mut drops).ok().filter(|_| drops.rows() == 0)
+/// What converts a layer's shapes to longitude/latitude, and their heights with them.
+type ToLonLat = (rustgis_data::raster::Reprojection, rustgis_data::raster::heights::HeightsTo);
+
+/// [`ToLonLat`] for shapes in `crs` of the layer `ds`, which says what its heights are in.
+fn to_lonlat(ds: &rustgis_data::Dataset, crs: Crs) -> Result<ToLonLat, String> {
+    use rustgis_data::raster::heights::HeightsTo;
+    let ellipsoidal = ds.crs_block.as_ref().is_some_and(rustgis_data::crs_block::CrsBlock::is_ellipsoidal);
+    // The same system at both ends leaves heights as they are.
+    let heights = HeightsTo::above_ellipsoids(if ellipsoidal { crs } else { Crs::LonLat }, Crs::LonLat);
+    Ok((crs.to(Crs::LonLat)?, heights))
 }
 
-/// `lc` with the shapes it gives put in longitude/latitude from `crs`, the system it gives them in,
-/// for a layer changed there; refused, naming the feature, when one of its places can't be.
-fn given_in_lonlat(lc: &LayerChanges, crs: Crs) -> Result<LayerChanges, String> {
-    let to = crs.to(Crs::LonLat)?;
+/// `shape` converted by `to`, each vertex keeping its measure, and its height but for one above the
+/// ellipsoid, which is above WGS 84's then; `None` when one of its
+/// places can't be, or its heights couldn't stay with it (a conversion only moves vertices, so none
+/// can lose its own).
+fn converted((to, heights): &ToLonLat, shape: Shape) -> Option<Shape> {
+    let moved = |g: Geometry| {
+        rustgis_data::Dataset::converted_to_lonlat(to, &g)
+            .map(std::borrow::Cow::into_owned)
+            .ok_or_else(|| "a place of it can't be converted".to_string())
+    };
+    let mut drops = rustgis_data::ZmDrops::default();
+    heights.moved_by(shape, moved, &mut drops).ok().filter(|_| drops.rows() == 0)
+}
+
+/// `lc` with the shapes it gives of the layer `ds` put in longitude/latitude from `crs`, the system it
+/// gives them in, for a layer changed there; refused, naming the feature, when one of its places can't
+/// be.
+fn given_in_lonlat(lc: &LayerChanges, ds: &rustgis_data::Dataset, crs: Crs) -> Result<LayerChanges, String> {
+    let to = to_lonlat(ds, crs)?;
     let convert = |given: &[Given]| -> Result<Vec<Given>, String> {
         given
             .iter()

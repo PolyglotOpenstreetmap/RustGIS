@@ -128,8 +128,9 @@ Rules shared by all of them:
 - **Comparing dates.** A date or date-time field compares with text that is a full ISO 8601
   date (`issued >= '2026-01-01'`, `seen < '2026-03-05T08:00Z'`) as a date. A date is its
   midnight, so `seen = '2026-03-05'` matches midnight only: use a range for the whole day.
-  Date-times with different offsets compare by instant, and one without a zone as if it were
-  UTC; a date is its UTC midnight, so `2026-03-05T01:00+02:00` (2026-03-04 at 23:00 UTC) falls
+  Date-times with different offsets compare by instant, and one without a zone as if it were in
+  its field's [time zone](analysis.md#time-zones), or UTC when none is set. Two values without a zone in
+  the same time zone compare as they read. Without a time zone, a date is its UTC midnight, so `2026-03-05T01:00+02:00` (2026-03-04 at 23:00 UTC) falls
   before `'2026-03-05'`. Converting that date-time into a date field keeps the day it shows,
   2026-03-05. Text that isn't a full date (`'2026'`) compares as text, against the date's ISO text.
   A date compares only with text or another date: against a number (`issued >= 20260101`,
@@ -174,7 +175,7 @@ Rules shared by all of them:
 | `scale_exp(x, d0, d1, r0, r1, exponent)` | As `scale_linear`, along a curve: 0.5 grows fast then slowly, 2 slowly then fast; null with a negative exponent at the domain's start |
 | `to_string(x)` | `x` as text |
 | `to_int(x)`, `to_real(x)` | `x` as a whole number (cut toward zero), as a decimal number; null if it isn't a number |
-| `length(s)` | Number of characters |
+| `length(s)` | Number of characters in a text; for a line's length, use `line_length` |
 | `upper(s)`, `lower(s)`, `trim(s)` | Upper case, lower case, without surrounding spaces |
 | `substr(s, start[, length])` | Part of `s` from character `start` (1 is the first; negative counts from the end); a negative length leaves that many characters off the end |
 | `left(s, n)`, `right(s, n)` | The first, last `n` characters |

@@ -43,12 +43,13 @@ fn pane_command(pane: RightPane) -> Option<&'static str> {
         RightPane::Format => "ui.pane.format",
         RightPane::Labeling => "ui.pane.labeling",
         RightPane::LayerProperties => "ui.pane.layerProperties",
+        RightPane::GeoLens => "ui.pane.geolens",
         // Opened by section, by service and by a plugin: the first two are surfaces of their own.
         RightPane::Workflows | RightPane::WebData | RightPane::Plugin => return None,
     })
 }
 
-const PANES: [RightPane; 25] = [
+const PANES: [RightPane; 26] = [
     RightPane::Geoprocessing,
     RightPane::Symbology,
     RightPane::History,
@@ -74,6 +75,7 @@ const PANES: [RightPane; 25] = [
     RightPane::Format,
     RightPane::Labeling,
     RightPane::LayerProperties,
+    RightPane::GeoLens,
 ];
 
 /// The dialogs that open on the sample project. Natural Earth isn't one: it downloads as it opens.
@@ -424,6 +426,33 @@ fn surfaces() -> Vec<Surface> {
     all.push(Surface::new("assistant connect", vec![("ui.pane.assistant", json!({"connect": true}))], |a, _| {
         a.ui.right == Some(RightPane::Assistant) && a.connect.view
     }));
+    for (name, detailed) in [("assistant connect, agents let in", false), ("assistant connect, detailed instructions", true)] {
+        all.push(
+            Surface::new(name, open_assistant(), move |a, _| {
+                a.ui.right == Some(RightPane::Assistant) && a.connect.view && a.connect.detailed == detailed && a.relay.is_some()
+            })
+            .then(move |app, _| crate::connectui::page_fixture(app, detailed)),
+        );
+    }
+    all.push(
+        Surface::new("assistant choices", open_assistant(), |a, _| {
+            a.ui.right == Some(RightPane::Assistant) && a.assistant.start.shown && !a.connect.view
+        })
+        .then(|app, _| crate::assistantstart::show_choices(app)),
+    );
+    // One signed in to, one with a key, and what is in use.
+    for (name, provider) in
+        [("assistant sign-in page", Some("chatgpt")), ("assistant key page", Some("anthropic")), ("assistant settings", None)]
+    {
+        all.push(
+            Surface::new(name, open_assistant(), move |a, _| {
+                a.ui.right == Some(RightPane::Assistant)
+                    && a.assistant.settings
+                    && crate::assistantstart::shows_provider(a) == provider.is_some()
+            })
+            .then(move |app, _| crate::assistantstart::page_fixture(app, provider)),
+        );
+    }
     // A box's coordinate systems window has no command: the globe beside the box opens it, which the
     // fixture does as that box would. The map's own is opened by `coordinateSystem` below.
     all.push(
@@ -463,6 +492,21 @@ fn surfaces() -> Vec<Surface> {
     all.push(Surface::new("recovery result", vec![], |app, _| app.autosave.replay_summary.is_some()).then(|app, _| {
         app.autosave.replay_summary = Some("Changes before “Add Feature” are back. Do that step and any after it again.".into());
     }));
+    // The control points in the dock under the map, a tab beside an attribute table that is open (#6340).
+    all.push(
+        Surface::new("georeference points in the dock", vec![("table.open", json!({"layer": "Cities"}))], |app, _| app.table.points_seen)
+            .then(|app, _| {
+                use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+                let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.5, pixel_height: -0.5 };
+                let Ok(r) = Raster::new("scan", 2, 2, vec![vec![0.0; 4]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32") else {
+                    return;
+                };
+                let id = app.session.map_mut().add_raster("scan", rustgis_engine::map::RasterLayer::from_path(r, "x.tif"));
+                let _ = app.run_ui("ui.georeference", &json!({"layer": id}));
+                app.workflow.georef.push((true, ["1".into(), "2".into(), "3".into(), "4".into()]));
+                app.workflow.georef.push((true, ["5".into(), "6".into(), "7".into(), "8".into()]));
+            }),
+    );
     all.push(Surface::new("confirm georeference", vec![], |app, _| app.workflow.georef_asking()).then(|app, _| {
         use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
         let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.5, pixel_height: -0.5 };
@@ -556,6 +600,14 @@ fn surfaces() -> Vec<Surface> {
                 vec!["/home/user/maps/city.rgis".into(), format!("/home/user/{}/survey.rgis", "a-long-folder-name/".repeat(8))];
         }));
     }
+    all.push(Surface::new(
+        "dialog extractTiles",
+        vec![
+            ("map.addTiles", json!({"url":"https://tiles.invalid/world.pmtiles","id":"atlas","name":"Atlas","visible":false})),
+            ("ui.dialog", json!({"name":"extractTiles"})),
+        ],
+        |a, _| a.dialogs.open == Some("extractTiles"),
+    ));
     all
 }
 

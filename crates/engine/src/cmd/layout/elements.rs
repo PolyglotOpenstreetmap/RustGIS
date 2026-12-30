@@ -1,6 +1,7 @@
 //! Adding and duplicating elements, and the style shapes share.
 
 use super::*;
+use crate::cmd::workspace::same_place;
 use rustgis_map::layout::LINE_BOX_MM;
 
 /// Copies an element, offset a little so the copy shows, on top of the others.
@@ -14,7 +15,8 @@ pub(in crate::cmd::layout) fn duplicate_element(s: &mut Session, p: &Value) -> C
     let l = active(s, p)?;
     let e = l.element(id).cloned().ok_or_else(|| format!("no element {id}"))?;
     let name = numbered(&e.name, |n| l.named(n).next().is_some());
-    let profile = e.kind.is_profile();
+    // One along a section over the ground has a box of its own, as any element's (#5194).
+    let attached = matches!(&e.kind, ElementKind::Profile(p) if !l.is_free_profile(p));
     let copy = l.add(name.clone(), (e.x + dx, e.y + dy, e.w, e.h), e.kind);
     if let Some(c) = l.element_mut(copy) {
         c.visible = e.visible;
@@ -25,7 +27,7 @@ pub(in crate::cmd::layout) fn duplicate_element(s: &mut Session, p: &Value) -> C
     }
     // A profile's copy keeps beside the same frame: its box is the frame's side.
     l.fit_profiles();
-    if profile {
+    if attached {
         let why = "Duplicate Element: a profile's copy is put beside its frame, over the original";
         s.notify(format!("{why}: its box is the frame's side, so it takes no offset"), false);
     }
@@ -142,6 +144,53 @@ pub(in crate::cmd::layout) fn table_switch(p: &Value, k: &str) -> Result<Option<
 pub(in crate::cmd::layout) fn table_sort(ds: &rustgis_data::Dataset, name: &str, held: Option<&str>) -> Result<String, String> {
     let held = held.map(str::to_string).into_iter().collect::<Vec<_>>();
     table_columns(ds, &[name], &held)?.pop().ok_or_else(|| format!("no field '{name}' in {}", ds.name))
+}
+
+/// A curve's box, in mm, and its points as fractions across it.
+pub(in crate::cmd::layout) type CurveBox = ((f64, f64, f64, f64), Vec<(f64, f64)>);
+
+/// A line's or arrow's `points` (#5199): the box of the curve through them and the points across it,
+/// `Some(None)` for `null`, which makes it straight again, and `None` when not given.
+pub(in crate::cmd::layout) fn line_points(p: &Value) -> Result<Option<Option<CurveBox>>, String> {
+    let (least, most) = rustgis_map::layout::LINE_POINTS;
+    let given = match p.get("points") {
+        None => return Ok(None),
+        Some(Value::Null) => return Ok(Some(None)),
+        Some(v) => v.as_array().ok_or("a line's points are a list: [[x, y], …], in mm on the page")?,
+    };
+    if !(least..=most).contains(&given.len()) {
+        return Err(format!("a line's curve goes through {least} to {most} points, not {}", given.len()));
+    }
+    let mut points = Vec::with_capacity(given.len());
+    for (i, v) in given.iter().enumerate() {
+        let at = match v.as_array().map(Vec::as_slice) {
+            Some([x, y]) => x.as_f64().zip(y.as_f64()),
+            _ => None,
+        };
+        let at = at.ok_or_else(|| format!("point {} isn't [x, y], in mm on the page", i + 1))?;
+        if at.0.abs() > 5000.0 || at.1.abs() > 5000.0 {
+            return Err("element positions are up to 5000 mm".into());
+        }
+        if points.last().is_some_and(|(x, y): &(f64, f64)| (at.0 - x).hypot(at.1 - y) < MIN_ELEMENT_MM) {
+            return Err(format!("points {i} and {} are at the same place", i + 1));
+        }
+        points.push(at);
+    }
+    // The points set the box and the direction, so any of these as well would be overruled.
+    if let Some(k) = ["x", "y", "w", "h", "dir", "angle", "length"].into_iter().find(|k| p.get(k).is_some_and(|v| !v.is_null())) {
+        return Err(format!("give a line its points or its {k}, not both"));
+    }
+    Ok(Some(Some(checked_curve_box(&points)?)))
+}
+
+/// The box of the curve through `points` and the points across it, refused past what an element's
+/// place and size can be.
+pub(in crate::cmd::layout) fn checked_curve_box(points: &[(f64, f64)]) -> Result<CurveBox, String> {
+    let (rect, across) = rustgis_map::layout::curve_box(points);
+    if rect.0.abs() > 5000.0 || rect.1.abs() > 5000.0 || rect.2 > 5000.0 || rect.3 > 5000.0 {
+        return Err("a line's curve is up to 5000 mm across, and within 5000 mm of the page's corner".into());
+    }
+    Ok((rect, across))
 }
 
 /// A line's "dir": `default` when it's not given (or null), an error when it's not a direction's
@@ -377,8 +426,7 @@ pub(in crate::cmd::layout) fn element_anchor(p: &Value, l: &Layout, current: Opt
 pub(in crate::cmd::layout) const SHAPE_WIDTH: (f64, f64) = (0.0, 50.0);
 /// A line's or arrow's `width` in points: the least and the most a command keeps.
 pub(in crate::cmd::layout) const LINE_WIDTH: (f64, f64) = (0.1, 50.0);
-/// The most a rectangle's corners are rounded by, in millimetres.
-pub(in crate::cmd::layout) const MAX_CORNER_RADIUS: f64 = 50.0;
+pub(in crate::cmd::layout) use rustgis_map::layout::MAX_CORNER_RADIUS;
 
 /// A rectangle's `radius`: its corners rounded by up to [`MAX_CORNER_RADIUS`] mm; `d` when not given.
 pub(in crate::cmd::layout) fn corner_radius(p: &Value, d: f64) -> Result<f64, String> {
@@ -531,6 +579,8 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     let kind = ps(p, "kind").ok_or("kind is required")?;
     // What a new chart says of its form and of the keys its form doesn't read (#2860).
     let mut chart_said: Vec<String> = Vec::new();
+    // Whether a new colorbar's layer has a longer name than its title takes.
+    let mut title_cut = false;
     // A profile reads its own keys (#2863 part 2), several of them other kinds' too.
     if kind == "profile" {
         // A scale bar's division (#3741), even null, is no profile's: refused, not ignored.
@@ -589,7 +639,11 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     if kind != "legend" && gives(p, "patchShape") {
         return Err(ONLY_LEGEND_PATCH_SHAPE.into());
     }
+    if kind != "legend" && gives(p, "linePatch") {
+        return Err(ONLY_LEGEND_LINE_PATCH.into());
+    }
     if kind != "legend" {
+        only_legend_scaling(p)?;
         only_legend_levels(p)?;
     }
     if legend_names_param(p)?.is_some() && kind != "legend" {
@@ -643,6 +697,12 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     let turn = given_rotation(p)?;
     if !matches!(kind, "text" | "dynamicText") && gives(p, "wrap") {
         return Err(ONLY_TEXT_WRAP.into());
+    }
+    if !matches!(kind, "text" | "dynamicText") && gives(p, "markup") {
+        return Err(super::text::ONLY_TEXT_MARKUP.into());
+    }
+    if !matches!(kind, "text" | "dynamicText") && gives(p, "literal") {
+        return Err(super::text::ONLY_TEXT_LITERAL.into());
     }
     if !matches!(kind, "text" | "dynamicText") && gives_text_block(p) {
         return Err(ONLY_TEXT_BLOCK.into());
@@ -753,7 +813,12 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
         }
         "legend" => {
             let frame = frame_of(l, p)?;
-            let title = crate::cmd::within("title", "a legend's title", given_name(p, "title", "text")?.unwrap_or("Legend"), 200)?;
+            let title = crate::cmd::within(
+                "title",
+                "a legend's title",
+                given_name(p, "title", "text")?.unwrap_or("Legend"),
+                rustgis_map::layout::MAX_TITLE_CHARS,
+            )?;
             let all_classes = b(p, "allClasses").unwrap_or(false);
             let hide_other = b(p, "hideOther").unwrap_or(false);
             let show_no_data = b(p, "showNoData").unwrap_or(false);
@@ -793,6 +858,8 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             let patch_width = legend_patch_width_param(p)?.unwrap_or(rustgis_map::layout::LEGEND_PATCH_WIDTH_PT);
             let patch_height = legend_patch_height_param(p)?.unwrap_or(rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT);
             let patch_shape = legend_patch_shape_param(p)?.unwrap_or_default();
+            let line_patch = legend_line_patch_param(p)?.unwrap_or_default();
+            let scaling = legend_scaling_param(p, Default::default())?;
             let wrap_width = legend_wrap_width_param(p)?.flatten();
             let one_row = legend_one_row_param(p)?.unwrap_or(false);
             columns_set_elsewhere(one_row, (&column_breaks, true), (columns, true), (fit, true))?;
@@ -830,6 +897,8 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                     patch_width,
                     patch_height,
                     patch_shape,
+                    line_patch,
+                    scaling,
                     wrap_width,
                     font,
                     font_name,
@@ -843,8 +912,14 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             let named = given_layer_in(frame_map(s, l, frame)?, p, COLORBAR_LAYER_NAMES)?;
             let layer = colorbar_layer(s, l, frame, named)?;
             let title = match given_name(p, "title", "text")? {
-                Some(t) => crate::cmd::within("title", "a colorbar's title", t, 200)?,
-                None => layer.clone().unwrap_or_default(),
+                Some(t) => crate::cmd::within("title", "a colorbar's title", t, rustgis_map::layout::MAX_TITLE_CHARS)?,
+                None => {
+                    // The layer's name, as far as a title goes (one from an import may be longer).
+                    let name = layer.clone().unwrap_or_default();
+                    let title: String = name.chars().take(rustgis_map::layout::MAX_TITLE_CHARS).collect();
+                    title_cut = title.len() < name.len();
+                    title
+                }
             };
             let orientation = orientation(p)?.unwrap_or_default();
             let rect = match orientation {
@@ -903,6 +978,8 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                 halo: text_halo(p, TextHalo::default())?,
                 outline,
                 fill,
+                markup: super::text::text_markup(p)?.unwrap_or(false),
+                literal: super::text::text_literal(p)?.unwrap_or(false),
             };
             (if kind == "text" { "Text" } else { "Dynamic Text" }, place(p, l, (15.0, 12.0, 120.0, (size * 0.5).max(8.0)))?, k)
         }
@@ -1045,7 +1122,9 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             }
             // At an angle, centred on the page unless x or y moves it; else the box is the
             // direction's, with room either side of a level or upright line to pick it up by.
+            let curve = line_points(p)?.flatten();
             let (rect, dir, head) = match given_num(p, "angle", "a number of degrees")? {
+                _ if let Some((rect, _)) = &curve => (*rect, LineDir::Horizontal, head),
                 Some(angle) => {
                     // The angle sets the direction, so a "dir" as well would be overruled.
                     if p.get("dir").is_some_and(|v| !v.is_null()) {
@@ -1084,7 +1163,8 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                     }
                 }
             };
-            (name, rect, ElementKind::Line { color, width, dir, head, dash })
+            let points = curve.map_or_else(Vec::new, |(_, points)| points);
+            (name, rect, ElementKind::Line { color, width, dir, head, dash, points })
         }
         "extentIndicator" => {
             only_add_keys(p, "an extent indicator", ADD_EXTENT_INDICATOR_KEYS, &[])?;
@@ -1134,9 +1214,10 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             }
             let frame = frame_of(l, p)?;
             unlocked(l, frame)?;
-            let Some(ElementKind::MapFrame { sections, center, .. }) = l.element(frame).map(|e| &e.kind) else {
+            let Some(ElementKind::MapFrame { sections, center, map, scale, .. }) = l.element(frame).map(|e| &e.kind) else {
                 return Err(format!("element {frame} isn't a map frame"));
             };
+            let on = s.project.maps.iter().find(|m| m.is_called(map)).map(|m| (m, *scale));
             if sections.len() >= MAX_SECTIONS {
                 return Err(format!("a map frame holds at most {MAX_SECTIONS} section lines"));
             }
@@ -1144,20 +1225,32 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             let name = if gives(p, "name") { section_name(p, "name")? } else { Section::free_name(sections).unwrap_or_default() };
             let turn = if center.x.abs() > 180.0 { 360.0 * (center.x / 360.0).round() } else { 0.0 };
             let middle = Coord::new(center.x - turn, center.y);
-            let new = section_params(p, Section::new(name.clone(), SectionLine::Horizontal(middle)), sections, None)?;
+            let new = section_params(p, Section::new(name.clone(), SectionLine::Horizontal(middle)), sections, None, on)?;
             let l = active(s, p)?;
             if let Some(ElementKind::MapFrame { sections, .. }) = l.element_mut(frame).map(|e| &mut e.kind) {
                 sections.push(new);
             }
-            say_held(s, "Add Element", held_width(p, "section width", rustgis_map::layout::SECTION_WIDTHS).into_iter().collect());
+            let held = held_width(p, "section width", rustgis_map::layout::SECTION_WIDTHS).into_iter().chain(held_ticks(p)).collect();
+            say_held(s, "Add Element", held);
             say_section_not_drawn(s, i, frame, &name);
+            // The profiles of a line removed before follow the one that takes its name (#5194).
+            let mut unscaled = Vec::new();
+            if let Some(l) = s.project.layouts.get_mut(i) {
+                unscaled = drop_frame_scales(l, frame, &name);
+                l.fit_profiles();
+            }
+            say_held(s, "Add Element", unscaled);
+            say_profiles_unscaled(s, i, frame);
             return Ok(json!({"element": frame, "section": name}));
         }
         o => return Err(format!("unknown element kind '{o}'")),
     };
     let warning = match &k {
-        ElementKind::Text { font, font_name, bold, italic, .. } => {
-            font_warning(*font, font_name.as_deref(), p.get("fallback").is_some_and(|v| !v.is_null()), (*bold, *italic))
+        ElementKind::Text { font, font_name, bold, italic, text, markup, .. } => {
+            let fallback_given = p.get("fallback").is_some_and(|v| !v.is_null());
+            super::text::text_faces(text, *markup, (*bold, *italic))
+                .into_iter()
+                .find_map(|face| font_warning(*font, font_name.as_deref(), fallback_given, face))
         }
         // Its `N` is bold; a call that gives no font is told nothing.
         ElementKind::NorthArrow { font, font_name, .. } if gives_font(p) => {
@@ -1192,6 +1285,13 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     if kind == "legend" {
         say_raster_keys(s, i, id);
     }
+    if title_cut {
+        let text = crate::notice_text::NoticeText::format(
+            "the colorbar's title is the first {n} characters of its layer's name",
+            [("n", rustgis_map::layout::MAX_TITLE_CHARS.to_string().into())],
+        );
+        s.notify_loss(rustgis_data::loss::LossCode::ChangedCut, text);
+    }
     if kind == "chart" {
         for said in chart_said {
             s.notify(said, false);
@@ -1207,6 +1307,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
         say_text_fit(s, i, id, true);
     }
     super::text::say_justify_unwrapped(s, i, id, p);
+    super::text::say_marks_unread(s, i, id, p);
     say_fit_unread(s, i, id, p);
     // An element placed past the page's edge, which an export cuts (#3389).
     say_off_page(s, i, id);
@@ -1340,9 +1441,11 @@ fn say_frame_ignored(s: &mut Session, p: &Value, kind: &str) {
 /// What a `direction` or an `at` given for an element that isn't a section is told.
 const ONLY_SECTION: &str = "only sections take a direction and a place (at)";
 /// What `layout.addElement` takes for a section.
-const ADDED_SECTION_KEYS: [&str; 9] = ["layout", "kind", "frame", "name", "direction", "at", "color", "width", "dash"];
+const ADDED_SECTION_KEYS: [&str; 15] =
+    ["layout", "kind", "frame", "name", "direction", "at", "from", "to", "layer", "where", "points", "color", "width", "dash", "ticks"];
 /// What a map frame's `"section"` object takes in `layout.update`.
-const SECTION_KEYS: [&str; 8] = ["name", "newName", "direction", "at", "color", "width", "dash", "remove"];
+const SECTION_KEYS: [&str; 14] =
+    ["name", "newName", "direction", "at", "from", "to", "layer", "where", "points", "color", "width", "dash", "remove", "ticks"];
 
 /// The section name `p` gives as `key`, trimmed: refused blank or too long.
 fn section_name(p: &Value, key: &str) -> Result<String, String> {
@@ -1350,32 +1453,165 @@ fn section_name(p: &Value, key: &str) -> Result<String, String> {
     crate::cmd::within(key, "a section line's name", name, rustgis_map::layout::MAX_SECTION_NAME)
 }
 
+/// The place `p` gives as `key`, when it gives one.
+fn place_given(p: &Value, key: &str) -> Result<Option<Coord>, String> {
+    let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+    let place = v.as_array().filter(|a| a.len() == 2).and_then(|a| Some((a.first()?.as_f64()?, a.get(1)?.as_f64()?)));
+    let (x, y) = place
+        .filter(|(x, y)| (-180.0..=180.0).contains(x) && (-90.0..=90.0).contains(y))
+        .ok_or_else(|| format!("{key} is [longitude, latitude], within ±180 and ±90"))?;
+    Ok(Some(Coord::new(x, y)))
+}
+
+/// The vertices, in longitude/latitude, of the one feature of a line layer of the frame's map
+/// that `where` matches among those drawn (#5194): its parts in order, each starting where the
+/// last ended.
+///
+/// Runs on the UI thread with the command, which can't add the section without these vertices: one
+/// pass of the filter over the layer's rows, which looks at Cancel, and one feature copied, of at
+/// most [`MAX_SECTION_VERTICES`](rustgis_map::layout::MAX_SECTION_VERTICES).
+fn feature_path(p: &Value, frame: Option<(&Map, f64)>) -> Result<Vec<Coord>, String> {
+    use rustgis_data::GeometryType;
+    let (map, scale) = frame.ok_or("its frame's map is missing")?;
+    let (Some(name), Some(clause)) = (given_layer_in(map, p, "a line layer's name")?, ps(p, "where")) else {
+        return Err("a section of direction path needs layer (a line layer) and where (matching one feature)".into());
+    };
+    let l = map
+        .layer_by_name(name)
+        .filter(|l| l.geometry_type() == GeometryType::Polyline)
+        .ok_or_else(|| format!("no line layer '{}' in {}", name.trim(), map.name))?;
+    let mut rows = rustgis_data::query::select_with_diagnostics_checked(clause, &l.dataset)?;
+    if l.has_drawn_filter(scale) {
+        let drawn = l.drawn_rows_checked(scale).map_err(|e| e.to_string())?;
+        rows.retain(|r| drawn.get(*r).is_none_or(|d| *d));
+    }
+    let [row] = rows.as_slice() else {
+        return Err(format!("where must match one feature of {}: it matches {}", l.name, rows.len()));
+    };
+    let to = l.dataset.lonlat_conversion().map_err(|e| format!("{}: {e}", l.name))?;
+    let feature = l.dataset.features.row(*row);
+    let geometry = feature.as_ref().and_then(|f| f.geometry()).ok_or("that feature has no geometry")?;
+    let mut path = crate::cmd::workspace::section_run(&to, &geometry, &l.name, "that feature")?;
+    if path.windows(2).all(|w| matches!(w, [a, b] if same_place(a, b))) {
+        return Err("that feature has no length".into());
+    }
+    // As a reopened project has them: a longitude past ±180° a turn nearer.
+    path.iter_mut().for_each(|c| *c = rustgis_map::layout::section_place(*c));
+    Ok(path)
+}
+
+/// A path section's vertices given as `points` (#5194), in longitude/latitude, as
+/// [`feature_path`] keeps a feature's.
+fn points_path(p: &Value) -> Result<Vec<Coord>, String> {
+    use rustgis_map::layout::MAX_SECTION_VERTICES;
+    const SHAPE: &str = "points is [[longitude, latitude], …], two or more";
+    let given = p.get("points").and_then(Value::as_array).filter(|a| a.len() > 1).ok_or(SHAPE)?;
+    if given.len() > MAX_SECTION_VERTICES {
+        return Err(format!("points has {} vertices, more than the {MAX_SECTION_VERTICES} a path section holds", given.len()));
+    }
+    let mut path = Vec::with_capacity(given.len());
+    for v in given {
+        let (x, y) = v
+            .as_array()
+            .filter(|a| a.len() == 2)
+            .and_then(|a| Some((a.first()?.as_f64()?, a.get(1)?.as_f64()?)))
+            .filter(|(x, y)| x.abs() <= 540.0 && y.abs() <= 90.0)
+            .ok_or(SHAPE)?;
+        path.push(rustgis_map::layout::section_place(Coord::new(x, y)));
+    }
+    if path.windows(2).all(|w| matches!(w, [a, b] if same_place(a, b))) {
+        return Err("points make a line with no length".into());
+    }
+    Ok(path)
+}
+
 /// A section line with the options in `p` over `base`'s, its name one no other of its frame's
 /// `sections` has (`own` is its own index there); a bad value is an error, leaving nothing changed.
-fn section_params(p: &Value, base: Section, sections: &[Section], own: Option<usize>) -> Result<Section, String> {
+/// `frame` is the frame's map and scale, which a path's feature is read from.
+fn section_params(
+    p: &Value,
+    base: Section,
+    sections: &[Section],
+    own: Option<usize>,
+    frame: Option<(&Map, f64)>,
+) -> Result<Section, String> {
     let mut new = base;
     if let Some(other) = Section::find(sections, &new.name).filter(|i| Some(*i) != own).and_then(|i| sections.get(i)) {
         return Err(format!("the frame already has a section line '{}'", other.name));
     }
-    if let Some(v) = p.get("at").filter(|v| !v.is_null()) {
-        let place = v.as_array().filter(|a| a.len() == 2).and_then(|a| Some((a.first()?.as_f64()?, a.get(1)?.as_f64()?)));
-        let (x, y) = place
-            .filter(|(x, y)| (-180.0..=180.0).contains(x) && (-90.0..=90.0).contains(y))
-            .ok_or("at is [longitude, latitude], within ±180 and ±90")?;
-        new.line = new.line.through(Coord::new(x, y));
-    }
-    if gives(p, "direction") {
-        new.line =
-            ps(p, "direction").and_then(|d| SectionLine::from_name(d, new.line.at())).ok_or("direction is horizontal or vertical")?;
+    let direction = match gives(p, "direction") {
+        false => new.line.code().to_string(),
+        true => ps(p, "direction").unwrap_or_default().trim().to_ascii_lowercase(),
+    };
+    let only = |keys: &[&str], of: &str| match keys.iter().find(|k| gives(p, k)) {
+        Some(k) => Err(format!("\"{k}\" is for a section of direction {of}")),
+        None => Ok(()),
+    };
+    match direction.as_str() {
+        "horizontal" | "vertical" => {
+            only(&["from", "to"], "line")?;
+            only(&["layer", "where", "points"], "path")?;
+            let at = place_given(p, "at")?.unwrap_or_else(|| new.line.at());
+            new.line = SectionLine::from_name(&direction, at).ok_or("direction is horizontal, vertical, line or path")?;
+        }
+        "line" => {
+            only(&["at"], "horizontal or vertical")?;
+            only(&["layer", "where", "points"], "path")?;
+            let kept = match new.line {
+                SectionLine::Line(ends) => Some(ends),
+                _ => None,
+            };
+            let from = place_given(p, "from")?.or(kept.map(|[a, _]| a));
+            let to = place_given(p, "to")?.or(kept.map(|[_, b]| b));
+            let (Some(from), Some(to)) = (from, to) else {
+                return Err("a section of direction line needs from and to, each [longitude, latitude]".into());
+            };
+            if same_place(&from, &to) {
+                return Err("from and to are the same place".into());
+            }
+            new.line = SectionLine::Line([from, to]);
+        }
+        "path" => {
+            only(&["at"], "horizontal or vertical")?;
+            only(&["from", "to"], "line")?;
+            if gives(p, "points") {
+                if gives(p, "layer") || gives(p, "where") {
+                    return Err("give a section of direction path its points, or its layer and where, not both".into());
+                }
+                new.line = SectionLine::Path(points_path(p)?);
+            } else if !matches!(new.line, SectionLine::Path(_)) || gives(p, "layer") || gives(p, "where") {
+                new.line = SectionLine::Path(feature_path(p, frame)?);
+            }
+        }
+        _ => return Err("direction is horizontal, vertical, line or path".into()),
     }
     (new.color, new.width) = outline_style(p, (new.color, new.width), rustgis_map::layout::SECTION_WIDTHS)?;
     new.dash = element_dash(p)?.unwrap_or(new.dash);
+    match p.get("ticks") {
+        None => {}
+        Some(Value::Null) => new.ticks = None,
+        Some(v) => {
+            let km = v.as_f64().filter(|v| v.is_finite() && *v > 0.0).ok_or("ticks is a number of km over 0, or null")?;
+            new.ticks = Some(km.clamp(SECTION_TICKS_KM.0, SECTION_TICKS_KM.1));
+        }
+    }
     Ok(new)
+}
+
+/// What is said of a section's `ticks` given past their limits ([`section_params`] holds them).
+pub(in crate::cmd::layout) fn held_ticks(p: &Value) -> Option<String> {
+    let (lo, hi) = rustgis_map::layout::SECTION_TICKS_KM;
+    let km = p.get("ticks").and_then(Value::as_f64).filter(|v| *v > 0.0 && !(lo..=hi).contains(v))?;
+    Some(format!("section ticks {km} held to {} ({lo} to {hi} km)", km.clamp(lo, hi)))
 }
 
 /// A map frame's section lines with the `"section"` object `v` of a `layout.update` applied, and
 /// the one changed (`None` when it is removed).
-pub(in crate::cmd::layout) fn sections_updated(v: &Value, sections: &[Section]) -> Result<(Vec<Section>, Option<String>), String> {
+pub(in crate::cmd::layout) fn sections_updated(
+    v: &Value,
+    sections: &[Section],
+    frame: Option<(&Map, f64)>,
+) -> Result<(Vec<Section>, Option<String>), String> {
     let o = v.as_object().ok_or("section is an object: the \"name\" of a section line and what changes of it")?;
     if let Some(k) = o.keys().find(|k| !SECTION_KEYS.contains(&k.as_str())) {
         return Err(format!("section takes no \"{k}\" (it reads {})", SECTION_KEYS.join(", ")));
@@ -1396,7 +1632,7 @@ pub(in crate::cmd::layout) fn sections_updated(v: &Value, sections: &[Section]) 
     if gives(v, "newName") {
         base.name = section_name(v, "newName")?;
     }
-    let new = section_params(v, base, sections, Some(i))?;
+    let new = section_params(v, base, sections, Some(i), frame)?;
     let name = new.name.clone();
     if let Some(slot) = out.get_mut(i) {
         *slot = new;
@@ -1411,7 +1647,7 @@ pub(in crate::cmd::layout) fn say_section_not_drawn(s: &mut Session, li: usize, 
     let gaps = rustgis_render::layout::sections_not_drawn(l, &s.project.maps);
     let gap = gaps.into_iter().filter(|g| g.frame == frame && g.section == name).map(|g| (g, 1)).collect();
     if let Some(note) = rustgis_render::layout::sections_notice(&gap, 1) {
-        s.warn(note);
+        s.say_warning(note);
     }
 }
 
@@ -1685,6 +1921,10 @@ const ADD_LEGEND_KEYS: &[&str] = &[
     "patchWidth",
     "patchHeight",
     "patchShape",
+    "linePatch",
+    "pointSymbols",
+    "pointScale",
+    "rowGap",
     "wrapWidth",
     "titleBold",
     "titleColor",
@@ -1748,6 +1988,8 @@ const ADD_TEXT_KEYS: &[&str] = &[
     "valign",
     "lineSpacing",
     "case",
+    "markup",
+    "literal",
     "halo",
     "haloColor",
     "haloWidth",
@@ -1833,7 +2075,7 @@ const ADD_ELLIPSE_KEYS: &[&str] =
 
 /// Keys read by `layout.addElement` for a line or an arrow (#3074).
 const ADD_LINE_KEYS: &[&str] =
-    &["layout", "kind", "x", "y", "w", "h", "background", "color", "width", "dash", "dir", "head", "angle", "length"];
+    &["layout", "kind", "x", "y", "w", "h", "background", "color", "width", "dash", "dir", "head", "angle", "length", "points"];
 
 /// What `layout.addElement` calls a kind of element in the error it gives for a key that kind
 /// doesn't read, and the keys it reads; `None` for a kind that checks its own keys (a grid, an
@@ -1933,6 +2175,34 @@ mod tests {
         s.run("layout.new", &json!({"name": "L", "template": "map"})).unwrap();
         let frame = s.project.layouts[0].first_frame().unwrap();
         (s, frame)
+    }
+
+    /// A curve's two points the shortest distance apart are kept as that through rounding, can still
+    /// be straightened, and refuse a size that does bring them together (#6011).
+    #[test]
+    fn a_curve_keeps_its_closest_points_at_the_same_size() {
+        let (mut s, _) = layout_session();
+        s.run("layout.addElement", &json!({"kind": "line", "points": [[0, 0], [0.05, 0]]})).unwrap();
+        let e = s.project.layouts[0].elements.last().unwrap();
+        let (id, w) = (e.id, e.w);
+        s.run("layout.update", &json!({"element": id, "w": w})).unwrap();
+        let err = s.run("layout.update", &json!({"element": id, "w": w / 2.0})).unwrap_err();
+        assert!(err.contains("same place"), "{err}");
+        // Straightening the same curve accepts the same rounding slack as resizing.
+        s.run("layout.update", &json!({"element": id, "points": null})).unwrap();
+        let e = s.project.layouts[0].element(id).unwrap();
+        let ElementKind::Line { points, .. } = &e.kind else { panic!("a line") };
+        assert!(points.is_empty());
+        assert!((e.w - rustgis_map::layout::MIN_ELEMENT_MM).abs() < 1e-9, "w = {}", e.w);
+    }
+
+    /// A curve whose box would start past 5000 mm is refused, as one past -5000 mm is (#6011).
+    #[test]
+    fn a_curve_starts_within_the_page_limits() {
+        for points in [[(5010.0, 0.0), (5020.0, 0.0)], [(0.0, 5010.0), (0.0, 5020.0)]] {
+            assert!(super::checked_curve_box(&points).is_err(), "{points:?}");
+        }
+        assert!(super::checked_curve_box(&[(4990.0, 0.0), (5000.0, 0.0)]).is_ok());
     }
 
     #[test]
@@ -2300,10 +2570,10 @@ mod tests {
         let calls = [
             json!({"kind": "northArrow", "layout": 0, "frame": frame, "x": 10, "y": 10, "w": 15, "h": 20, "style": "compass", "fill": "#112233", "outline": "#445566", "font": "sans", "fallback": null, "background": {"fill": "#FFFFFF"}}),
             json!({"kind": "scaleBar", "frame": frame, "x": 10, "y": 10, "w": 60, "h": 12, "style": "stepped", "units": "miles", "divisions": 3, "subdivisions": 2, "divisionsBeforeZero": 1, "labelPosition": "below", "unitLabel": "mi", "unitLabelPosition": "afterBar", "fit": "adjustWidth", "decimals": 1, "textSize": 9, "color": "#112233", "fill": "#FFFFFF", "font": "sans", "fallback": null}),
-            json!({"kind": "legend", "frame": frame, "title": "T", "allClasses": true, "hideOther": true, "showNoData": true, "exclude": [], "layerOrder": [], "columns": 2, "labels": {}, "textSize": 8, "fit": "adjustSize", "showLayerNames": false, "showCounts": true, "sizes": "nested", "patchWidth": 20, "patchHeight": 12, "patchShape": "circle", "wrapWidth": 30, "titleBold": false, "titleColor": "#112233", "layerNameBold": true, "layerNameColor": "#112233", "labelBold": true, "labelColor": "#112233", "titleSizeFactor": 2, "layerNameSizeFactor": 1.5, "labelSizeFactor": 0.5, "color": "#112233"}),
+            json!({"kind": "legend", "frame": frame, "title": "T", "allClasses": true, "hideOther": true, "showNoData": true, "exclude": [], "layerOrder": [], "columns": 2, "labels": {}, "textSize": 8, "fit": "adjustSize", "showLayerNames": false, "showCounts": true, "sizes": "nested", "patchWidth": 20, "patchHeight": 12, "patchShape": "circle", "linePatch": "straight", "pointSymbols": "text", "pointScale": 2, "rowGap": 1.5, "wrapWidth": 30, "titleBold": false, "titleColor": "#112233", "layerNameBold": true, "layerNameColor": "#112233", "labelBold": true, "labelColor": "#112233", "titleSizeFactor": 2, "layerNameSizeFactor": 1.5, "labelSizeFactor": 0.5, "color": "#112233"}),
             json!({"kind": "bivariate", "frame": frame, "x": 10, "y": 10, "w": 40, "h": 40, "layer": "Countries", "xTitle": "X", "yTitle": "Y", "xClasses": [2, 1], "yClasses": ["1", "2"], "shares": true, "color": "#112233", "textSize": 9, "rotation": 15, "background": {"fill": "#FFFFFF"}}),
             json!({"kind": "colorbar", "frame": frame, "title": "T", "orientation": "vertical", "ticks": 3, "tickSide": "left", "reverse": true, "color": "#112233"}),
-            json!({"kind": "text", "text": "A", "size": 14, "color": "#112233", "bold": true, "italic": true, "align": "center", "letterSpacing": 1, "font": "Some Family", "fallback": "serif", "rotation": 90, "wrap": true, "valign": "middle", "lineSpacing": 1.5, "case": "upper", "name": "ignored"}),
+            json!({"kind": "text", "text": "A", "size": 14, "color": "#112233", "bold": true, "italic": true, "align": "center", "letterSpacing": 1, "font": "Some Family", "fallback": "serif", "rotation": 90, "wrap": true, "valign": "middle", "markup": true, "literal": true, "lineSpacing": 1.5, "case": "upper", "name": "ignored"}),
             json!({"kind": "dynamicText", "text": "{map}", "size": 10}),
             json!({"kind": "picture", "image": PNG, "x": 10, "y": 10, "w": 20, "h": 20}),
             json!({"kind": "table", "frame": frame, "layer": "Countries", "rows": 5, "color": "#112233"}),

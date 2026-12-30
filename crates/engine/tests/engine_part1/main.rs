@@ -2363,6 +2363,7 @@ fn line_strokes_stack_and_survive_save_and_undo() {
             dash: None,
             markers: None,
             arrow: None,
+            gradient: None,
         },
         LineStroke {
             color: Some(Rgba::rgb(0xFF, 0x8C, 0)),
@@ -2374,6 +2375,7 @@ fn line_strokes_stack_and_survive_save_and_undo() {
             dash: None,
             markers: None,
             arrow: None,
+            gradient: None,
         },
         LineStroke { offset: -2.0, ..LineStroke::default() },
     ];
@@ -7254,7 +7256,7 @@ fn opening_projects_reports_moved_label_and_callout_adjustments() {
         labels: project.maps[0].layers[0].labels.clone(),
         transparency: 0.0,
         stroke_repairs: Default::default(),
-        levels_unread: 0,
+        levels_unread: Default::default(),
     });
     project.offline_areas.push(rustgis_engine::project::OfflineArea {
         id: String::new(),
@@ -12762,9 +12764,9 @@ fn a_fitted_scan_answers_its_residuals_and_generates_the_definitive_layer_from_i
     let mut s = world();
     s.run("layer.addData", &json!({"path": png.display().to_string()})).unwrap();
     let answer = s.run("raster.georeference", &call(json!({"keepSource": true}), 10.0)).unwrap();
-    // The residuals are the ones Check Fit gives for the same points and transformation.
+    // The residuals are the ones the pane's fit gives for the same points and transformation.
     let checked = s.run("raster.gcpFit", &json!({"points": points(10.0), "transform": "affine", "leaveOneOut": false})).unwrap();
-    assert_eq!(answer["residuals"], checked["residuals"], "Apply answers what Check Fit would");
+    assert_eq!(answer["residuals"], checked["residuals"], "Apply answers what the fit would");
     assert_eq!(answer["rmse"], checked["rmse"], "and its summary line, which the pane shows above the table");
     assert_eq!(answer["residuals"].as_array().map(Vec::len), Some(6));
 
@@ -13773,39 +13775,28 @@ fn gdal_formats_open_when_gdal_is_installed() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Adding a file through GDAL says the Z or M values its conversion drops, counting only the
-/// features that had them; a file without any says nothing (#2671). Skipped without GDAL.
+/// Adding a file through GDAL keeps the heights of the features that have them, saying nothing
+/// (#726). Skipped without GDAL.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn gdal_import_says_the_z_and_m_values_it_drops() {
+fn gdal_import_keeps_heights() {
     if !rustgis_data::source::gdal::test_runs().unwrap() {
         return;
     }
     let dir = std::env::temp_dir().join(format!("rustgis-engine-gdal-zm-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    for (name, second, lossy) in [("survey", "[7.1,45.1,250]", true), ("flat", "[7.1,45.1]", false)] {
-        let path = dir.join(format!("{name}.geojsonl"));
-        std::fs::write(
-            &path,
-            format!(
-                "{{\"type\":\"Feature\",\"properties\":{{}},\"geometry\":{{\"type\":\"Point\",\"coordinates\":[7,45]}}}}\n\
-                 {{\"type\":\"Feature\",\"properties\":{{}},\"geometry\":{{\"type\":\"Point\",\"coordinates\":{second}}}}}\n"
-            ),
-        )
-        .unwrap();
-        let mut s = new_session(Project::default());
-        let mark = s.notice_mark();
-        s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
-        let notices = s.notices_since(mark);
-        let zm: Vec<_> = notices.iter().filter(|n| n.text.contains("Z or M")).collect();
-        if lossy {
-            assert_eq!(zm.len(), 1, "{notices:?}");
-            assert!(zm[0].text.contains("Z or M coordinates on 1 source feature(s)"), "{}", zm[0].text);
-            assert_eq!(zm[0].loss(), Some(rustgis_data::loss::LossCode::DroppedZm));
-        } else {
-            assert!(zm.is_empty(), "{notices:?}");
-        }
-    }
+    let point =
+        |at: &str| format!("{{\"type\":\"Feature\",\"properties\":{{}},\"geometry\":{{\"type\":\"Point\",\"coordinates\":{at}}}}}\n");
+    let survey = dir.join("survey.geojsonl");
+    std::fs::write(&survey, point("[7,45]") + &point("[7.1,45.1,250]")).unwrap();
+    let mut s = new_session(Project::default());
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": survey.display().to_string()})).unwrap();
+    let notices = s.notices_since(mark);
+    assert!(!notices.iter().any(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedZm)), "{notices:?}");
+    let layer = &s.map().layers[0].dataset;
+    let heights: Vec<_> = layer.features.iter().filter_map(|f| f.zm()?.z().map(<[f64]>::to_vec)).collect();
+    assert!(!layer.zm_dropped && heights == [vec![250.0]], "{heights:?}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -14457,6 +14448,19 @@ fn a_vector_archive_refuses_resampling() {
     let url = imagery.display().to_string();
     s.run("map.addTiles", &json!({"url": url, "kind": "pmtiles", "resampling": "nearest"})).unwrap();
     assert_eq!(s.map().tiles[0].resampling, rustgis_map::raster::Resampling::Nearest);
+    let opacity = s.map().tiles[0].opacity;
+    for params in [json!({"index":0,"styleLayers":[],"opacity":0.2}), json!({"index":0,"layers":["parks"],"opacity":0.2})] {
+        let err = s.run("map.setTiles", &params).unwrap_err();
+        assert!(err.contains("picture tiles"), "{err}");
+        let tile = &s.map().tiles[0];
+        assert!(tile.layers.is_empty() && tile.style_layers.is_empty());
+        assert_eq!(tile.opacity, opacity);
+    }
+    // A style stored while metadata was pending can still be removed before reload.
+    s.map_mut().tiles[0].style_layers = "[]".into();
+    s.map_mut().tiles[0].layers.push("parks".into());
+    s.run("map.setTiles", &json!({"index":0,"layers":null,"styleLayers":null})).unwrap();
+    s.run("map.reloadTiles", &json!({"index":0})).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -14526,6 +14530,57 @@ fn tile_source_layers_can_be_hidden() {
         }
         Vec::new()
     };
+    assert_eq!(found(&mut s), ["parks", "roads"]);
+    // The Format pane's condition is an ordinary style filter. It must survive
+    // reopening and change Identify without hiding the entire source layer.
+    use rustgis_engine::render::rustgis_tiles::style::source_filter::{Condition, set};
+    let mut filtered = vec![
+        json!({"type":"fill","source-layer":"parks","filter":["==","$type","Polygon"]}),
+        json!({"type":"line","source-layer":"roads"}),
+    ];
+    let condition = Condition { field: "name".into(), operator: "==", value: json!("Another park") };
+    assert!(set(&mut filtered, "parks", Some(&condition)));
+    s.run("map.setTiles", &json!({"index":0,"styleLayers":filtered})).unwrap();
+    assert_eq!(found(&mut s), ["roads"]);
+    let mut saved = new_session(Project::default());
+    saved.run("project.openText", &json!({"text":serde_json::to_string(&s.project).unwrap()})).unwrap();
+    assert_eq!(found(&mut saved), ["roads"]);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(found(&mut s), ["parks", "roads"]);
+    // The named look, then an inline style in its place. A transparent road stays
+    // out of identify, and resetting just the style restores the named look.
+    s.run("map.setTiles", &json!({"index": 0, "layers": ["roads"]})).unwrap();
+    assert_eq!(found(&mut s), ["roads"]);
+    let style = json!([
+        {"id":"park", "type":"fill", "source-layer":"parks", "paint":{"fill-color":"#009966","fill-opacity":0.6}},
+        {"id":"road", "type":"line", "source-layer":"roads", "paint":{"line-width":6,"line-opacity":0}}
+    ]);
+    s.run("map.setTiles", &json!({"index":0, "styleLayers":style})).unwrap();
+    assert_eq!(found(&mut s), ["parks"]);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(found(&mut s), ["roads"]);
+    s.run("edit.redo", &json!({})).unwrap();
+    let mut styled = new_session(Project::default());
+    styled.run("project.openText", &json!({"text":serde_json::to_string(&s.project).unwrap()})).unwrap();
+    assert_eq!(found(&mut styled), ["parks"]);
+    assert_eq!(serde_json::from_str::<Value>(&styled.map().tiles[0].style_layers).unwrap(), style);
+    // The first command must work with a cold header. Its result lists the tile
+    // layers, which can start a background read, but the edit cannot depend on it.
+    let cold = dir.join("cold.pmtiles");
+    std::fs::copy(&path, &cold).unwrap();
+    for url in [cold.display().to_string(), "https://example.invalid/cold.pmtiles".to_string()] {
+        styled.map_mut().tiles[0].url.clone_from(&url);
+        let text = serde_json::to_string(&styled.project).unwrap();
+        let mut fresh = new_session(Project::default());
+        fresh.run("project.openText", &json!({"text": text})).unwrap();
+        assert!(matches!(pmtiles::peek_info(&url), pmtiles::CachedInfo::Absent), "{url}");
+        fresh.run("map.setTiles", &json!({"index":0,"styleLayers":null,"layers":["parks"]})).unwrap();
+        assert_eq!(fresh.map().tiles[0].layers, ["parks"]);
+        assert!(fresh.map().tiles[0].style_layers.is_empty());
+    }
+    s.run("map.setTiles", &json!({"index":0, "styleLayers":null})).unwrap();
+    assert_eq!(found(&mut s), ["roads"]);
+    s.run("map.setTiles", &json!({"index":0, "layers":null})).unwrap();
     assert_eq!(found(&mut s), ["parks", "roads"]);
     s.run("map.setTiles", &json!({"index": 0, "hiddenLayers": ["parks"]})).unwrap();
     assert_eq!(s.map().tiles[0].hidden_layers, ["parks"]);

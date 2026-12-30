@@ -17,14 +17,14 @@ const TILE_ROLES: &[crate::ParamRole] = &[crate::ParamRole { key: "legend", role
 pub fn commands() -> Vec<C> {
     vec![
         C::new("map.addTiles", "Add Tile Layer", "Home › Add", add).inputs(add_inputs).roles(TILE_ROLES).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).param_effects(add_reach).params(
-            r#"{"url": "https://…/{z}/{x}/{y}.png" | vector tiles ".pbf" | a TileJSON address (raster or vector: its tiles, zoom range and credit; Zoom To Layer goes to a raster one's bounds when the layer has none of its own) | MapLibre style.json (web address or .json file path) | a PMTiles archive (web address or file path) | an MBTiles file path, "kind"?: "raster"|"vector"|"style"|"pmtiles"|"mbtiles" (guessed from the url), "name"?: text, "bounds"?: [west, south, east, north] (longitude/latitude coverage, when known; it takes precedence over a raster TileJSON's own), "attribution"?: text, "minZoom"?: number, "maxZoom"?: number (tile addresses' zoom range: whole levels from 0 to 24, a value past them or between two taken as the nearest below with a notice, minZoom at most maxZoom; a TileJSON, style, archive or GeoTIFF gives its own, and they are ignored with a notice), "tileSize"?: 256|512 (1024 too for a WMS or map service asked for in Web Mercator by its tiles' box: their pictures are asked for that size), "singleImage"?: bool (a WMS or map service: one picture of the view instead of tiles, so symbols and labels aren't cut at tile edges; tiles on the globe, a tilted map or a projection the service doesn't offer; by default on for one, unless tileSize is given), "tms"?: bool (count rows from the south for a direct template; true is ignored with a notice for a TileJSON, style, archive or GeoTIFF. The default TileJSON and style scheme is XYZ), "subdomains"?: [text], "layers"?: [vector tile layer names, drawn in colours of their own], "styleLayers"?: [MapLibre style layers drawing vector tiles instead (their source is the tiles')], "opacity"?: 0–1, "blend"?: "normal"|"multiply"|"screen"|"overlay"|"darken"|"lighten"|"difference" (how it combines with what is beneath), "resampling"?: "nearest"|"bilinear" (picture tiles drawn at a size other than their own: each pixel a block, or blended, the default; a PMTiles or MBTiles archive whose header isn't read yet, as a web one's usually isn't, is refused it here: add it without resampling and set it through map.setTiles once it shows), "overlay"?: bool (on top of the map's layers, as every new layer goes; without it a basemap, under them; one with the same address and role is replaced when it has the same name or the same look), "top"?: bool (on top of the map's layers, as a layer added as data goes; by default an overlay's place), "replace"?: bool (removes the other tile basemaps, not overlays), "id"?: catalog id, "view"?: bool (a MapLibre style: go to the place, zoom, bearing and pitch its root properties give, once it loads), "start"?, "end"?: dates a url with date placeholders ({date:YYYY-MM-DD}, {YYYY}) spans, turning the time slider on (or, when it is on, setting its span), "unit"?, "interval"?, "dates"?: its steps (as in time.set), "legend"?: "the web address of its legend picture (PNG or JPEG)" | [address | {"url": address, "minScale"?: scale denominator, "maxScale"?: one (the scales it is for, from minScale up to below maxScale)}] (at most 16; the Layers pane shows the one for the map's scale under the layer; service.add gives a WMS or WMTS layer its service's), "connection"?: "the id of the saved web-service connection it comes from (as service.add): the tile layer records it, and its tiles are read with its login", "anonymous"?: bool (read without any saved login, S3 connection or implicit credentials: the tile layer is marked so and never takes a login), "mask"?: polygon layer|null (added already masked, as map.setTiles's mask; null or "" for none)}"#,
+            r#"{"url": "https://…/{z}/{x}/{y}.png" | vector tiles ".pbf" | a TileJSON address (raster or vector: its tiles, zoom range and credit; Zoom To Layer goes to a raster one's bounds when the layer has none of its own) | MapLibre style.json (web address or .json file path) | a PMTiles archive (web address or file path) | an MBTiles file path, "kind"?: "raster"|"vector"|"style"|"pmtiles"|"mbtiles" (guessed from the url), "name"?: text, "bounds"?: [west, south, east, north] (longitude/latitude coverage, when known; it takes precedence over a raster TileJSON's own), "attribution"?: text, "minZoom"?: number, "maxZoom"?: number (tile addresses' zoom range: whole levels from 0 to 24, a value past them or between two taken as the nearest below with a notice, minZoom at most maxZoom; a TileJSON, style, archive or GeoTIFF gives its own, and they are ignored with a notice), "tileSize"?: 256|512 (1024 too for a WMS or map service asked for in Web Mercator by its tiles' box: their pictures are asked for that size), "singleImage"?: bool (a WMS or map service: one picture of the view instead of tiles, so symbols and labels aren't cut at tile edges; tiles on the globe, a tilted map or a projection the service doesn't offer; by default on for one, unless tileSize is given), "tms"?: bool (count rows from the south for a direct template; true is ignored with a notice for a TileJSON, style, archive or GeoTIFF. The default TileJSON and style scheme is XYZ), "subdomains"?: [text], "layers"?: [vector tile layer names, drawn in colours of their own: at most 64, each non-blank, of at most 200 bytes, without control characters], "styleLayers"?: [MapLibre style layers drawing vector tiles instead (their source is the tiles')], "flavour"?: "light"|"dark"|"white"|"grayscale"|"black" (a Protomaps vector PMTiles basemap from an address or desktop file; instead of layers or styleLayers, not with overlay or top), "opacity"?: 0–1, "blend"?: "normal"|"multiply"|"screen"|"add"|"overlay"|"darken"|"lighten"|"difference" (how it combines with what is beneath), "resampling"?: "nearest"|"bilinear" (picture tiles drawn at a size other than their own: each pixel a block, or blended, the default; a PMTiles or MBTiles archive whose header isn't read yet, as a web one's usually isn't, is refused it here: add it without resampling and set it through map.setTiles once it shows), "overlay"?: bool (on top of the map's layers, as every new layer goes; without it a basemap, under them; one with the same address and role is replaced when it has the same name or the same look), "top"?: bool (on top of the map's layers, as a layer added as data goes; by default an overlay's place), "replace"?: bool (removes the other tile basemaps, not overlays), "id"?: catalog id, "view"?: bool (a MapLibre style: go to the place, zoom, bearing and pitch its root properties give, once it loads), "zoom"?: false (a PMTiles or MBTiles archive: keep the view, not framed on its bounds), "start"?, "end"?: dates a url with date placeholders ({date:YYYY-MM-DD}, {YYYY}) spans, turning the time slider on (or, when it is on, setting its span), "unit"?, "interval"?, "dates"?: its steps (as in time.set), "legend"?: "the web address of its legend picture (PNG or JPEG)" | [address | {"url": address, "minScale"?: scale denominator, "maxScale"?: one (the scales it is for, from minScale up to below maxScale)}] (at most 16; the Layers pane shows the one for the map's scale under the layer; service.add gives a WMS or WMTS layer its service's), "connection"?: "the id of the saved web-service connection it comes from (as service.add): the tile layer records it, and its tiles are read with its login", "anonymous"?: bool (read without any saved login, S3 connection or implicit credentials: the tile layer is marked so and never takes a login), "mask"?: polygon layer|null (added already masked, as map.setTiles's mask; null or "" for none)}"#,
         ),
         C::new("map.removeTiles", "Remove Tile Layer", "Home › Add", remove).roles(&[]).effects(crate::policy::Effects::NONE)
             .params(r#"{"name"?: text, "index"?: number, "id"?: catalog id} (removes every tile layer when none is given)"#),
         C::new("map.setTiles", "Tile Layer Properties", "Home › Add", set).inputs(set_inputs).roles(TILE_ROLES).effects(crate::policy::Effects::NONE).param_effects(|p| {
             if sets_legend(p) { crate::policy::Effects::NONE.with(crate::policy::Effect::Network) } else { crate::policy::Effects::NONE }
         }).params(
-            r#"{"name"?: text | "index"?: number (0 = top) | "id"?: catalog id, "visible"?: bool, "opacity"?: 0–1, "blend"?: "normal"|"multiply"|"screen"|"overlay"|"darken"|"lighten"|"difference", "resampling"?: "nearest"|"bilinear" (how picture tiles are drawn at a size other than their own: each pixel a block, or blended, the default), "move"?: "up"|"down"|"top"|"bottom" (past the next layer in the drawing order of all the map's layers, a feature or raster layer too), "to"?: number (its place in that order among the other layers, 0 = top; the Layers pane lists it), "rename"?: text, "bands"?: [red, green, blue] | [band] (a cloud-optimised GeoTIFF's bands shown, from 1; [] for its own), "range"?: [low, high] (the values shown from black to full colour; null: each band's 2nd–98th percentile), "dequantize"?: "aef" (AlphaEarth's quantised embeddings) | "none", "scaled"?: bool (a dated series' or data cube's values drawn in physical units, each band's scale and offset applied, or as stored; a fixed range is put in the new units, or refused when its bands' scales differ, its scale is negative, its dates are files of their own or its header isn't read yet; a range given with it is taken as is; not embeddings), "legend"?: as map.addTiles's, or null for none, "hiddenLayers"?: [source layer name] (vector tiles' source layers not drawn or identified, as map.tiles's sourceLayers names them; replaces the list, [] or null for none), "singleImage"?: bool (as map.addTiles's), "tileSize"?: 256|512|1024 (a WMS or map service asked for in Web Mercator: its tiles' size), "minZoom"?: 0–24 (not drawn zoomed out past it), "maxZoom"?: 0–24 (its finest tiles, drawn larger past it) (whole numbers, minZoom at most maxZoom; one given keeps the other; for tile addresses; a TileJSON, style, archive or GeoTIFF gives its own), "mask"?: polygon layer|null (drawn only inside its polygons, as layer.mask masks a feature or raster layer; null or "" for none)}"#,
+            r#"{"name"?: text | "index"?: number (0 = top) | "id"?: catalog id, "visible"?: bool, "opacity"?: 0–1, "blend"?: "normal"|"multiply"|"screen"|"add"|"overlay"|"darken"|"lighten"|"difference", "resampling"?: "nearest"|"bilinear" (how picture tiles are drawn at a size other than their own: each pixel a block, or blended, the default), "move"?: "up"|"down"|"top"|"bottom" (past the next layer in the drawing order of all the map's layers, a feature or raster layer too), "to"?: number (its place in that order among the other layers, 0 = top; the Layers pane lists it), "rename"?: text, "bands"?: [red, green, blue] | [band] (a cloud-optimised GeoTIFF's bands shown, from 1; [] for its own), "range"?: [low, high] (the values shown from black to full colour; null: each band's 2nd–98th percentile), "dequantize"?: "aef" (AlphaEarth's quantised embeddings) | "none", "scaled"?: bool (a dated series' or data cube's values drawn in physical units, each band's scale and offset applied, or as stored; a fixed range is put in the new units, or refused when its bands' scales differ, its scale is negative, its dates are files of their own or its header isn't read yet; a range given with it is taken as is; not embeddings), "legend"?: as map.addTiles's, or null for none, "hiddenLayers"?: [source layer name] (vector tiles' source layers not drawn or identified, as map.tiles's sourceLayers names them; replaces the list, [] or null for none), "layers"?: [source layer name]|null (up to 64 names to draw in separate colours on a vector archive or template; null resets), "styleLayers"?: [MapLibre style layer]|null (vector tiles: replaces the style, overriding layers until reset with null; each layer draws from these tiles; omit either setting to keep it), "singleImage"?: bool (as map.addTiles's), "tileSize"?: 256|512|1024 (a WMS or map service asked for in Web Mercator: its tiles' size), "minZoom"?: 0–24 (not drawn zoomed out past it), "maxZoom"?: 0–24 (its finest tiles, drawn larger past it) (whole numbers, minZoom at most maxZoom; one given keeps the other; for tile addresses; a TileJSON, style, archive or GeoTIFF gives its own), "mask"?: polygon layer|null (drawn only inside its polygons, as layer.mask masks a feature or raster layer; null or "" for none)}"#,
         ),
         C::new("map.tiles", "Tile Layers", "Home › Add", |s, _| Ok(list(s, !s.policy_user()))).inputs(listing_inputs).roles(&[]).effects(crate::policy::Effects::NONE).view(),
         // As `layer.expand` for a layer's classes: what the pane shows, not an edit to undo.
@@ -41,6 +41,12 @@ pub fn commands() -> Vec<C> {
         C::new("map.selectTiles", "Select Tile Layer", "Layers", select_tiles).roles(&[]).effects(crate::policy::Effects::NONE)
             .params(r#"{"name"?: text | "index"?: number (0 = top) | "id"?: catalog id} — picks a tile layer in the Layers pane, leaving no map layer active (picking one ends it): the Selected in Layers pop-up mode identifies it"#)
             .view(),
+        C::new("map.extractTiles", "Extract PMTiles", "Layers", super::gp::extract::run)
+            .roles(&[]).inputs(zoom_inputs)
+            .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network).with(crate::policy::Effect::Files))
+            .export("Extract PMTiles", super::gp::extract::work)
+            .view()
+            .params(r#"{"index"?: number (0 = top) | "name"?: text | "id"?: catalog id, "bounds": [west, south, east, north] in degrees, "minZoom": number, "maxZoom": number (whole levels 0–24 inclusive), "path": absolute .pmtiles destination (replaced if present) or a download file name in the browser} — Extract whole tiles touching the area from a remote PMTiles layer by byte ranges (at most 4096 addresses). Open the result with map.addTiles on desktop; the browser queues a download and opens PMTiles by URL only."#),
         C::new("map.zoomToTiles", "Zoom To Tile Layer", "Home › Add", zoom_to).roles(&[]).effects(crate::policy::Effects::NONE).inputs(zoom_inputs)
             .params(r#"{"name"?: text | "index"?: number (0 = top) | "id"?: catalog id} (advertised service bounds, or the bounds in a PMTiles archive or cloud-optimised GeoTIFF header)"#)
             .view(),
@@ -417,15 +423,22 @@ pub(crate) fn add_with_metadata_wait(s: &mut Session, p: &Value, metadata_wait: 
         t.resampling = r;
     }
     // Vector tiles' layer names (an OGC API collection's), each drawn in a colour of its own.
-    if let Some(names) = p.get("layers").and_then(Value::as_array) {
-        t.layers = names.iter().filter_map(Value::as_str).map(str::to_string).collect();
+    if let Some(names) = p.get("layers") {
+        t.layers = named_layers(names)?;
     }
     // The tiles' own look: MapLibre style layers, as a JSON array or its text.
-    match p.get("styleLayers") {
-        Some(Value::String(text)) => t.style_layers = rustgis_map::tiles::checked_style_layers(text)?,
-        Some(v @ Value::Array(_)) => t.style_layers = rustgis_map::tiles::checked_style_layers(&v.to_string())?,
-        Some(Value::Null) | None => {}
-        Some(_) => return Err("styleLayers is a JSON array of MapLibre style layers".into()),
+    let flavour = p.get("flavour").filter(|v| !v.is_null());
+    if let Some(value) = flavour {
+        if kind != TileKind::PmTiles || t.overlay || b(p, "top") == Some(true) {
+            return Err("flavour needs a Protomaps PMTiles basemap, not an overlay or top layer".into());
+        }
+        if ["layers", "styleLayers"].iter().any(|key| p.get(key).is_some_and(|v| !v.is_null())) {
+            return Err("choose flavour or supply layers or styleLayers, not both".into());
+        }
+        let name = value.as_str().ok_or("flavour must be a name")?;
+        t.style_layers = rustgis_render::rustgis_tiles::protomaps::layers(name)?.to_string();
+    } else if let Some(value) = p.get("styleLayers") {
+        t.style_layers = style_layers(value)?;
     }
     if let Some(subs) = p.get("subdomains") {
         t.subdomains = match subs {
@@ -459,21 +472,44 @@ pub(crate) fn add_with_metadata_wait(s: &mut Session, p: &Value, metadata_wait: 
         return Err("view is read from a MapLibre style's root properties; this is no style".into());
     }
     let url = t.url.clone();
+    if flavour.is_some() {
+        use rustgis_render::rustgis_tiles::{pmtiles, protomaps};
+        // Use Add's single bounded header wait for local files. Never start a
+        // network read here; the resolver checks late headers as they arrive.
+        let header = || {
+            #[cfg(not(target_arch = "wasm32"))]
+            if pmtiles::is_local(&url) {
+                return pmtiles::info_blocking(&url, metadata_wait).map(Some);
+            }
+            let anonymous = s.web_logins.is_anonymous() || crate::cmd::asks_anonymous(p);
+            pmtiles::loaded_info(&crate::service_logins::fetch_url(anonymous, &url))
+        };
+        match t.open_guard.with(header) {
+            Ok(Some(info)) => protomaps::check(&info)?,
+            Ok(None) if replace && s.map().tiles.iter().any(|t| !t.overlay) => {
+                return Err("add the Protomaps archive without replace first; its header has not been read yet".into());
+            }
+            Ok(None) => {}
+            Err(e) => return Err(crate::sources::message_with_address(&url, &e)),
+        }
+    }
     // Web tiles are places on the globe, which a local engineering drawing's map has none of
     // (#1971): they go to a map of their own, said.
     let name = t.name.clone();
     super::navigate::map_for_system(s, rustgis_data::raster::Crs::LonLat, &name);
     let before = names(s);
+    // The same address and role again replaces the old one; overlays survive basemap changes.
+    // Two looks of one archive (Fields of the World's fields and density) are told apart by
+    // their names: the same look, or the same name, replaces.
+    let replaced = |o: &TileLayer| {
+        o.url == t.url && o.kind == t.kind && o.overlay == t.overlay && (o.style_layers == t.style_layers || o.name == t.name)
+    };
+    let replaces_awaited = s.style_view.as_ref().is_some_and(|(o, _, on)| *on == s.map().instance_id() && replaced(o));
     let m = s.map_mut();
     if replace {
         m.tiles.retain(|o| o.overlay);
     }
-    // The same address and role again replaces the old one; overlays survive basemap changes.
-    // Two looks of one archive (Fields of the World's fields and density) are told apart by
-    // their names: the same look, or the same name, replaces.
-    m.tiles.retain(|o| {
-        !(o.url == t.url && o.kind == t.kind && o.overlay == t.overlay && (o.style_layers == t.style_layers || o.name == t.name))
-    });
+    m.tiles.retain(|o| !replaced(o));
     if m.tiles.len() >= MAX_TILE_LAYERS {
         return Err(format!("a map holds at most {MAX_TILE_LAYERS} tile layers"));
     }
@@ -489,10 +525,11 @@ pub(crate) fn add_with_metadata_wait(s: &mut Session, p: &Value, metadata_wait: 
         out["dated"] = json!(true);
     }
     // A file added as data (a catalog's archive, kept where the user put it, excepted) frames the
-    // map on its bounds, PMTiles and MBTiles alike, whether it draws as a basemap or as data.
+    // map on its bounds, PMTiles and MBTiles alike, whether it draws as a basemap or as data,
+    // unless asked to leave the view ("zoom": false).
     let pmtiles = t.kind == TileKind::PmTiles && t.id.is_empty();
     let archive = pmtiles || (t.kind == TileKind::MbTiles && t.id.is_empty());
-    let frame_tile = (view || archive).then(|| t.clone());
+    let frame_tile = (view || (archive && b(p, "zoom") != Some(false))).then(|| t.clone());
     let repaired_name = t.name.clone();
     let tms_notice = ignored_tms(&t);
     m.tiles.insert(at, t);
@@ -501,7 +538,7 @@ pub(crate) fn add_with_metadata_wait(s: &mut Session, p: &Value, metadata_wait: 
     // file slower than a second to answer (a network mount) is framed when it does, as a web
     // address is, and one that can't be read says so when the layer draws.
     #[cfg(not(target_arch = "wasm32"))]
-    if pmtiles && rustgis_render::rustgis_tiles::pmtiles::is_local(&url) {
+    if pmtiles && flavour.is_none() && rustgis_render::rustgis_tiles::pmtiles::is_local(&url) {
         // Its error, if any, is the layer's to report when it draws.
         let _ = rustgis_render::rustgis_tiles::pmtiles::info_blocking(&url, metadata_wait);
     }
@@ -517,6 +554,12 @@ pub(crate) fn add_with_metadata_wait(s: &mut Session, p: &Value, metadata_wait: 
         if archive {
             out["zoomed"] = json!(zoomed);
         }
+    } else if archive {
+        // Nor on this archive's bounds once its header comes, asked for by the add it replaces.
+        if replaces_awaited {
+            s.style_view = None;
+        }
+        out["zoomed"] = json!(false);
     }
     if let Some(decoded) = decoded_template {
         s.notify(decoded.notice(&repaired_name), false);
@@ -538,7 +581,7 @@ pub(crate) fn add_with_metadata_wait(s: &mut Session, p: &Value, metadata_wait: 
         s.notify(notice, false);
     }
     for notice in crate::project::tile_notices(repairs, &repaired_name) {
-        s.notify_text(notice, false);
+        s.say_read(notice);
     }
     Ok(out)
 }
@@ -578,8 +621,8 @@ fn above_max((min, min_from): (u8, &str), (max, max_from): (u8, &str)) -> String
     format!("minZoom ({min}{min_from}) is above maxZoom ({max}{max_from}): the layer would never be drawn")
 }
 
-/// A zoom level `map.setTiles` is given: a whole number from 0 to [`MAX_ZOOM`], or refused.
-fn zoom_level(p: &Value, key: &str) -> Result<Option<u8>, String> {
+/// A zoom level for setting or extracting tiles: a whole number from 0 to [`MAX_ZOOM`], or refused.
+pub(super) fn zoom_level(p: &Value, key: &str) -> Result<Option<u8>, String> {
     match p.get(key).filter(|v| !v.is_null()) {
         None => Ok(None),
         Some(v) => v
@@ -600,16 +643,19 @@ pub fn coverage_in_tilejson(t: &TileLayer) -> bool {
 /// `None` while a header is still being read.
 fn extent_of(t: &TileLayer) -> Result<Option<rustgis_geom::Extent>, String> {
     use rustgis_render::rustgis_tiles::{mbtiles, pmtiles};
+    let _guard = t.open_guard.enter();
     let bounds = match (t.bounds, t.kind) {
         (Some(bounds), _) => Some(bounds),
-        (None, TileKind::PmTiles) => pmtiles::info(&t.url)?.map(|i| i.bounds),
+        (None, TileKind::PmTiles) => {
+            pmtiles::info(&crate::service_logins::fetch_url(t.reads_anonymously(&t.url), &t.url))?.map(|i| i.bounds)
+        }
         (None, TileKind::MbTiles) => mbtiles::info_ready(&t.url, web_time::Duration::ZERO)?.map(|i| i.bounds),
-        (None, TileKind::Cog) => cog::info(&t.url)?.map(|i| i.bounds),
+        (None, TileKind::Cog) => cog::info(&crate::service_logins::fetch_url(t.reads_anonymously(&t.url), &t.url))?.map(|i| i.bounds),
         // A raster TileJSON address (#3760): its document's `bounds`.
         (None, TileKind::Raster) if coverage_in_tilejson(t) => {
             // Read as the layer's own addresses are: an anonymous layer's document is an anonymous
             // read, which no saved S3 connection or login can sign.
-            rustgis_render::rustgis_tiles::source::tilejson_bounds(&crate::service_logins::fetch_url(t.anonymous, &t.url))
+            rustgis_render::rustgis_tiles::source::tilejson_bounds(&crate::service_logins::fetch_url(t.reads_anonymously(&t.url), &t.url))
                 .map_err(|e| format!("{}: {e}", t.name))?
         }
         _ => return Err(format!("{}: a {} doesn't say what it covers", t.name, t.kind.label().to_lowercase())),
@@ -790,7 +836,7 @@ fn tile_source_state(t: &TileLayer) -> Value {
         "connection":t.connection,"anonymous":t.anonymous,"subdomains":t.subdomains,
         "minZoom":t.min_zoom,"maxZoom":t.max_zoom,"tileSize":t.tile_size,"tms":t.tms,
         "singleImage":t.single_image,"layers":t.layers,"hiddenLayers":t.hidden_layers,
-        "timeUrl":t.time_url,"timeUrls":t.time_urls,"timeAt":t.time_at,"timeHidden":t.time_hidden,
+        "timeUrl":t.time_url,"timeUrls":t.time_urls,"timePublic":t.time_public,"timeAt":t.time_at,"timeHidden":t.time_hidden,
         "legends":t.legends,"visible":t.visible,"opacity":t.opacity,"error":t.error.is_some(),
         "overlay":t.overlay,"over":t.over
     })
@@ -916,6 +962,7 @@ pub(crate) fn set_reach(input: &super::InputContext<'_>, p: &Value) -> crate::po
 pub(crate) fn render_inputs(map: &rustgis_map::Map) -> super::Inputs {
     let mut inputs = super::Inputs::layers(map.layers.iter().map(|layer| (map, layer)));
     inputs.maps.push(map.instance_id());
+    inputs.reach = render_reach(map);
     inputs.state = json!({"map":map.instance_id(),"tiles":map.tiles.iter().map(tile_source_state).collect::<Vec<_>>()});
     for tile in map.tiles.iter().filter(|t| t.draws() && t.opacity > 0.0) {
         inputs.review_places.push(crate::sources::redact(&tile.url));
@@ -1024,14 +1071,19 @@ pub(crate) fn cog_tile_is_raster(t: &TileLayer) -> bool {
 /// plain GeoTIFF is one kind of layer, however it was added; what a tile layer had that a raster
 /// layer hasn't is said once, see `Session::notice_landed_rasters`). A dated series, a data cube's
 /// files and AlphaEarth's embeddings stay tile layers.
-pub(crate) fn cog_tiles_to_rasters(m: &mut rustgis_map::Map, mut say: impl FnMut(String)) {
+pub(crate) fn cog_tiles_to_rasters(m: &mut rustgis_map::Map, mut say: impl FnMut(String)) -> usize {
     use rustgis_map::raster::RasterLayer;
+    // Capture unambiguous theme matches before removing any tile so removing one cannot make a
+    // shared tile name look unique for another.
+    let mut themed = m.all_theme_tile_records();
+    let mut dropped_theme_entries = 0usize;
     let mut i = 0;
     while let Some(t) = m.tiles.get(i) {
         if !cog_tile_is_raster(t) {
             i += 1;
             continue;
         }
+        let records = if i < themed.len() { themed.remove(i) } else { Vec::new() };
         let t = m.tiles.remove(i);
         // The later scan covers only the layers that stay tiles.
         if let Some(text) = ignored_tms(&t) {
@@ -1070,6 +1122,8 @@ pub(crate) fn cog_tiles_to_rasters(m: &mut rustgis_map::Map, mut say: impl FnMut
             name = format!("{} ({nth})", t.name);
         }
         let id = m.add_raster(name, rl);
+        // Map themes record it as the layer it now is.
+        dropped_theme_entries += m.follow_tile_to_layer(&t.name, &records, id);
         if let Some(l) = m.layer_mut(id) {
             l.visible = t.visible;
             l.transparency = (1.0 - t.opacity.clamp(0.0, 1.0)) * 100.0;
@@ -1094,6 +1148,7 @@ pub(crate) fn cog_tiles_to_rasters(m: &mut rustgis_map::Map, mut say: impl FnMut
             let _ = m.place_layer(id, None, None);
         }
     }
+    dropped_theme_entries
 }
 
 /// The look a COG tile layer's address keeps (see [`Look`]) as a raster layer's: its bands, one
@@ -1233,6 +1288,53 @@ fn legends(s: &mut Session, connection: Option<&str>, v: &Value) -> Result<Vec<r
     Ok(list)
 }
 
+/// The style as kept in a project. An explicit empty array draws nothing; null restores
+/// the named layers or, without those, the default look.
+fn style_layers(value: &Value) -> Result<String, String> {
+    match value {
+        Value::String(text) => rustgis_map::tiles::checked_style_layers(text),
+        Value::Array(_) => rustgis_map::tiles::checked_style_layers(&value.to_string()),
+        Value::Null => Ok(String::new()),
+        _ => Err("styleLayers is a JSON array of MapLibre style layers".into()),
+    }
+}
+
+/// A replacement must survive `TileLayer::sanitize` exactly, including order and spelling.
+fn named_layers(value: &Value) -> Result<Vec<String>, String> {
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let names = value.as_array().ok_or("layers is a list of vector tile source layer names")?;
+    if names.len() > rustgis_map::tiles::MAX_NAMED_LAYERS {
+        return Err(format!("layers takes at most {} names", rustgis_map::tiles::MAX_NAMED_LAYERS));
+    }
+    names
+        .iter()
+        .map(|name| {
+            name.as_str()
+                .filter(|n| rustgis_map::tiles::valid_named_layer(n))
+                .map(str::to_string)
+                .ok_or_else(|| "layers takes non-blank names of at most 200 bytes without control characters".to_string())
+        })
+        .collect()
+}
+
+/// Only layers drawn by `archive_style` or `vector_style` take an inline look.
+fn takes_style(t: &TileLayer, names: Option<&[String]>, style: Option<&str>) -> Result<(), String> {
+    // Never wait on metadata during replay. Refuse an override on a known picture
+    // archive (it would prevent reload), but always let the user remove one.
+    let setting = names.is_some_and(|n| !n.is_empty()) || style.is_some_and(|s| !s.is_empty());
+    if !matches!(t.kind, TileKind::Vector | TileKind::PmTiles | TileKind::MbTiles)
+        || (setting && matches!(t.open_guard.with(|| rustgis_render::tile_draws_pictures(t)), Ok(Some(true))))
+    {
+        return Err("layers and styleLayers are for vector tiles, not picture tiles or a style document".into());
+    }
+    if t.kind == TileKind::Vector && !t.url.contains("{z}") && names.is_some_and(|n| !n.is_empty()) {
+        return Err("layers needs a vector tile template or archive; use styleLayers for TileJSON".into());
+    }
+    Ok(())
+}
+
 /// The `hiddenLayers` a command gives, if any: a list of names (null for none).
 fn hidden_layers(p: &Value) -> Result<Option<Vec<String>>, String> {
     use rustgis_map::tiles::{MAX_SOURCE_LAYERS, checked_source_layers};
@@ -1278,6 +1380,7 @@ fn takes_resampling(t: &TileLayer) -> Result<(), String> {
 /// Reads a local archive's header, waiting up to `wait`, so what it holds is known (natively; a
 /// web address and the browser's files are read as they draw).
 fn read_local_header(t: &TileLayer, wait: web_time::Duration) {
+    let _guard = t.open_guard.enter();
     #[cfg(not(target_arch = "wasm32"))]
     match t.kind {
         TileKind::PmTiles if rustgis_render::rustgis_tiles::pmtiles::is_local(&t.url) => {
@@ -1312,6 +1415,11 @@ fn set(s: &mut Session, p: &Value) -> CmdResult {
     let mode = blend(p)?;
     let sampling = resampling(p)?;
     let look = cog_look(p)?;
+    let names = p.get("layers").map(named_layers).transpose()?;
+    let style = p.get("styleLayers").map(style_layers).transpose()?;
+    if names.is_some() || style.is_some() {
+        takes_style(s.map().tiles.get(i).ok_or("no tile layer at that index")?, names.as_deref(), style.as_deref())?;
+    }
     // Before the legends are prepared: a refused name must leave no login activated.
     let rename = ps(p, "rename")
         .map(str::trim)
@@ -1373,11 +1481,13 @@ fn set(s: &mut Session, p: &Value) -> CmdResult {
     };
     let new_url = match look {
         Some(look) => {
+            let _guard = t.open_guard.enter();
+            let fetch = crate::service_logins::fetch_url(t.reads_anonymously(&t.url), &t.url);
             let old = cog::split(&t.url).1;
             let dated = t.time_url.is_some() || t.time_urls.iter().any(|(_, u)| cog::split(u).0 != cog::split(&t.url).0);
-            let new = in_new_units(&t.url, dated, p, &old, look(old.clone()))?;
+            let new = in_new_units(&fetch, dated, p, &old, look(old.clone()))?;
             // Bands the file hasn't (when its header is in): said, not shown as its own look.
-            if let Ok(Some(info)) = cog::info(&t.url)
+            if let Ok(Some(info)) = cog::info(&fetch)
                 && let Some(b) = new.bands.iter().find(|b| **b >= info.layout.bands)
             {
                 return Err(format!("the GeoTIFF has {} bands, not {}", info.layout.bands, b.saturating_add(1)));
@@ -1404,6 +1514,12 @@ fn set(s: &mut Session, p: &Value) -> CmdResult {
     }
     if let Some(h) = hidden {
         t.hidden_layers = h;
+    }
+    if let Some(names) = names {
+        t.layers = names;
+    }
+    if let Some(style) = style {
+        t.style_layers = style;
     }
     if let Some(o) = f(p, "opacity") {
         t.opacity = if o.is_finite() { o.clamp(0.0, 1.0) as f32 } else { 1.0 };
@@ -1433,6 +1549,10 @@ fn set(s: &mut Session, p: &Value) -> CmdResult {
         t.url = url;
     }
     let new_name = t.name.clone();
+    // Map themes record tile layers by name: theirs follows.
+    if let Some(old) = old_name.as_deref().filter(|o| *o != new_name) {
+        m.follow_tile_rename(i, old);
+    }
     // In the drawing order of all the map's layers: past the next layer, a map layer too (#808).
     match (ps(p, "move"), p.get("to").filter(|v| !v.is_null())) {
         (Some(_), Some(_)) => return Err("give move or to, not both".into()),
@@ -1456,6 +1576,131 @@ fn set(s: &mut Session, p: &Value) -> CmdResult {
 mod tests {
     use crate::{Project, Session};
     use serde_json::json;
+
+    #[test]
+    fn protomaps_basemaps_keep_their_look_through_replacement_undo_and_reopen() {
+        let url = "https://example.org/world.pmtiles";
+        let mut s = Session::new(Project::default());
+        s.run("map.addTiles", &json!({"url":url,"name":"Atlas","flavour":"light"})).unwrap();
+        let light = s.map().tiles[0].style_layers.clone();
+        assert!(!s.map().tiles[0].overlay);
+        s.run("map.addTiles", &json!({"url":url,"name":"Atlas","flavour":"dark"})).unwrap();
+        assert_eq!(s.map().tiles.len(), 1);
+        assert_ne!(s.map().tiles[0].style_layers, light);
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.map().tiles[0].style_layers, light);
+        let text = serde_json::to_string(&s.project).unwrap();
+        let mut reopened = Session::new(Project::default());
+        reopened.run("project.openText", &json!({"text": text})).unwrap();
+        assert_eq!(reopened.map().tiles[0].style_layers, light);
+        for mut bad in [
+            json!({"flavour":"midnight"}),
+            json!({"flavour":true}),
+            json!({"flavour":"light","overlay":true}),
+            json!({"flavour":"white","layers":["water"]}),
+            json!({"flavour":"white","styleLayers":[]}),
+            json!({"flavour":"black","top":true}),
+            json!({"flavour":"dark","kind":"vector"}),
+        ] {
+            bad["url"] = json!(url);
+            bad["replace"] = json!(true);
+            assert!(s.run("map.addTiles", &bad).is_err(), "{bad}");
+            assert_eq!(s.map().tiles[0].style_layers, light);
+        }
+    }
+
+    #[test]
+    fn protomaps_checks_the_archive_before_replacing_a_working_basemap() {
+        use rustgis_render::rustgis_tiles::pmtiles;
+        let mut s = Session::new(Project::default());
+        let original = "https://example.org/{z}/{x}/{y}.png";
+        s.run("map.addTiles", &json!({"url":original})).unwrap();
+        let add = |s: &mut Session, url: &str| s.run("map.addTiles", &json!({"url":url,"replace":true,"flavour":"white"}));
+        assert!(add(&mut s, "https://unread.invalid/world.pmtiles").unwrap_err().contains("without replace"));
+        let dir = std::env::temp_dir().join(format!("rustgis-basemap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |name: &str| dir.join(format!("{name}.pmtiles")).display().to_string();
+        let file = |name: &str, metadata| {
+            let archive = pmtiles::NewArchive {
+                tile_type: pmtiles::TileType::Mvt,
+                gzipped_tiles: false,
+                bounds: [-180.0, -85.0, 180.0, 85.0],
+                metadata,
+            };
+            let url = path(name);
+            std::fs::write(&url, pmtiles::write(vec![(0, 0, 0, vec![1])], &archive).unwrap()).unwrap();
+            url
+        };
+        let other = file(
+            "openmaptiles",
+            json!({"vector_layers":[{"id":"water"},{"id":"landcover"},{"id":"landuse"},
+            {"id":"transportation"},{"id":"building"},{"id":"place"},{"id":"boundary"}]}),
+        );
+        assert!(add(&mut s, &other).unwrap_err().contains("use Automatic"));
+        assert!(add(&mut s, &path("missing")).is_err());
+        assert_eq!(s.map().tiles.len(), 1);
+        assert_eq!(s.map().tiles[0].url, original);
+        let unlisted = file("unlisted", json!({}));
+        add(&mut s, &unlisted).unwrap();
+        assert_eq!(s.map().tiles[0].url, unlisted);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `map.addTiles` takes the layer names `map.setTiles` takes, and refuses the rest (#6176).
+    #[test]
+    fn adding_tiles_refuses_layer_names_the_project_could_not_keep() {
+        let mut s = Session::new(Project::default());
+        for bad in [
+            json!(1),
+            json!("parks"),
+            json!(["parks", null]),
+            json!([" "]),
+            json!(["a\nb"]),
+            json!(["a".repeat(201)]),
+            json!(vec!["x"; 65]),
+        ] {
+            let p = json!({"url": "https://example.org/{z}/{x}/{y}.pbf", "layers": bad});
+            let error = s.run("map.addTiles", &p).expect_err(&p.to_string());
+            assert!(error.contains("layers"), "{error}");
+            assert!(s.map().tiles.is_empty(), "{p}");
+        }
+        s.run("map.addTiles", &json!({"url": "https://example.org/{z}/{x}/{y}.pbf", "layers": null})).unwrap();
+        assert!(s.map().tiles[0].layers.is_empty());
+    }
+
+    #[test]
+    fn changing_a_vector_look_refuses_invalid_or_ignored_values_atomically() {
+        let mut s = Session::new(Project::default());
+        s.run("map.addTiles", &json!({"url":"https://example.org/{z}/{x}/{y}.pbf", "layers":["parks"]})).unwrap();
+        for bad in [
+            json!({"layers":1}),
+            json!({"layers":["parks",null]}),
+            json!({"layers":[" "]}),
+            json!({"layers":["a\nb"]}),
+            json!({"layers":["a".repeat(201)]}),
+            json!({"layers":vec!["x";65]}),
+            json!({"styleLayers":[1]}),
+            json!({"styleLayers":"{}"}),
+            json!({"styleLayers":{}}),
+            json!({"styleLayers":vec![json!({});257]}),
+            json!({"styleLayers":[{"id":"x".repeat(65536)}]}),
+        ] {
+            let mut p = bad;
+            p["index"] = json!(0);
+            p["opacity"] = json!(0.3);
+            assert!(s.run("map.setTiles", &p).is_err());
+            assert_eq!(s.map().tiles[0].opacity, 1.0);
+            assert_eq!(s.map().tiles[0].layers, ["parks"]);
+        }
+        let style = r#"[{"type":"line","source-layer":"roads"}]"#;
+        s.run("map.setTiles", &json!({"index":0,"styleLayers":style,"layers":["roads","parks"]})).unwrap();
+        assert_eq!(s.map().tiles[0].style_layers, style);
+        assert_eq!(s.map().tiles[0].layers, ["roads", "parks"]);
+        s.run("map.addTiles", &json!({"url":"https://example.org/{z}/{x}/{y}.png", "name":"Raster"})).unwrap();
+        assert!(s.run("map.setTiles", &json!({"name":"Raster","styleLayers":style})).is_err());
+        s.run("map.addTiles", &json!({"url":"https://example.org/style.json","kind":"style","name":"Style"})).unwrap();
+        assert!(s.run("map.setTiles", &json!({"name":"Style","layers":["x"]})).is_err());
+    }
 
     #[test]
     fn stacks_tile_layers() {
@@ -1623,7 +1868,7 @@ mod tests {
         assert!(b.download_landed(id, b"{}".to_vec()));
         let err = b.run("layer.addDownload", &json!({"id": id, "url": theirs})).unwrap_err();
         assert_eq!(err, NOT_THIS_SESSION);
-        assert!(b.downloaded.iter().any(|(d, _)| *d == id));
+        assert!(b.work.downloaded.iter().any(|(d, _)| *d == id));
     }
 
     #[test]
@@ -1865,5 +2110,37 @@ mod tests {
         // An ignored parameter, not a loss: no code.
         let notices: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss)).collect();
         assert_eq!(notices, [(format!("'Deep': ignored minZoom: {}", super::ZOOM_OF_ITS_OWN), None)]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn extent_of_uses_the_layers_kept_guard() {
+        use super::{TileKind, TileLayer};
+        use rustgis_data::open_guard::{Guard, Kept, with_guard};
+        let dir = std::env::temp_dir().join(format!("rustgis-tile-extent-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.canonicalize().unwrap();
+        for (name, kind) in [("extent.mbtiles", TileKind::MbTiles), ("extent.pmtiles", TileKind::PmTiles)] {
+            let path = dir.join(name);
+            std::fs::write(&path, b"{}").unwrap();
+            let guard = Guard::new(vec![root.clone()], std::slice::from_ref(&path), "guarded extent");
+            let mut t = TileLayer::new(name, kind, path.to_string_lossy());
+            t.open_guard = with_guard(Some(guard), Kept::now);
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(30); // test-wait: bound the background file read
+            loop {
+                match super::extent_of(&t) {
+                    Ok(None) => {
+                        assert!(std::time::Instant::now() < end);
+                        std::thread::yield_now();
+                    }
+                    result => {
+                        assert!(matches!(&result, Err(e) if e.contains("guarded extent")), "{name}: {result:?}");
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

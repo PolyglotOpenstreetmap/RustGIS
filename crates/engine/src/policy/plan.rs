@@ -355,6 +355,9 @@ pub(crate) struct Node {
     /// A file the call reads whole ([`crate::cmd::Inputs::file_read`]); its open guard binds it,
     /// but it does not affect the decision or its message.
     pub(super) file_read: Option<std::path::PathBuf>,
+    /// The call writes the file it names: the others in `file_places` are what it reads, not that
+    /// file's own parts.
+    pub(super) file_written: bool,
     /// Why `file_places` is `None` ([`crate::cmd::Inputs::unlisted`]).
     pub(super) unlisted: crate::cmd::Unlisted,
     pub(super) display: ReviewDetail,
@@ -404,14 +407,40 @@ impl LayerKey {
 }
 #[derive(Clone, PartialEq)]
 pub(super) enum Target {
-    Default { active: Option<LayerKey>, selected: Vec<LayerKey> },
-    Layer { key: LayerKey, source: Option<Value> },
-    Table { id: u32, source: Option<Value> },
-    MadeLayer { map: u64, name: String },
+    Default {
+        active: Option<LayerKey>,
+        selected: Vec<LayerKey>,
+    },
+    Layer {
+        key: LayerKey,
+        source: Option<Value>,
+    },
+    Table {
+        id: u32,
+        source: Option<Value>,
+    },
+    MadeLayer {
+        map: u64,
+        name: String,
+    },
     MadeTable(String),
-    ProducedDataset { producer: u16, map: u64, name: String },
+    /// A name a tool looks up as a layer of the map, then as a table.
+    MadeDataset {
+        map: u64,
+        name: String,
+    },
+    ProducedDataset {
+        producer: u16,
+        map: u64,
+        name: String,
+    },
     Map(u64),
-    LayerInMap { map: u64, id: u32, instance: u64, source: Option<Value> },
+    LayerInMap {
+        map: u64,
+        id: u32,
+        instance: u64,
+        source: Option<Value>,
+    },
     TimeSources(Vec<(u64, u32, String)>),
 }
 impl Node {
@@ -701,6 +730,7 @@ impl<'a> Builder<'a> {
             file_places: None,
             file_given: None,
             file_read: None,
+            file_written: false,
             unlisted: crate::cmd::Unlisted::Unknown,
             display: ReviewDetail { operation: String::new(), targets: Vec::new(), places: Vec::new() },
             children: Vec::new(),
@@ -903,11 +933,7 @@ impl<'a> Builder<'a> {
         } else {
             crate::cmd::tiles::render_inputs(context.map())
         };
-        let render = inputs
-            .maps
-            .iter()
-            .filter_map(|id| context.project.maps.iter().find(|m| m.instance_id() == *id))
-            .fold(Effects::NONE, |reach, map| reach.union(crate::cmd::tiles::render_reach(map)));
+        let render = inputs.reach;
         n.effects = n.effects.union(render);
         if n.id() == "snapshot"
             && let Some(path) = super::snapshot_save_path(params)
@@ -954,6 +980,34 @@ impl<'a> Builder<'a> {
                     continue;
                 }
                 use rustgis_analysis::ParamKind::*;
+                // Text that names the report table Inverse PCA reads (#5394) is bound as any
+                // dataset it reads, looked up as the tool does; the report's JSON object names
+                // nothing.
+                if spec.id == "geolibre:inverse_pca" && p.name == "pca_report" {
+                    if let Some(name) = params
+                        .get(p.name)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|n| serde_json::from_str::<serde_json::Map<String, Value>>(n).is_err())
+                    {
+                        if let Some(target) = self.symbol(name) {
+                            n.targets.push(self.bound_symbol(target, reads));
+                        } else {
+                            match crate::cmd::gp::project_input(self.context().map(), &self.s.project.tables, name, false) {
+                                Some(crate::cmd::gp::ProjectInput::Layer(l)) => n.targets.push(Target::Layer {
+                                    key: LayerKey::of(self.context().map(), l),
+                                    source: reads.then(|| private_source(l)),
+                                }),
+                                Some(crate::cmd::gp::ProjectInput::Table(t)) => {
+                                    n.targets.push(Target::Table { id: t.id, source: reads.then(|| json!(t.dataset.source)) })
+                                }
+                                // Not there yet: only what this run makes may take the name.
+                                None => n.targets.push(Target::MadeDataset { map: self.context().map().instance_id(), name: name.into() }),
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if matches!(p.kind, Layer | PolygonLayer | PointLayer | LineLayer | VectorLayer | RasterLayer | VectorLayers | RasterLayers)
                 {
                     let names: Vec<&str> = match params.get(p.name) {
@@ -1142,6 +1196,25 @@ impl<'a> Builder<'a> {
                     }
                 }
             }
+            // The source a join names (#4161): every table and layer of that name as approved, so
+            // a name that comes to mean another one is refused.
+            if n.id() == "layer.addJoin"
+                && let Some(name) = params.get("joinTable").and_then(Value::as_str)
+            {
+                if let Some(target) = self.symbol(name) {
+                    n.targets.push(self.bound_symbol(target, reads));
+                } else if self.table_outputs.contains(&name.to_ascii_lowercase()) {
+                    n.targets.push(Target::MadeTable(name.into()));
+                } else {
+                    for t in self.s.project.tables.iter().filter(|t| t.dataset.name.eq_ignore_ascii_case(name)) {
+                        n.targets.push(Target::Table { id: t.id, source: reads.then(|| json!(t.dataset.source)) });
+                    }
+                    let named = self.context().map().layers.iter().filter(|l| l.name.eq_ignore_ascii_case(name));
+                    for id in named.map(|l| l.id).collect::<Vec<_>>() {
+                        n.targets.push(self.layer_target(id, reads));
+                    }
+                }
+            }
         }
         for target in &n.targets {
             match target {
@@ -1154,6 +1227,7 @@ impl<'a> Builder<'a> {
                 ))?,
                 Target::MadeLayer { map, name } => self.charge(&(map, name))?,
                 Target::MadeTable(name) => self.charge(name)?,
+                Target::MadeDataset { map, name } => self.charge(&(map, name))?,
                 Target::ProducedDataset { producer, map, name } => self.charge(&(producer, map, name))?,
                 Target::Map(map) => self.charge(map)?,
                 Target::TimeSources(sources) => self.charge(sources)?,
@@ -1167,6 +1241,9 @@ impl<'a> Builder<'a> {
                 self.capture_source(key)?;
             }
         }
+        if !self.s.downloads_files() {
+            crate::cmd::exports::refuse_url_output(n.id(), params, tool)?;
+        }
         // The file an export writes is bound even where its other files can't all be listed
         // (#4005). A refusal keeps its reason: the file's place doesn't replace it.
         if !self.s.downloads_files()
@@ -1178,6 +1255,8 @@ impl<'a> Builder<'a> {
             self.charge(&path)?;
             n.file_given = Some(path.into());
         }
+        n.file_written = crate::cmd::exports::destination(n.id(), params, tool)
+            .is_some_and(|(_, path)| n.file_given.as_deref() == Some(std::path::Path::new(path)));
         // The archive or style file Add Tile Layer names is bound as Add Data's file is (#4005).
         // It still asks, since what it reads can't all be listed; only the file it names is checked.
         if n.id() == "map.addTiles"
@@ -1255,9 +1334,10 @@ impl<'a> Builder<'a> {
                         n.display.targets.push(map.name.clone());
                     }
                 }
-                Target::MadeLayer { name, .. } | Target::MadeTable(name) | Target::ProducedDataset { name, .. } => {
-                    n.display.targets.push(name.clone())
-                }
+                Target::MadeLayer { name, .. }
+                | Target::MadeTable(name)
+                | Target::MadeDataset { name, .. }
+                | Target::ProducedDataset { name, .. } => n.display.targets.push(name.clone()),
                 Target::TimeSources(sources) => {
                     for (map_id, layer_id, _) in sources {
                         if let Some(map) = self.s.project.maps.iter().find(|m| m.instance_id() == *map_id)

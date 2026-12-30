@@ -246,11 +246,63 @@ impl TimeBinding {
         *cache = Some(Shown { window: w, features: ds.features.clone(), fields: ds.fields.clone(), rows: rows.clone() });
         Some(rows)
     }
+
+    /// Like [`Self::keeps`], stopping on Cancel ([`rustgis_data::progress::check`]) before scanning
+    /// and every [`rustgis_data::query::CHECK_ROWS`] rows, keeping no partial result on Cancel.
+    pub fn keeps_checked(&self, ds: &Dataset) -> rustgis_data::Result<Option<Arc<Vec<bool>>>> {
+        let Some(w) = self.window else { return Ok(None) };
+        rustgis_data::progress::check()?;
+        {
+            let cache = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(c) = cache.as_ref().filter(|c| c.window == w && c.features.shares(&ds.features) && c.fields == ds.fields) {
+                return Ok(Some(c.rows.clone()));
+            }
+        }
+        let rows = Arc::new(rows_in_checked(ds, &self.field, w)?);
+        let mut cache = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+        *cache = Some(Shown { window: w, features: ds.features.clone(), fields: ds.fields.clone(), rows: rows.clone() });
+        Ok(Some(rows))
+    }
 }
 
 /// The rows of `ds` whose `field` names a moment in `[from, to)` (a moment, when they are one).
 pub fn rows_in(ds: &Dataset, field: &str, window: (f64, f64)) -> Vec<bool> {
     keep(dated(ds, field).as_deref(), ds.features.len(), window)
+}
+
+/// Like [`rows_in`], stopping on Cancel ([`rustgis_data::progress::check`]) every
+/// [`crate::DRAWN_CHECK_ROWS`] rows.
+pub fn rows_in_checked(ds: &Dataset, field: &str, (from, to): (f64, f64)) -> rustgis_data::Result<Vec<bool>> {
+    let n = ds.features.len();
+    rustgis_data::progress::check()?;
+    let Some(fi) = ds.field_index(field) else { return Ok(vec![true; n]) };
+    let mut cancelled = None;
+    let detected = time::detect(
+        (0..n).map_while(|r| {
+            if r > 0
+                && r.is_multiple_of(crate::DRAWN_CHECK_ROWS)
+                && let Err(e) = rustgis_data::progress::check()
+            {
+                cancelled = Some(e);
+                return None;
+            }
+            Some(ds.value(r, fi))
+        }),
+        500,
+    );
+    if let Some(e) = cancelled {
+        return Err(e);
+    }
+    let Some((kind, _)) = detected else { return Ok(vec![true; n]) };
+    let zone = ds.zone_of(fi);
+    let mut rows = Vec::with_capacity(n);
+    for r in 0..n {
+        if r > 0 && r.is_multiple_of(crate::DRAWN_CHECK_ROWS) {
+            rustgis_data::progress::check()?;
+        }
+        rows.push(time::instant(ds.value(r, fi), kind, zone).is_some_and(|t| if from == to { t == from } else { t >= from && t < to }));
+    }
+    Ok(rows)
 }
 
 /// A window tested only on requested rows. It borrows the dataset and stores no per-row cache.
@@ -270,7 +322,8 @@ impl CandidateWindow<'_> {
         }
         let Some((field, kind)) = self.field_kind else { return Ok(true) };
         let (from, to) = self.window;
-        Ok(time::instant(self.data.value(row, field), kind).is_some_and(|t| if from == to { t == from } else { t >= from && t < to }))
+        Ok(time::instant(self.data.value(row, field), kind, self.data.zone_of(field))
+            .is_some_and(|t| if from == to { t == from } else { t >= from && t < to }))
     }
 }
 
@@ -306,7 +359,7 @@ fn dated(ds: &Dataset, field: &str) -> Option<Vec<Option<f64>>> {
     let n = ds.features.len();
     let fi = ds.field_index(field)?;
     let (kind, _) = time::detect((0..n).map(|r| ds.value(r, fi)), 500)?;
-    Some((0..n).map(|r| time::instant(ds.value(r, fi), kind)).collect())
+    Some((0..n).map(|r| time::instant(ds.value(r, fi), kind, ds.zone_of(fi))).collect())
 }
 
 /// The rows whose moment is in `[from, to)` (the moment itself, when they are one); every row
@@ -323,7 +376,7 @@ pub fn instants(ds: &Dataset, field: &str) -> Vec<Option<f64>> {
     let n = ds.features.len();
     let Some(fi) = ds.field_index(field) else { return vec![None; n] };
     let Some((kind, _)) = time::detect((0..n).map(|r| ds.value(r, fi)), 500) else { return vec![None; n] };
-    (0..n).map(|r| time::instant(ds.value(r, fi), kind)).collect()
+    (0..n).map(|r| time::instant(ds.value(r, fi), kind, ds.zone_of(fi))).collect()
 }
 
 /// How many moments fall in each step: from a step up to the next (the last one `interval`
@@ -347,7 +400,7 @@ pub fn field_span(ds: &Dataset, field: &str) -> Option<(f64, f64)> {
     let fi = ds.field_index(field)?;
     let n = ds.features.len();
     let (kind, _) = time::detect((0..n).map(|r| ds.value(r, fi)), 500)?;
-    (0..n).filter_map(|r| time::instant(ds.value(r, fi), kind)).fold(None, |acc, t| match acc {
+    (0..n).filter_map(|r| time::instant(ds.value(r, fi), kind, ds.zone_of(fi))).fold(None, |acc, t| match acc {
         None => Some((t, t)),
         Some((a, b)) => Some((t.min(a), t.max(b))),
     })
@@ -438,6 +491,33 @@ mod candidate_window_tests {
         let candidates = candidate_window(&sparse, "date", (start, end)).unwrap();
         assert!(!candidates.keeps(0).unwrap());
         assert!(candidates.keeps(600).unwrap());
+    }
+
+    /// A field's time zone places its clock times on the slider's one timeline, and changing it
+    /// changes what a binding shows; a value with its own offset stays where it is.
+    #[test]
+    fn a_fields_time_zone_places_its_dates() {
+        let mut ds = Dataset::new("seen", GeometryType::Point, vec![Field::new("at", FieldType::DateTime)]);
+        for t in ["2026-03-05T14:30:00", "2026-03-05T14:30:00Z"] {
+            ds.push(None, vec![Value::parse(t, FieldType::DateTime)]);
+        }
+        let at = |s: &str| time::parse_text(s).unwrap();
+        let window = (at("2026-03-05T20:00:00Z"), at("2026-03-05T21:00:00Z"));
+        let mut binding = TimeBinding::new("at");
+        let mut shown = |ds: &Dataset| {
+            binding.apply(ds, Some(window));
+            let rows = binding.keeps(ds).map(|v| v.to_vec());
+            let candidates = candidate_window(ds, "at", window).unwrap();
+            let one_by_one: Vec<bool> = (0..2).map(|r| candidates.keeps(r).unwrap()).collect();
+            assert_eq!(rows_in(ds, "at", window), one_by_one);
+            assert_eq!(rows.as_deref(), Some(one_by_one.as_slice()));
+            one_by_one
+        };
+        assert_eq!(shown(&ds), [false, false]);
+        assert_eq!(field_span(&ds, "at"), Some((at("2026-03-05T14:30:00Z"), at("2026-03-05T14:30:00Z"))));
+        ds.fields[0].zone = rustgis_data::Zone::find("America/Chicago");
+        assert_eq!(shown(&ds), [true, false]);
+        assert_eq!(field_span(&ds, "at"), Some((at("2026-03-05T14:30:00Z"), at("2026-03-05T20:30:00Z"))));
     }
 
     /// Cancels after a known number of checks, including checks during an all-empty sample.

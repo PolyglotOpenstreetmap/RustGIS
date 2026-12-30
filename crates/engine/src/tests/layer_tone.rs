@@ -428,7 +428,7 @@ fn a_saved_tone_opens_and_one_not_drawn_as_saved_is_said() {
     text["maps"][0]["tiles"][0]["tone"] = json!({"saturation": -250});
     let mut p = Project::from_json(&text.to_string()).unwrap();
     assert_eq!(p.maps[0].tiles[0].tone, tone(-100.0, 0.0, 0.0));
-    let held = "Layer tone: 1 tile coverage or numeric setting(s) removed or brought into range while opening the project (\"Imagery\")";
+    let held = "Layer tone: 1 tile coverage, legend, hidden layer or numeric setting(s) left out or brought into range while opening the project (\"Imagery\")";
     assert_eq!(said(&mut p), [(Some(LossCode::ChangedRepaired), held.to_string())]);
     // An opacity out of range is said with its code too.
     text["maps"][0]["tiles"][0]["tone"] = json!({"saturation": -100});
@@ -480,7 +480,7 @@ fn raster_tiles_are_written_in_the_layers_tone() {
     let (s, dem) = with_layers();
     let raster = s.map().layer(dem).unwrap().raster.as_ref().unwrap();
     let write = |t: Option<Tone>| {
-        crate::render::raster_export::export_within(raster, false, t.as_ref(), 14, 14, 1.0, &rustgis_data::capped::Limit::none())
+        crate::render::raster_export::export_within(raster, false, t.as_ref(), 14..=14, 1.0, false, &rustgis_data::capped::Limit::none())
     };
     assert_eq!(write(None).unwrap(), write(Some(Tone::default())).unwrap());
     assert_ne!(write(None).unwrap(), write(tone(0.0, 60.0, 0.0)).unwrap());

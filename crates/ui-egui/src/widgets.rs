@@ -397,6 +397,9 @@ pub fn shortcut_text(ctx: &egui::Context, app: &RustGisApp, id: &str) -> String 
 
 /// Whether a command exists and is enabled now.
 pub fn enabled(app: &RustGisApp, id: &str) -> bool {
+    if id == "edit.undo" && app.can_undo() {
+        return true;
+    }
     if matches!(id, "ui.reloadData" | "layer.reloadData") {
         return why_disabled(app, id).is_none();
     }
@@ -407,6 +410,9 @@ pub fn enabled(app: &RustGisApp, id: &str) -> bool {
 }
 
 pub fn why_disabled(app: &RustGisApp, id: &str) -> Option<&'static str> {
+    if id == "edit.undo" && app.can_undo() {
+        return None;
+    }
     if matches!(id, "ui.reloadData" | "layer.reloadData") {
         #[cfg(not(target_arch = "wasm32"))]
         return app
@@ -785,6 +791,54 @@ fn small_drawn(
     resp
 }
 
+/// A small ribbon button with a fixed primary command and an alternatives menu behind an arrow
+/// beside it, as [`big_split_menu`] is for a large one: the label and descriptions are translated
+/// here, `menu_label` names the arrow for assistive technology, and both parts are keyboard
+/// focusable. Returns the primary and arrow responses, in that order.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn small_split_menu(
+    ui: &mut Ui,
+    app: &mut RustGisApp,
+    icon: &str,
+    label: &str,
+    desc: &str,
+    id: &str,
+    params: Value,
+    menu_label: &str,
+    menu_desc: &str,
+    menu: impl FnOnce(&mut Ui, &mut RustGisApp),
+) -> (Response, Response) {
+    let (menu_label, menu_desc) = (tl!(menu_label), tl!(menu_desc));
+    let t = Tokens::get(ui.ctx());
+    let on = enabled(app, id);
+    let why = if on { None } else { why_disabled(app, id) };
+    let (primary, arrow) = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let primary = small_drawn(ui, app, icon, label, desc, id, &params, false, on, why);
+            let arrow = ui.allocate_exact_size(vec2(16.0, 22.0), Sense::click()).1;
+            (primary, arrow)
+        })
+        .inner;
+    arrow.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), menu_label));
+    let popup_id = egui::Popup::default_response_id(&arrow);
+    bg(ui, arrow.rect, &arrow, egui::Popup::is_id_open(ui.ctx(), popup_id), &t);
+    let x = arrow.rect.min.x;
+    ui.painter().line_segment([pos2(x, arrow.rect.min.y + 4.0), pos2(x, arrow.rect.max.y - 4.0)], Stroke::new(1.0, t.border));
+    caret(ui.painter(), arrow.rect.center(), if ui.is_enabled() { t.text } else { t.text_disabled });
+    for resp in [&primary, &arrow] {
+        if resp.has_focus() {
+            ui.painter().rect_stroke(resp.rect, CornerRadius::same(6), Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+        }
+    }
+    let arrow = tooltip(app, arrow, menu_label, menu_desc, "ui.menu", &Value::Null);
+    if primary.clicked() && on {
+        let _ = app.run_by_user(id, params);
+    }
+    show_menu(&arrow, egui::PopupCloseBehavior::CloseOnClick, |ui| menu(ui, app));
+    (primary, arrow)
+}
+
 /// A large button that opens a menu.
 pub fn big_menu(ui: &mut Ui, app: &mut RustGisApp, icon: &str, label: &str, desc: &str, menu: impl FnOnce(&mut Ui, &mut RustGisApp)) {
     let resp = big(ui, app, icon, label, desc, "ui.menu", Value::Null, false, true);
@@ -794,7 +848,21 @@ pub fn big_menu(ui: &mut Ui, app: &mut RustGisApp, icon: &str, label: &str, desc
 /// A large button that opens a menu with editable controls (text boxes, checkboxes, sliders).
 /// Clicks inside keep it open; action buttons close it themselves (`ui.close()`).
 pub fn big_form_menu(ui: &mut Ui, app: &mut RustGisApp, icon: &str, label: &str, desc: &str, menu: impl FnOnce(&mut Ui, &mut RustGisApp)) {
-    let resp = big(ui, app, icon, label, desc, "ui.menu", Value::Null, false, true);
+    big_lit_form_menu(ui, app, icon, label, desc, false, menu);
+}
+
+/// [`big_form_menu`] whose button is lit while `active`, as a tool's own button is: for a menu that
+/// holds map tools, while one of them is the tool in use.
+pub fn big_lit_form_menu(
+    ui: &mut Ui,
+    app: &mut RustGisApp,
+    icon: &str,
+    label: &str,
+    desc: &str,
+    active: bool,
+    menu: impl FnOnce(&mut Ui, &mut RustGisApp),
+) {
+    let resp = big(ui, app, icon, label, desc, "ui.menu", Value::Null, active, true);
     show_menu(&resp, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| menu(ui, app));
 }
 
@@ -986,7 +1054,10 @@ fn scroll_menu_body<R>(ui: &mut Ui, opener: &Response, tall: egui::Id, on_bar: e
     let reveal_retained = ctx.data(|d| d.get_temp::<f32>(prev_room)).is_none_or(|prev| room < prev);
     // Beside the rows, not floating over them, so a press on it is told from one on a row.
     ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-    let scroll = egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
+    // At least `room` too: egui measures a popup it opens again offering only its default height,
+    // and the area would fit itself to that (#5943). Fewer rows than `room` still shrink it.
+    let area = egui::ScrollArea::vertical().max_height(room).min_scrolled_height(room);
+    let scroll = area.show(ui, |ui| {
         let inner = ui.scope_builder(egui::UiBuilder::new().scope_id(rows_id), add).inner;
         reveal_focused_row(ui, reveal_retained);
         inner
@@ -1408,8 +1479,22 @@ fn menu_icon(ui: &Ui, resp: &Response, icon: &str) {
     icons::paint(ui.painter(), menu_icon_rect(ui, resp), icon, t.icon, t.accent);
 }
 
-/// A ribbon group: controls laid out left to right over a centred label, with a separator.
+/// A ribbon group: controls laid out left to right over a centred label, with a separator. Its
+/// English title is its id in Settings › Customize › Ribbon; nothing is drawn while it is hidden.
 pub fn group(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
+    group_as(ui, title, title, add);
+}
+
+/// [`group`] with an id of its own, for a title that is already translated (a plugin's).
+pub fn group_as(ui: &mut Ui, id: &str, title: &str, add: impl FnOnce(&mut Ui)) {
+    if !crate::ribbon::groups::skip(ui, id) {
+        framed_group(ui, title, add);
+    }
+}
+
+/// [`group`], always drawn. Whatever goes through here counts as something the tab shows.
+pub(crate) fn framed_group(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
+    crate::ribbon::groups::note_drawn(ui);
     let title = tl!(title);
     let t = Tokens::get(ui.ctx());
     let start = ui.cursor().min;
@@ -2112,6 +2197,38 @@ mod tests {
         });
         h.run_steps(3);
         assert!(h.get_by_label("Row 8").rect().min.y > y_before, "wheel input still scrolls after revealing focus");
+    }
+
+    /// A menu too tall for the window is as tall each time it opens: egui measures a popup it opens
+    /// again with only its default height (#5943).
+    #[test]
+    fn a_long_menu_is_as_tall_the_second_time_it_opens() {
+        let shown = std::rc::Rc::new(std::cell::Cell::new(0.0_f32));
+        let seen = shown.clone();
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(420.0, 800.0)).build_ui(move |ui| {
+            let opener = ui.button("Open");
+            super::show_menu(&opener, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                for i in 0..60 {
+                    let _ = ui.button(format!("Row {i}"));
+                }
+                // The rows' viewport: the window's room once the menu scrolls.
+                seen.set(ui.clip_rect().height());
+            });
+        });
+        h.run_steps(2);
+        let open = |h: &mut egui_kittest::Harness<'_>| {
+            h.get_by_label("Open").click();
+            h.run_steps(5);
+            assert!(h.query_by_label("Row 0").is_some(), "the menu is open");
+            shown.get()
+        };
+        let first = open(&mut h);
+        h.key_press(egui::Key::Escape);
+        h.run_steps(3);
+        assert!(h.query_by_label("Row 0").is_none(), "the menu closed");
+        let second = open(&mut h);
+        assert!(first > 600.0, "it uses the window's room: {first}");
+        assert!((first - second).abs() < 1.0, "{first} then {second}");
     }
 
     /// A long context menu scrolls within the window, a press on its scroll bar leaves it open,

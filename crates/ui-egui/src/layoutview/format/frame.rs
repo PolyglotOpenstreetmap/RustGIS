@@ -23,7 +23,20 @@ fn section_rows(
     sections: &[Section],
     update: &dyn Fn(&mut RustGisApp, Value),
 ) -> Option<&'static str> {
-    let gaps = rustgis_engine::render::layout::sections_not_drawn(layout, &app.session.project.maps);
+    // On this thread: once per change (`LayoutView::section_gaps`), as the page itself is drawn, from
+    // the same polygons as thinned for the frame and a bounded number of places for each name.
+    let read = (rustgis_engine::map::source::generation(), rustgis_engine::render::fonts::font_generation());
+    let of = (layout.instance_id(), app.session.revision, read);
+    let gaps = match &app.layout.section_gaps {
+        Some((was, gaps)) if *was == of => gaps.clone(),
+        _ => {
+            // Of the layout as it is now: a row above can have changed it since `layout` was taken.
+            let layout = app.session.project.layouts.get(li).unwrap_or(layout);
+            let gaps = std::rc::Rc::new(rustgis_engine::render::layout::sections_not_drawn(layout, &app.session.project.maps));
+            app.layout.section_gaps = Some((of, gaps.clone()));
+            gaps
+        }
+    };
     for s in sections {
         let set = |app: &mut RustGisApp, mut p: Value| {
             p["section"]["name"] = json!(s.name);
@@ -47,18 +60,22 @@ fn section_rows(
                 }
                 ui.end_row();
                 let label = ui.label(tl!("Direction"));
-                let shown = |line: SectionLine| match line {
+                let shown = |line: &SectionLine| match line {
                     SectionLine::Horizontal(_) => tl!("Horizontal"),
                     SectionLine::Vertical(_) => tl!("Vertical"),
+                    SectionLine::Line(_) => tl!("Line"),
+                    SectionLine::Path(_) => tl!("Path"),
                 };
                 let at = s.line.at();
                 let items = [SectionLine::Horizontal(at), SectionLine::Vertical(at)]
-                    .map(|l| (shown(l).to_string(), l == s.line, json!({"section": {"direction": l.code()}})));
-                if let Some(p) = choice(ui, ("section_direction", id), label.id, shown(s.line), &items) {
+                    .map(|l| (shown(&l).to_string(), l == s.line, json!({"section": {"direction": l.code()}})));
+                if let Some(p) = choice(ui, ("section_direction", id), label.id, shown(&s.line), &items) {
                     set(app, p);
                 }
                 ui.end_row();
-                for (text, axis, current, most) in [("Longitude", 0, at.x, 180.0), ("Latitude", 1, at.y, 90.0)] {
+                // A line over the ground keeps its own places: no one place to edit.
+                let places = [("Longitude", 0, at.x, 180.0), ("Latitude", 1, at.y, 90.0)];
+                for (text, axis, current, most) in places.into_iter().filter(|_| s.line.path().is_none()) {
                     let label = ui.label(tl!(text));
                     let mut v = current;
                     let drag = Dragged::lend(ui, egui::Id::unique(("section_drag", id, s.instance.id(), text)), &mut v);
@@ -86,8 +103,12 @@ fn section_rows(
                 range: least..=most,
             };
             outline_rows(app, ui, "section_look", line, None, &set);
-            if let Some(gap) = gaps.iter().find(|g| g.frame == id && g.section == s.name) {
-                let why = crate::i18n::fmt("Not drawn: {why}", &[("why", tl_raw!(gap.why))]);
+            if let Some(gap) = gaps.iter().find(|g| g.frame == id && g.section == s.name && g.ticks.is_none()) {
+                let why = if gap.names_only {
+                    tl!("Its names aren't drawn: there is no room for them").to_string()
+                } else {
+                    crate::i18n::fmt("Not drawn: {why}", &[("why", tl_raw!(gap.why))])
+                };
                 ui.label(egui::RichText::new(why).size(11.5).color(ui.visuals().warn_fg_color));
             }
             if ui.button(tl!("Remove Section Line")).clicked() {
@@ -408,10 +429,10 @@ pub(super) fn frame_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize, e: &Eleme
     let input_label = ui.label(tl!("Map"));
     let maps: Vec<String> = app.session.project.maps.iter().map(|m| m.name.clone()).collect();
     egui::ComboBox::from_id_salt(("frame_map", id))
-        .selected_text(map.as_str())
+        .selected_text(crate::i18n::shaped(map))
         .show_ui(ui, |ui| {
             for m in maps {
-                if ui.selectable_label(m == *map, m.as_str()).clicked() {
+                if ui.selectable_label(m == *map, crate::i18n::shaped(&m)).clicked() {
                     update(app, json!({"map": m}));
                 }
             }
@@ -419,6 +440,7 @@ pub(super) fn frame_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize, e: &Eleme
         .response
         .labelled_by(input_label.id);
     ui.end_row();
+    frame_theme_row(app, ui, id, (map, e.kind.theme()), update);
     frame_shape_rows(app, ui, (li, id), map, shape, update);
     let input_label = ui.label(tl!("Scale 1:"));
     let mut sc = *scale;
@@ -458,6 +480,38 @@ pub(super) fn frame_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize, e: &Eleme
     if r.changed() {
         update(app, json!({"mapGraticule": drawn}));
     }
+    ui.end_row();
+}
+
+/// The map theme a map frame follows (#4887), where its map has one to pick or it follows one.
+fn frame_theme_row(
+    app: &mut RustGisApp,
+    ui: &mut Ui,
+    id: u32,
+    (map, theme): (&str, Option<&str>),
+    update: &dyn Fn(&mut RustGisApp, Value),
+) {
+    let map = app.session.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(map));
+    let themes: Vec<String> = map.map(|m| m.themes.iter().map(|t| t.name.clone()).collect()).unwrap_or_default();
+    if themes.is_empty() && theme.is_none() {
+        return;
+    }
+    let input_label = ui.label(tl!("Map theme"));
+    egui::ComboBox::from_id_salt(("frame_theme", id))
+        .selected_text(theme.map_or_else(|| tl!("None (as the map)").into(), crate::i18n::shaped))
+        .show_ui(ui, |ui| {
+            if ui.selectable_label(theme.is_none(), tl!("None (as the map)")).clicked() {
+                update(app, json!({"theme": null}));
+            }
+            for t in &themes {
+                if ui.selectable_label(theme == Some(t), crate::i18n::shaped(t)).clicked() {
+                    update(app, json!({"theme": t}));
+                }
+            }
+        })
+        .response
+        .labelled_by(input_label.id)
+        .on_hover_text(tl!("The frame shows the layers this theme records as shown, whatever the map view shows."));
     ui.end_row();
 }
 

@@ -14,9 +14,10 @@ use rustgis_engine::map::effects::{HeatMap, bin_colour, heat_colour};
 use rustgis_engine::map::fills::FillLayer;
 use rustgis_engine::map::raster::{Flats, GENERALIZE_MAX, Normalizer, RasterLegend, RasterStyle, ReliefTones, Rock, relief_ambient};
 use rustgis_engine::map::symbology::{
-    ArrowHalf, ArrowHeads, ClassRef, ClassStyle, Dash, LegendEntry, LineArrow, LineCap, LineJoin, LineMark, LineMarkers, LineStroke,
-    MAX_LABEL, MAX_LINE_MARKER_SIZE, MAX_MARKER_INTERVAL, MAX_STROKE_OFFSET, MAX_STROKE_WIDTH, MAX_STROKES, MAX_UNIQUE, MAX_UNIQUE_CLASSES,
-    MIN_MARKER_INTERVAL, OPEN_ABOVE, OPEN_BELOW, OTHER_VALUES, Placements, fmt_num, normalize_label, range_label,
+    ArrowHalf, ArrowHeads, ClassRef, ClassStyle, Dash, LegendEntry, LineArrow, LineCap, LineGradient, LineJoin, LineMark, LineMarkers,
+    LineStroke, MAX_LABEL, MAX_LINE_MARKER_SIZE, MAX_MARKER_INTERVAL, MAX_STROKE_OFFSET, MAX_STROKE_WIDTH, MAX_STROKES, MAX_UNIQUE,
+    MAX_UNIQUE_CLASSES, MIN_MARKER_INTERVAL, OPEN_ABOVE, OPEN_BELOW, OTHER_VALUES, Placements, fmt_num, normalize_label, one_line,
+    range_label,
 };
 use rustgis_engine::map::tiles::{TileKind, TileLayer};
 use rustgis_engine::map::{
@@ -194,6 +195,7 @@ pub(crate) fn right_title(pane: RightPane) -> (&'static str, &'static str) {
         RightPane::WebData => ("Web Data", "ui.pane.webData"),
         // Its tab says whose panel it is (see `right_name`).
         RightPane::Plugin => ("Plugin", "ui.pane.plugin"),
+        RightPane::GeoLens => ("To GeoLens", "ui.pane.geolens"),
     }
 }
 
@@ -262,6 +264,10 @@ pub(crate) fn pane_body(app: &mut RustGisApp, ui: &mut Ui, right: RightPane, t: 
             RightPane::LayerProperties => crate::layerprops::show(app, ui, t),
             RightPane::Plugin => crate::pluginpanel::show(app, ui, t),
             RightPane::WebData => web_data(app, ui),
+            #[cfg(not(target_arch = "wasm32"))]
+            RightPane::GeoLens => crate::geolensui::show(app, ui, t),
+            #[cfg(target_arch = "wasm32")]
+            RightPane::GeoLens => {}
         });
     });
 }
@@ -875,14 +881,20 @@ pub fn reveal_in_filter(app: &mut RustGisApp, id: u32) {
     }
 }
 
-/// The filter's text as matched: trimmed and lowercased (empty: no filter).
+/// The filter's text as matched: trimmed, without case or accents, as the table's filter
+/// (empty: no filter). A filter of accents alone is kept as typed, or it would show everything.
 fn filter_query(text: &str) -> String {
-    text.trim().to_lowercase()
+    let typed = text.trim();
+    let folded = rustgis_engine::plugins::TreeNode::fold(typed);
+    if folded.is_empty() { typed.to_lowercase() } else { folded }
 }
 
-/// Whether a name passes the filter `q` (from [`filter_query`]): it contains it, ignoring case.
+/// Whether a name passes the filter `q` (from [`filter_query`]): it contains it, ignoring case
+/// and accents.
 fn filter_shows(q: &str, name: &str) -> bool {
-    q.is_empty() || name.to_lowercase().contains(q)
+    let fold = rustgis_engine::plugins::TreeNode::fold;
+    // As typed only for a filter of accents alone, which the fold leaves nothing of.
+    q.is_empty() || if fold(q).is_empty() { name.to_lowercase().contains(q) } else { fold(name).contains(q) }
 }
 
 /// The Layers pane: the name filter and the view buttons, then the map's entry (right-click for
@@ -943,7 +955,7 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 ui.add_space(8.0);
                 let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
                 icons::paint(ui.painter(), r, "map", t.icon, t.accent);
-                ui.label(egui::RichText::new(&map_name).font(semibold(12.5)));
+                ui.label(egui::RichText::new(crate::i18n::shaped(&map_name)).font(semibold(12.5)));
             })
             .response;
         // The map's row has the map's menu, as its tab does, which pastes copied layers on top
@@ -1132,8 +1144,7 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                         }
                     });
                     if open {
-                        app.session.table_standalone = Some(id);
-                        app.session.table_layer = None;
+                        crate::table::open_standalone(app, id);
                     }
                 });
             }
@@ -1979,7 +1990,7 @@ fn tile_row(app: &mut RustGisApp, ui: &mut Ui, i: usize, moves: [bool; 2], reord
         action = Some(("map.setTiles", json!({"index": i, "visible": !tile.visible})));
     } else if ar_resp.is_some_and(|a| a.clicked()) {
         action = Some(("map.expandTiles", json!({"index": i})));
-    } else if resp.clicked() && !picked {
+    } else if resp.clicked() && (!picked || crate::graphicformat::selected(app).is_some()) {
         action = Some(("map.selectTiles", json!({"index": i})));
     }
     let mut hover = if elided { format!("{shown}\n{}", tile.url) } else { tile.url.clone() };
@@ -1992,8 +2003,17 @@ fn tile_row(app: &mut RustGisApp, ui: &mut Ui, i: usize, moves: [bool; 2], reord
         hover.push_str(detail);
     }
     let resp = resp.on_hover_text(hover);
+    let mut format = false;
     crate::widgets::show_context_menu(&resp, |ui| {
         service_login_menu(app, ui, &tile.connection);
+        if sources.is_some()
+            && (app.session.active_layout.is_none() || crate::layoutview::detached(app) || app.mb.shown())
+            && ui.button(tl!("Format source layers…")).clicked()
+        {
+            format = true;
+            action = Some(("map.selectTiles", json!({"index": i})));
+            ui.close();
+        }
         // Stored bounds, an archive, a GeoTIFF or a TileJSON document say what the layer covers.
         if tile.bounds.is_some()
             || matches!(tile.kind, TileKind::PmTiles | TileKind::Cog)
@@ -2128,6 +2148,10 @@ fn tile_row(app: &mut RustGisApp, ui: &mut Ui, i: usize, moves: [bool; 2], reord
             action = Some(("map.setTiles", json!({"index": i, "move": "down"})));
             ui.close();
         }
+        if crate::extracttiles::remote(tile) && ui.button(tl!("Extract PMTiles…")).clicked() {
+            action = Some(("ui.dialog", json!({"name":"extractTiles","index":i})));
+            ui.close();
+        }
         // Its raster tiles over the view, as a GeoTIFF placed on the ground.
         // Not a vector archive (one whose source layers its header names), and not in the web
         // app (which downloads), which has no thread to fetch the tiles on.
@@ -2167,8 +2191,11 @@ fn tile_row(app: &mut RustGisApp, ui: &mut Ui, i: usize, moves: [bool; 2], reord
     {
         action = Some(a);
     }
-    if let Some((cmd, p)) = action {
-        let _ = app.run(cmd, p);
+    if let Some((cmd, p)) = action
+        && app.run(cmd, p).is_ok()
+        && format
+    {
+        app.ui.open_right(crate::RightPane::Format);
     }
     r
 }
@@ -2177,6 +2204,7 @@ fn tile_row(app: &mut RustGisApp, ui: &mut Ui, i: usize, moves: [bool; 2], reord
 /// click switches one on or off (`map.setTiles` with the new `hiddenLayers`).
 fn source_layer_rows(ui: &mut Ui, i: usize, tile: &TileLayer, names: &[String], t: &Tokens) -> Option<(&'static str, Value)> {
     let mut action = None;
+    let legend = crate::tileformat::legend::samples(ui, i, tile, names);
     for (k, name) in names.iter().enumerate() {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
         let shown = !tile.hidden_layers.contains(name);
@@ -2185,7 +2213,11 @@ fn source_layer_rows(ui: &mut Ui, i: usize, tile: &TileLayer, names: &[String], 
         cb_resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, shown, name));
         visibility_box(ui, cb, shown, t);
         let color = if shown && tile.draws() { t.text } else { t.text_disabled };
-        let x = cb.max.x + 8.0;
+        let rect = Rect::from_center_size(pos2(cb.max.x + 20.0, r.center().y), vec2(24.0, 16.0));
+        if let Some(swatch) = legend.get(name) {
+            swatch.show(ui, cb_resp.id.with("swatch"), rect, name, t);
+        }
+        let x = rect.max.x + 6.0;
         let clip = Rect::from_min_max(pos2(x, r.min.y), pos2(r.max.x - 8.0, r.max.y));
         ui.painter().with_clip_rect(clip).text(pos2(x, r.center().y), Align2::LEFT_CENTER, name, regular(11.5), color);
         if cb_resp.clicked() {
@@ -2572,12 +2604,8 @@ fn layer_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, scale: f64, reorder: 
     } else if l.expanded && bins.is_some() {
         bin_legend(ui, t);
     } else if l.expanded && has_legend {
-        // (By expression: the expression, cut short.)
-        let field = match l.renderer.expression() {
-            Some(e) if e.chars().count() > 60 => format!("{}…", e.chars().take(60).collect::<String>()),
-            Some(e) => e.to_string(),
-            None => l.renderer.field().unwrap_or("").to_string(),
-        };
+        let heading = l.renderer.heading();
+        let field = heading.map_or_else(|| classed_by(&l.renderer), str::to_string);
         // At most 40 classes, then the size rows the legend ends with.
         let sizes = vector_legend.iter().rev().take_while(|e| e.sized).count();
         // A single symbol's line widths by a field (#3684) have no classed field: their rows name
@@ -2585,7 +2613,9 @@ fn layer_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, scale: f64, reorder: 
         if !field.is_empty() || sizes == 0 {
             ui.horizontal(|ui| {
                 ui.add_space(74.0);
-                ui.label(egui::RichText::new(field).size(11.0).color(t.text_dim));
+                let text = egui::RichText::new(field).size(11.0).color(t.text_dim);
+                // One set by hand can be long: cut at the pane's edge, whole on hover.
+                ui.add(if heading.is_some() { egui::Label::new(text).truncate() } else { egui::Label::new(text) });
             });
         }
         let (classes, sized) = vector_legend.split_at(vector_legend.len() - sizes);
@@ -2600,6 +2630,16 @@ fn layer_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, scale: f64, reorder: 
         }
     }
     Rect::from_min_max(r.min, pos2(r.max.x, ui.min_rect().max.y.max(r.max.y)))
+}
+
+/// What a layer's legend in the Layers pane is headed by with no heading of its own: the field its
+/// renderer classes by, or the expression, cut short.
+fn classed_by(r: &Renderer) -> String {
+    match r.expression() {
+        Some(e) if e.chars().count() > 60 => format!("{}…", e.chars().take(60).collect::<String>()),
+        Some(e) => e.to_string(),
+        None => r.field().unwrap_or("").to_string(),
+    }
 }
 
 /// A heat map's colour bar under its layer (#5082), the high end at the top, as a layout's legend
@@ -2846,6 +2886,68 @@ pub(crate) fn units_button(app: &mut RustGisApp, ui: &mut Ui, l: &Layer) -> bool
     clicked
 }
 
+/// A layer's Transparency in its menu, as the group's menu has it: letting go of the slider, or a number typed and Enter, runs
+/// `layer.transparency` once, so a drag is one Undo step, and the menu stays open on the track and the number (#6097).
+fn layer_menu_transparency(app: &mut RustGisApp, ui: &mut Ui, l: &Layer) {
+    let mut tr = l.transparency;
+    // Kept across a drag of the rail or number box until it is let go.
+    let drag = Dragged::lend(ui, egui::Id::unique(("layer_menu_transparency_drag", l.id)), &mut tr);
+    ui.horizontal(|ui| {
+        let input_label = ui.label(tl!("Transparency"));
+        // Clamping only on edits keeps a stored fractional value intact when opening the menu.
+        let r = ui
+            .add(
+                egui::Slider::new(&mut tr, 0.0..=100.0)
+                    .clamping(egui::SliderClamping::Edits)
+                    .update_while_editing(false)
+                    .suffix(" %")
+                    .integer(),
+            )
+            .labelled_by(input_label.id);
+        let released = r.drag_stopped().then_some(tr);
+        let settled = drag.settled(ui, &r, &mut tr);
+        if let Some(at) = released {
+            tr = at;
+        }
+        let typed_key = egui::Id::unique(("layer_menu_transparency_typed", l.id));
+        if r.gained_focus() {
+            ui.data_mut(|d| d.remove::<bool>(typed_key));
+        }
+        if (r.has_focus() || r.lost_focus())
+            && ui.input(|i| {
+                i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Text(_)
+                            | egui::Event::Paste(_)
+                            | egui::Event::Cut
+                            | egui::Event::Ime(egui::ImeEvent::Commit(_))
+                            | egui::Event::Key {
+                                key: egui::Key::Backspace | egui::Key::Delete | egui::Key::ArrowUp | egui::Key::ArrowDown,
+                                pressed: true,
+                                ..
+                            }
+                    )
+                })
+            })
+        {
+            ui.data_mut(|d| d.insert_temp(typed_key, true));
+        }
+        let typed = r.lost_focus() && ui.data_mut(|d| d.remove_temp::<bool>(typed_key)).unwrap_or(false);
+        // Left with nothing typed, the box commits the text it showed (rounded to an integer), which is not an edit.
+        let left_as_it_was = r.lost_focus() && !typed && !r.drag_stopped();
+        let tr = tr.clamp(0.0, 100.0);
+        // Not when it was let go where it was: that would be an Undo step that changes nothing.
+        if settled
+            && !left_as_it_was
+            && tr != l.transparency
+            && let Err(e) = app.run("layer.transparency", json!({"layer": l.id, "value": tr}))
+        {
+            app.session.notify(e, true);
+        }
+    });
+}
+
 /// A layer's right-click menu (its row in any Layers view). Move Up and Move Down only with
 /// `reorder` (the drawing order view, unfiltered).
 fn layer_menu(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, reorder: bool) {
@@ -2916,6 +3018,7 @@ fn layer_menu(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, reorder: bool) {
             ui.close();
         }
     }
+    layer_menu_transparency(app, ui, l);
     if l.is_raster() && crate::analysispane::section_shown(&app.session, "georeference") && ui.button(tl!("Georeference…")).clicked() {
         if let Err(e) = app.run("ui.georeference", json!({"layer": l.id})) {
             app.session.notify(e, true);
@@ -3108,7 +3211,7 @@ fn catalog(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                         icons::paint(ui.painter(), r, "map", t.icon, t.accent);
                         let active = i == app.session.project.active_map;
                         // Dragged to another place among the maps, as its tab is (#2829).
-                        let resp = ui.selectable_label(active, m).interact(crate::widgets::reorder_sense(ui, true));
+                        let resp = ui.selectable_label(active, crate::i18n::shaped(m)).interact(crate::widgets::reorder_sense(ui, true));
                         let dragging = crate::mapview::drag_tab(ui, &resp, false, m);
                         if resp.clicked() {
                             let _ = app.run("map.activate", json!({"name": m}));
@@ -3169,7 +3272,7 @@ fn catalog(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                                         .layouts
                                         .get(app.session.active_layout.unwrap_or(usize::MAX))
                                         .is_some_and(|l| l.name == *n),
-                                    n,
+                                    crate::i18n::shaped(n),
                                 )
                                 .interact(crate::widgets::reorder_sense(ui, true));
                             let dragging = crate::mapview::drag_tab(ui, &resp, true, n);
@@ -3295,8 +3398,7 @@ fn catalog(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 }
                 for (id, n) in tables {
                     if ui.link(crate::i18n::shaped(&n)).clicked() {
-                        app.session.table_standalone = Some(id);
-                        app.session.table_layer = None;
+                        crate::table::open_standalone(app, id);
                     }
                 }
             });
@@ -3464,8 +3566,41 @@ fn toolbox_levels(
 // ---------------------------------------------------------------------------------------------
 // Geoprocessing
 
+#[cfg(target_arch = "wasm32")]
+pub(crate) struct WorkerFile {
+    pub(crate) id: u32,
+    pub(crate) release: Option<fn(u32)>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for WorkerFile {
+    fn drop(&mut self) {
+        if let Some(release) = self.release {
+            release(self.id);
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) struct WorkerRun {
+    files: Vec<(&'static str, u32)>,
+    pub(crate) recording: Option<u64>,
+    id: u64,
+    pub(crate) tool: &'static str,
+    output: crate::Slot<Result<Vec<u8>, String>>,
+    progress: crate::Slot<String>,
+}
+
 #[derive(Default)]
 pub struct GpForm {
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) handles: HashMap<&'static str, WorkerFile>,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) worker: Option<WorkerRun>,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) requests: HashMap<&'static str, u64>,
+    #[cfg(target_arch = "wasm32")]
+    serial: u64,
     pub tool: Option<&'static str>,
     pub values: HashMap<&'static str, String>,
     /// The standalone table picked for an input, by its id (names can repeat); the input's value
@@ -3742,8 +3877,40 @@ fn take<T>(slot: &crate::Slot<T>) -> Option<T> {
     slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
 }
 
+#[cfg(target_arch = "wasm32")]
+fn cancel_worker(app: &mut RustGisApp) {
+    let Some(job) = &app.gp.worker else { return };
+    if let Some(cancel) = app.services.analysis_cancel {
+        cancel();
+    }
+    // A file selected since this run started belongs to the next run.
+    for &(key, id) in &job.files {
+        if app.gp.handles.get(key).is_some_and(|file| file.id == id) {
+            app.gp.handles.remove(key);
+            app.gp.values.remove(key);
+        }
+    }
+}
+
 /// Picks up what the browser's GeoLibre runner finished: the tool list, or a tool run.
 pub fn poll_geolibre(app: &mut RustGisApp, ctx: &egui::Context) {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(job) = &app.gp.worker {
+        use rustgis_engine::cmd::gp;
+        let (id, tool, recording) = (job.id, job.tool, job.recording);
+        if !gp::plugin_waiting(&app.session, id) {
+            cancel_worker(app);
+            app.gp.worker = None;
+        } else if let Some(packet) = take(&job.output) {
+            app.gp.worker = None;
+            let mark = app.session.notice_mark();
+            let result = packet.and_then(|p| gp::worker::decode(&p));
+            let r = gp::plugin_complete(&mut app.session, id, result).and_then(|_| app.finish_gp(id, recording));
+            finished(app, tool, r, mark);
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    }
     if let Some(r) = app.gp.web_load.as_ref().and_then(take) {
         app.gp.web_load = None;
         match r.and_then(|json| rustgis_engine::cmd::gp::external_load_manifests(&json)) {
@@ -3936,6 +4103,11 @@ impl GpForm {
         self.values.clear();
         self.tables.clear();
         self.files.clear();
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.handles.clear();
+            self.requests.clear();
+        }
         self.drafts.clear();
         self.last = None;
         let Some(spec) = tool.and_then(rustgis_engine::analysis::tool) else { return };
@@ -3949,7 +4121,8 @@ impl GpForm {
                 | ParamKind::LineLayer
                 | ParamKind::RasterLayer
                 | ParamKind::VectorLayer
-                    if (external || matches!(spec.id, "lidarGrid" | "traceNetwork")) && !p.required =>
+                    if (external || matches!(spec.id, "lidarGrid" | "traceNetwork" | "streetsFromOsm" | "transitAccess"))
+                        && !p.required =>
                 {
                     // A layer it names as its default is what a run without one uses (the
                     // default is filled in then): shown, so the form runs with what it shows.
@@ -4504,6 +4677,10 @@ pub(crate) fn layer_for_param<'a>(
     spec: &'a rustgis_engine::analysis::ToolSpec,
     param_name: &str,
 ) -> Option<&'a rustgis_engine::analysis::ParamSpec> {
+    // Transit Access sums a field on the destinations, even though origins come first.
+    if spec.id == "transitAccess" && param_name == "weightField" {
+        return spec.params.iter().find(|p| p.name == "destinations");
+    }
     spec.params
         .iter()
         .filter(|p| {
@@ -4643,8 +4820,8 @@ fn launch_tool_form(app: &mut RustGisApp, spec: &'static rustgis_engine::analysi
                     if builtin { json!(id) } else { json!(id.to_string()) }
                 }
                 (ParamKind::Number, _) => tool_form_number(spec.id, p.name, v),
-                // A file picked in the browser goes with its contents.
-                (ParamKind::Path, _) if app.gp.files.get(p.name).is_some_and(|(n, _)| n == v) => {
+                // Plugin commands take the selected contents in JSON.
+                (ParamKind::Path, _) if !builtin && app.gp.files.get(p.name).is_some_and(|(n, _)| n == v) => {
                     use base64::Engine;
                     let bytes = app.gp.files.get(p.name).map(|(_, b)| b.as_slice()).unwrap_or_default();
                     json!({"name": v, "data": base64::engine::general_purpose::STANDARD.encode(bytes)})
@@ -4657,6 +4834,24 @@ fn launch_tool_form(app: &mut RustGisApp, spec: &'static rustgis_engine::analysi
         }
     }
     let params = Value::Object(params);
+    #[cfg(target_arch = "wasm32")]
+    if builtin
+        && rustgis_engine::cmd::gp::worker::supports(spec.id)
+        && let Some(run) = app.services.analysis_run
+    {
+        match rustgis_engine::cmd::gp::worker::start(&mut app.session, spec.id, &params) {
+            Ok((id, packet)) => {
+                let output = crate::Slot::default();
+                let progress = crate::Slot::default();
+                let files: Vec<_> = app.gp.handles.iter().filter(|(k, _)| params.get(**k).is_some()).map(|(&k, v)| (k, v.id)).collect();
+                run(packet, files.clone(), output.clone(), progress.clone());
+                app.gp.worker = Some(WorkerRun { files, id, tool: spec.id, output, progress, recording: app.current_recording_gen() });
+                app.gp.last = None;
+            }
+            Err(e) => app.gp.last = Some((false, vec![e])),
+        }
+        return;
+    }
     if rustgis_engine::cmd::gp::is_geolibre_tool(spec) && app.services.geolibre_run.is_some() {
         // The browser's runner is asynchronous: start it, and `poll_geolibre` finishes.
         match rustgis_engine::cmd::gp::external_start(&mut app.session, spec.id, &params) {
@@ -4813,6 +5008,8 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         let running = app.gp.web_run.is_some() || app.gp.plugin_run.is_some();
         #[cfg(not(target_arch = "wasm32"))]
         let running = running || app.gp.tool_run.is_some();
+        #[cfg(target_arch = "wasm32")]
+        let running = running || app.gp.worker.is_some();
         if running {
             run_status(app, ui, t);
             ui.add_space(8.0);
@@ -5060,7 +5257,7 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     .width(ui.available_width() - 4.0)
                     .show_ui(ui, |ui| {
                         // An external tool's optional layer, once picked, can be left out again.
-                        if rustgis_engine::analysis::is_external(spec)
+                        if (rustgis_engine::analysis::is_external(spec) || matches!(spec.id, "streetsFromOsm" | "transitAccess"))
                             && no_layer_offered(p)
                             && ui.selectable_label(cur.is_empty(), "—").clicked()
                         {
@@ -5207,6 +5404,7 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 let hint = match p.kind {
                     _ if plugin_param.as_ref().is_some_and(|d| d.kind == "folder") => tl!("folder path"),
                     ParamKind::Number => tl!("number"),
+                    ParamKind::Path if cfg!(target_arch = "wasm32") => tl!("Browse"),
                     ParamKind::Path => tl!("file path"),
                     ParamKind::SaveFile { .. } if cfg!(target_arch = "wasm32") => tl!("File name"),
                     ParamKind::SaveFile { .. } => tl!("file path"),
@@ -5214,8 +5412,9 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 };
                 let mut browse = false;
                 // Browse picks a file to read: on the desktop for any file input (GeoLibre's too);
-                // in the browser, where the file itself goes with the run, only for plugins.
-                let browsable = (p.kind == ParamKind::Path && (app.opens_files() || plugin_tool))
+                // in the browser for built-ins and plugins that accept the picked contents.
+                let browsable = (p.kind == ParamKind::Path
+                    && (app.opens_files() || plugin_tool || rustgis_engine::analysis::external_source(spec).is_none()))
                     || (matches!(p.kind, ParamKind::SaveFile { .. }) && !cfg!(target_arch = "wasm32"));
                 let changed = if browsable {
                     // One row: the path box takes what the button leaves.
@@ -5235,6 +5434,11 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 if changed {
                     // A path typed in replaces a file picked in the browser.
                     app.gp.files.remove(p.name);
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        app.gp.handles.remove(p.name);
+                        app.gp.requests.remove(p.name);
+                    }
                     app.gp.values.insert(p.name, v);
                 }
                 if browse {
@@ -5279,6 +5483,8 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         let idle = app.gp.web_run.is_none() && app.gp.plugin_run.is_none() && app.gp.left_run.is_none() && app.gp.assistant_run.is_none();
         #[cfg(not(target_arch = "wasm32"))]
         let idle = idle && app.gp.tool_run.is_none() && app.gp.picking_save != Some(spec.id) && !waits_for_geolibre_install(app, spec);
+        #[cfg(target_arch = "wasm32")]
+        let idle = idle && app.gp.worker.is_none();
         if crate::widgets::primary_button(ui, tl!("Run"), idle, vec2(96.0, 30.0)).clicked() {
             // A blank output opens Save As before any work starts. Cancelling writes nothing.
             #[cfg(not(target_arch = "wasm32"))]
@@ -5317,7 +5523,22 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 
 /// The tool running, if one is: in the tool's form and in the finder, so that it can be cancelled
 /// from either.
-fn run_status(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
+fn run_status(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(job) = &app.gp.worker {
+        let cancel = ui
+            .horizontal(|ui| {
+                ui.spinner();
+                let progress = job.progress.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
+                ui.label(tl!("Running…"));
+                ui.label(progress);
+                ui.button(tl!("Cancel")).clicked()
+            })
+            .inner;
+        if cancel {
+            cancel_worker(app);
+        }
+    }
     if app.gp.web_run.is_some() {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -5444,8 +5665,20 @@ fn browse_file(app: &mut RustGisApp, tool: &'static str, param: &'static str, la
     }
     #[cfg(target_arch = "wasm32")]
     let _ = label;
-    let exts = decl.map(|d| d.extensions).unwrap_or_default();
+    let exts = decl.map(|d| d.extensions).unwrap_or_else(|| match (tool, param) {
+        ("streetsFromOsm" | "transitTravelTimes" | "transitIsochrone" | "transitAccess", "streets") => vec!["pbf".to_owned()],
+        ("transitTravelTimes" | "transitIsochrone" | "transitAccess", "timetable") => vec!["zip".to_owned()],
+        ("transitAccess", "workplaces" | "crosswalk") => vec!["csv".to_owned()],
+        _ => Vec::new(),
+    });
     if let Some(open) = &app.services.open_async {
+        #[cfg(target_arch = "wasm32")]
+        if app.services.analysis_run.is_some() && rustgis_engine::cmd::gp::worker::supports(tool) {
+            app.gp.serial = app.gp.serial.wrapping_add(1);
+            app.gp.requests.insert(param, app.gp.serial);
+            open(&format!("{}@{}:{param}|{}", crate::TOOL_FILE_PURPOSE, app.gp.serial, exts.join(",")));
+            return;
+        }
         app.ui.pending_tool_file = Some((tool, param));
         if let Some(snapshot) = &app.services.open_options {
             snapshot(&app.ui);
@@ -5878,6 +6111,7 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     classed_with = Some(keep.unwrap_or(MAX_UNIQUE));
                 }
             }
+            heading_box(app, ui, &l);
             if let Some(n) = max_classes_choice(app, ui, most, field, expression.as_deref(), ramp) {
                 classed_with = Some(n);
             }
@@ -6514,6 +6748,54 @@ fn classes_fingerprint_cached(ui: &Ui, revision: u64, l: &Layer) -> u64 {
 /// (the most, past it, as an imported style can have).
 fn max_classes_shown(classes: usize) -> usize {
     MAX_CLASSES_CHOICES.into_iter().find(|n| *n >= classes).unwrap_or(MAX_UNIQUE_CLASSES)
+}
+
+/// The Heading box of Unique Values (#2549): what the Layers pane shows over the classes, with what
+/// it shows without one as the hint. It applies when the box loses focus, leaving the classes as
+/// they are; blank removes it, and Escape drops what was typed.
+fn heading_box(app: &mut RustGisApp, ui: &mut Ui, l: &Layer) {
+    let id = egui::Id::unique(("unique_heading", crate::labelpane::layer_key(app, l)));
+    let cur = l.renderer.heading().unwrap_or_default();
+    // The typing lives in the pane's state while the box has focus, with the heading it was typed
+    // over (one set meanwhile, by undo or a command, drops it) and the pass it was last drawn in:
+    // egui tells of a focus lost up to two passes later, and older typing is left over from a box
+    // that stopped being drawn.
+    let typing = id.with("typing");
+    let pass = ui.ctx().cumulative_pass_nr();
+    let typed = ui.data(|d| d.get_temp::<(String, String, u64)>(typing)).filter(|(was, _, at)| was == cur && pass <= at + 2);
+    let mut buf = typed.map_or_else(|| cur.to_string(), |(_, text, _)| text);
+    let r = ui
+        .horizontal(|ui| {
+            let input_label = ui
+                .allocate_ui_with_layout(egui::vec2(96.0, 18.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.set_min_width(96.0);
+                    ui.label(tl!("Heading"))
+                })
+                .inner;
+            ui.add(
+                egui::TextEdit::singleline(&mut buf)
+                    .id(id)
+                    .hint_text(classed_by(&l.renderer))
+                    .char_limit(MAX_LABEL)
+                    .desired_width(f32::INFINITY),
+            )
+            .labelled_by(input_label.id)
+            .on_hover_text(tl!("Shown over the classes in the Layers pane. Clear it to show the field or expression again."))
+        })
+        .inner;
+    if r.lost_focus() {
+        ui.data_mut(|d| d.remove::<(String, String, u64)>(typing));
+        // (Not cut: one past the limit, as a file can hold, is refused by the command, which says so.)
+        let text = one_line(&buf);
+        if text != one_line(cur)
+            && !crate::widgets::escaped(&r)
+            && let Err(e) = app.run("layer.symbology", json!({"layer": l.id, "type": "unique", "heading": text}))
+        {
+            app.session.notify(e, true);
+        }
+    } else if r.has_focus() {
+        ui.data_mut(|d| d.insert_temp(typing, (cur.to_string(), buf, pass)));
+    }
 }
 
 /// The Classes choice of Unique Values: how many values of the field or expression become
@@ -7643,6 +7925,7 @@ fn stroke_json(st: &LineStroke) -> Value {
         "dash": st.dash.map(|d| d.steps().to_vec()),
         "markers": st.markers.map(|m| markers_json(&m)),
         "arrow": st.arrow.map(|a| arrow_json(&a)),
+        "gradient": st.gradient.map(|g| json!({"from": g.from.hex8(), "to": g.to.hex8()})),
     })
 }
 
@@ -7676,7 +7959,47 @@ fn stroke_changes(cur: LineStroke, was: LineStroke, new: LineStroke) -> LineStro
         dash: pick(cur.dash, was.dash, new.dash),
         markers: pick(cur.markers, was.markers, new.markers),
         arrow: pick(cur.arrow, was.arrow, new.arrow),
+        gradient: pick(cur.gradient, was.gradient, new.gradient),
     }
+}
+
+/// The row of a stroke's gradient: on or off, and the colours the line starts and ends in. Turned
+/// on, it goes from a tint of `own`, the stroke's colour, to that colour: a pale one, or a dark one
+/// of a colour that is hard to see on white itself.
+fn gradient_row(
+    app: &mut RustGisApp,
+    ui: &mut Ui,
+    st: LineStroke,
+    own: rustgis_engine::map::Rgba,
+    set: &impl Fn(&mut RustGisApp, LineStroke),
+) {
+    ui.label(tl!("Gradient"));
+    ui.horizontal(|ui| {
+        let mut on = st.gradient.is_some();
+        let tip = tl!("Changes the color along the line, by distance, from its first vertex to its last");
+        if ui.checkbox(&mut on, tl!("Along the line")).on_hover_text(tip).changed() {
+            let opaque = egui::Color32::from_rgb(own.r(), own.g(), own.b());
+            let towards = if crate::theme::contrast(opaque, egui::Color32::WHITE) < 2.0 { 0 } else { 255 };
+            let from = own.lerp(rustgis_engine::map::Rgba::new(towards, towards, towards, own.a()), 0.7);
+            set(app, LineStroke { gradient: on.then_some(LineGradient { from, to: own }), ..st });
+        }
+        let Some(g) = st.gradient else { return };
+        let mut now = g;
+        for (color, tip) in [(&mut now.from, tl!("The color where the line starts")), (&mut now.to, tl!("The color where the line ends"))] {
+            let (resp, picked) = crate::widgets::rgba_button(ui, *color);
+            // Read out by which end it is, not as "Color" twice.
+            ui.ctx().accesskit_node_builder(resp.id, |node| node.set_label(tip));
+            let resp = resp.on_hover_text(tip);
+            if let Some(picked) = picked {
+                crate::widgets::one_step_per_press(app, &resp);
+                *color = picked;
+            }
+        }
+        if now != g {
+            set(app, LineStroke { gradient: Some(now), ..st });
+        }
+    });
+    ui.end_row();
 }
 
 /// The rows of a stroke's arrow (`a`): its widths, its head, which ends and half, curved, and
@@ -8278,6 +8601,9 @@ fn strokes_preview(p: &egui::Painter, (x0, x1): (f32, f32), y: f32, strokes: &[L
         }
         let w = (w * k).max(0.5);
         let pad = cap_pad(st, w);
+        // A gradient runs over the whole preview, as it runs over the whole line on the map.
+        let fade = st.fade().filter(|g| g.from != g.to);
+        let ink = move |x: f32| c32(fade.map_or(c, |g| g.from.lerp(g.to, f64::from((x - x0) / (x1 - x0).max(1.0)))));
         // The dashes along the preview, scaled as the strokes are. Solid when the map draws the
         // pattern solid: under a pixel a round on this screen, at the pattern's own size.
         let steps: Vec<f32> = st.dash.map(|d| d.even_steps().iter().map(|v| v * k).collect()).unwrap_or_default();
@@ -8297,13 +8623,26 @@ fn strokes_preview(p: &egui::Painter, (x0, x1): (f32, f32), y: f32, strokes: &[L
         } else {
             runs.push((x0, x1));
         }
+        let mut y = y;
+        if fade.is_some() {
+            // On the pixels egui puts a plain segment on, so a thin line is as sharp.
+            Stroke::new(w, c32(c)).round_center_to_pixel(p.ctx().pixels_per_point(), &mut y);
+        }
         for (from, to) in runs {
             if st.cap == LineCap::Round {
-                p.circle_filled(pos2(from, y), w / 2.0, c32(c));
-                p.circle_filled(pos2(to, y), w / 2.0, c32(c));
+                p.circle_filled(pos2(from, y), w / 2.0, ink(from));
+                p.circle_filled(pos2(to, y), w / 2.0, ink(to));
             }
             let (a, b) = if st.cap == LineCap::Square { (from - pad, to + pad) } else { (from, to) };
-            p.line_segment([pos2(a, y), pos2(b, y)], Stroke::new(w, c32(c)));
+            if fade.is_none() {
+                p.line_segment([pos2(a, y), pos2(b, y)], Stroke::new(w, c32(c)));
+            } else {
+                // A point at least every 4 points: between two, egui blends the colours, which
+                // isn't the map's blend where their opacities differ.
+                let n = ((b - a) / 4.0).ceil().clamp(1.0, 65_536.0) as usize;
+                let at = (0..=n).map(|i| pos2(a + (b - a) * i as f32 / n as f32, y)).collect();
+                p.add(egui::Shape::line(at, egui::epaint::PathStroke::new_uv(w, move |_, at| ink(at.x))));
+            }
         }
     }
 }
@@ -9185,7 +9524,7 @@ fn line_strokes_editor(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::ma
                 set_strokes(app, class, &next);
             };
             egui::Grid::new(("stroke_grid", i)).num_columns(2).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
-                let (c, w) = st.resolve(&base);
+                let w = st.resolve(&base).1;
                 // A point's marks are markers.
                 if !points {
                     let input_label = ui.label(tl!("Draw"));
@@ -9222,19 +9561,28 @@ fn line_strokes_editor(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::ma
                     ui.end_row();
                 }
                 ui.label(tl!("Color"));
-                ui.horizontal(|ui| {
-                    let mut cc = c32(c);
-                    let resp = crate::widgets::color_button(ui, &mut cc);
-                    if resp.changed() {
-                        crate::widgets::one_step_per_press(app, &resp);
-                        set(app, LineStroke { color: Some(rgba(cc)), ..st });
-                    }
-                    let mut from_symbol = st.color.is_none();
-                    if ui.checkbox(&mut from_symbol, tl!("From symbol")).on_hover_text(tl!("Use each feature's line color")).changed() {
-                        set(app, LineStroke { color: if from_symbol { None } else { Some(c) }, ..st });
-                    }
+                // The stroke's own colour, kept but not drawn while a gradient is.
+                let own = LineStroke { gradient: None, ..st }.resolve(&base).0;
+                let color_row = ui.add_enabled_ui(st.fade().is_none(), |ui| {
+                    ui.horizontal(|ui| {
+                        let mut cc = c32(own);
+                        let resp = crate::widgets::color_button(ui, &mut cc);
+                        if resp.changed() {
+                            crate::widgets::one_step_per_press(app, &resp);
+                            set(app, LineStroke { color: Some(rgba(cc)), ..st });
+                        }
+                        let mut from_symbol = st.color.is_none();
+                        if ui.checkbox(&mut from_symbol, tl!("From symbol")).on_hover_text(tl!("Use each feature's line color")).changed() {
+                            set(app, LineStroke { color: if from_symbol { None } else { Some(own) }, ..st });
+                        }
+                    });
                 });
+                color_row.response.on_disabled_hover_text(tl!("The gradient is drawn instead. Turn it off to use this color."));
                 ui.end_row();
+                // Markers and arrows don't take one.
+                if !points && st.markers.is_none() && st.arrow.is_none() {
+                    gradient_row(app, ui, st, own, &set);
+                }
                 ui.label(tl!("Width"));
                 ui.horizontal(|ui| {
                     let mut ww = w;
@@ -9546,7 +9894,7 @@ pub(crate) fn source_details(ui: &mut Ui, l: &Layer, t: &Tokens) {
     // its own box converted to longitude/latitude (its edges' places, not every place), in
     // degrees. A streamed layer's is its source's whole extent, in longitude/latitude, read once.
     // A box with no place that converts shows none.
-    use rustgis_engine::data::raster::Crs;
+    use rustgis_engine::data::{HowMany, raster::Crs};
     let held = l.dataset.coord_crs();
     let degrees = held.is_geographic() || l.source.is_some();
     let e = if l.source.is_some() || held == Crs::LonLat {
@@ -9566,9 +9914,25 @@ pub(crate) fn source_details(ui: &mut Ui, l: &Layer, t: &Tokens) {
         raster_details(ui, rl, t);
         return;
     }
+    // Kept with the geometry, so a frame only reads it. The first after a change to the geometry looks
+    // at every row on this thread, without Cancel: it reads no coordinates, about 15 ms for a million
+    // rows even unoptimised, so a background job would cost the pane more than it saves.
+    let zm = l.dataset.features.layer_zm();
+    let how_many = |n: HowMany| match (n, l.is_streamed()) {
+        // Read in place: only the features loaded now are known.
+        (_, true) if l.dataset.features.is_empty() => "?".to_string(),
+        (HowMany::None, false) => tl!("None").to_string(),
+        (HowMany::Some, false) => tl!("Some features").to_string(),
+        (HowMany::All, false) => tl!("All features").to_string(),
+        (HowMany::None, true) => tl!("None of those loaded").to_string(),
+        (HowMany::Some, true) => tl!("Some of those loaded").to_string(),
+        (HowMany::All, true) => tl!("All of those loaded").to_string(),
+    };
     egui::Grid::new("details").num_columns(2).striped(true).spacing(vec2(12.0, 4.0)).show(ui, |ui| {
         let rows = [
             ("Geometry", tl!(l.geometry_type().label()).to_string()),
+            ("Heights (Z)", how_many(zm.z)),
+            ("Measures (M)", how_many(zm.m)),
             // A layer read in place has its source's total, "?" when the source doesn't say.
             ("Features", l.feature_count().map_or_else(|| "?".to_string(), |n| n.to_string())),
             ("Fields", l.dataset.fields.len().to_string()),
@@ -10043,9 +10407,9 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
             sun_color,
             shadow_color,
             adapt,
-            // Set by the command (#4000); the panel has no row for it yet, and its edits leave it as it is.
-            z_adjust: _,
+            z_adjust,
             tones,
+            rock_hachures: _,
         } => {
             use rustgis_engine::map::shadow::{SOFT_EDGE_MAX, SOFT_EDGE_MIN, soft_edge};
             let (az, alt, zf, sh, sk, fl) = (*azimuth, *altitude, *z_factor, *shadow, *sky, *fill);
@@ -10220,6 +10584,25 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
             {
                 relief_edit(app, l.id, |p| p["balanced"] = json!(on));
             }
+            let mut scaled = z_adjust.is_some();
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(&mut scaled, tl!("Adjust Z factor to the scale"))
+                    .on_hover_text(tl!(
+                        "The Z factor grows as the map zooms out, so the relief doesn't flatten. Turning it off forgets a power and pixel factor set by a command"
+                    ))
+                    .changed()
+                {
+                    relief_edit(app, l.id, |p| p["zScaling"] = json!(if scaled { "adjusted" } else { "none" }));
+                }
+                let m = app.session.map();
+                let (width, height) = app.session.view_size;
+                let view = rustgis_engine::render::View { width, height, pixels_per_point: 1.0, camera: m.camera, sky: false };
+                if let Some(z) = m.layer(l.id).and_then(|l| rustgis_engine::render::relief_z_factor(m, l, &view)) {
+                    let text = crate::i18n::fmt("× {z} at this scale", &[("z", &format!("{z:.2}"))]);
+                    ui.label(egui::RichText::new(text).size(11.5).color(t.text_dim));
+                }
+            });
             rock_on_slopes(app, ui, l.id, *rock);
             coloured_light(app, ui, l.id, (*sun_color, *shadow_color));
             relief_tones_row(app, ui, l.id, *tones);
@@ -11343,13 +11726,164 @@ pub(crate) mod tests {
     /// fields it changed from the frame's stroke, laid over what was sent before it.
     #[test]
     fn a_strokes_rows_committed_in_one_frame_both_keep_theirs() {
-        let was = LineStroke { width: Some(1.0), arrow: Some(LineArrow::default()), ..LineStroke::default() };
+        use rustgis_engine::map::{LineGradient, Rgba};
+        let gradient = Some(LineGradient { from: Rgba::rgb(255, 0, 0), to: Rgba::new(0, 0, 255, 128) });
+        let was = LineStroke { width: Some(1.0), arrow: Some(LineArrow::default()), gradient, ..LineStroke::default() };
         let wider = LineStroke { width: Some(3.0), ..was };
         let sent = stroke_changes(was, was, wider);
         let curved = LineStroke { arrow: Some(LineArrow { curved: !LineArrow::default().curved, ..LineArrow::default() }), ..was };
         let both = stroke_changes(sent, was, curved);
         assert_eq!(both.width, Some(3.0));
         assert_eq!(both.arrow.map(|a| a.curved), Some(!LineArrow::default().curved));
+        // A gradient, which no row sets, is sent with every other change.
+        assert_eq!(both.gradient, gradient);
+        assert_eq!(stroke_json(&both)["gradient"], json!({"from": "#FF0000FF", "to": "#0000FF80"}));
+    }
+
+    /// The Symbology pane with Rivers active, drawn as `strokes`.
+    fn rivers_strokes_pane(strokes: Value) -> egui_kittest::Harness<'static, RustGisApp> {
+        let mut app = RustGisApp::with_sample();
+        app.session.active_layer = Some(layer(&app, "Rivers"));
+        app.run("layer.lineStrokes", json!({"layer": "Rivers", "strokes": strokes})).unwrap();
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(400.0, 1600.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                symbology(app, ui, &Tokens::light());
+            },
+            app,
+        );
+        h.run_steps(3);
+        h
+    }
+
+    /// **Along the line** turns a stroke's gradient on, from a tint of its colour to that colour,
+    /// and off again with the colour kept; while it is on, the stroke's own colour can't be picked.
+    /// Markers and arrows, which don't take one, have no such row (#2524).
+    #[test]
+    fn the_gradient_row_turns_a_gradient_on_and_off() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        use rustgis_engine::map::Rgba;
+        let stroke = |h: &egui_kittest::Harness<'_, RustGisApp>| h.state().session.map().layer_by_name("Rivers").unwrap().line_strokes[0];
+        let off = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+            h.query_all_by_label("From symbol").filter(|n| n.accesskit_node().is_disabled()).count()
+        };
+        let tints = [("#0064C8", Rgba::rgb(179, 209, 239)), ("#FFFFFF", Rgba::rgb(77, 77, 77)), ("#90CAF9", Rgba::rgb(43, 61, 75))];
+        for (own, tint) in tints {
+            let mut h = rivers_strokes_pane(json!([{"width": 3, "color": own}]));
+            assert_eq!(off(&h), 0);
+            h.get_by_label("Along the line").click();
+            h.run_steps(3);
+            let own = Rgba::from_hex(own).unwrap();
+            assert_eq!(stroke(&h).gradient, Some(LineGradient { from: tint, to: own }));
+            assert_eq!((stroke(&h).color, off(&h)), (Some(own), 1));
+            h.get_by_label("Along the line").click();
+            h.run_steps(3);
+            assert_eq!((stroke(&h).gradient, stroke(&h).color, off(&h)), (None, Some(own), 0));
+        }
+        for drawn in [json!({"markers": {"mark": "circle"}}), json!({"arrow": {}})] {
+            let h = rivers_strokes_pane(json!([drawn]));
+            assert!(h.query_by_label("Along the line").is_none(), "{drawn}");
+        }
+    }
+
+    /// Each end of a gradient has its own colour button, named for it, and a drag in its picker
+    /// changes that end alone, in one Undo step however many colours it passes.
+    #[test]
+    fn a_gradients_ends_are_picked_apart() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        use rustgis_engine::map::Rgba;
+        let was = LineGradient { from: Rgba::rgb(10, 20, 30), to: Rgba::rgb(40, 50, 60) };
+        for end in ["The color where the line starts", "The color where the line ends"] {
+            let mut app = RustGisApp::with_sample();
+            app.run(
+                "layer.lineStrokes",
+                json!({"layer": "Rivers", "strokes": [{"gradient": {"from": was.from.hex(), "to": was.to.hex()}}]}),
+            )
+            .unwrap();
+            let stroke = |app: &RustGisApp| app.session.map().layer_by_name("Rivers").unwrap().line_strokes[0];
+            let mut h = egui_kittest::Harness::builder().with_size(vec2(600.0, 500.0)).build_ui_state(
+                move |ui, app: &mut RustGisApp| {
+                    let set = |app: &mut RustGisApp, st: LineStroke| {
+                        app.run("layer.lineStrokes", json!({"layer": "Rivers", "strokes": [stroke_json(&st)]})).unwrap();
+                    };
+                    let st = stroke(app);
+                    gradient_row(app, ui, st, Rgba::rgb(0, 0, 0), &set);
+                },
+                app,
+            );
+            h.run_steps(3);
+            assert_eq!(stroke(h.state()).gradient, Some(was), "showing the row keeps its colours");
+            h.get_by_label(end).click();
+            h.run_steps(3);
+            let before = h.state().session.undo_depth();
+            let red = h.query_all_by_role(Role::SpinButton).next().unwrap().rect().center();
+            h.hover_at(red);
+            h.run_steps(1);
+            h.drag_at(red);
+            h.run_steps(1);
+            let mut passed = Vec::new();
+            for step in 1..=4 {
+                h.hover_at(red + vec2(20.0 * step as f32, 0.0));
+                h.run_steps(1);
+                passed.push(stroke(h.state()).gradient.unwrap());
+            }
+            h.drop_at(red + vec2(80.0, 0.0));
+            h.run_steps(2);
+            passed.dedup();
+            assert!(passed.len() > 1, "a drag passes several colours: {passed:?}");
+            let now = stroke(h.state()).gradient.unwrap();
+            let (changed, kept) = if end.ends_with("starts") { (now.from, now.to) } else { (now.to, now.from) };
+            let (from, other) = if end.ends_with("starts") { (was.from, was.to) } else { (was.to, was.from) };
+            assert!(changed.r() > from.r() && (changed.g(), changed.b(), kept) == (from.g(), from.b(), other), "{now:?}");
+            assert_eq!(h.state().session.undo_depth(), before + 1);
+            h.state_mut().run("edit.undo", Value::Null).unwrap();
+            assert_eq!(stroke(h.state()).gradient, Some(was));
+        }
+    }
+
+    /// A line's patch (the Layers pane's rows, the Symbology pane's class rows) and the Strokes
+    /// preview fade as the line does on the map: across the whole patch, dashes and round caps
+    /// too, blended as the map blends them where one end is clear, however long the patch. A line of
+    /// an odd width is moved onto the pixels, its caps with it.
+    #[test]
+    fn a_gradient_fades_across_its_patch() {
+        use rustgis_engine::map::Rgba;
+        let g = LineGradient { from: Rgba::rgb(255, 0, 0), to: Rgba::new(0, 0, 255, 0) };
+        for (dash, lines, width, long) in
+            [(None, 1, 4.0, 100.0), (Dash::new(&[20.0, 20.0]), 3, 4.0, 100.0), (None, 1, 3.0, 100.0), (None, 1, 4.0, 2000.0)]
+        {
+            let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(long + 4.0, 14.0));
+            let want = |x: f32| c32(g.from.lerp(g.to, f64::from((x - 2.0) / long)));
+            let line = LineStroke { width: Some(width), gradient: Some(g), ..LineStroke::default() };
+            let y = if width == 3.0 { 7.5 } else { 7.0 };
+            for cap in [LineCap::Butt, LineCap::Round, LineCap::Square] {
+                let strokes = [LineStroke { dash, cap, ..line }];
+                let stack = Stack { strokes: &strokes, ..Stack::default() };
+                let base = Symbol::default_for(GeometryType::Polyline, 0);
+                let mut out = egui::Context::default()
+                    .run_ui(egui::RawInput::default(), |ui| patch_sized(ui.painter(), r, &base, GeometryType::Polyline, None, stack));
+                out.textures_delta.clear();
+                let (mut fades, mut caps) = (0, 0);
+                for c in &out.shapes {
+                    match &c.shape {
+                        egui::Shape::Path(p) => {
+                            let egui::epaint::ColorMode::UV(ink) = &p.stroke.color else { panic!("one colour: {p:?}") };
+                            assert!(p.points.windows(2).all(|w| w[1].x - w[0].x <= 4.0 + 1e-3), "{:?}", p.points);
+                            assert!(p.points.iter().all(|at| ink(r, *at) == want(at.x) && at.y == y), "{:?}", p.points);
+                            fades += 1;
+                        }
+                        egui::Shape::Circle(c) => {
+                            assert_eq!((c.fill, c.center.y), (want(c.center.x), y));
+                            caps += 1;
+                        }
+                        egui::Shape::LineSegment { .. } => panic!("a line in one colour"),
+                        _ => {}
+                    }
+                }
+                assert_eq!((fades, caps), (lines, if cap == LineCap::Round { 2 * lines } else { 0 }), "{dash:?} {cap:?}");
+            }
+        }
     }
 
     /// Rock is stored as opaque RGB: its real picker must not expose an alpha control whose
@@ -12056,6 +12590,7 @@ pub(crate) mod tests {
             fallback: false,
             count: None,
             sized: false,
+            numbers_from: None,
         };
         assert_eq!(size_rows_scale(cities, &[row(10.0, 4.0), row(20.0, 7.0)]), 1.0, "marks that fit as drawn");
         assert_eq!(size_rows_scale(cities, &[row(10.0, 14.0), row(20.0, 28.0)]), 0.5, "the largest marks, not the symbol");
@@ -12318,6 +12853,30 @@ pub(crate) mod tests {
         assert!(slot.is_poisoned());
         assert_eq!(take(&slot), Some(7));
         assert_eq!(take(&slot), None, "taken once");
+    }
+
+    /// Service Area opens with the active points as its facilities. Transit Access, whose optional
+    /// destinations change what it counts, opens without them.
+    #[test]
+    fn service_area_keeps_its_facilities_filled_in() {
+        let mut app = RustGisApp::with_sample();
+        app.session.active_layer = app.session.map().layer_by_name("Cities").map(|l| l.id);
+        let cities = "Cities".to_string();
+        let mut form = GpForm::default();
+        form.open(Some("serviceArea"), &app.session);
+        assert_eq!(form.values.get("facilities"), Some(&cities));
+        form.open(Some("transitAccess"), &app.session);
+        assert_eq!((form.values.get("origins"), form.values.get("destinations")), (Some(&cities), None));
+    }
+
+    #[test]
+    fn transit_picker_captures_the_target_and_filter_together() {
+        let mut app = RustGisApp::with_sample();
+        for (param, ext) in [("streets", "pbf"), ("timetable", "zip"), ("workplaces", "csv"), ("crosswalk", "csv")] {
+            app.services.open_options = Some(Box::new(move |ui| assert_eq!(ui.pending_tool_file, Some(("transitAccess", param)))));
+            app.services.open_async = Some(Box::new(move |purpose| assert_eq!(purpose, format!("{}{ext}", crate::TOOL_FILE_PURPOSE))));
+            super::browse_file(&mut app, "transitAccess", param, "File");
+        }
     }
 
     /// A process plugin's folder and Save As parameters open their pickers; a `save` default
@@ -12863,11 +13422,57 @@ pub(crate) mod tests {
             keep_order: false,
             off: Default::default(),
             other_off: false,
+            heading: None,
         };
         let listed = stroke_classes(&r);
         let refs: Vec<&ClassRef> = listed.iter().map(|(c, ..)| c).collect();
         assert_eq!(refs, [&ClassRef::Value("road".into()), &ClassRef::Value("rail".into()), &ClassRef::Other]);
         assert_eq!(listed.first().map(|(.., s)| s.stroke_width), Some(1.0));
+    }
+
+    /// A heading set by hand (#2549) stands over the classes in the Layers pane, in place of the
+    /// expression, cut short, or of the field's name; null brings them back. A long one is cut at the
+    /// pane's edge.
+    #[test]
+    fn the_layers_pane_shows_the_heading_over_the_classes() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::with_sample();
+        let by = "CASE WHEN pop_max >= 10000000 THEN 'mega' WHEN pop_max >= 5000000 THEN 'large' ELSE 'city' END";
+        app.run("layer.symbology", json!({"layer": "Cities", "type": "unique", "expression": by})).unwrap();
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(300.0, 900.0)).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                contents(app, ui, &Tokens::light());
+            },
+            app,
+        );
+        let set = |h: &mut egui_kittest::Harness<'static, RustGisApp>, params: Value| {
+            let mut p = json!({"layer": "Cities", "type": "unique"});
+            p.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
+            h.state_mut().run("layer.symbology", p).unwrap();
+            h.run_steps(3);
+        };
+        h.run_steps(3);
+        let cut = format!("{}…", by.chars().take(60).collect::<String>());
+        assert!(h.query_by_label(&cut).is_some());
+        set(&mut h, json!({"heading": "Cities by size"}));
+        assert!(h.query_by_label("Cities by size").is_some() && h.query_by_label(&cut).is_none());
+        assert!(h.query_by_label("mega").is_some(), "over the same classes");
+        set(&mut h, json!({"heading": null}));
+        assert!(h.query_by_label("Cities by size").is_none() && h.query_by_label(&cut).is_some());
+        set(&mut h, json!({"field": "name", "heading": "Places"}));
+        assert!(h.query_by_label("Places").is_some() && h.query_by_label("name").is_none());
+        set(&mut h, json!({"heading": ""}));
+        assert!(h.query_by_label("Places").is_none() && h.query_by_label("name").is_some());
+        let long = "wide ".repeat(40);
+        set(&mut h, json!({"heading": long}));
+        let shown = h.get_by_label(long.trim()).rect();
+        assert!(shown.max.x <= 300.0 && shown.height() < 20.0, "{shown:?}");
     }
 
     /// A heat-mapped layer's row lists its ramp's colour bar, not its symbol (#5082): High and Low,
@@ -13417,6 +14022,120 @@ pub(crate) mod tests {
         assert!(h.query_by_role(Role::Slider).is_none(), "a group command closes its menu");
     }
 
+    /// A layer's menu has a Transparency slider that, like a group's, keeps the menu open on the track and the number, and one
+    /// change is one Undo step (#6097).
+    #[test]
+    fn layer_menu_transparency_stays_open_and_is_one_undo_step() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let app = RustGisApp::with_sample();
+        let layer = app.session.map().layers.iter().find(|l| l.name == "Rivers").unwrap().id;
+        let mut h = menu_controls_harness(app);
+        h.get_by_label("Rivers").click_secondary();
+        h.run_steps(3);
+        let transparency = |h: &egui_kittest::Harness<'_, RustGisApp>| h.state().session.map().layer(layer).unwrap().transparency;
+        assert_eq!(transparency(&h), 0.0);
+        let depth = h.state().session.undo_depth();
+        let track = h.get_by_role(Role::Slider).rect().center();
+        menu_controls_click(&mut h, track);
+        h.run_steps(2);
+        assert!(h.query_by_label("Zoom To Layer").is_some(), "clicking the transparency track keeps the layer menu open");
+        let before = transparency(&h);
+        assert!(before > 0.0 && before < 100.0, "the track click changes transparency: {before}");
+        assert_eq!(h.state().session.undo_depth(), depth + 1, "one change, one Undo step");
+        // Letting go where it already was changes nothing, so it is no Undo step.
+        menu_controls_click(&mut h, track);
+        h.run_steps(2);
+        assert_eq!(transparency(&h), before);
+        assert_eq!(h.state().session.undo_depth(), depth + 1, "letting go where it already was adds no Undo step");
+        let number = h.get_by_role(Role::SpinButton).rect().center();
+        menu_controls_click(&mut h, number);
+        h.run_steps(2);
+        assert!(h.query_by_label("Zoom To Layer").is_some(), "clicking the transparency number keeps the layer menu open");
+        h.event(egui::Event::Text("25".into()));
+        h.run();
+        assert_eq!(transparency(&h), before, "typing alone changes nothing");
+        h.key_press(egui::Key::Enter);
+        h.run_steps(2);
+        assert_eq!(transparency(&h), 25.0);
+        assert!(h.query_by_label("Zoom To Layer").is_some(), "Enter commits without closing the layer menu");
+        assert_eq!(h.state().session.undo_depth(), depth + 2);
+        h.state_mut().run("edit.undo", Value::Null).unwrap();
+        assert_eq!(transparency(&h), before, "Undo takes the typed value back");
+    }
+
+    /// Dragging the Transparency number box in a layer's menu keeps the dragged value on release and commits one Undo step (#6097).
+    #[test]
+    fn layer_menu_transparency_number_box_drag_commits_once() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let app = RustGisApp::with_sample();
+        let layer = app.session.map().layers.iter().find(|l| l.name == "Rivers").unwrap().id;
+        let mut h = menu_controls_harness(app);
+        h.get_by_label("Rivers").click_secondary();
+        h.run_steps(3);
+        let transparency = |h: &egui_kittest::Harness<'_, RustGisApp>| h.state().session.map().layer(layer).unwrap().transparency;
+        let depth = h.state().session.undo_depth();
+        let start = h.get_by_role(Role::SpinButton).rect().center();
+        let mid = pos2(start.x + 25.0, start.y);
+        let end = pos2(start.x + 50.0, start.y);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        h.event(egui::Event::PointerMoved(start));
+        h.run();
+        h.event(button(start, true));
+        h.run();
+        h.event(egui::Event::PointerMoved(mid));
+        h.run();
+        h.event(egui::Event::PointerMoved(end));
+        h.run();
+        assert_eq!(transparency(&h), 0.0, "nothing commits while dragging the number box");
+        h.event(button(end, false));
+        h.run_steps(2);
+        assert!(h.query_by_label("Zoom To Layer").is_some(), "dragging the number box keeps the layer menu open");
+        assert!(transparency(&h) > 0.0, "releasing the number box drag commits the dragged value: {}", transparency(&h));
+        assert_eq!(h.state().session.undo_depth(), depth + 1, "one drag, one Undo step");
+    }
+
+    /// A fractional stored transparency is preserved when opening the menu and when focusing and leaving the number box untyped (#6097).
+    #[test]
+    fn layer_menu_transparency_fractional_preserved_on_open_and_untyped_blur() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::with_sample();
+        let layer = app.session.map().layers.iter().find(|l| l.name == "Rivers").unwrap().id;
+        app.run("layer.transparency", json!({"layer": layer, "value": 25.5})).unwrap();
+        let mut h = menu_controls_harness(app);
+        let transparency = |h: &egui_kittest::Harness<'_, RustGisApp>| h.state().session.map().layer(layer).unwrap().transparency;
+        let depth = h.state().session.undo_depth();
+        h.get_by_label("Rivers").click_secondary();
+        h.run_steps(3);
+        assert!(h.query_by_label("Zoom To Layer").is_some(), "layer menu is open");
+        assert_eq!(transparency(&h), 25.5, "opening the menu preserves fractional transparency");
+        assert_eq!(h.state().session.undo_depth(), depth, "opening the menu adds no Undo step");
+        // Click into the number box and leave it with Enter without typing anything.
+        let number = h.get_by_role(Role::SpinButton).rect().center();
+        menu_controls_click(&mut h, number);
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(2);
+        assert_eq!(transparency(&h), 25.5, "leaving the box untyped preserves fractional transparency");
+        assert_eq!(h.state().session.undo_depth(), depth, "leaving the box untyped adds no Undo step");
+        // Explicitly typing the rounded value does commit it.
+        menu_controls_click(&mut h, number);
+        h.run_steps(2);
+        h.event(egui::Event::Text("26".into()));
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run_steps(2);
+        assert_eq!(transparency(&h), 26.0, "explicitly typing commits the value");
+        assert_eq!(h.state().session.undo_depth(), depth + 1, "explicit edit adds one Undo step");
+    }
+
     /// Tile opacity and both zoom-range numbers can be edited without dismissing the menu (#5260).
     #[test]
     fn tile_menu_controls_stay_open() {
@@ -13621,6 +14340,209 @@ pub(crate) mod tests {
         h.run_steps(4);
         assert!(h.query_by_label("Hide legend and source layers").is_some());
         assert!(h.query_by_role_and_label(egui::Role::CheckBox, "roads").is_some());
+
+        // The archive menu opens Format. Point size is a diameter; the style saves
+        // radius. Neither the road rules nor the archive's visibility are lost.
+        use egui::accesskit::{Action, ActionData, ActionRequest, Role};
+        h.get_by_label("town").click_secondary();
+        h.run_steps(3);
+        h.get_by_label("Format source layers…").click();
+        h.run_steps(4);
+        let (node, tree) = h.get_by_role_and_label(Role::SpinButton, "Point size").accesskit_node().locate();
+        h.event(egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::SetValue,
+            target_tree: tree,
+            target_node: node,
+            data: Some(ActionData::NumericValue(18.0)),
+        }));
+        h.run_steps(3);
+        let tile = &h.state().session.map().tiles[0];
+        let rules: Vec<Value> = serde_json::from_str(&tile.style_layers).unwrap();
+        let radius = |id: &str| rules.iter().find(|r| r["id"] == id).unwrap()["paint"]["circle-radius"].as_f64().unwrap();
+        assert_eq!((radius("water-point"), radius("roads-point")), (9.0, 3.0));
+        assert!(tile.hidden_layers.is_empty());
+        h.get_by_role_and_label(Role::Image, "Legend: water");
+        h.get_by_label("Attribute filter").click();
+        h.run_steps(5);
+        for (label, text) in [("Attribute name", "class"), ("Compare with", "lake")] {
+            h.get_by_role_and_label(Role::TextInput, label).focus();
+            h.run_steps(2);
+            h.get_by_role_and_label(Role::TextInput, label).type_text(text);
+            h.run_steps(2);
+        }
+        h.get_by_label("Apply filter").click();
+        h.run_steps(4);
+        let applied: Vec<Value> = serde_json::from_str(&h.state().session.map().tiles[0].style_layers).unwrap();
+        for (rule, original) in applied.iter().zip(&rules) {
+            if original["source-layer"] == "water" {
+                assert_eq!(rule["filter"], json!(["all", ["has", "class"], ["==", "class", "lake"], original["filter"]]));
+            } else {
+                assert_eq!(rule, original);
+            }
+        }
+        h.get_by_role_and_label(Role::Image, "Legend: water\nAttribute filter applied");
+        h.get_by_label("Clear filter").click();
+        h.run_steps(4);
+        assert_eq!(serde_json::from_str::<Vec<Value>>(&h.state().session.map().tiles[0].style_layers).unwrap(), rules);
+        h.get_by_label("Attribute filter").click();
+        h.run_steps(5);
+        h.get_by_label("Reset archive style").click();
+        h.run_steps(3);
+        assert!(h.state().session.map().tiles[0].style_layers.is_empty());
+
+        // Drawing the pane must not clamp a wide stroke, replace expressions,
+        // or put another edit on top of the command (including after Undo).
+        let initial = json!([{"id":"shore","type":"line","source-layer":"water","paint":{
+            "line-width":600,"line-opacity":["get","visibility"],"line-color":["get","colour"]
+        }}]);
+        h.state_mut().run("map.setTiles", json!({"index":0,"styleLayers":initial})).unwrap();
+        h.run_steps(4);
+        let style = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+            serde_json::from_str::<Value>(&h.state().session.map().tiles[0].style_layers).unwrap()
+        };
+        h.get_by_role_and_label(Role::SpinButton, "Width").click();
+        h.run_steps(3);
+        h.get_by_label("Lines and outlines").click();
+        h.run_steps(3);
+        assert_eq!(style(&h), initial);
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        h.run_steps(3);
+        assert!(h.state().session.map().tiles[0].style_layers.is_empty());
+        h.state_mut().run("edit.redo", json!({})).unwrap();
+        h.run_steps(3);
+        assert_eq!(style(&h), initial);
+        for _ in 0..2 {
+            h.query_all_by_label("Use value").next().unwrap().click();
+            h.run_steps(3);
+        }
+        let fixed = style(&h);
+        assert_eq!(fixed[0]["paint"]["line-opacity"], 1.0);
+        assert_eq!(fixed[0]["paint"]["line-color"], "#000000");
+        assert_eq!(fixed[0]["paint"]["line-width"], 600);
+
+        // A click can commit a typed width in the very frame the button acts.
+        // Changes combine in one edit, except Reset which discards the whole style.
+        let varying = json!([{"type":"line","source-layer":"water","paint":{"line-width":1,"line-opacity":["get","visibility"]}}]);
+        h.state_mut().run("map.setTiles", json!({"index":0,"styleLayers":varying})).unwrap();
+        h.run_steps(4);
+        for button in ["Use value", "Add points", "Reset archive style"] {
+            h.get_by_role_and_label(Role::SpinButton, "Width").click();
+            h.run_steps(2);
+            let all = egui::Modifiers { command: true, ctrl: true, ..egui::Modifiers::NONE };
+            h.event(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: all });
+            h.event(egui::Event::Text("7".into()));
+            h.run_steps(2);
+            assert_eq!(style(&h), varying);
+            let pos = h.get_by_label(button).rect().center();
+            // Raw input, since Harness::event runs a separate frame per event.
+            let click = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            h.input_mut().events.extend([egui::Event::PointerMoved(pos), click(true), click(false)]);
+            h.run_steps(3);
+            match button {
+                "Use value" => assert_eq!(style(&h)[0]["paint"], json!({"line-width":7.0,"line-opacity":1.0})),
+                "Add points" => {
+                    let both = style(&h);
+                    assert_eq!(both[0]["paint"]["line-width"], 7.0);
+                    assert_eq!(both[1]["type"], "circle");
+                }
+                _ => assert!(h.state().session.map().tiles[0].style_layers.is_empty()),
+            }
+            h.state_mut().run("edit.undo", json!({})).unwrap();
+            h.run_steps(3);
+            assert_eq!(style(&h), varying);
+        }
+
+        // A text row and a tile layer can both stay selected. The last choice
+        // wins, including Edit Text on a row that was already selected.
+        let added = h.state_mut().run("graphics.add", json!({"shape":"text","points":[[10,50]],"text":"Harbour"})).unwrap();
+        let (layer, row) = (added["layer"].as_u64().unwrap() as u32, added["row"].as_u64().unwrap() as usize);
+        h.state_mut().run("map.selectTiles", json!({"index":0})).unwrap();
+        h.state_mut().run("select.rows", json!({"layer":layer,"rows":[row]})).unwrap();
+        h.run_steps(4);
+        assert!(h.query_by_role_and_label(Role::CheckBox, "Bold").is_some());
+        h.get_by_label("town").click();
+        h.run_steps(4);
+        assert!(h.query_by_label("Reset archive style").is_some());
+        crate::graphicformat::edit(h.state_mut(), layer, row).unwrap();
+        h.run_steps(4);
+        assert!(h.query_by_role_and_label(Role::CheckBox, "Bold").is_some());
+        // Picked by a script's step instead of the active layer, the archive is shown too.
+        h.state_mut().run("layer.select", json!({"layer":"Cities"})).unwrap();
+        h.run_steps(4);
+        assert!(h.query_by_role_and_label(Role::CheckBox, "Bold").is_some());
+        h.state_mut().run("script.run", json!({"script":"map.selectTiles {\"index\":0}"})).unwrap();
+        h.run_steps(4);
+        assert!(h.query_by_label("Reset archive style").is_some());
+
+        // Focusing and leaving a field without typing isn't a style edit, even
+        // when the displayed percentage has fewer decimals than the stored value.
+        let precise = json!([{"type":"circle","source-layer":"water","paint":{"circle-radius":9.061728,"circle-opacity":0.29123456789}}]);
+        h.state_mut().run("map.setTiles", json!({"index":0,"styleLayers":precise})).unwrap();
+        h.run_steps(4);
+        for field in ["Point size", "Opacity"] {
+            h.get_by_role_and_label(Role::SpinButton, field).click();
+            h.run_steps(3);
+            h.get_by_label("Points").click();
+            h.run_steps(3);
+            assert_eq!(style(&h), precise);
+        }
+
+        // Points added have no stroke colour: said, and the one shown can be set.
+        let points = json!([{"id":"shape-0","type":"circle","source-layer":"water"}]);
+        h.state_mut().run("map.setTiles", json!({"index":0,"styleLayers":points})).unwrap();
+        h.run_steps(4);
+        assert!(h.query_by_label("None").is_some());
+        h.get_by_label("Use value").click();
+        h.run_steps(3);
+        assert_eq!(style(&h)[0]["paint"], json!({"circle-stroke-color":"#000000"}));
+
+        // The pane's own edit keeps the box it was made in; a drag held as another style comes
+        // in isn't saved in that style.
+        let boxed = |h: &egui_kittest::Harness<'_, RustGisApp>, name: &str| {
+            h.get_by_role_and_label(Role::SpinButton, name).accesskit_node().locate()
+        };
+        let line = |id: &str| json!([{"id":id,"type":"line","source-layer":"water","paint":{"line-width":1}}]);
+        h.state_mut().run("map.setTiles", json!({"index":0,"styleLayers":line("a")})).unwrap();
+        h.run_steps(4);
+        let before = boxed(&h, "Width");
+        let drag = |h: &mut egui_kittest::Harness<'_, RustGisApp>, pressed: bool, at: egui::Pos2| {
+            h.event(egui::Event::PointerMoved(at));
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+            h.run_steps(2);
+        };
+        let at = h.get_by_role_and_label(Role::SpinButton, "Width").rect().center();
+        drag(&mut h, true, at);
+        h.event(egui::Event::PointerMoved(at + vec2(40.0, 0.0)));
+        h.run_steps(2);
+        drag(&mut h, false, at + vec2(40.0, 0.0));
+        assert!(style(&h)[0]["paint"]["line-width"].as_f64().unwrap() > 1.0, "{}", style(&h));
+        assert_eq!(boxed(&h, "Width"), before);
+        h.state_mut().run("map.setTiles", json!({"index":0,"styleLayers":line("a")})).unwrap();
+        h.run_steps(4);
+        drag(&mut h, true, at);
+        h.event(egui::Event::PointerMoved(at + vec2(40.0, 0.0)));
+        h.run_steps(2);
+        h.state_mut().run("map.setTiles", json!({"index":0,"styleLayers":line("b")})).unwrap();
+        h.run_steps(2);
+        h.event(egui::Event::PointerMoved(at + vec2(44.0, 0.0)));
+        h.run_steps(2);
+        drag(&mut h, false, at + vec2(44.0, 0.0));
+        assert_eq!(style(&h), line("b"));
+
+        // An edit past the size a project keeps is refused, and said.
+        let big = json!([line("a")[0], {"id":"x".repeat(65_430),"type":"symbol"}]);
+        h.state_mut().run("map.setTiles", json!({"index":0,"styleLayers":big})).unwrap();
+        h.run_steps(4);
+        let mark = h.state().session.notice_mark();
+        h.get_by_label("Add fill").click();
+        h.run_steps(3);
+        assert_eq!(style(&h), big);
+        assert!(h.state().session.notices_since(mark).iter().any(|n| n.error && n.text.contains("64 KB")));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -13954,6 +14876,15 @@ pub(crate) mod tests {
         assert_eq!(q, "ci");
         assert!(filter_shows(&q, "Cities") && !filter_shows(&q, "Countries"));
         assert!(filter_shows(&filter_query("   "), "Anything"), "an empty filter shows everything");
+        // Accents, composed or typed apart, don't matter either way round.
+        for typed in ["arbol", "Árbol", "A\u{301}rbol"] {
+            assert!(filter_shows(&filter_query(typed), "\u{c1}rboles") && filter_shows(&filter_query(typed), "A\u{301}rboles"), "{typed}");
+        }
+        let accent = filter_query("\u{301}");
+        assert!(filter_shows(&accent, "A\u{301}rboles") && !filter_shows(&accent, "Arboles"), "an accent alone matches as typed");
+        assert!(!filter_shows(&accent, "Cities"), "an accent alone isn't an empty filter");
+        // A voiced kana stays itself, typed apart too, as in the table's filter.
+        assert!(!filter_shows(&filter_query("\u{304b}"), "\u{304b}\u{3099}"), "a voiced kana isn't the plain one");
     }
 
     /// The active layer follows the Layers filter (#300): a layer it hides stops being active and
@@ -14612,6 +15543,86 @@ pub(crate) mod tests {
         assert_eq!(classes.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["high", "low"], "the rows the query keeps");
         assert_eq!(h.state().session.undo_depth(), steps + 1);
         assert!(h.query_all_by_role(Role::ComboBox).any(|n| n.value().as_deref() == Some("(expression)")));
+    }
+
+    /// The Heading box under the Expression box (#2549) sets what heads the classes in the Layers
+    /// pane, each change one undo step that leaves the classes alone; Escape drops what was typed,
+    /// and clearing it removes the heading.
+    #[test]
+    fn the_heading_box_heads_the_classes_and_leaves_them_as_they_are() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let mut h = symbology_retry_harness();
+        let id = layer(h.state(), "retry");
+        h.state_mut().run("layer.symbology", json!({"type": "unique", "expression": "if(c_valid > 15, 'high', 'low')"})).unwrap();
+        // A class the rows don't give, as an expression reading the map's scale can have.
+        if let Some(l) = h.state_mut().session.map_mut().layer_mut(id)
+            && let Renderer::Unique { classes, .. } = &mut l.renderer
+        {
+            let symbol = classes[0].1;
+            classes.push(("near".into(), symbol));
+        }
+        h.run_steps(3);
+        let renderer = |h: &egui_kittest::Harness<'static, RustGisApp>| h.state().session.map().layer(id).unwrap().renderer.clone();
+        let (before, steps) = (renderer(&h), h.state().session.undo_depth());
+        let write = |h: &mut egui_kittest::Harness<'static, RustGisApp>, text: &str| {
+            h.get_by_role_and_label(Role::TextInput, "Heading").focus();
+            h.run();
+            h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+            h.key_press(egui::Key::Backspace);
+            h.run();
+            if !text.is_empty() {
+                h.get_by_role_and_label(Role::TextInput, "Heading").type_text(text);
+                h.run();
+            }
+        };
+        let enter = |h: &mut egui_kittest::Harness<'static, RustGisApp>, text: &str, key: egui::Key| {
+            write(h, text);
+            h.key_press(key);
+            h.run_steps(3);
+        };
+        let press = |h: &mut egui_kittest::Harness<'static, RustGisApp>, pos: egui::Pos2| {
+            for pressed in [true, false] {
+                h.event(egui::Event::PointerMoved(pos));
+                h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+                h.run_steps(2);
+            }
+            h.run_steps(3);
+        };
+        let top = |h: &egui_kittest::Harness<'static, RustGisApp>, label| h.get_by_role_and_label(Role::TextInput, label).rect().min.y;
+        assert!(top(&h, "Heading") > top(&h, "Expression"));
+        enter(&mut h, "Dropped", egui::Key::Escape);
+        assert_eq!((renderer(&h), h.state().session.undo_depth()), (before.clone(), steps), "Escape");
+        enter(&mut h, "Height", egui::Key::Enter);
+        assert_eq!((renderer(&h).heading(), h.state().session.undo_depth()), (Some("Height"), steps + 1));
+        assert!(h.query_by_role_and_label(Role::Label, "Height").is_some(), "in the Layers pane");
+        enter(&mut h, "Height", egui::Key::Enter);
+        assert_eq!(h.state().session.undo_depth(), steps + 1, "typed again as it was");
+        enter(&mut h, "", egui::Key::Enter);
+        assert_eq!((renderer(&h), h.state().session.undo_depth()), (before, steps + 2), "cleared");
+        // Leaving for a box drawn before it applies it too.
+        write(&mut h, "By height");
+        h.get_by_role_and_label(Role::TextInput, "Expression").focus();
+        h.run_steps(4);
+        assert_eq!((renderer(&h).heading(), h.state().session.undo_depth()), (Some("By height"), steps + 3));
+        // So does a press elsewhere in the pane, and one on another layer, for the layer it was typed for.
+        write(&mut h, "Sizes");
+        let beside = h.get_by_role_and_label(Role::TextInput, "Heading").rect().left_center() - vec2(12.0, 0.0);
+        press(&mut h, beside);
+        assert_eq!((renderer(&h).heading(), h.state().session.undo_depth()), (Some("Sizes"), steps + 4));
+        let text = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"k":"a"},"geometry":{"type":"Point","coordinates":[14,47]}}]}"#;
+        h.state_mut().run("layer.addDataText", json!({"fileName": "second.geojson", "text": text})).unwrap();
+        h.state_mut().run("layer.symbology", json!({"layer": "second", "type": "unique", "field": "k"})).unwrap();
+        h.state_mut().run("layer.select", json!({"layer": "retry"})).unwrap();
+        h.run_steps(4);
+        let steps = h.state().session.undo_depth();
+        write(&mut h, "Heights");
+        let row = h.query_all_by_label("second").map(|n| n.rect()).find(|r| r.max.x < 400.0).unwrap().center();
+        press(&mut h, row);
+        let second = layer(h.state(), "second");
+        assert_eq!(h.state().session.selected_layers(), [second], "the press picked the other layer");
+        assert_eq!((renderer(&h).heading(), h.state().session.undo_depth()), (Some("Heights"), steps + 1));
+        assert_eq!(h.state().session.map().layer(second).unwrap().renderer.heading(), None);
     }
 
     /// Choosing Unique Values shows its Expression box at once, under the field still to apply
@@ -15977,6 +16988,67 @@ pub(crate) mod tests {
         let top = |h: &egui_kittest::Harness<'_, RustGisApp>, label: &str| h.get_by_role_and_label(Role::SpinButton, label).rect().min.y;
         let (detail, size, generalise) = (top(&h, "Flat-area detail"), top(&h, "Flat-area size"), top(&h, "Generalise"));
         assert!(detail < size && size < generalise, "{detail} {size} {generalise}");
+    }
+
+    /// The check box adjusts the Z factor to the scale and back, and the factor of the view shows
+    /// beside it, more the further out (#5183).
+    #[test]
+    fn the_relief_pane_adjusts_the_z_factor_to_the_scale() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let mut app = RustGisApp::with_sample();
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.5, pixel_height: -0.5 };
+        let r = Raster::new("dem", 2, 2, vec![vec![0.0, 1.0, 2.0, 3.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let id = app.session.map_mut().add_raster("dem", rustgis_engine::map::RasterLayer::from_path(r, "dem.tif"));
+        app.session.active_layer = Some(id);
+        app.run("raster.symbology", json!({"layer": id, "type": "shadedRelief", "zFactor": 2})).unwrap();
+        app.session.map_mut().camera.center = rustgis_engine::data::Coord::new(0.0, 0.0);
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(420.0, 1400.0)).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                let layer = app.session.map().layer(id).unwrap().clone();
+                egui::ScrollArea::vertical().show(ui, |ui| raster_symbology(app, ui, &layer, &Tokens::light()));
+            },
+            app,
+        );
+        h.run_steps(3);
+        let shown = |h: &egui_kittest::Harness<'_, RustGisApp>| -> Option<f64> {
+            let at = h.query_by_label_contains("at this scale")?;
+            at.accesskit_node()
+                .value()
+                .or_else(|| at.accesskit_node().label())?
+                .trim_start_matches('×')
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok()
+        };
+        assert_eq!(shown(&h), None);
+        h.get_by_label("Adjust Z factor to the scale").click();
+        h.run_steps(3);
+        let mut z = Vec::new();
+        for res in [100_000.0, 200_000.0] {
+            h.state_mut().session.map_mut().camera.res = res;
+            h.run_steps(2);
+            z.push(shown(&h).expect("the factor of the view"));
+        }
+        assert!(z[0] > 2.0 && z[1] > z[0], "{z:?}");
+        // A tilted view is lit as its flat one is.
+        h.state_mut().session.map_mut().camera.pitch = 50.0;
+        h.run_steps(2);
+        assert_eq!(shown(&h), z.last().copied());
+        h.get_by_label("Adjust Z factor to the scale").click();
+        h.run_steps(3);
+        assert_eq!(shown(&h), None);
+        assert!(
+            h.state_mut().run("raster.symbology", json!({"layer": id, "type": "shadedRelief", "zPower": 1})).is_err(),
+            "a power is refused once it is off"
+        );
     }
 
     /// A value applied in the same frame as a Shaded Relief check box is clicked (a typed value

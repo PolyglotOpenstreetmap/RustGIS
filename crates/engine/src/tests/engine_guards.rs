@@ -537,7 +537,7 @@ fn peer_scope_refuses_files_and_open_text_skips_restore_for_non_user_and_templat
 }
 
 /// Fix 5: Non-user scopes (Agent, Plugin) cannot consume internal `"ran"` handoffs from
-/// `s.downloaded`, `s.trend_results`, or `s.sql_results`, leaving pending entries intact.
+/// `s.work.downloaded`, `s.work.trend_results`, or `s.work.sql_results`, leaving pending entries intact.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn non_user_scopes_cannot_consume_internal_ran_handoffs() {
@@ -549,12 +549,12 @@ fn non_user_scopes_cannot_consume_internal_ran_handoffs() {
     let geojson = br##"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[0,0]},"properties":{"color":"#ff0000"}}]}"##.to_vec();
     let emb_id = 9101u64;
     let zarr_id = 9102u64;
-    s.downloaded.push((emb_id, geojson.into()));
-    s.downloaded.push((zarr_id, vec![1, 2, 3, 4].into()));
+    s.work.downloaded.push((emb_id, geojson.into()));
+    s.work.downloaded.push((zarr_id, vec![1, 2, 3, 4].into()));
     let trend_id = crate::cmd::cube::land(&mut s, Vec::new(), 4);
     let sql_id = 9103u64;
     let sql_out = rustgis_data::source::duckdb::Output::default();
-    s.sql_results.push((sql_id, "SELECT 1".into(), None, sql_out));
+    s.work.sql_results.push((sql_id, "SELECT 1".into(), None, sql_out));
 
     let agent = agent_scope(AgentAccess::Allow, "ran-agent");
 
@@ -564,7 +564,7 @@ fn non_user_scopes_cannot_consume_internal_ran_handoffs() {
     assert!(err.contains("reserved for the app"), "embeddings.add agent: {err}");
     let err = forward(&mut s, plug_id, "embeddings.add", emb_p).unwrap_err();
     assert!(err.contains("reserved for the app"), "embeddings.add plugin: {err}");
-    assert!(s.downloaded.iter().any(|(d, _)| *d == emb_id), "embeddings downloaded entry must remain intact");
+    assert!(s.work.downloaded.iter().any(|(d, _)| *d == emb_id), "embeddings downloaded entry must remain intact");
 
     // layer.addZarr with "ran"
     let zarr_p = json!({"path": temp_path("store.zarr"), "ran": zarr_id});
@@ -572,7 +572,7 @@ fn non_user_scopes_cannot_consume_internal_ran_handoffs() {
     assert!(err.contains("reserved for the app"), "layer.addZarr agent: {err}");
     let err = forward(&mut s, plug_id, "layer.addZarr", zarr_p).unwrap_err();
     assert!(err.contains("reserved for the app"), "layer.addZarr plugin: {err}");
-    assert!(s.downloaded.iter().any(|(d, _)| *d == zarr_id), "zarr downloaded entry must remain intact");
+    assert!(s.work.downloaded.iter().any(|(d, _)| *d == zarr_id), "zarr downloaded entry must remain intact");
 
     // cube.trend with "ran"
     let trend_p = json!({"ran": trend_id});
@@ -580,7 +580,7 @@ fn non_user_scopes_cannot_consume_internal_ran_handoffs() {
     assert!(err.contains("reserved for the app"), "cube.trend agent: {err}");
     let err = forward(&mut s, plug_id, "cube.trend", trend_p).unwrap_err();
     assert!(err.contains("reserved for the app"), "cube.trend plugin: {err}");
-    assert!(s.trend_results.iter().any(|(k, ..)| *k == trend_id), "trend_results entry must remain intact");
+    assert!(s.work.trend_results.iter().any(|(k, ..)| *k == trend_id), "trend_results entry must remain intact");
 
     // cube.reduce with "ran" (a summary the web app read, #3883)
     let reduce_id = crate::cmd::cube::land_for(&mut s, "cube.reduce", Vec::new(), 4);
@@ -589,7 +589,7 @@ fn non_user_scopes_cannot_consume_internal_ran_handoffs() {
     assert!(err.contains("reserved for the app"), "cube.reduce agent: {err}");
     let err = forward(&mut s, plug_id, "cube.reduce", reduce_p).unwrap_err();
     assert!(err.contains("reserved for the app"), "cube.reduce plugin: {err}");
-    assert!(s.trend_results.iter().any(|(k, ..)| *k == reduce_id), "the summary's entry must remain intact");
+    assert!(s.work.trend_results.iter().any(|(k, ..)| *k == reduce_id), "the summary's entry must remain intact");
 
     // layer.addSql with "ran"
     let sql_p = json!({"sql": "SELECT 1", "ran": sql_id});
@@ -598,7 +598,7 @@ fn non_user_scopes_cannot_consume_internal_ran_handoffs() {
     // A plugin is refused SQL before the handoff is looked at.
     let err = forward(&mut s, plug_id, "layer.addSql", sql_p).unwrap_err();
     assert!(err.contains("plugins can't access databases or run SQL"), "layer.addSql plugin: {err}");
-    assert!(s.sql_results.iter().any(|(k, ..)| *k == sql_id), "sql_results entry must remain intact");
+    assert!(s.work.sql_results.iter().any(|(k, ..)| *k == sql_id), "sql_results entry must remain intact");
 
     rustgis_plugins::unload(plug_id);
 }
@@ -678,6 +678,39 @@ fn web_map_and_locator_notify_when_feature_limit_is_reached() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A notebook and a presentation saved on their own list what an older reader would lose, and
+/// nothing when there is nothing (#2008).
+#[test]
+fn saved_notebooks_and_presentations_list_what_they_require() {
+    let mut s = Session::new(Project::default());
+    let file = |s: &mut Session, kind: &str| -> Value {
+        serde_json::from_slice(&crate::cmd::items::item_bytes(s, kind, &json!({})).unwrap().1).unwrap()
+    };
+    s.run("notebook.new", &json!({"name": "N"})).unwrap();
+    s.run("presentation.new", &json!({"name": "P", "title": "Plain"})).unwrap();
+    for kind in ["notebook", "presentation"] {
+        let plain = file(&mut s, kind);
+        assert!(plain.get("requires").is_none() && plain.get("format").is_none(), "{plain}");
+    }
+    s.project.notebooks[0].cells.push(crate::cmd::notebook::Cell {
+        kind: crate::cmd::notebook::CellKind::Code,
+        source: r#"layout.update {"id": 1, "text": "{count:Cities}"}"#.into(),
+        output: None,
+        error: false,
+        jupyter: None,
+        ran: None,
+    });
+    let map = s.map().name.clone();
+    s.project.presentations[0].pages[0].title = "{count:Cities}".into();
+    s.project.presentations[0].pages[0].kind =
+        rustgis_map::presentation::PageKind::Map { map, center: rustgis_geom::Coord { x: 0.0, y: 0.0 }, width_m: 1e6 };
+    for (kind, open) in [("notebook", "notebook.open"), ("presentation", "presentation.import")] {
+        let saved = file(&mut s, kind);
+        assert_eq!(saved["requires"], json!(["layout-text-statistics"]), "{kind}");
+        s.run(open, &json!({"text": saved.to_string()})).unwrap();
+    }
+}
+
 /// Fix 7: All five document readers refuse future `format` / unknown `requires`, and
 /// `notebook.open` refuses future Jupyter `nbformat` major versions.
 #[test]
@@ -703,6 +736,32 @@ fn future_format_and_nbformat_files_are_refused() {
             err.contains("newer RustGIS") || err.contains("future-feature"),
             "dl.import should refuse future format/requires, got: {err}"
         );
+    }
+
+    // So do a colour ramp file and a locator, and a deep learning package by its own version.
+    let dir = std::env::temp_dir().join(format!("rustgis-newer-files-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("newer.rgisloc").display().to_string();
+    for payload in [&future_format, &future_requires] {
+        std::fs::write(&path, payload).unwrap();
+        for (cmd, p) in [("ramp.add", json!({"text": payload})), ("locator.find", json!({"locator": path, "text": "a"}))] {
+            let err = s.run(cmd, &p).unwrap_err();
+            assert!(err.contains("newer RustGIS") || err.contains("future-feature"), "{cmd}: {err}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let package = |about: Value| {
+        let entries = [("model.json".into(), b"{}".to_vec()), ("package.json".into(), about.to_string().into_bytes())];
+        json!({"data": base64::engine::general_purpose::STANDARD.encode(rustgis_data::zip::write(&entries).unwrap())})
+    };
+    for version in [json!(2), json!("2"), json!(1.5)] {
+        let err = s.run("dl.import", &package(json!({"version": version}))).unwrap_err();
+        assert!(err.contains(&format!("has version {version}")), "{err}");
+    }
+    // The version written, and none, get as far as the model.
+    for about in [json!({"version": 1}), json!({})] {
+        let err = s.run("dl.import", &package(about)).unwrap_err();
+        assert!(err.contains("not a deep learning package"), "{err}");
     }
 
     // Jupyter nbformat > 4 must be refused rather than silently downgraded to 4.
@@ -863,4 +922,29 @@ fn file_reach_never_widens_forbidden_and_hold_restricts_it() {
     let named = crate::received::hold([url], Reach::Forbidden);
     named.say(&mut s, "test file");
     assert_eq!(cache::ceiling_for(url), Reach::Public);
+}
+
+#[test]
+fn download_work_returns_only_to_its_own_project_on_rollback() {
+    let mut s = world();
+    let pending = s.download_started();
+    let ready = s.download_started();
+    assert!(s.download_landed(ready, vec![1]));
+    let mut other = None;
+    let result = s.guarded("Task", true, |s| {
+        s.run("project.new", &json!({"name":"Other"}))?;
+        assert!(!s.download_under_way(pending));
+        assert!(s.download_continues(ready).is_err());
+        other = Some(s.download_started());
+        Err("a later step failed".into())
+    });
+    assert!(result.is_err());
+    let other = other.unwrap();
+    assert!(!s.download_landed(other, vec![2]));
+    assert!(s.download_landed(pending, vec![3]));
+    s.download_continues(ready).unwrap();
+    assert_ne!(s.download_started(), other);
+    s.run("project.new", &json!({})).unwrap();
+    assert!(s.download_continues(ready).is_err());
+    assert!(s.download_continues(pending).is_err());
 }

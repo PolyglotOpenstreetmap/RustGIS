@@ -436,6 +436,20 @@ fn text<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
+/// What Elevation From Tiles is run with for a saved source of tiles that hold heights. What is
+/// saved goes on as it is, for the command to refuse what it can't read; a number saved as text, as
+/// the sources keep them, goes as a number.
+fn elevation_params(s: &Source) -> Value {
+    let mut p = json!({"tiles": s.address, "name": s.name});
+    for k in ["encoding", "attribution", "maxZoom"] {
+        if let Some(v) = s.extra.get(k) {
+            let number = v.as_str().filter(|_| k == "maxZoom").and_then(|z| z.trim().parse::<u64>().ok());
+            p[k] = number.map_or_else(|| v.clone(), |z| json!(z));
+        }
+    }
+    p
+}
+
 /// Adds a source, or opens the dialog that browses it (a service's layers, a database's tables,
 /// a STAC API's collections), connected.
 pub fn open(app: &mut RustGisApp, s: &Source) -> Result<(), String> {
@@ -443,7 +457,13 @@ pub fn open(app: &mut RustGisApp, s: &Source) -> Result<(), String> {
     match s.kind.as_str() {
         "file" => match text(x, "layer") {
             // Read on a thread of its own, with the QGIS style beside it, as Add Data reads it.
-            Some(l) => crate::layerchooser::add(app, json!({"path": s.address, "layer": l})).map(|_| ()),
+            Some(l) => {
+                let l = l.to_string();
+                crate::layerchooser::with_package_folder(app, &s.address, move |app, path| {
+                    crate::layerchooser::add(app, json!({"path": path, "layer": l}))
+                })
+                .map(|_| ())
+            }
             // A file holding several layers asks which to add, as Add Data does (#934).
             None => crate::layerchooser::add_file(app, &s.address).map(|_| ()),
         },
@@ -471,11 +491,7 @@ pub fn open(app: &mut RustGisApp, s: &Source) -> Result<(), String> {
             app.run("ui.addUrl", p).map(|_| ())
         }
         "tiles" if text(x, "encoding").is_some() => {
-            let mut p = json!({"tiles": s.address, "name": s.name});
-            if let Some(encoding) = text(x, "encoding") {
-                p["encoding"] = json!(encoding);
-            }
-            crate::analysispane::run_elsewhere(app, "rasterFunctions", "raster.elevationFromTiles", p);
+            crate::analysispane::run_elsewhere(app, "rasterFunctions", "raster.elevationFromTiles", elevation_params(s));
             Ok(())
         }
         "tiles" => {
@@ -846,6 +862,90 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 mod tests {
     use super::*;
 
+    /// A saved package layer with a relative address, asked for while a project opens, is read
+    /// from that project's folder, with the folder to unpack in asked for or not (#5086).
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    #[test]
+    fn a_relative_package_layer_asked_during_an_open_is_read_in_the_opened_project() {
+        if std::env::var_os(rustgis_engine::data::dirs::PACKAGES_ENV).is_some_and(|v| !v.is_empty()) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let project = |name: &str| {
+            let folder = dir.path().join(name);
+            std::fs::create_dir(&folder).unwrap();
+            let file = folder.join(format!("{name}.rgis"));
+            let mut s = rustgis_engine::Session::new(rustgis_engine::Project::default());
+            s.run("project.save", &serde_json::json!({"path": file})).unwrap();
+            (folder, file)
+        };
+        let ((_, out), (into, into_file)) = (project("Out"), project("Into"));
+        // Only the project being opened has the package. A file stands where each folder it
+        // could unpack to would be, so that the failure names it and nothing is written.
+        std::fs::write(into.join("Chile.ppkx"), [0u8; 32]).unwrap();
+        let [kept, chosen] = ["kept", "chosen"].map(|name| {
+            let file = dir.path().join(name);
+            std::fs::write(&file, "").unwrap();
+            file
+        });
+        let source = rustgis_engine::sources::Source {
+            kind: "file".into(),
+            name: "roads".into(),
+            address: "Chile.ppkx".into(),
+            extra: serde_json::json!({"layer": "p30/roads.geojson"}),
+        };
+        for (ask, unpacked_in) in [(false, &kept), (true, &chosen)] {
+            let mut app = crate::RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+            app.session.run("project.open", &serde_json::json!({"path": out})).unwrap();
+            app.session.set_packages_folder(Some(kept.clone()));
+            app.reads_off_frame = true;
+            app.run("ui.askPackagesFolder", serde_json::json!({"on": ask})).unwrap();
+            crate::dialogs::PICKED.with(|p| *p.borrow_mut() = Some(chosen.display().to_string()));
+            app.run("project.open", serde_json::json!({"path": into_file})).unwrap();
+            assert!(crate::readjob::opening(&app));
+            let mark = app.session.notice_mark();
+            super::open(&mut app, &source).unwrap();
+            let started = web_time::Instant::now();
+            while crate::readjob::land(&mut app) {
+                assert!(started.elapsed().as_secs() < 60, "the reads didn't land");
+                std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the reads run on their own threads
+            }
+            let said = app.session.notices_since(mark);
+            assert!(said.iter().any(|n| n.text.contains(&unpacked_in.display().to_string())), "ask {ask}: {said:?}");
+        }
+    }
+
+    /// A saved source naming a layer of a package asks for the folder to unpack it in too (#5086).
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    #[test]
+    fn a_saved_package_layer_asks_where_to_unpack() {
+        // The variable is used over any choice, and nothing is asked.
+        if std::env::var_os(rustgis_engine::data::dirs::PACKAGES_ENV).is_some_and(|v| !v.is_empty()) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // 32 bytes are all that is read of a package before the folder it unpacks to is looked
+        // through, and a file stands where that folder would be: nothing is written.
+        let package = dir.path().join("Chile.ppkx");
+        std::fs::write(&package, [0u8; 32]).unwrap();
+        let path = package.display().to_string();
+        let chosen = dir.path().join("chosen");
+        std::fs::write(&chosen, "").unwrap();
+        let mut app = crate::RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.run("ui.askPackagesFolder", serde_json::json!({"on": true})).unwrap();
+        let source = rustgis_engine::sources::Source {
+            kind: "file".into(),
+            name: "roads".into(),
+            address: path.clone(),
+            extra: serde_json::json!({"layer": "p30/roads.geojson"}),
+        };
+        crate::dialogs::PICKED.with(|p| *p.borrow_mut() = None);
+        super::open(&mut app, &source).expect("cancelled, nothing is added");
+        crate::dialogs::PICKED.with(|p| *p.borrow_mut() = Some(chosen.display().to_string()));
+        let error = super::open(&mut app, &source).unwrap_err();
+        assert!(error.contains(&chosen.display().to_string()), "{error}");
+    }
+
     /// What a save left to save asks for the frame that tries it again: a data sources save that
     /// found another copy saving, as a command run during `ui` leaves one; nothing left, nothing
     /// asked for.
@@ -1060,5 +1160,45 @@ mod tests {
             "expected elevation tile error, got {:?}",
             app.workflow.error
         );
+    }
+
+    /// A saved source of heights that stops at zoom 9 is asked for no finer tile, and credited (#5183).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_saved_elevation_source_is_read_at_its_own_finest_zoom() {
+        let _turn = crate::fetching::turn();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let heard = asked.clone();
+        cache::set_fetcher(move |url, done| {
+            heard.lock().unwrap().push(url.to_string());
+            done(Err("offline".into()));
+        });
+        let mut app = RustGisApp::with_sample();
+        app.session.map_mut().camera.res = 10.0;
+        let extra = json!({"encoding": "terrarium", "maxZoom": "9", "attribution": "A survey"});
+        let saved = json!({"kind": "tiles", "name": "Survey", "address": "https://dem.example/{z}/{x}/{y}.png", "extra": extra});
+        app.session.run("sources.save", &saved).unwrap();
+        let source = app.session.sources.saved.first().cloned().unwrap();
+        assert_eq!(elevation_params(&source)["attribution"], "A survey");
+        let with = |k: &str, v: Value| {
+            let mut other = source.clone();
+            other.extra[k] = v;
+            elevation_params(&other)
+        };
+        for (k, v) in [("maxZoom", json!("nine")), ("maxZoom", json!("")), ("maxZoom", json!(9.5)), ("attribution", json!(1))] {
+            assert!(app.session.run("raster.elevationFromTiles", &with(k, v.clone())).unwrap_err().contains(k), "{k} {v}");
+        }
+        assert_eq!(
+            (&with("maxZoom", json!(9))["maxZoom"], &with("maxZoom", json!("4294967296"))["maxZoom"]),
+            (&json!(9), &json!(4_294_967_296_u64))
+        );
+        open(&mut app, &source).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while crate::analysispane::land_job(&mut app) {
+            assert!(std::time::Instant::now() < deadline, "elevation job did not finish");
+            std::thread::yield_now();
+        }
+        let asked = asked.lock().unwrap();
+        assert!(!asked.is_empty() && asked.iter().all(|url| url.contains("dem.example/9/")), "{asked:?}");
     }
 }

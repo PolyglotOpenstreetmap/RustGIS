@@ -137,6 +137,9 @@ pub struct State {
     /// Add as Time Series (#559): the band to follow the time slider with, and its range as typed.
     pub cube_asset: String,
     pub cube_range: String,
+    /// How often the dialog was set up anew for a service ([`open_preset`]) or pointed at another
+    /// API ([`drop_listing`]), so what an earlier one asked for isn't taken for this one's.
+    setup: u64,
     pub api: String,
     /// The saved connection this dialog was opened on, by id (see `connectionui::picked`).
     pub connection: Option<String>,
@@ -165,6 +168,9 @@ pub struct State {
     /// A search whose area is being made (merged and widened) on a thread of its own, with the
     /// search to send once it lands; Clear drops it.
     preparing: Option<Preparing>,
+    /// The kind of script (`stac.exportScript`'s `as`) the search being made is exported as, in
+    /// place of being sent: set while its area is made, taken when it lands.
+    exporting: Option<&'static str>,
     pub max_cloud: String,
     /// Whether the dates and the cloud limit are used in the search: off, the typed values stay
     /// in their boxes but are not sent (a collection without `eo:cloud_cover` finds nothing
@@ -254,6 +260,7 @@ impl Default for State {
         State {
             cube_asset: String::new(),
             cube_range: String::new(),
+            setup: 0,
             api: stac::EARTH_SEARCH.to_string(),
             connection: None,
             listed: String::new(),
@@ -268,6 +275,7 @@ impl Default for State {
             area_epoch: 0,
             loading: None,
             preparing: None,
+            exporting: None,
             max_cloud: "20".into(),
             use_dates: false,
             use_cloud: true,
@@ -889,7 +897,8 @@ pub fn open_preset(app: &mut RustGisApp, preset: Option<Preset>, p: &serde_json:
         // A fresh dialog, keeping the last footprints (removed when the next ones come).
         let footprints = app.ui.stac.footprints.take();
         let area_epoch = app.ui.stac.area_epoch.wrapping_add(1);
-        app.ui.stac = State { footprints, preset: Some(preset), api: preset.address().to_string(), area_epoch, ..State::default() };
+        let setup = app.ui.stac.setup.wrapping_add(1);
+        app.ui.stac = State { footprints, preset: Some(preset), api: preset.address().to_string(), area_epoch, setup, ..State::default() };
         let st = &mut app.ui.stac;
         match preset {
             Preset::Planet | Preset::Portolan | Preset::Vantor => {
@@ -1387,6 +1396,7 @@ fn set_items(st: &mut State, items: Vec<stac::Item>) -> usize {
 /// late answer would otherwise land under the new one. An asset being signed or a link being
 /// opened was asked for already and goes on.
 fn drop_listing(st: &mut State) {
+    st.setup = st.setup.wrapping_add(1);
     st.collections.clear();
     set_items(st, Vec::new());
     // The open inspector belongs to a card of the list, and so does a read still going for it.
@@ -1612,9 +1622,22 @@ pub fn dialog(app: &mut RustGisApp, ui: &mut egui::Ui) {
         && st.listed == st.api.trim()
         && crate::connectionui::picked(&connections, st.connection.as_deref(), &st.listed).is_none();
     let mut keep = false;
+    let mut script: Option<&'static str> = None;
     ui.horizontal(|ui| {
         let area_loading = app.ui.stac.loading.is_some();
         search = ui.add_enabled(!busy && !area_loading, egui::Button::new(tl!("Find Items"))).clicked();
+        ui.add_enabled_ui(!busy && !area_loading, |ui| {
+            ui.menu_button(tl!("Export script"), |ui| {
+                for (kind, _) in SCRIPT_KINDS {
+                    if ui.button(script_label(kind)).clicked() {
+                        script = Some(*kind);
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .on_hover_text(tl!("Save this search as a script that makes the same request without RustGIS"));
+        });
         if busy {
             ui.spinner();
         }
@@ -1642,6 +1665,9 @@ pub fn dialog(app: &mut RustGisApp, ui: &mut egui::Ui) {
             }
             Err(e) => app.ui.stac.error = Some(e),
         }
+    }
+    if let Some(kind) = script {
+        begin(app, Some(kind));
     }
     if search {
         find_items(app);
@@ -1724,13 +1750,35 @@ fn cube_row(app: &mut RustGisApp, ui: &mut egui::Ui, busy: bool) {
             return;
         }
     };
-    match app.run("stac.addCube", p) {
+    // Not as it lands: something else may have failed meanwhile.
+    st.error = None;
+    let setup = st.setup;
+    if app.reads_off_frame {
+        // An error starting it is told to the dialog too.
+        let _ = crate::readjob::run_stac_cube(app, p, setup);
+    } else {
+        let result = app.run("stac.addCube", p);
+        cube_landed(app, setup, crate::Landed::Ran(result));
+    }
+}
+
+/// A time series asked for in the dialog as it was set up then ([`State::setup`]) landed, or didn't.
+/// Set up anew for another service since, what was added isn't that one's to say; why it couldn't be
+/// still is, naming the file.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn cube_landed(app: &mut RustGisApp, setup: u64, landed: crate::Landed) {
+    let result = match landed {
+        crate::Landed::Ran(result) => result,
+        crate::Landed::NotRun(why) => Err(why),
+    };
+    match result {
         Ok(r) => {
-            app.ui.stac.error = None;
-            app.ui.stac.info = Some(i18n::fmt(
-                "{layers} tiles, {dates} dates: the time slider steps through them",
-                &[("layers", &r["layers"].to_string()), ("dates", &r["dates"].to_string())],
-            ));
+            if app.ui.stac.setup == setup {
+                app.ui.stac.info = Some(i18n::fmt(
+                    "{layers} tiles, {dates} dates: the time slider steps through them",
+                    &[("layers", &r["layers"].to_string()), ("dates", &r["dates"].to_string())],
+                ));
+            }
             app.map.invalidate();
         }
         Err(e) => app.ui.stac.error = Some(e),
@@ -1896,6 +1944,7 @@ fn clear_area(app: &mut RustGisApp) {
     app.ui.stac.parts.clear();
     app.ui.stac.loading = None;
     app.ui.stac.preparing = None;
+    app.ui.stac.exporting = None;
     app.ui.stac.area_epoch = app.ui.stac.area_epoch.wrapping_add(1);
 }
 
@@ -2180,6 +2229,12 @@ fn search_params(st: &State, is_static: bool) -> Result<serde_json::Value, Strin
 
 /// Finds items: an API's search, or a walk of a static catalog from the node picked.
 fn find_items(app: &mut RustGisApp) {
+    begin(app, None);
+}
+
+/// Starts the search the pane describes: sent as a search, or (`export`, a kind of script) written
+/// as a script that makes it, with the same area.
+fn begin(app: &mut RustGisApp, export: Option<&'static str>) {
     keep_preset_sort_for_its_api(&mut app.ui.stac);
     let st = &app.ui.stac;
     // A catalog's children still coming don't hold a search up.
@@ -2192,6 +2247,15 @@ fn find_items(app: &mut RustGisApp) {
         return;
     }
     let is_static = catalog::is_static(&st.api);
+    if export.is_some() && is_static {
+        app.ui.stac.error = Some(tl!("This catalog has no search to export: Find Items walks it, so a script can't search it").to_string());
+        return;
+    }
+    if export.is_some() && selected_connection(app).is_some() {
+        app.ui.stac.error = Some(tl!("A script holds no login: pick no saved connection to export the search").to_string());
+        return;
+    }
+    let st = &app.ui.stac;
     let mut p = match search_params(st, is_static) {
         Ok(p) => p,
         Err(e) => {
@@ -2215,7 +2279,10 @@ fn find_items(app: &mut RustGisApp) {
         };
         let geometries = st.parts.clone();
         match metres {
-            Ok(metres) => start_preparing(app, geometries, metres, p, is_static),
+            Ok(metres) => {
+                app.ui.stac.exporting = export;
+                start_preparing(app, geometries, metres, p, is_static);
+            }
             Err(e) => app.ui.stac.error = Some(e),
         }
         return;
@@ -2223,7 +2290,68 @@ fn find_items(app: &mut RustGisApp) {
     if st.use_view {
         p["bbox"] = json!("view");
     }
-    send_search(app, p, is_static);
+    match export {
+        Some(kind) => export_script(app, p, kind),
+        None => send_search(app, p, is_static),
+    }
+}
+
+/// The kinds of script the pane exports a search as: `stac.exportScript`'s `as`, and the extension
+/// of the file.
+const SCRIPT_KINDS: &[(&str, &str)] =
+    &[("python", "py"), ("notebook", "ipynb"), ("bash", "sh"), ("cmd", "cmd"), ("r", "R"), ("rust", "rs")];
+
+/// What a menu row says of a kind of script.
+fn script_label(kind: &str) -> String {
+    match kind {
+        "python" => tl!("Python (.py)"),
+        "notebook" => tl!("Jupyter notebook (.ipynb)"),
+        "bash" => tl!("Bash with curl (.sh)"),
+        "cmd" => tl!("Windows cmd with curl (.cmd)"),
+        "r" => tl!("R (.R)"),
+        _ => tl!("Rust (.rs)"),
+    }
+    .to_string()
+}
+
+/// Writes the search `p` describes as a script of `kind` (the area, if any, is in `p` already):
+/// downloaded in the browser, else saved where the user picks.
+fn export_script(app: &mut RustGisApp, mut p: serde_json::Value, kind: &'static str) {
+    p["as"] = json!(kind);
+    p["url"] = json!(app.ui.stac.api.trim());
+    app.ui.stac.error = None;
+    match app.run("stac.exportScript", p) {
+        Ok(v) => {
+            let ext = SCRIPT_KINDS.iter().find(|(k, _)| *k == kind).map_or("txt", |(_, e)| e);
+            let name = v["fileName"].as_str().unwrap_or("stac_search.txt").to_string();
+            let Some(text) = v["text"].as_str() else {
+                app.ui.stac.error = Some(tl!("The script came back without its text: nothing was saved").to_string());
+                return;
+            };
+            let bytes = text.as_bytes().to_vec();
+            if app.services.download.is_some() {
+                app.download_bytes(&name, bytes);
+            } else {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Err(e) = app.ask_save(&name, &[ext], tl!("Script"), move |app, picked| {
+                    let Some(path) = picked else { return Ok(serde_json::Value::Null) };
+                    match rustgis_engine::data::io::write_atomic(std::path::Path::new(&path), &bytes) {
+                        Ok(()) => app.session.notify(i18n::fmt("Saved {path}", &[("path", &path)]), false),
+                        Err(e) => app.session.notify(e.to_string(), true),
+                    }
+                    Ok(serde_json::Value::Null)
+                }) {
+                    app.ui.stac.error = Some(crate::connectionui::translated(&e));
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    app.ui.stac.error = Some(tl!("This browser can't save the script: nothing was saved").to_string());
+                    let _ = (ext, name, bytes);
+                }
+            }
+        }
+        Err(e) => app.ui.stac.error = Some(crate::connectionui::translated(&e)),
+    }
 }
 
 /// An area being made for a search, and the search to send with it, built for `api` (the one
@@ -2268,6 +2396,9 @@ fn poll_preparing(app: &mut RustGisApp, ctx: &egui::Context) {
     let Some(preparing) = &app.ui.stac.preparing else { return };
     if preparing.opened != app.session.opened {
         app.ui.stac.preparing = None;
+        if app.ui.stac.exporting.take().is_some() {
+            app.ui.stac.error = Some(tl!("The project changed before the script was made: nothing was saved").to_string());
+        }
         app.ui.stac.info = None;
         return;
     }
@@ -2290,6 +2421,11 @@ fn land_prepared(
     api: &str,
     opened: u64,
 ) {
+    let exporting = app.ui.stac.exporting.take();
+    if exporting.is_some() {
+        // The area is made (or not): the export no longer waits on it.
+        app.ui.stac.info = None;
+    }
     if opened != app.session.opened {
         app.ui.stac.info = None;
         return;
@@ -2305,7 +2441,10 @@ fn land_prepared(
                 app.session.warn(n);
             }
             params["intersects"] = stac::area::to_geojson(&prepared.area.geometry);
-            send_search(app, params, is_static);
+            match exporting {
+                Some(kind) => export_script(app, params, kind),
+                None => send_search(app, params, is_static),
+            }
         }
         Ok(None) => app.ui.stac.error = Some(tl!("The search area has no point, line or polygon to search with").to_string()),
         Err(e) => app.ui.stac.error = Some(e),
@@ -2711,7 +2850,8 @@ fn download_row(app: &mut RustGisApp, ui: &mut egui::Ui) {
 
 /// `stac.download`'s parameters for the ticked items, each with the asset chosen on its card. An
 /// item from a local or private network goes by its address, to be read again: given whole, its
-/// files would have to be public. The saved connection picked for the API, if any, goes too: its
+/// files would have to be public. Its id and collection go with the address, so that another item
+/// found there isn't saved for it. The saved connection picked for the API, if any, goes too: its
 /// login is sent for the items and files at its own address.
 #[cfg(not(target_arch = "wasm32"))]
 fn download_params(
@@ -2729,7 +2869,7 @@ fn download_params(
         .filter(|(_, i)| downloadable(i) && ticked.contains(&(i.collection.clone(), i.id.clone())) && seen.insert((&i.collection, &i.id)))
         .map(|(n, i)| {
             let mut given = match &i.url {
-                Some(url) if i.origin_reach != Reach::Public => json!({"url": url}),
+                Some(url) if i.origin_reach != Reach::Public => json!({"url": url, "id": i.id, "collection": i.collection}),
                 _ => stac::item_json(i),
             };
             // A point cloud's count, which the list it is saved in shares its points by: the
@@ -3317,6 +3457,53 @@ pub(crate) mod tests {
     use super::*;
     use crate::RustGisApp;
 
+    /// The Export script menu writes the search the pane describes (its collection, dates, cloud
+    /// limit and the map's view as the area) as a script, which the browser downloads.
+    #[test]
+    fn export_script_writes_the_search_the_pane_describes() {
+        let mut app = RustGisApp::with_sample();
+        app.ui.stac.api = "https://example.test/stac/v1".into();
+        app.ui.stac.collection = "sentinel-2-l2a".into();
+        app.ui.stac.use_view = true;
+        let view = rustgis_engine::cmd::stac::view(&app.session).unwrap();
+        let downloads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let output = downloads.clone();
+        app.services.download = Some(Box::new(move |name, bytes| {
+            output.lock().unwrap().push((name.to_string(), bytes));
+            Ok(())
+        }));
+        for (kind, ext) in SCRIPT_KINDS {
+            begin(&mut app, Some(kind));
+            assert!(app.ui.stac.error.is_none(), "{kind}: {:?}", app.ui.stac.error);
+            let got = downloads.lock().unwrap().pop().unwrap_or_else(|| panic!("{kind}: nothing was downloaded"));
+            assert!(got.0.ends_with(&format!(".{ext}")), "{kind}: {}", got.0);
+            let text = String::from_utf8(got.1.to_vec()).unwrap();
+            assert!(text.contains("sentinel-2-l2a") && text.contains("https://example.test/stac/v1"), "{kind}: {text}");
+            // The area is the map's view: its west and north edges, as the body writes numbers.
+            let [west, _, _, north] = view;
+            for edge in [west, north] {
+                assert!(text.contains(&serde_json::json!(edge).to_string()), "{kind}: the view's edge {edge} is in the script: {text}");
+            }
+        }
+    }
+
+    /// A catalog that is walked has no search to make a script of, and a saved connection's login
+    /// can't go in one: each says so and writes nothing.
+    #[test]
+    fn export_script_says_when_it_cant() {
+        let mut app = RustGisApp::with_sample();
+        let downloads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let output = downloads.clone();
+        app.services.download = Some(Box::new(move |name, bytes| {
+            output.lock().unwrap().push((name.to_string(), bytes));
+            Ok(())
+        }));
+        app.ui.stac.api = "https://example.test/catalog.json".into();
+        begin(&mut app, Some("python"));
+        assert!(app.ui.stac.error.as_deref().is_some_and(|e| e.contains("no search to export")), "{:?}", app.ui.stac.error);
+        assert!(downloads.lock().unwrap().is_empty());
+    }
+
     /// Checks that `draw`, a pane's drawing of its footprints named `name`, takes off its last
     /// ones and nothing else: not a layer that has their id in another map or project, nor one
     /// added after an undo of them (#5696).
@@ -3736,7 +3923,7 @@ pub(crate) mod tests {
         let items = p["items"].as_array().unwrap();
         assert_eq!(items.len(), 2, "{p}");
         assert_eq!((items[0]["id"].as_str(), items[0]["asset"].as_str()), (Some(public.id.as_str()), Some("visual")), "{p}");
-        assert_eq!(items[1], serde_json::json!({"url": "http://10.0.0.5/local.json"}));
+        assert_eq!(items[1], serde_json::json!({"url": "http://10.0.0.5/local.json", "id": "local", "collection": local.collection}));
         // A repeated item is included once, and `set_items` displays one card per `(collection, id)`
         // even when duplicates differ in assets, reporting how many repeats it hid.
         let p_dup = download_params(&[public.clone(), public.clone(), local.clone(), unticked], &chosen, &ticked, "tiles", None, None);
@@ -5738,5 +5925,30 @@ pub(crate) mod tests {
         assert!(app.ui.stac.preparing.is_none(), "stale preparing search must be dropped");
         assert!(app.ui.stac.error.is_none(), "stale preparing error must not surface in new project");
         assert!(app.ui.stac.waiting.is_none(), "stale preparing must not launch a new search");
+    }
+
+    /// A time series asked for before the dialog was set up for another service says nothing of
+    /// what it added in that one, in whichever order the two land; a failure is still said.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_cube_asked_for_in_an_earlier_setup_is_not_this_ones() {
+        let added = |n: u64| crate::Landed::Ran(Ok(serde_json::json!({"layers": n, "dates": 2})));
+        let mut app = RustGisApp::with_sample();
+        open_preset(&mut app, Some(Preset::Planet), &serde_json::json!({})).unwrap();
+        let earlier = app.ui.stac.setup;
+        open_preset(&mut app, Some(Preset::Vantor), &serde_json::json!({})).unwrap();
+        let now = app.ui.stac.setup;
+        app.ui.stac.info = None;
+        cube_landed(&mut app, earlier, added(7));
+        assert_eq!(app.ui.stac.info, None);
+        cube_landed(&mut app, now, added(3));
+        assert!(app.ui.stac.info.as_deref().is_some_and(|i| i.starts_with('3')), "{:?}", app.ui.stac.info);
+        // Another API picked or typed in the same dialog is another setup too.
+        switch_api(&mut app.ui.stac, "https://example.org/stac/v1");
+        assert_eq!(app.ui.stac.info, None);
+        cube_landed(&mut app, now, added(7));
+        assert_eq!(app.ui.stac.info, None);
+        cube_landed(&mut app, earlier, crate::Landed::Ran(Err("a.tif: no answer".into())));
+        assert_eq!(app.ui.stac.error.as_deref(), Some("a.tif: no answer"));
     }
 }

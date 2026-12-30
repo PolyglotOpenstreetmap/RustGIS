@@ -58,6 +58,7 @@ pub struct Dialogs {
     /// How many times a dialog has been opened through [`Dialogs::open`], so a window serving one dialog can tell it from the
     /// next one that opens under the same name (the drawings of a drop, one after the other).
     pub(crate) opened: u64,
+    pub(crate) extract: Option<crate::extracttiles::Form>,
     pub(crate) point_read: Option<PointRead>,
     pub(crate) point_focus: bool,
     /// Project Properties: the system text last read, and what was said of it (and whether that is
@@ -89,6 +90,9 @@ pub struct Dialogs {
     pub open: Option<&'static str>,
     /// The open dialog was asked for again: it comes to the front.
     pub(crate) forward: bool,
+    /// Frames until the open dialog is raised over a feature pop-up that appeared beside it: egui
+    /// keeps a new area on top through the frame it appears in (#5850).
+    pub(crate) raise_in: u8,
     pub layer: String,
     /// The standalone table Add Field and Calculate Field act on, when opened from its view: the
     /// project it is in ([`Session::opened`]) and its id, which another project may give again;
@@ -123,9 +127,13 @@ pub struct Dialogs {
     pub xy_named: String,
     pub d: String,
     pub e: String,
+    /// Escape asked for the open dialog to close (`chrome::shortcuts`).
+    pub(crate) cancel: Option<&'static str>,
     /// Add From Database: load the PostgreSQL table whole, to be edited and saved back.
     pub edit: bool,
     pub mode: &'static str,
+    /// Add Tile Layer: a Protomaps basemap palette, empty for automatic styling.
+    pub(crate) tile_flavour: &'static str,
     /// The box a dialog opens in ([`focus_dialog_box`]), which a refused name gives the focus back.
     pub(crate) dialog_box: Option<egui::Id>,
     /// That box is still to take the focus: the dialog just opened, or what it holds was refused.
@@ -137,6 +145,8 @@ pub struct Dialogs {
     /// Export Features' choice to reorder a GeoParquet's rows by location (`None`: the version's
     /// default, on for 2.0).
     pub spatial_order: Option<bool>,
+    /// Export Features writes the selected features alone.
+    pub selected_only: bool,
     /// Export Orbit's file picker is open: the button stays disabled until it answers.
     pub orbit_picking: bool,
     /// The request id owning `orbit_picking`, so a stale answer cannot clear a newer picker.
@@ -157,6 +167,8 @@ pub struct Dialogs {
     pub info: Option<String>,
     /// The saved connection this dialog was opened on, by id (see `connectionui::picked`).
     pub connection: Option<String>,
+    pub(crate) move_token: crate::move_token::Choice,
+    pub(crate) url_retry: Option<crate::move_token::Retry>,
     /// Choices found for the dialog (database or GeoPackage tables; delimited text columns).
     pub list: Vec<String>,
     /// The database or GeoPackage file whose tables were last listed.
@@ -593,6 +605,7 @@ impl Dialogs {
                 self.gpkg_mode = "newFile";
                 self.geoparquet = "1.1";
                 self.spatial_order = None;
+                self.selected_only = false;
                 self.export_layer = active.map(|l| (l.id, l.instance_id()));
                 // The GeoPackage table's name.
                 self.text = active.map(|l| l.name.clone()).unwrap_or_default();
@@ -690,12 +703,50 @@ fn explorer_center(map: &rustgis_engine::map::Map) -> Option<(f64, f64)> {
     map.body().is_earth().then(|| map.to_lonlat(map.camera.center)).flatten().map(|c| (c.x, c.y))
 }
 
+/// The layer of the window of the dialog `which`, the ones with windows of their own too.
+/// (Reload Data is a modal, above the windows' layer: no layer of this name is shown for it.)
+pub(crate) fn window_layer(which: &'static str) -> egui::LayerId {
+    let window = match which {
+        "calculateGeometry" => egui::Id::unique("geometry_calculator_compact"),
+        "publicationWizard" => egui::Id::unique("publication_wizard"),
+        "repairSource" => egui::Id::unique("repair_source"),
+        "offlineConflicts" => egui::Id::unique("offline_conflicts"),
+        _ => egui::Id::unique(("dialog", which)),
+    };
+    egui::LayerId::new(egui::Order::Middle, window)
+}
+
+/// Counts down [`Dialogs::raise_in`] and then raises the window of the dialog `which`.
+fn raise_over_pop_up(app: &mut RustGisApp, ctx: &egui::Context, which: &'static str) {
+    if app.dialogs.raise_in == 0 {
+        return;
+    }
+    app.dialogs.raise_in -= 1;
+    ctx.request_repaint();
+    if app.dialogs.raise_in == 0 {
+        ctx.move_to_top(window_layer(which));
+    }
+}
+
 /// Draws the active dialog and leaves it open on validation failure or a newly opened dialog.
 pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
     // From the app's first frame, so a dialog's first frame has the focus it began with.
     record_focus_at_pass_start(ctx);
     crate::crsexplorer::show_for(app, ctx, explorer_center(app.session.map()));
-    let Some(which) = app.dialogs.open else { return };
+    crate::move_token::forget_closed(app, ctx);
+    let Some(which) = app.dialogs.open else {
+        app.dialogs.cancel = None;
+        app.dialogs.raise_in = 0;
+        return;
+    };
+    // Cancelled by Escape: closed before it is drawn, so nothing else in this frame submits it.
+    // Only the one it was pressed in, should another have taken its place since.
+    if app.dialogs.cancel.take() == Some(which) {
+        closed(app, which);
+        ctx.request_repaint();
+        return;
+    }
+    raise_over_pop_up(app, ctx, which);
     if which == "calculateGeometry" {
         crate::geometrycalc::show(app, ctx);
         return;
@@ -729,6 +780,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
         "addShapefile" => "Import Shapefile with Projection",
         "camera" => "Camera",
         "addTiles" => "Add Tile Layer",
+        "extractTiles" => "Extract PMTiles",
         "basemap" => "Basemap",
         "body" => "Celestial Body",
         "addSample" => "Add Sample Data",
@@ -787,7 +839,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
 
     let preferred_width = match which {
         "zarr" => 660.0,
-        "addTiles" | "addUrl" | "addService" | "s3" => 560.0,
+        "addTiles" | "extractTiles" | "addUrl" | "addService" | "s3" => 560.0,
         "newConnection" | "editConnection" | "chooseConnection" | "s3Connections" => 520.0,
         _ => 440.0,
     };
@@ -1096,6 +1148,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 });
             }
             "addTiles" => close = add_tiles(app, ui),
+            "extractTiles" => close = crate::extracttiles::show(app, ui),
             "addCsv" => close = add_csv(app, ui),
             "addDxf" => close = add_dxf(app, ui),
             "findPlace" => close = crate::geocodeui::find_place(app, ui),
@@ -1400,33 +1453,45 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
         ctx.request_repaint();
     }
     if (!open || close) && app.dialogs.open == Some(which) {
-        app.dialogs.open = None;
-        // Its values read are dropped with the dialog.
-        app.dialogs.values = Default::default();
-        // And so is a count still on its way (dropping it stops the worker).
-        app.dialogs.matching = Default::default();
-        app.dialogs.calculation = Default::default();
-        if which == "addDatabase" {
-            app.dialogs.b.clear();
-        }
-        if which == "addCsv" {
-            app.dialogs.csv = None;
-        }
-        // A package's listing still on its way: its answer is dropped with the dialog.
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            app.dialogs.listing = None;
-        }
-        if which == "addDxf" {
-            app.dialogs.dxf = None;
-        }
-        // Drawings picked or dropped together: the next opens as one closes.
-        if which == "addDxf"
-            && let Some(next) = app.ui.dxf_waiting.pop_front()
-            && app.dialogs.open("addDxf", &app.session).is_ok()
-        {
-            app.dialogs.dxf = Some(next);
-        }
+        closed(app, which);
+    }
+}
+
+/// Closes the dialog `which`, dropping what was read for it.
+fn closed(app: &mut RustGisApp, which: &str) {
+    app.dialogs.open = None;
+    // Its values read are dropped with the dialog.
+    app.dialogs.values = Default::default();
+    // And so is a count still on its way (dropping it stops the worker).
+    app.dialogs.matching = Default::default();
+    app.dialogs.calculation = Default::default();
+    // The forms their own modules keep, as their Cancel drops them (a listing on its way with it).
+    app.dialogs.geometry = None;
+    app.dialogs.repair = None;
+    if which == "addDatabase" {
+        app.dialogs.b.clear();
+    }
+    if matches!(which, "addUrl" | "addTiles" | "addService") {
+        app.dialogs.move_token = Default::default();
+        app.dialogs.text.clear();
+    }
+    if which == "addCsv" {
+        app.dialogs.csv = None;
+    }
+    // A package's listing still on its way: its answer is dropped with the dialog.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        app.dialogs.listing = None;
+    }
+    if which == "addDxf" {
+        app.dialogs.dxf = None;
+    }
+    // Drawings picked or dropped together: the next opens as one closes.
+    if which == "addDxf"
+        && let Some(next) = app.ui.dxf_waiting.pop_front()
+        && app.dialogs.open("addDxf", &app.session).is_ok()
+    {
+        app.dialogs.dxf = Some(next);
     }
 }
 
@@ -1459,7 +1524,7 @@ fn name_box(app: &mut RustGisApp, ui: &mut egui::Ui, label: &str) {
 
 /// [`focus_dialog_box`] for a one-line box that opens filled in: its `length` characters are
 /// selected as the dialog opens, so typing replaces them.
-fn focus_dialog_text(app: &mut RustGisApp, ui: &egui::Ui, id: egui::Id, length: usize) {
+pub(super) fn focus_dialog_text(app: &mut RustGisApp, ui: &egui::Ui, id: egui::Id, length: usize) {
     // A refused text keeps its cursor, to be corrected.
     if focus_dialog_box(app, ui, id) && app.dialogs.error.is_none() {
         let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
@@ -1505,7 +1570,14 @@ fn save_project(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
     })
 }
 
-/// The dialogs that rename something: Escape cancels them (`chrome::shortcuts`).
+/// Whether Escape cancels the dialog `which` as its Cancel does (`chrome::shortcuts`). The ones
+/// drawn by their own modules in [`show`] handle their own keys, or none.
+pub(crate) fn escape_cancels(which: &str) -> bool {
+    !matches!(which, "reloadData" | "publicationWizard" | "offlineConflicts")
+}
+
+/// The dialogs that rename something.
+#[cfg(test)]
 pub(crate) const RENAMES: [&str; 5] = ["renameLayer", "renameMap", "renameLayout", "renameGroup", "renameServiceGroup"];
 
 /// Opens the Rename dialog `which` as the app does, making what it renames where the sample has
@@ -1641,6 +1713,23 @@ fn numbered_labels<'a>(items: impl Iterator<Item = (u32, &'a str)> + Clone) -> V
         .collect()
 }
 
+/// Export Features' choice to write the selected features alone, with how many there are. It can
+/// be ticked while there are some; ticked, it stays so when they are cleared, and the export says
+/// that nothing is selected rather than writing every feature.
+fn selected_only_choice(app: &mut RustGisApp, ui: &mut egui::Ui) {
+    // The dialog's layer, not one with its id in another map.
+    let layer = app.dialogs.export_layer.and_then(|(id, instance)| app.session.map().layer(id).filter(|l| l.instance_id() == instance));
+    let selected = layer.map_or(0, |l| l.selected_count());
+    ui.label("");
+    ui.horizontal(|ui| {
+        let enabled = selected > 0 || app.dialogs.selected_only;
+        ui.add_enabled(enabled, egui::Checkbox::new(&mut app.dialogs.selected_only, tl!("Selected Features Only")));
+        let count = crate::i18n::fmt("{n} selected", &[("n", &selected.to_string())]);
+        ui.label(egui::RichText::new(count).small().weak());
+    });
+    ui.end_row();
+}
+
 /// Export Features (the active layer) and Export Table (`table`: a standalone table), in a format
 /// picked here (a file's type isn't changed by the filter chosen in a save dialog, and the web
 /// app has no save dialog).
@@ -1654,6 +1743,9 @@ fn export_data(app: &mut RustGisApp, ui: &mut egui::Ui, table: bool) -> bool {
             ui.label(crate::i18n::shaped(&app.dialogs.layer));
         }
         ui.end_row();
+        if !table {
+            selected_only_choice(app, ui);
+        }
         let geometry = !table
             || app
                 .dialogs
@@ -1696,7 +1788,9 @@ fn export_data(app: &mut RustGisApp, ui: &mut egui::Ui, table: bool) -> bool {
             if !matches!(app.dialogs.gpkg_mode, "" | "newFile") {
                 // Export Table's first row is already labelled "Table".
                 let table_label = ui.label(if table { tl!("Table name") } else { tl!("Table") });
-                ui.add(egui::TextEdit::singleline(&mut app.dialogs.text).desired_width(220.0)).labelled_by(table_label.id);
+                let name = ui.add(egui::TextEdit::singleline(&mut app.dialogs.text).desired_width(220.0)).labelled_by(table_label.id);
+                // The dialog's box, so a refused export gives it the focus back, not the button.
+                focus_dialog_box(app, ui, name.id);
                 ui.end_row();
             }
         }
@@ -1744,6 +1838,9 @@ fn export_data(app: &mut RustGisApp, ui: &mut egui::Ui, table: bool) -> bool {
         if let Some((id, instance)) = target {
             p[key] = json!(id);
             p["instance"] = json!(instance);
+        }
+        if !table && app.dialogs.selected_only {
+            p["selectedOnly"] = json!(true);
         }
         if into_existing {
             p["mode"] = json!(app.dialogs.gpkg_mode);
@@ -2536,17 +2633,20 @@ fn add_service(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
     let mut connect = false;
     egui::Grid::new("service").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
         let input_label = ui.label(tl!("Address"));
-        let r = ui
-            .add(egui::TextEdit::singleline(&mut app.dialogs.text).hint_text("https://…/wms").desired_width(420.0))
-            .labelled_by(input_label.id);
+        let r = ui.add(crate::move_token::address_box(app).hint_text("https://…/wms").desired_width(420.0)).labelled_by(input_label.id);
+        if r.changed() {
+            app.dialogs.move_token = Default::default();
+        }
         connect |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         ui.end_row();
         kinds(app, ui);
         ui.end_row();
     });
+    crate::move_token::offer(app, ui);
     let t = Tokens::get(ui.ctx());
     ui.horizontal(|ui| {
-        connect |= crate::widgets::dialog_button(ui, tl!("Connect"), Some(t.accent), vec2(96.0, 28.0)).clicked();
+        let label = if app.dialogs.move_token.enabled { tl!("Move and Connect") } else { tl!("Connect") };
+        connect |= crate::widgets::dialog_button(ui, label, Some(t.accent), vec2(96.0, 28.0)).clicked();
     });
     // A secured ArcGIS service: sign in to its portal first.
     if crate::arcgisui::wanted(app) {
@@ -2560,8 +2660,11 @@ fn add_service(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
             app.dialogs.error = Some(tl!("Give the service's web address").to_string());
         } else if osm_google_source(app, &url, "", "") {
             app.dialogs.error = Some(tl!("Google imagery is disabled for OSM editing.").into());
-        } else if let Err(e) = app.run("ui.addService", json!({"url": url, "type": app.dialogs.mode})) {
-            app.dialogs.error = Some(e);
+        } else {
+            let mut p = json!({"url": url, "type": app.dialogs.mode});
+            if let Err(e) = crate::move_token::prepare(app, ui.ctx(), &mut p).and_then(|()| app.run("ui.addService", p)) {
+                app.dialogs.error = Some(e);
+            }
         }
     }
     // The service: connecting, an error, or its layers.
@@ -2866,7 +2969,7 @@ fn add_service(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
         if let Some(pending) = &conn.pending {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(crate::i18n::fmt("Connecting to {url}…", &[("url", pending)]));
+                ui.label(crate::i18n::fmt("Connecting to {url}…", &[("url", &rustgis_engine::sources::redact_output(pending))]));
                 if let Some(reading) = &conn.reading
                     && ui.button(tl!("Cancel")).clicked()
                 {
@@ -2982,8 +3085,12 @@ fn add_url(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
     egui::Grid::new("url").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
         let input_label = ui.label(tl!("Address"));
         let edit = ui
-            .add(egui::TextEdit::singleline(&mut app.dialogs.text).hint_text("https://…/data.geojson").desired_width(400.0))
+            .add(crate::move_token::address_box(app).hint_text("https://…/data.geojson").desired_width(400.0))
             .labelled_by(input_label.id);
+        if edit.changed() {
+            app.dialogs.move_token = Default::default();
+            app.dialogs.connection = None;
+        }
         focus_dialog_box(app, ui, edit.id);
         ui.end_row();
         let input_label = ui.label(tl!("Name"));
@@ -3015,7 +3122,10 @@ fn add_url(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
             }
         }
     });
-    buttons(app, ui, "Add", move |app| {
+    crate::move_token::offer(app, ui);
+    let label = if app.dialogs.move_token.enabled { "Move and Add" } else { "Add" };
+    let ctx = ui.ctx().clone();
+    buttons(app, ui, label, move |app| {
         let url = app.dialogs.text.trim().to_string();
         if url.is_empty() {
             return Err(tl!("Give the file's web address").to_string());
@@ -3036,7 +3146,8 @@ fn add_url(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
                 p[option.key] = option.value.clone();
             }
         }
-        app.run("ui.addUrl", p).map(|_| ())
+        crate::move_token::prepare(app, &ctx, &mut p)?;
+        crate::move_token::submit_url(app, p)
     })
 }
 
@@ -3529,6 +3640,15 @@ fn osm_google_source(app: &RustGisApp, url: &str, name: &str, credit: &str) -> b
     }
 }
 
+/// Picking a local file replaces the address just like typing one, including on an Add retry.
+#[cfg(not(target_arch = "wasm32"))]
+fn set_tile_file(app: &mut RustGisApp, mode: &'static str, path: String) {
+    app.dialogs.mode = mode;
+    app.dialogs.text = path;
+    app.dialogs.connection = None;
+    app.dialogs.move_token = Default::default();
+}
+
 /// Picks a PMTiles or MBTiles archive for Add Tile Layer.
 #[cfg(not(target_arch = "wasm32"))]
 fn pick_tile_archive(app: &mut RustGisApp) {
@@ -3539,8 +3659,8 @@ fn pick_tile_archive(app: &mut RustGisApp) {
                 crate::stale_pick(app, crate::tl!("the dialog"));
                 return Ok(Value::Null);
             }
-            app.dialogs.mode = if path.to_ascii_lowercase().ends_with(".mbtiles") { "mbtiles" } else { "pmtiles" };
-            app.dialogs.text = path;
+            let mode = if path.to_ascii_lowercase().ends_with(".mbtiles") { "mbtiles" } else { "pmtiles" };
+            set_tile_file(app, mode, path);
         }
         Ok(Value::Null)
     });
@@ -3556,8 +3676,7 @@ fn pick_style_file(app: &mut RustGisApp) {
                 crate::stale_pick(app, crate::tl!("the dialog"));
                 return Ok(Value::Null);
             }
-            app.dialogs.mode = "style";
-            app.dialogs.text = path;
+            set_tile_file(app, "style", path);
         }
         Ok(Value::Null)
     });
@@ -3571,10 +3690,14 @@ fn add_tiles(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
         ui.label(tl!("Address"));
         ui.horizontal(|ui| {
             let edit = ui.add(
-                egui::TextEdit::singleline(&mut app.dialogs.text)
+                crate::move_token::address_box(app)
                     .hint_text("https://tile.openstreetmap.org/{z}/{x}/{y}.png")
                     .desired_width(if cfg!(target_arch = "wasm32") { 400.0 } else { 320.0 }),
             );
+            if edit.changed() {
+                app.dialogs.move_token = Default::default();
+                app.dialogs.connection = None;
+            }
             focus_dialog_box(app, ui, edit.id);
             // A PMTiles or MBTiles file on this computer (the web app reads PMTiles archives from
             // web addresses, and MBTiles files through Add Data).
@@ -3608,6 +3731,33 @@ fn add_tiles(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
             .response
             .labelled_by(input_label.id);
         ui.end_row();
+        if TileKind::from_code(app.dialogs.mode).unwrap_or(guessed) == TileKind::PmTiles && !app.dialogs.flag {
+            let choices = [
+                ("", tl!("Automatic")),
+                ("light", tl!("Light")),
+                ("dark", tl!("Dark")),
+                ("white", tl!("White")),
+                ("grayscale", tl!("Grayscale")),
+                ("black", tl!("Black")),
+            ];
+            let selected = &mut app.dialogs.tile_flavour;
+            let label = ui.label(tl!("Protomaps basemap"));
+            let shown: &str = choices.iter().find(|(code, _)| code == selected).map_or("", |(_, text)| text);
+            egui::ComboBox::from_id_salt("tile_flavour")
+                .selected_text(shown)
+                .width(260.0)
+                .show_ui(ui, |ui| {
+                    for (code, text) in choices {
+                        ui.selectable_value(selected, code, text);
+                    }
+                })
+                .response
+                .labelled_by(label.id)
+                .on_hover_text(tl!("Use a flavour for Protomaps vector tiles. Leave Automatic for pictures and other schemas."));
+            ui.end_row();
+        } else {
+            app.dialogs.tile_flavour = "";
+        }
         let input_label = ui.label(tl!("Name"));
         ui.add(egui::TextEdit::singleline(&mut app.dialogs.a).hint_text(tl!("from the address")).desired_width(400.0))
             .labelled_by(input_label.id);
@@ -3629,11 +3779,17 @@ fn add_tiles(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
         &mut app.dialogs.flag,
         tl!("Overlay (on top of the map's layers, such as labels, roads or a WMS layer; otherwise a basemap under them)"),
     );
-    buttons(app, ui, "Add", |app| {
+    crate::move_token::offer(app, ui);
+    let label = if app.dialogs.move_token.enabled { "Move and Add" } else { "Add" };
+    let ctx = ui.ctx().clone();
+    buttons(app, ui, label, |app| {
         if osm_google_source(app, app.dialogs.text.trim(), &app.dialogs.a, &app.dialogs.b) {
             return Err(tl!("Google imagery is disabled for OSM editing.").into());
         }
         let mut p = json!({"url": app.dialogs.text.trim(), "overlay": app.dialogs.flag});
+        if !app.dialogs.flag && !app.dialogs.tile_flavour.is_empty() {
+            p["flavour"] = json!(app.dialogs.tile_flavour);
+        }
         if !matches!(app.dialogs.mode, "auto" | "new") {
             p["kind"] = json!(app.dialogs.mode);
         }
@@ -3656,6 +3812,7 @@ fn add_tiles(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
                 p[key] = json!(z);
             }
         }
+        crate::move_token::prepare(app, &ctx, &mut p)?;
         app.run("map.addTiles", p).map(|_| ())
     })
 }
@@ -3687,6 +3844,9 @@ pub(crate) fn text_box(text: &mut String) -> egui::TextEdit<'_> {
     let new_line = egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter);
     egui::TextEdit::multiline(text).return_key(new_line)
 }
+
+/// The dialogs whose OK button takes the focus as they open, as they have no box for it.
+const NO_BOX: [&str; 6] = ["exportLayer", "exportTable", "pgSave", "pgDiscard", "gpkgSave", "gpkgDiscard"];
 
 /// OK/Cancel row; returns true when the dialog should close.
 pub(crate) fn buttons(app: &mut RustGisApp, ui: &mut egui::Ui, ok: &str, f: impl FnOnce(&mut RustGisApp) -> Result<(), String>) -> bool {
@@ -3720,6 +3880,16 @@ fn buttons_with_enter(
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
         let t = Tokens::get(ui.ctx());
         let submit = ui.add_enabled_ui(enabled, |ui| crate::widgets::dialog_button(ui, tl!(ok), Some(t.accent), vec2(84.0, 28.0))).inner;
+        // These open with no box to type in: their button takes the focus, or Backspace and
+        // Delete would remove the layer picked in the list behind (#6053).
+        // Not one of them while it shows a box (Export's table name in an existing GeoPackage).
+        let export_table_name = matches!(app.dialogs.open, Some("exportLayer" | "exportTable"))
+            && app.services.download.is_none()
+            && app.dialogs.mode == "gpkg"
+            && !matches!(app.dialogs.gpkg_mode, "" | "newFile");
+        if enabled && !export_table_name && app.dialogs.open.is_some_and(|which| NO_BOX.contains(&which)) {
+            focus_dialog_box(app, ui, submit.id);
+        }
         if enabled && (submit.clicked() || enter) {
             match f(app) {
                 Ok(()) => close = true,
@@ -4339,6 +4509,14 @@ fn tables_listed(app: &mut RustGisApp, path: &str, listed: Result<Value, String>
     match listed {
         Ok(v) => {
             app.dialogs.list = v["layers"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(str::to_string)).collect();
+            // A GeoPackage's attribute and raster tables are listed too, but only its feature
+            // tables are edited (`gpkg.addLayer`).
+            #[cfg(not(target_arch = "wasm32"))]
+            if rustgis_engine::data::raster::is_gpkg_name(path)
+                && let Ok(features) = rustgis_engine::data::source::layers(std::path::Path::new(path))
+            {
+                app.dialogs.list.retain(|t| features.contains(t));
+            }
             app.dialogs.listed = Some(path.to_string());
             app.dialogs.error = None;
             app.dialogs.info = Some(crate::i18n::fmt("{n} tables with geometry", &[("n", &app.dialogs.list.len().to_string())]));
@@ -4375,6 +4553,31 @@ fn tables_landed(app: &mut RustGisApp) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Edit GeoPackage Table's List Tables offers the tables it can load: feature tables, not the
+    /// attribute tables Add Data adds (#6072).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn list_tables_for_editing_offers_feature_tables_only() {
+        use rustgis_engine::data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value, io, raster::Crs, source::gpkg};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.gpkg");
+        for (name, geometry) in [("places", Some(Geometry::Point(Coord::new(1.0, 2.0)))), ("owners", None)] {
+            let kind = if geometry.is_some() { GeometryType::Point } else { GeometryType::None };
+            let mut ds = Dataset::new(name, kind, vec![Field::new("n", FieldType::Integer)]);
+            ds.push(geometry, vec![Value::Int(1)]);
+            let target = io::GpkgTable { mode: io::GpkgMode::AddTable, name: Some(name.into()) };
+            gpkg::write_table_in(&ds, &path, Crs::LonLat, &target).unwrap();
+        }
+        let path = path.display().to_string();
+        let mut app = RustGisApp::with_sample();
+        let listed = app.run("info.fileLayers", json!({"path": path}));
+        assert_eq!(listed.as_ref().unwrap()["layers"], json!(["owners", "places"]));
+        app.dialogs.a = path.clone();
+        tables_listed(&mut app, &path, listed);
+        assert_eq!(app.dialogs.list, ["places"]);
+        assert_eq!(app.dialogs.info.as_deref(), Some("1 tables with geometry"));
+    }
 
     /// List Tables' package listing lands off the frame (#4650): it fills the list for the package
     /// it was asked for, says why when it failed, and an older listing's answer is dropped when a
@@ -5407,13 +5610,16 @@ mod tests {
         }
     }
 
-    /// New Bookmark, By Coordinates, Camera, From URL and Add Tile Layer open with the cursor in their
+    /// Bookmark, coordinates, camera, address, tile and extract dialogs open with the cursor in their
     /// first box, what it holds selected: typing and Delete act on it, and the feature selected on the
     /// map stays (#5838).
     #[test]
     fn the_dialogs_with_a_text_box_take_what_is_typed_and_delete_from_the_map() {
-        for which in ["bookmark", "goToXY", "camera", "addUrl", "addTiles"] {
+        for which in ["bookmark", "goToXY", "camera", "addUrl", "addTiles", "extractTiles"] {
             let mut app = RustGisApp::with_sample();
+            if which == "extractTiles" {
+                app.run("map.addTiles", json!({"id":"atlas","url":"https://tiles.invalid/world.pmtiles","visible":false})).unwrap();
+            }
             let cities = app.session.layer_id(&json!({"layer": "Cities"})).unwrap();
             app.run("select.rows", json!({"layer": cities, "rows": [0]})).unwrap();
             // The whole window, whose map takes the Delete no box has.
@@ -5432,11 +5638,19 @@ mod tests {
             let left = |h: &egui_kittest::Harness<RustGisApp>| h.state().session.map().layer(cities).unwrap().dataset.features.len();
             let typed = |h: &egui_kittest::Harness<RustGisApp>| {
                 let d = &h.state().dialogs;
-                if matches!(which, "goToXY" | "camera") { d.a.clone() } else { d.text.clone() }
+                match which {
+                    "goToXY" | "camera" => d.a.clone(),
+                    "extractTiles" => d.extract.as_ref().unwrap().bounds.clone(),
+                    _ => d.text.clone(),
+                }
             };
             h.run_steps(2);
             let all = left(&h);
-            h.state_mut().run("ui.dialog", json!({"name": which})).unwrap();
+            let mut params = json!({"name":which});
+            if which == "extractTiles" {
+                params["index"] = json!(0);
+            }
+            h.state_mut().run("ui.dialog", params).unwrap();
             h.run_steps(3);
             h.key_press(egui::Key::Delete);
             h.run_steps(2);
@@ -7633,6 +7847,21 @@ mod tests {
         assert!(parse_number_field("inf", "Maximum zoom").is_err());
     }
 
+    #[test]
+    fn extracting_tiles_does_not_follow_the_index_into_a_replacement_layer() {
+        let mut app = RustGisApp::with_sample();
+        app.run("project.new", json!({})).unwrap();
+        let tile = json!({"id":"atlas","name":"Atlas","url":"https://tiles.invalid/world.pmtiles","visible":false});
+        app.run("map.addTiles", tile.clone()).unwrap();
+        app.run("ui.dialog", json!({"name":"extractTiles","index":0})).unwrap();
+        app.run("map.removeTiles", json!({"name":"Atlas"})).unwrap();
+        app.run("map.addTiles", tile).unwrap();
+        let mut h = app_harness(app);
+        h.run_steps(3);
+        assert!(h.state().dialogs.open.is_none());
+        assert!(h.state().session.notices.iter().any(|n| n.error && n.text.contains("PMTiles layer changed")));
+    }
+
     /// `add_for_editing` rejects decimal row limits like `"1.5"`, and Add Tile Layer rejects
     /// non-numeric / non-finite Maximum zoom inputs instead of silently ignoring them.
     #[test]
@@ -7661,6 +7890,30 @@ mod tests {
                 h.state().dialogs.error
             );
             assert!(h.state().session.map().tiles.is_empty(), "{bad_zoom}: invalid maxZoom must not add tiles");
+        }
+    }
+
+    #[test]
+    fn protomaps_basemap_is_an_editable_style_and_never_leaks_to_an_overlay() {
+        use egui_kittest::kittest::Queryable;
+        for overlay in [false, true] {
+            let mut app = RustGisApp::with_sample();
+            app.run("project.new", json!({})).unwrap();
+            app.run("ui.dialog", json!({"name":"addTiles"})).unwrap();
+            app.dialogs.text = "https://example.org/world.pmtiles".into();
+            let mut h = app_harness(app);
+            h.run_steps(3);
+            h.get_by_label("Protomaps basemap").click();
+            h.run_steps(3);
+            h.get_by_label("Dark").click();
+            h.run_steps(3);
+            h.state_mut().dialogs.flag = overlay;
+            h.run_steps(3);
+            h.get_by_label("Add").click();
+            h.run_steps(3);
+            let layer = &h.state().session.map().tiles[0];
+            assert_eq!(layer.overlay, overlay);
+            assert_eq!(layer.style_layers.contains("#283542"), !overlay);
         }
     }
 
@@ -7694,6 +7947,460 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn move_token_dialog(which: &str, url: &str) -> egui_kittest::Harness<'static, RustGisApp> {
+        move_token_dialog_at(which, url, "move-ui757.example")
+    }
+
+    fn move_token_dialog_at(which: &str, url: &str, host: &str) -> egui_kittest::Harness<'static, RustGisApp> {
+        let mut app = RustGisApp::new(Session::new(rustgis_engine::Project::default()));
+        let scheme = if url.starts_with("http://") { "http" } else { "https" };
+        for (name, path) in [("First", "/one"), ("Second", "/two"), ("Other port", ":444/other")] {
+            let address = format!("{scheme}://{host}{path}");
+            app.run("connection.new", json!({"kind":"wms","name":name,"address":address})).unwrap();
+        }
+        app.run(
+            "connection.new",
+            json!({"kind":"wms","name":"Already configured","address":format!("https://{host}/three"),"auth":"query","keyName":"key"}),
+        )
+        .unwrap();
+        app.run("ui.dialog", json!({"name":which})).unwrap();
+        app.dialogs.text = url.into();
+        let mut h = app_harness(app);
+        h.run_steps(3);
+        h
+    }
+
+    fn type_move_address(which: &str, url: &str) -> egui_kittest::Harness<'static, RustGisApp> {
+        let mut h = move_token_dialog(which, "");
+        let id = crate::move_token::address_id(h.state());
+        h.ctx.memory_mut(|m| m.request_focus(id));
+        h.run_steps(2);
+        h.event(egui::Event::Text(url.into()));
+        h.run_steps(4);
+        assert_eq!(h.state().dialogs.text, url);
+        h
+    }
+
+    fn undo_address(h: &mut egui_kittest::Harness<'static, RustGisApp>, expected: &str) {
+        let id = crate::move_token::address_id(h.state());
+        h.ctx.memory_mut(|m| m.request_focus(id));
+        h.run_steps(2);
+        assert!(h.ctx.memory(|m| m.has_focus(id)));
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+        h.run_steps(2);
+        assert_eq!(h.state().dialogs.text, expected);
+    }
+
+    /// An address typed and dropped isn't brought back by Undo when its form is opened again
+    /// (#6240): cancelled, or opened anew before a frame showed it closed. While the form stays
+    /// open, after an add that was refused too, Undo works.
+    #[test]
+    fn an_address_dropped_with_its_form_is_not_undone_into_the_next() {
+        use egui_kittest::kittest::Queryable;
+        let url = "https://move-ui757.example/a?token=RGSYNTH_dropped6240";
+        for which in ["addUrl", "addTiles", "addService"] {
+            for cancelled in [true, false] {
+                let mut h = type_move_address(which, url);
+                if cancelled {
+                    // Add From Service has no Cancel button: closed as Escape asks.
+                    if which == "addService" {
+                        h.state_mut().dialogs.cancel = Some(which);
+                    } else {
+                        h.get_by_label("Cancel").click();
+                    }
+                    h.run_steps(3);
+                    assert!(h.state().dialogs.open.is_none(), "{which}");
+                }
+                h.state_mut().run("ui.dialog", json!({"name": which})).unwrap();
+                h.run_steps(3);
+                undo_address(&mut h, "");
+            }
+            // Closed and opened again between two frames, as a download that failed does.
+            let mut h = type_move_address(which, url);
+            let d = &mut h.state_mut().dialogs;
+            d.opened = d.opened.wrapping_add(1);
+            d.text.clear();
+            h.run_steps(3);
+            undo_address(&mut h, "");
+            // Another dialog in its place: forgotten then, not only as the form is next opened.
+            let mut h = type_move_address(which, url);
+            let id = crate::move_token::address_id(h.state());
+            let can_undo = |h: &egui_kittest::Harness<'static, RustGisApp>| {
+                let state = egui::text_edit::TextEditState::load(&h.ctx, id).unwrap();
+                state.undoer().has_undo(&(state.cursor.char_range().unwrap_or_default(), String::new()))
+            };
+            assert!(can_undo(&h), "{which}");
+            h.state_mut().run("ui.dialog", json!({"name": "bookmark"})).unwrap();
+            h.run_steps(3);
+            assert!(!can_undo(&h), "{which}");
+            let mut h = type_move_address(which, url);
+            h.state_mut().dialogs.error = Some("refused".into());
+            h.run_steps(3);
+            undo_address(&mut h, "");
+            let id = crate::move_token::address_id(h.state());
+            assert!(h.ctx.memory(|m| m.has_focus(id)));
+            h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z);
+            h.run_steps(2);
+            assert_eq!(h.state().dialogs.text, url, "{which}: its history is kept");
+        }
+    }
+
+    fn choose_move(h: &mut egui_kittest::Harness<'static, RustGisApp>) {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        h.get_by_label("Move token to a saved connection").click();
+        h.run_steps(3);
+        let combo = h.get_by_role_and_label(Role::ComboBox, "Connection");
+        assert_eq!(combo.value().as_deref(), Some("Choose a connection…"));
+        combo.click();
+        h.run_steps(3);
+        assert!(h.query_by_label("Other port").is_none());
+        assert!(h.query_by_label("Already configured").is_none());
+        h.get_by_role_and_label(Role::Button, "Second").click();
+        h.run_steps(3);
+    }
+
+    #[test]
+    fn move_token_cancel_edit_and_decline_leave_connections_unchanged() {
+        use egui_kittest::kittest::Queryable;
+        let url = "https://move-ui757.example/{z}/{x}/{y}.png?api_key=RGSYNTH_decline";
+        let mut h = move_token_dialog("addTiles", url);
+        let before = h.state().session.connections.clone();
+        choose_move(&mut h);
+        assert!(h.query_by_label("Remember on this computer").is_none());
+        h.get_by_label("Cancel").click();
+        h.run_steps(3);
+        assert!(h.state().dialogs.open.is_none());
+        assert!(h.state().session.map().tiles.is_empty());
+        assert_eq!(h.state().session.connections, before);
+
+        let mut h = move_token_dialog("addUrl", "https://move-ui757.example/roads.geojson?token=RGSYNTH_edit");
+        choose_move(&mut h);
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Address").click();
+        h.run_steps(2);
+        h.event(egui::Event::Text("x".into()));
+        h.run_steps(2);
+        assert!(h.query_by_label("Move and Add").is_none());
+        assert_eq!(h.state().session.connections, before);
+
+        let mut h = move_token_dialog("addTiles", url);
+        h.state_mut().run("connection.remove", json!({"id":"Already configured"})).unwrap();
+        h.run_steps(3);
+        let before = h.state().session.connections.clone();
+        h.get_by_label("Add").click();
+        h.run_steps(3);
+        let tile = &h.state().session.map().tiles[0];
+        assert_eq!(tile.url, url);
+        assert!(tile.connection.is_empty());
+        assert_eq!(h.state().session.connections, before);
+        assert!(!h.state_mut().session.project.saved_text(None).unwrap().0.contains("RGSYNTH_decline"));
+    }
+
+    #[test]
+    fn move_token_accepts_a_tile_host_label_only_when_the_rest_of_the_address_is_clean() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = move_token_dialog_at("addTiles", "", "tiles.example");
+        for url in [
+            "https://tiles.example/pretilespost/{z}/{x}/{y}.png?key=tiles",
+            "https://tiles.example/pre%74ilespost/{z}/{x}/{y}.png?key=tiles",
+            "https://tiles.example/{z}/{x}/{y}.png?key=tiles&style=pretilespost",
+            "https://tiles.example/{z}/{x}/{y}.png?style=pret%69lespost&key=tiles",
+            "https://tiles@tiles.example/{z}/{x}/{y}.png?key=tiles",
+            "https://tiles.example:bad/{z}/{x}/{y}.png?key=tiles",
+        ] {
+            h.state_mut().dialogs.text = url.into();
+            h.run_steps(3);
+            assert!(h.query_by_label("Move token to a saved connection").is_none());
+        }
+        let clean = "https://tiles.example/{z}/{x}/{y}.png";
+        h.state_mut().dialogs.text = format!("{clean}?key=tiles");
+        h.run_steps(3);
+        choose_move(&mut h);
+        h.get_by_label("Move and Add").click();
+        h.run_steps(3);
+        let app = h.state();
+        assert!(app.dialogs.open.is_none());
+        let tile = &app.session.map().tiles[0];
+        assert_eq!(tile.connection, app.session.connections.find("Second").unwrap().id);
+        assert_eq!(rustgis_engine::data::login_address::inner(&tile.url), clean);
+    }
+
+    #[test]
+    fn move_token_adds_tiles_only_after_an_explicit_choice_and_records_only_the_clean_address() {
+        use egui_kittest::kittest::Queryable;
+        use rustgis_engine::render::rustgis_tiles::logins;
+        let url = "https://move-ui757.example/{z}/{x}/{y}.png?style=light&api_key=RGSYNTH_tiles757";
+        let mut h = type_move_address("addTiles", url);
+        let app = h.state_mut();
+        app.session.database_logins.set_store(Some(std::sync::Arc::new(rustgis_engine::data::secrets::MemorySecrets::new())));
+        app.ws.recording = Some(Vec::new());
+        h.get_by_label("Move token to a saved connection").click();
+        h.run_steps(3);
+        h.get_by_label("Move and Add").click();
+        h.run_steps(3);
+        assert!(h.state().session.map().tiles.is_empty());
+        assert!(h.state().dialogs.error.is_some());
+        h.get_by_label("Move token to a saved connection").click();
+        h.run_steps(3);
+        choose_move(&mut h);
+        h.get_by_label("Remember on this computer").click();
+        h.run_steps(2);
+        h.get_by_label("Move and Add").click();
+        h.run_steps(3);
+        let app = h.state();
+        assert!(app.dialogs.open.is_none(), "{:?}", app.dialogs.error);
+        let picked = app.session.connections.find("Second").unwrap();
+        assert!(picked.remembered);
+        assert!(app.session.connections.find("First").unwrap().auth.is_empty());
+        let tile = &app.session.map().tiles[0];
+        assert_eq!(tile.connection, picked.id);
+        assert_eq!(logins::apply(&tile.url).unwrap().unwrap().url, url);
+        assert!(!tile.url.contains("RGSYNTH"));
+        let steps = app.ws.recording.as_ref().unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].params["url"], "https://move-ui757.example/{z}/{x}/{y}.png?style=light");
+        assert_eq!(steps[0].params["connection"], picked.id);
+        assert!(!app.session.sources.to_json().contains("RGSYNTH"));
+        h.state_mut().run("ui.dialog", json!({"name":"addTiles"})).unwrap();
+        h.run_steps(3);
+        undo_address(&mut h, "");
+    }
+
+    #[test]
+    fn move_token_can_also_supply_an_unassigned_layer_at_the_same_origin() {
+        use egui_kittest::kittest::Queryable;
+        use rustgis_engine::render::rustgis_tiles::logins;
+
+        let first = "https://move-ui757.example/a/{z}/{x}/{y}.png?token=RGSYNTH_first757";
+        let mut h = move_token_dialog("addTiles", first);
+        h.state_mut().run("connection.remove", json!({"id":"Already configured"})).unwrap();
+        h.run_steps(3);
+        h.get_by_label("Add").click();
+        h.run_steps(3);
+        assert!(h.state().session.map().tiles[0].connection.is_empty());
+        assert_eq!(h.state().session.map().tiles[0].url, first);
+
+        let app = h.state_mut();
+        app.run("ui.dialog", json!({"name":"addTiles"})).unwrap();
+        app.dialogs.text = "https://move-ui757.example/b/{z}/{x}/{y}.png?token=RGSYNTH_second757".into();
+        h.run_steps(3);
+        choose_move(&mut h);
+        h.get_by_label("Move and Add").click();
+        h.run_steps(3);
+        let s = &h.state().session;
+        let old = s.map().tiles.iter().find(|t| logins::inner(&t.url).contains("/a/")).unwrap();
+        assert_eq!(old.connection, s.connections.find("Second").unwrap().id);
+        assert_eq!(logins::apply(&old.url).unwrap().unwrap().url, first.replace("first757", "second757"));
+    }
+
+    #[test]
+    fn move_token_retries_a_failed_add_without_logging_in_again() {
+        use egui_kittest::kittest::Queryable;
+        use rustgis_engine::render::rustgis_tiles::logins;
+
+        let url = "https://move-ui757.example/{z}/{x}/{y}.png?token=RGSYNTH_retry757";
+        let mut h = type_move_address("addTiles", url);
+        h.state_mut().dialogs.d = "10".into();
+        h.state_mut().dialogs.c = "5".into();
+        choose_move(&mut h);
+        h.get_by_label("Move and Add").click();
+        h.run_steps(3);
+        let app = h.state();
+        assert!(app.dialogs.error.is_some());
+        assert!(app.session.map().tiles.is_empty());
+        assert_eq!(app.dialogs.text, "https://move-ui757.example/{z}/{x}/{y}.png");
+        let generation = app.session.connections.generation;
+        undo_address(&mut h, "https://move-ui757.example/{z}/{x}/{y}.png");
+        h.state_mut().dialogs.c = "12".into();
+        h.get_by_label("Add").click();
+        h.run_steps(3);
+        let s = &h.state().session;
+        assert_eq!(s.connections.generation, generation);
+        let tile = &s.map().tiles[0];
+        assert_eq!(tile.connection, s.connections.find("Second").unwrap().id);
+        assert_eq!(logins::apply(&tile.url).unwrap().unwrap().url, url);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn move_token_file_pick_drops_the_web_login_and_pending_consent() {
+        let url = "https://move-ui757.example/{z}/{x}/{y}.png?token=RGSYNTH_local757";
+        for (mode, file) in [("style", "style.json"), ("pmtiles", "city.pmtiles"), ("mbtiles", "city.mbtiles")] {
+            let mut h = move_token_dialog("addTiles", url);
+            choose_move(&mut h);
+            let ctx = h.ctx.clone();
+            let app = h.state_mut();
+            crate::move_token::prepare(app, &ctx, &mut json!({"url":url})).unwrap();
+            set_tile_file(app, mode, file.into());
+            let mut params = json!({"url":app.dialogs.text});
+            crate::move_token::prepare(app, &ctx, &mut params).unwrap();
+            assert_eq!(params, json!({"url":file}));
+
+            let mut h = move_token_dialog("addTiles", url);
+            choose_move(&mut h);
+            let ctx = h.ctx.clone();
+            let app = h.state_mut();
+            set_tile_file(app, mode, file.into());
+            let mut params = json!({"url":app.dialogs.text});
+            crate::move_token::prepare(app, &ctx, &mut params).unwrap();
+            assert!(app.session.connections.find("Second").unwrap().auth.is_empty());
+        }
+    }
+
+    #[test]
+    fn move_token_binds_the_download_and_service_listing_without_the_pasted_value() {
+        use egui_kittest::kittest::Queryable;
+        use rustgis_engine::render::rustgis_tiles::logins;
+        let _turn = crate::fetching::turn();
+        cache::set_fetcher(|_, done| done(Ok(br#"{"type":"FeatureCollection","features":[]}"#.to_vec())));
+        for (which, path, submit) in [("addUrl", "roads.geojson", "Move and Add"), ("addService", "wms", "Move and Connect")] {
+            let url = format!("https://move-ui757.example/{path}?access_token=RGSYNTH_download757");
+            let mut h = type_move_address(which, &url);
+            choose_move(&mut h);
+            h.get_by_label(submit).click();
+            h.run_steps(3);
+            let app = h.state();
+            let id = &app.session.connections.find("Second").unwrap().id;
+            let address = if which == "addUrl" {
+                let p = &app.ui.downloads.first().unwrap().params;
+                assert_eq!(p["connection"], *id);
+                p["url"].as_str().unwrap()
+            } else {
+                let source = app.ui.service.as_ref().unwrap();
+                assert_eq!(source.connection.as_ref(), Some(id));
+                assert_eq!(app.dialogs.text, "https://move-ui757.example/wms");
+                &source.url
+            };
+            assert!(!address.contains("RGSYNTH"));
+            assert_eq!(logins::apply(address).unwrap().unwrap().url, url);
+            if which == "addUrl" {
+                h.state_mut().run("ui.dialog", json!({"name":which})).unwrap();
+                h.run_steps(3);
+                undo_address(&mut h, "");
+            } else {
+                undo_address(&mut h, "https://move-ui757.example/wms");
+            }
+        }
+    }
+
+    #[test]
+    fn move_token_deferred_failure_restores_only_its_own_clean_form() {
+        use egui_kittest::kittest::Queryable;
+        let _turn = crate::fetching::turn();
+        cache::set_fetcher(|_, done| done(Err("offline".into())));
+        let clean = "https://move-ui757.example/retry.geojson?style=light";
+        for later in [false, true] {
+            let mut h = move_token_dialog("addUrl", &format!("{clean}&token=RGSYNTH_deferred757"));
+            h.state_mut().dialogs.a = "Roads".into();
+            choose_move(&mut h);
+            h.get_by_label("Move and Add").click();
+            h.run_steps(3);
+            let app = h.state_mut();
+            assert!(app.dialogs.open.is_none());
+            let chosen = app.session.connections.find("Second").unwrap().id.clone();
+            if later {
+                app.run("ui.dialog", json!({"name":"addUrl"})).unwrap();
+                app.dialogs.text = "https://elsewhere.example/new.geojson".into();
+            }
+            app.poll_data_downloads();
+            assert!(app.ui.downloads.is_empty());
+            assert_eq!(app.dialogs.open, Some("addUrl"));
+            if later {
+                assert_eq!(app.dialogs.text, "https://elsewhere.example/new.geojson");
+                assert!(app.dialogs.connection.is_none());
+                assert!(app.dialogs.error.is_none());
+            } else {
+                assert_eq!(app.dialogs.text, clean);
+                assert_eq!(app.dialogs.a, "Roads");
+                assert_eq!(app.dialogs.connection.as_ref(), Some(&chosen));
+                assert!(!app.dialogs.error.as_ref().unwrap().contains("RGSYNTH"));
+                h.run_steps(3);
+                h.get_by_label("Add").click();
+                h.run_steps(3);
+                let params = &h.state().ui.downloads[0].params;
+                assert_eq!(params["connection"], chosen);
+                assert_eq!(params["name"], "Roads");
+                assert!(!params.to_string().contains("RGSYNTH"));
+            }
+        }
+    }
+
+    #[test]
+    fn move_token_follows_the_probe_to_its_download_and_respects_cancellation() {
+        use egui_kittest::kittest::Queryable;
+        let _turn = crate::fetching::turn();
+        cache::set_fetcher(|_, done| done(Err("offline".into())));
+        let clean = "https://move-ui757.example/roads.tif";
+        for cancel in [false, true] {
+            let mut h = move_token_dialog("addUrl", &format!("{clean}?token=RGSYNTH_probe757"));
+            choose_move(&mut h);
+            h.get_by_label("Move and Add").click();
+            h.run_steps(3);
+            let app = h.state_mut();
+            assert!(app.dialogs.open.is_none());
+            let probe = &app.ui.cog_probes[0].2;
+            *probe.lock().unwrap() = Some(Ok(false));
+            // Delay the transfer's answer until after the probe has been consumed.
+            let callbacks = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let hold = callbacks.clone();
+            cache::set_fetcher(move |_, done| hold.lock().unwrap().push(done));
+            app.poll_data_downloads();
+            let id = app.ui.downloads[0].id;
+            if cancel {
+                app.cancel_download(id);
+            }
+            let done = callbacks.lock().unwrap().pop().unwrap();
+            done(Err("offline".into()));
+            cache::set_fetcher(|_, done| done(Err("offline".into())));
+            app.poll_data_downloads();
+            if cancel {
+                assert!(app.dialogs.open.is_none());
+                assert!(app.dialogs.url_retry.is_none());
+            } else {
+                assert_eq!(app.dialogs.open, Some("addUrl"));
+                assert_eq!(app.dialogs.text, clean);
+                assert_eq!(app.dialogs.connection.as_ref(), Some(&app.session.connections.find("Second").unwrap().id));
+            }
+        }
+    }
+
+    #[test]
+    fn move_token_is_not_offered_for_public_signed_or_unmatched_addresses() {
+        use egui_kittest::kittest::Queryable;
+        for url in [
+            "https://move-ui757.example/a.geojson",
+            "https://move-ui757.example/a.geojson?token=RGSYNTH_signed&sig=RGSYNTH_sig",
+            "https://move-ui757.example/a.geojson?token=exp%3D1700000000%7Eacl%3D%2F%2A%7Ehmac%3DRGSYNTH_sig",
+            "https://other.invalid/a.geojson?token=RGSYNTH_bare",
+        ] {
+            let h = move_token_dialog("addUrl", url);
+            assert!(h.query_by_label("Move token to a saved connection").is_none());
+        }
+    }
+
+    #[test]
+    fn move_token_requires_http_confirmation_and_rechecks_the_choice_before_submitting() {
+        use egui_kittest::kittest::Queryable;
+        let url = "http://move-ui757.example/{z}/{x}/{y}.png?token=RGSYNTH_http757";
+        let mut h = move_token_dialog("addTiles", url);
+        choose_move(&mut h);
+        h.get_by_label("Move and Add").click();
+        h.run_steps(3);
+        assert!(h.state().session.map().tiles.is_empty());
+        assert_eq!(h.state().dialogs.text, url);
+        assert!(h.state().session.connections.find("Second").unwrap().auth.is_empty());
+        h.get_by_label("Send the login over unencrypted http://").click();
+        h.run_steps(2);
+        h.state_mut().run("connection.edit", json!({"id":"Second","auth":"header","keyName":"X-Existing"})).unwrap();
+        h.run_steps(3);
+        h.get_by_label("Move and Add").click();
+        h.run_steps(3);
+        assert!(h.state().session.map().tiles.is_empty());
+        assert_eq!(h.state().dialogs.text, url);
+        assert_eq!(h.state().session.connections.find("Second").unwrap().auth, "header");
+        assert!(h.state().session.connections.find("First").unwrap().auth.is_empty());
     }
 
     /// On the desktop with off-frame reads enabled, Add Delimited Text queues disk CSV reads

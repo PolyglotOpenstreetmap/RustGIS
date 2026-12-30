@@ -856,6 +856,55 @@ pub fn source_cell(src: &Raster, target: &Raster, col: i64, row: i64) -> Option<
     src.pixel_at(target.transformer().to_lonlat(w)?)
 }
 
+/// The cells of `primary`'s grid that `result`, `expr` over it and `extras`, leaves empty though
+/// `primary` has a value in every band `expr` reads, and that lie outside one of `others`
+/// ([`source_cell`]). Not every one of them need be empty for that reason alone. Its rows aren't
+/// counted in the run's progress: they belong to the step that made `result`.
+pub fn count_outside(primary: &Raster, expr: &str, extras: &[ExtraBand<'_>], result: &[f32], others: &[&Raster]) -> Result<usize, String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (w, h) = (primary.width as usize, primary.height as usize);
+    if w == 0 || others.is_empty() {
+        return Ok(0);
+    }
+    let bands = primary.band_count();
+    let mut read = vec![false; bands.saturating_add(extras.len())];
+    Expr::parse_with_extras(expr, &primary.name, bands, extras)?.mark_bands(&mut read);
+    // A band of `primary` quoted by its name is read through `extras`.
+    for (slot, extra) in extras.iter().enumerate() {
+        let quoted = primary.bands.get(extra.band).is_some_and(|b| std::ptr::eq(b.data.as_slice(), extra.data));
+        if quoted
+            && read.get(bands + slot).copied().unwrap_or(false)
+            && let Some(r) = read.get_mut(extra.band)
+        {
+            *r = true;
+        }
+    }
+    read.truncate(bands);
+    let count = AtomicUsize::new(0);
+    let threads = crate::parallel::threads_for_rows(h, w.saturating_mul(h).saturating_mul(10), 0);
+    crate::control::uncounted(|| {
+        crate::parallel::for_each_row(
+            result.chunks(w),
+            threads,
+            || (),
+            |_, row, line: &[f32]| {
+                let mut found = 0;
+                for (col, _) in line.iter().enumerate().filter(|(_, v)| **v == NODATA) {
+                    let i = row * w + col;
+                    let valued = |(b, _): (&rustgis_data::raster::Band, _)| b.data.get(i).is_some_and(|&v| primary.is_valid(v));
+                    if primary.bands.iter().zip(&read).filter(|(_, read)| **read).all(valued)
+                        && others.iter().any(|o| source_cell(o, primary, col as i64, row as i64).is_none())
+                    {
+                        found += 1;
+                    }
+                }
+                count.fetch_add(found, Ordering::Relaxed);
+            },
+        )
+    })?;
+    Ok(count.into_inner())
+}
+
 /// `band`'s values resampled (nearest neighbour) onto `target`'s grid, through longitude/latitude.
 pub fn resample_to(src: &Raster, b: usize, target: &Raster) -> Result<Vec<f32>, String> {
     src.require_coordinates_coded()?;
@@ -864,7 +913,10 @@ pub fn resample_to(src: &Raster, b: usize, target: &Raster) -> Result<Vec<f32>, 
     if same_grid(src, target) {
         let d = band(src, b)?;
         let mut out = grid(src.width as usize, src.height as usize)?;
-        out.extend(d.iter().map(|v| if src.is_valid(*v) { *v } else { NODATA }));
+        for part in d.chunks(1 << 20) {
+            crate::control::check()?;
+            out.extend(part.iter().map(|v| if src.is_valid(*v) { *v } else { NODATA }));
+        }
         return Ok(out);
     }
     // A cell goes to longitude/latitude and back onto the source: some ten units.
@@ -1121,12 +1173,12 @@ pub enum Heights {
     /// a cell's centre line, which can change a cell at a tie). On ground that bulges
     /// (a hill seen from its top), a cell nearer the observer than the point stands in for it and
     /// can hide cells just inside the horizon.
-    #[default]
     Nearest,
     /// Between the cells' centres, in proportion to how near the point is to each (bilinear):
     /// smoother, and closer on bulging ground, though still an estimate. Where one of those cells
     /// has no data, the cell the point falls in, as [`Heights::Nearest`] reads it (counted:
     /// [`Viewshed::read_nearest`]).
+    #[default]
     Bilinear,
 }
 
@@ -2007,7 +2059,8 @@ impl ZonalSetup {
         self.boxes.push(extent);
         self.vertices = self.vertices.saturating_add(vertices);
     }
-    /// Advances the extent index by at most 128 extents or cell references.
+    /// Advances the extent index by at most 128 extents, or, in its last step, sorts and packs
+    /// them (as many as its bytes allow, see [`crate::tools::ExtentIndexBuilder`]).
     pub fn prepare_step(&mut self) -> bool {
         if self.index.is_some() {
             return true;
@@ -2834,6 +2887,144 @@ pub fn mosaic(
         },
     )?;
     Ok(out)
+}
+
+/// Which value [`mosaic_aligned`] gives a cell that several images have a value for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Overlap {
+    Last,
+    Mean,
+    Min,
+    Max,
+}
+
+/// What [`mosaic_aligned`] has read of the images for a cell.
+#[derive(Clone, Copy, Default)]
+struct Settling {
+    value: f64,
+    /// What a sum's rounding left out of `value` (Neumaier's summation).
+    rest: f64,
+    /// The values taken: none leaves the cell without one.
+    taken: u32,
+}
+
+impl Settling {
+    fn take(&mut self, v: f32, overlap: Overlap) {
+        let v = f64::from(v);
+        self.value = match overlap {
+            _ if self.taken == 0 => v,
+            Overlap::Last => v,
+            Overlap::Mean => {
+                let sum = self.value + v;
+                self.rest += if self.value.abs() >= v.abs() { (self.value - sum) + v } else { (v - sum) + self.value };
+                sum
+            }
+            Overlap::Min => self.value.min(v),
+            Overlap::Max => self.value.max(v),
+        };
+        self.taken = self.taken.saturating_add(1);
+    }
+
+    /// The cell's value, if any image has one.
+    fn settled(self, overlap: Overlap) -> Option<f64> {
+        match (self.taken, overlap) {
+            (0, _) => None,
+            (n, Overlap::Mean) => Some((self.value + self.rest) / f64::from(n)),
+            _ => Some(self.value),
+        }
+    }
+}
+
+/// The cells [`mosaic_aligned`] makes at a time, about 1.5 MB of scratch a thread.
+const ALIGNED_PIECE: usize = 1 << 16;
+
+/// What [`mosaic_aligned`] makes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Aligned {
+    pub bands: Vec<Vec<f32>>,
+    /// How many values were rounded, for images of a whole-number type.
+    pub rounded: usize,
+    /// How many values came out equal to the fill, so read as none.
+    pub lost: usize,
+}
+
+/// `bands` bands of `images`, each lying whole cells (columns, rows) from the corner of a grid of
+/// `cols` × `rows`: a cell takes the value `overlap` picks of the images with one there, each band
+/// by itself, or `fill` where none has one. A cell an image's alpha draws see-through has none in
+/// its colour and alpha bands. The images are of one pixel type; a whole-number one gets whole
+/// numbers, halves rounded away from zero (a resampled image of such a type may hold decimals).
+///
+/// Pieces go on several threads and count toward the run's progress, and a cancelled run stops.
+pub fn mosaic_aligned(
+    images: &[(&Raster, (usize, usize))],
+    (cols, rows): (usize, usize),
+    bands: usize,
+    overlap: Overlap,
+    fill: f32,
+) -> Result<Aligned, String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut out = (0..bands).map(|_| new_band(cols, rows, fill)).collect::<Result<Vec<_>, _>>()?;
+    let whole = images.first().is_some_and(|(r, _)| rustgis_data::raster::whole_number_type(&r.data_type));
+    let cells = cols.saturating_mul(rows);
+    let pieces = cells.div_ceil(ALIGNED_PIECE);
+    let work = images.iter().map(|(r, _)| r.width as usize * r.height as usize).fold(cells, usize::saturating_add);
+    let threads = crate::parallel::threads_for_rows(pieces, work, ALIGNED_PIECE * std::mem::size_of::<Settling>());
+    let (rounded, lost) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    crate::control::begin(pieces.saturating_mul(bands));
+    for (b, band) in out.iter_mut().enumerate() {
+        crate::parallel::for_each_row(band.chunks_mut(ALIGNED_PIECE), threads, Vec::new, |scratch: &mut Vec<Settling>, piece, out| {
+            let from = piece * ALIGNED_PIECE;
+            let to = from + out.len();
+            scratch.clear();
+            scratch.resize(out.len(), Settling::default());
+            // A piece may lie under thousands of images.
+            let mut pace = crate::control::Pace::default();
+            for (r, (x, y)) in images {
+                let Some(source) = r.bands.get(b) else { continue };
+                let (w, h) = (r.width as usize, r.height as usize);
+                let hidden = r
+                    .color
+                    .alpha(r.band_count())
+                    .filter(|(alpha, colour)| b == *alpha || colour.contains(&b))
+                    .and_then(|(_, colour)| r.see_through_cells(colour.start));
+                for row in (from / cols).max(*y)..to.div_ceil(cols).min(y + h) {
+                    // The image's cells of this row that lie in the piece, counted along the grid.
+                    let left = row * cols + x;
+                    let (start, end) = (left.max(from), (left + w).min(to));
+                    if start >= end {
+                        continue;
+                    }
+                    // The rest of the piece goes unmade: the run ends as cancelled after it.
+                    if pace.stop(end - start) {
+                        return;
+                    }
+                    let at = (row - y) * w + (start - left);
+                    let (Some(values), Some(cells)) = (source.data.get(at..at + (end - start)), scratch.get_mut(start - from..end - from))
+                    else {
+                        continue;
+                    };
+                    for (k, (v, cell)) in values.iter().zip(cells).enumerate() {
+                        if r.is_valid(*v) && !hidden.as_ref().is_some_and(|hidden| hidden(at + k)) {
+                            cell.take(*v, overlap);
+                        }
+                    }
+                }
+            }
+            let (mut decimals, mut equal) = (0, 0);
+            for (slot, cell) in out.iter_mut().zip(scratch.iter()) {
+                if let Some(v) = cell.settled(overlap) {
+                    let kept = if whole { v.round() } else { v };
+                    decimals += usize::from(kept != v);
+                    let v = kept as f32;
+                    equal += usize::from(v == fill);
+                    *slot = v;
+                }
+            }
+            rounded.fetch_add(decimals, Ordering::Relaxed);
+            lost.fetch_add(equal, Ordering::Relaxed);
+        })?;
+    }
+    Ok(Aligned { bands: out, rounded: rounded.into_inner(), lost: lost.into_inner() })
 }
 
 /// An error encountered while validating or transforming a polygon geometry.
@@ -4484,6 +4675,31 @@ impl Expr {
         Parser { toks, pos: 0, primary_bands: bands, bind: LayerBind::Resolve { primary_name, primary_bands: bands, extras } }.parse_all()
     }
 
+    /// Sets `read[i]` for every band `i` within it that the expression names.
+    fn mark_bands(&self, read: &mut [bool]) {
+        match self {
+            Expr::Num(_) | Expr::NoData => {}
+            Expr::Band(i) => {
+                if let Some(r) = read.get_mut(*i) {
+                    *r = true;
+                }
+            }
+            Expr::Neg(e) | Expr::Not(e) | Expr::Unary(_, e) | Expr::IsNull(e) => e.mark_bands(read),
+            Expr::Bin(a, _, b) | Expr::SetNull(a, b) => {
+                a.mark_bands(read);
+                b.mark_bands(read);
+            }
+            Expr::Min(all) | Expr::Max(all) => all.iter().for_each(|e| e.mark_bands(read)),
+            Expr::Con(a, b, c) => {
+                a.mark_bands(read);
+                b.mark_bands(read);
+                if let Some(c) = c {
+                    c.mark_bands(read);
+                }
+            }
+        }
+    }
+
     fn eval(&self, v: &[f64]) -> f64 {
         match self {
             Expr::Num(x) => *x,
@@ -4649,6 +4865,64 @@ impl Expr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A mosaic of several pieces, whose rows don't end where the pieces do, on several threads: each
+    /// cell is what the images over it give, worked out here one by one.
+    #[test]
+    fn an_aligned_mosaic_settles_each_cell_across_pieces() {
+        let image = |cols: usize, rows: usize, seed: usize| {
+            let v =
+                (0..cols * rows).map(|i| if (i + seed).is_multiple_of(5) { -1.0 } else { ((i * 7 + seed * 131) % 251) as f32 }).collect();
+            let gt = GeoTransform { origin_x: 0.0, origin_y: 0.0, pixel_width: 1.0, pixel_height: -1.0 };
+            let alpha = (0..cols * rows).map(|i| if (i / 3 + seed).is_multiple_of(11) { 0.0 } else { 1.0 }).collect();
+            Raster::new("i", cols as u32, rows as u32, vec![v, alpha], gt, Crs::Epsg(32633), Some(-1.0), ColorHint::GrayAlpha, "Float32")
+                .unwrap()
+        };
+        let (cols, rows) = (701, 403);
+        let (a, b, c) = (image(701, 250, 1), image(300, 403, 2), image(99, 7, 3));
+        let images = [(&a, (0, 100)), (&b, (401, 0)), (&c, (380, 200))];
+        assert!(cols * rows > 4 * ALIGNED_PIECE && !ALIGNED_PIECE.is_multiple_of(cols));
+        for overlap in [Overlap::Last, Overlap::Mean, Overlap::Min, Overlap::Max] {
+            let Aligned { bands: out, rounded, lost } = mosaic_aligned(&images, (cols, rows), 2, overlap, -1.0).unwrap();
+            assert_eq!((rounded, lost), (0, 0));
+            for (band, i) in (0..2).flat_map(|b| (0..cols * rows).map(move |i| (b, i))) {
+                let (col, row) = ((i % cols) as i64, (i / cols) as i64);
+                let v: Vec<f32> = images
+                    .iter()
+                    .map(|(r, (x, y))| (r, col - *x as i64, row - *y as i64))
+                    .filter(|(r, c, rr)| r.value(1, *c, *rr) == Some(1.0))
+                    .filter_map(|(r, c, rr)| r.value(band, c, rr))
+                    .collect();
+                let want = match overlap {
+                    _ if v.is_empty() => -1.0,
+                    Overlap::Last => v[v.len() - 1],
+                    Overlap::Mean => (v.iter().map(|v| f64::from(*v)).sum::<f64>() / v.len() as f64) as f32,
+                    Overlap::Min => v.iter().copied().fold(f32::INFINITY, f32::min),
+                    Overlap::Max => v.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+                };
+                assert_eq!(out[band][i], want, "{overlap:?}: band {band} at {col}, {row}");
+            }
+        }
+        assert_eq!(mosaic_aligned(&[], (0, 5), 1, Overlap::Min, 0.0).unwrap().bands, [Vec::<f32>::new()]);
+    }
+
+    /// Many images on one piece are stopped among them, not once they are all read.
+    #[test]
+    fn an_aligned_mosaic_looks_at_cancel_between_its_images() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 0.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let r = Raster::new("i", 256, 256, vec![vec![1.0; 1 << 16]], gt, Crs::Epsg(32633), None, ColorHint::Gray, "Float32").unwrap();
+        let images = vec![(&r, (0, 0)); 200];
+        let run = |control: &std::sync::Arc<crate::control::Control>| {
+            crate::run_under("Mosaic", control, || mosaic_aligned(&images, (256, 256), 1, Overlap::Last, -1.0).map(drop))
+        };
+        let counting = crate::control::Control::cancelled_at_look(u64::MAX);
+        run(&counting).unwrap();
+        assert!(counting.looked() > 3, "{}", counting.looked());
+        // Its first look is before the piece, its second within: the third is the run's own, after.
+        let control = crate::control::Control::cancelled_at_look(2);
+        assert!(run(&control).unwrap_err().contains("cancelled"));
+        assert_eq!(control.looked(), 3);
+    }
 
     /// A grid in degrees leaves out a row centred past a pole and says where it starts or stops
     /// instead (#4592): at the top, a box reaching half a degree past the north pole; at the bottom,
@@ -5163,6 +5437,8 @@ mod tests {
         for (i, done) in passes(&r).into_iter().enumerate() {
             assert_eq!(done, Err(crate::control::CANCELLED.to_string()), "pass {i}");
         }
+        // So is a band copied as it is, its grid being the target's.
+        assert_eq!(resample_to(&r, 0, &r).unwrap_err(), crate::control::CANCELLED);
         // The class means equal the zonal means they are made of.
         let _none = crate::control::install(None);
         let c = class_means(&r, &[0, 1], &polygons[..1]).unwrap();
@@ -6783,6 +7059,11 @@ mod tests {
         assert!(past(&idw(&clean, &ext, 0.5, 2.0, 0, "idw", Crs::LonLat).unwrap()).is_empty());
         let vp = crate::kriging::auto_variogram(&clean, &ext, crate::kriging::VariogramModel::Spherical);
         assert!(past(&crate::kriging::kriging(&clean, &ext, 0.5, &vp, 2, "krig", Crs::LonLat).unwrap()).is_empty());
+    }
+
+    #[test]
+    fn viewshed_default_heights_is_bilinear() {
+        assert_eq!(Heights::default(), Heights::Bilinear);
     }
 
     #[test]

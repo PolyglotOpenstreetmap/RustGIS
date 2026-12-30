@@ -80,6 +80,7 @@ fn in_place(layer: &mut Layer, reads: Reads) -> Arc<AtomicUsize> {
         indexed: true,
         notes: Default::default(),
         zm_dropped: false,
+        crs_block: None,
     };
     let passes = Arc::new(AtomicUsize::new(0));
     let Reads { streams, visits, fails, .. } = reads;
@@ -119,6 +120,7 @@ fn unique(classes: Vec<String>, symbol: Symbol, expression: Option<String>) -> R
         keep_order: false,
         off: Default::default(),
         other_off: false,
+        heading: None,
     }
 }
 
@@ -150,6 +152,7 @@ fn asked(all_classes: bool, show_no_data: bool, show_counts: bool) -> LegendAske
         show_counts,
         sizes: Default::default(),
         patch: (16.0, 9.0),
+        scaling: Default::default(),
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
@@ -444,6 +447,7 @@ fn counts_page(all_classes: bool) -> rustgis_map::layout::Layout {
             more_extents: Vec::new(),
             extent_numbers: false,
             hide_graticule: false,
+            theme: None,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         },
@@ -478,6 +482,8 @@ fn counts_page(all_classes: bool) -> rustgis_map::layout::Layout {
             patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
             patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
             patch_shape: Default::default(),
+            line_patch: Default::default(),
+            scaling: Default::default(),
             wrap_width: None,
             font: Default::default(),
             font_name: None,

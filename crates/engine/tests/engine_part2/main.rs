@@ -17,6 +17,7 @@ mod graphics_delete;
 #[cfg(not(target_arch = "wasm32"))]
 mod held_databases;
 mod label_keys;
+mod mosaic_operator;
 mod own_grid_edits;
 mod own_segments;
 mod qgis_atlas;
@@ -286,6 +287,9 @@ fn a_layer_exports_as_geoparquet_2() {
     s.project.add_table(totals);
     let e = s.run("share.exportTable", &json!({"table": "totals", "path": dir.join("totals.parquet"), "geoparquet": "2.0"})).unwrap_err();
     assert!(e.to_string().contains("a table is written as plain Parquet"), "{e}");
+    // Nor has it a selection to write alone: refused, not written whole.
+    let e = s.run("share.exportTable", &json!({"table": "totals", "path": dir.join("totals.csv"), "selectedOnly": true})).unwrap_err();
+    assert!(e.to_string().contains("selectedOnly is for a layer's export"), "{e}");
     let mut refused = |p: Value| s.run("share.exportLayer", &p).unwrap_err().to_string();
     let geojson = dir.join("cities.geojson");
     assert!(refused(json!({"layer": "Cities", "path": geojson, "geoparquet": "2.0"})).contains("for a GeoParquet"));
@@ -657,7 +661,7 @@ fn rasters_made_from_rounded_ones_keep_the_rounded_note() {
             [clip.as_str(), half.as_str(), joined.as_str(), warped.as_str(), projected.as_str(), projected_file.as_str(), name.as_str()]
         {
             let mark = s.notice_mark();
-            s.run("share.exportRaster", &json!({"layer": layer, "path": dir.join(format!("{layer}.tif"))})).unwrap();
+            s.run("share.exportRaster", &json!({"layer": layer, "path": dir.join(format!("{layer}_export.tif"))})).unwrap();
             let notes = s.notices_since(mark);
             assert_eq!(notes.iter().any(|n| n.text.contains(SOME)), rounded, "{layer}: {notes:?}");
             // No count is given: the whole file's would be wrong for a part of it.
@@ -1139,20 +1143,24 @@ fn zipped_shapefiles_add_as_layers() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The Print Map PDF keeps a map within the vector budget as vectors and says nothing, a
+/// Export Map's PDF, which Print Map prints, keeps a map within the vector budget as vectors and says nothing, a
 /// colour-vision view too (exports don't simulate it, so it needn't be a picture).
 #[test]
 fn the_map_pdf_keeps_vectors_and_says_nothing_with_or_without_colour_vision() {
     let mut s = new_session(rustgis_engine::sample::world_project());
+    let path = std::env::temp_dir().join(format!("rustgis-map-vectors-{}.pdf", std::process::id()));
     for mode in ["normal", "deuteranopia"] {
         s.run("map.colorVision", &json!({"mode": mode})).unwrap();
         let mark = s.notice_mark();
-        let pdf = rustgis_engine::cmd::share::map_pdf(&mut s, 96.0).unwrap();
+        s.run("share.exportMap", &json!({"path": path, "dpi": 96})).unwrap();
+        let pdf = std::fs::read(&path).unwrap();
+        assert!(pdf.starts_with(b"%PDF"));
         let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
         assert!(!said.iter().any(|t| t.contains("one picture")), "{mode}: {said:?}");
         let text = String::from_utf8_lossy(&pdf);
         assert!(!text.contains("/Subtype /Image"), "{mode}: the map as vectors, not a picture");
     }
+    let _ = std::fs::remove_file(path);
 }
 
 /// Status is per source row, including duplicate, empty and unfound addresses; colliding input
@@ -2550,6 +2558,8 @@ fn needs_input_reads_descriptions() {
     let s = new_session(Project::default());
     assert!(s.registry.get("raster.georeference").is_some_and(rustgis_engine::CommandSpec::needs_input));
     assert!(s.registry.get("map.zoomIn").is_some_and(|c| !c.needs_input()));
+    // One of the two it takes, so a shortcut alone can't run it.
+    assert!(s.registry.get("layer.blend").is_some_and(rustgis_engine::CommandSpec::needs_input));
 }
 
 /// A description splits into one entry per parameter, for help that lists them (#662): commas
@@ -2683,6 +2693,7 @@ fn expression_keys_are_marked_by_their_type() {
         "layer.symbolBy stroke",
         "layer.symbolBy strokeWidth",
         "layer.symbology expression",
+        "layout.addElement where",
         "report.new where",
         "report.update where",
         "select.byAttributes where",
@@ -11553,8 +11564,11 @@ fn export_map_to_geotiff_places_the_view_on_the_ground() {
     let fitted = |s: &mut Session, file: &str| {
         let n = s.notices.len();
         let out = s.run("share.exportMap", &json!({"path": dir.join(file).display().to_string(), "dpi": 192, "fit": true})).unwrap();
-        let said =
-            s.notices[n..].iter().find_map(|x| x.text.split("drawn at ").nth(1).and_then(|t| t.split(' ').next()).map(str::to_string));
+        let lowered = |x: &&rustgis_engine::Notice| x.loss() == Some(rustgis_engine::data::loss::LossCode::ApproximatedResolution);
+        let said = s.notices[n..]
+            .iter()
+            .filter(lowered)
+            .find_map(|x| x.text.split("drawn at ").nth(1).and_then(|t| t.split(' ').next()).map(str::to_string));
         (out, said)
     };
     // The fit follows the long side: the views below are a few points high, so the pictures that
@@ -11590,11 +11604,12 @@ fn export_map_to_geotiff_places_the_view_on_the_ground() {
     let n = s.notices.len();
     let png = rustgis_engine::cmd::share::map_png_fitted(&mut s, 192.0).unwrap();
     assert_eq!(rustgis_render::decode_png(&png).map(|p| p.width()), Some(8177));
-    assert!(s.notices[n..].iter().any(|x| x.text.contains("drawn at 157 DPI")));
+    let lowered = s.notices[n..].iter().find(|x| x.text.contains("drawn at 157 DPI")).unwrap();
+    assert_eq!(lowered.loss(), Some(rustgis_engine::data::loss::LossCode::ApproximatedResolution));
     let n = s.notices.len();
     s.view_size = (400.0, 300.0);
     rustgis_engine::cmd::share::map_png_fitted(&mut s, 192.0).unwrap();
-    assert!(!s.notices[n..].iter().any(|x| x.text.contains("DPI") || x.text.contains("cut")));
+    assert!(!s.notices[n..].iter().any(|x| x.loss().is_some() || x.text.contains("DPI") || x.text.contains("cut")));
     // A view past 8000 points is cut to its middle, and said.
     s.view_size = (9000.0, 300.0);
     let n = s.notices.len();
@@ -13887,10 +13902,12 @@ fn files_read_on_the_calling_thread_stay_within_the_floor() {
             s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap_err()
         });
         // Past the floor, 256 MiB, a KML is read from its file, so this one is refused for never
-        // closing; a GeoJSON document that isn't a FeatureCollection is refused at the floor, with
-        // the hint for a CityJSON model named .json.
+        // closing, or first for its one run of text where a computer's whole-read budget is smaller
+        // than the file; a GeoJSON document that isn't a FeatureCollection is refused at the floor,
+        // with the hint for a CityJSON model named .json.
         if name.ends_with(".kml") {
-            assert!(e.ends_with("the document ends before its elements close"), "{name}: {e}");
+            let past_budget = e.contains("larger than the") && e.contains("the whole-read budget leaves for it");
+            assert!(e.ends_with("the document ends before its elements close") || past_budget, "{name}: {e}");
         } else {
             assert!(e.contains("at most 256 MiB; it is 257 MiB") && e.contains(".city.json"), "{name}: {e}");
         }

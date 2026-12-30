@@ -13,10 +13,11 @@
 //! The codes a reader can report are the `LossCode::` names in its code ([`SOURCES`]): the files
 //! only its read path uses, whole, and the functions of shared files it calls. A new loss said in
 //! those needs a row; one said in a shared function not listed here goes unseen until it is.
-use super::never_silent_reading::{Case, Expect, cases, check, read, read_keeping, rows};
+use super::never_silent_reading::{Case, Expect, cases, check, raised, read, read_keeping, rows};
 use super::read_routes::crash_text;
 use super::reading_loss_gdal;
 use rustgis_engine::data::loss::LossCode::{self, *};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 /// What reading does with something a format holds.
@@ -42,7 +43,7 @@ enum Check {
 use Check::{Cases, Gdal, Unchecked};
 
 /// Rows still without a case.
-const UNCHECKED: usize = 18;
+const UNCHECKED: usize = 19;
 
 /// Why rows have no case yet.
 const PARQUET: &str = "needs a binary fixture: RustGIS doesn't write it, and the GDAL CI installs has no Parquet driver";
@@ -51,23 +52,24 @@ const LARGE: &str = "needs a fixture past the limit";
 const ZIP_LAYERS: &str = "a case would pass the 32 layers a ZIP reads, so `read_routes.rs` would fail it";
 const AREA: &str = "only a read of an area loses it, and `layer.addData` reads the whole file";
 const CASE: &str = "needs a file system that tells upper from lower case, which Windows' and macOS's don't";
-const IN_PLACE: &str = "only a read in place counts it: `layer.addData` reads these files whole, and leaves the feature out";
+const BUDGET: &str = "the whole-read budget is a setting a case doesn't lower; `io.rs`'s tests give it a budget";
 
 /// (reader, what its format can hold, what reading does, the cases that show it).
 #[rustfmt::skip]
 const TABLE: &[(&str, &str, Does, Check)] = &[
-    ("Shapefile", "heights or measures", Loses(DroppedZm), Cases(&[
+    ("Shapefile", "heights or measures", Keeps, Cases(&[
         "Shapefile: a point height",
         "Shapefile: a point measure",
         "Shapefile: line heights without measures",
         "Shapefile: line heights and measures",
     ])),
+    ("Shapefile", "infinite heights or measures", Loses(DroppedZm), Gdal(&["Shapefile: an infinite height"])),
     ("Shapefile", "text that isn't valid in the code page it is read with", Loses(ChangedEncoding), Cases(&["Shapefile: text in a code page it doesn't name"])),
     ("Shapefile", "field names that aren't valid in that code page", Loses(ChangedEncoding), Gdal(&["Shapefile: a field name that isn't valid in its code page"])),
     ("Shapefile", "a .cpg or code page RustGIS doesn't read", Loses(AssumedEncoding), Gdal(&["Shapefile: a .cpg RustGIS doesn't read"])),
     ("Shapefile", "dates that aren't dates", Loses(DroppedValue), Gdal(&["Shapefile: a date that isn't one"])),
     ("Shapefile", "numbers that aren't finite", Loses(DroppedValue), Gdal(&["Shapefile: a number that isn't finite"])),
-    ("Shapefile", "text in a number field that isn't a number, in a read in place", Loses(DroppedValue), Unchecked(IN_PLACE)),
+    ("Shapefile", "text in a number field that isn't a number", Loses(DroppedValue), Gdal(&["Shapefile: text in a number field that isn't a number"])),
     ("Shapefile", "text written as Null", Loses(AssumedNullMarker), Gdal(&["Shapefile: text written as Null"])),
     ("Shapefile", "shapes that can't be read", Loses(DroppedFeature), Gdal(&["Shapefile: a shape that can't be read"])),
     ("Shapefile", "shapes past the .dbf's records, or records past the shapes", Loses(DroppedFeature), Gdal(&["Shapefile: more shapes than the .dbf has records"])),
@@ -76,7 +78,12 @@ const TABLE: &[(&str, &str, Does, Check)] = &[
     ("Shapefile", "a .prj RustGIS can't read, or none, with coordinates that aren't longitude/latitude", Loses(AssumedCrs), Gdal(&["Shapefile: projected coordinates without a .prj"])),
     ("Shapefile", "a companion file under two spellings", Loses(DroppedShapefileCompanion), Unchecked(CASE)),
     ("Shapefile", "shapes with no place in longitude/latitude", Loses(DroppedGeometry), Gdal(&["Shapefile: a shape with no place in longitude/latitude"])),
-    ("FileGDB", "heights or measures", Loses(DroppedZm), Cases(&["FileGDB: a height"])),
+    ("Shapefile", "a .shx that can't be followed, so shapes are paired with rows in file order", Loses(AssumedShapefileOrder), Gdal(&["Shapefile: a .shx that isn't one"])),
+    ("Shapefile", "memo and binary columns", Loses(DroppedColumn), Cases(&["Shapefile: a memo column"])),
+    ("Shapefile", "a layer of a zip past the whole-read budget, beside layers that are read", Loses(DroppedOverLimit), Unchecked(BUDGET)),
+    ("FileGDB", "heights or measures", Keeps, Cases(&["FileGDB: a height"])),
+    ("FileGDB", "the measures of multipatches, and heights or measures that can't be read", Loses(DroppedZm), Unchecked(INVALID)),
+    ("FileGDB", "polygon rings with no area", Loses(DroppedRing), Gdal(&["FileGDB: a ring with no area"])),
     ("FileGDB", "curved segments", Loses(ApproximatedCurve), Gdal(&["FileGDB: a curved segment"])),
     ("FileGDB", "multipatches", Loses(ApproximatedMultipatch), Gdal(&["FileGDB: a multipatch"])),
     ("FileGDB", "multipatches without a footprint, and geometry that can't be read", Loses(DroppedGeometry), Gdal(&["FileGDB: a multipatch without a footprint"])),
@@ -89,8 +96,10 @@ const TABLE: &[(&str, &str, Does, Check)] = &[
     ("FileGDB", "date-times past the microsecond", Loses(ChangedRounded), Unchecked(INVALID)),
     ("FileGDB", "a vertical coordinate system", Loses(DroppedVerticalCrs), Gdal(&["FileGDB: a vertical coordinate system"])),
     ("FileGDB", "features with no place in longitude/latitude", Loses(DroppedGeometry), Gdal(&["FileGDB: a feature with no place in longitude/latitude"])),
-    ("GeoParquet", "heights or measures", Loses(DroppedZm), Cases(&["GeoParquet: a height"])),
+    ("GeoParquet", "heights or measures", Keeps, Cases(&["GeoParquet: a height"])),
+    ("GeoParquet", "infinite heights or measures", Loses(DroppedZm), Cases(&["GeoParquet: an infinite height"])),
     ("GeoParquet", "edges that follow the Earth's curve", Loses(ApproximatedCurve), Unchecked(PARQUET)),
+    ("GeoParquet", "a vertical coordinate system RustGIS can't read", Loses(DroppedVerticalCrs), Cases(&["GeoParquet: a vertical system it can't read"])),
     ("GeoParquet", "a coordinate epoch", Loses(DroppedEpoch), Unchecked(PARQUET)),
     ("GeoParquet", "a coordinate system RustGIS can't read, or none known", Loses(AssumedCrs), Unchecked(PARQUET)),
     ("GeoParquet", "decimals past 2^53", Loses(ChangedRounded), Unchecked(PARQUET)),
@@ -101,7 +110,8 @@ const TABLE: &[(&str, &str, Does, Check)] = &[
     ("GeoParquet", "date-times past the microsecond", Loses(ChangedRounded), Unchecked(PARQUET)),
     ("GeoParquet", "geometry in GeoArrow's native encodings, or Brotli compression", Refuses, Unchecked(PARQUET)),
     ("GeoParquet", "rows without geometry", Keeps, Cases(&["GeoParquet: a row without geometry"])),
-    ("GeoPackage", "heights or measures", Loses(DroppedZm), Cases(&["GeoPackage: a height"])),
+    ("GeoPackage", "heights or measures", Keeps, Cases(&["GeoPackage: a height"])),
+    ("GeoPackage", "infinite heights or measures", Loses(DroppedZm), Gdal(&["GeoPackage: an infinite height"])),
     ("GeoPackage", "parts of geometries that can't be read, such as a line of one point", Loses(DroppedGeometry), Gdal(&["GeoPackage: a part that can't be read"])),
     ("GeoPackage", "a coordinate epoch", Loses(DroppedEpoch), Gdal(&["GeoPackage: a coordinate epoch"])),
     ("GeoPackage", "a coordinate system RustGIS can't use", Loses(AssumedCrs), Gdal(&["GeoPackage: a coordinate system RustGIS can't use"])),
@@ -111,15 +121,31 @@ const TABLE: &[(&str, &str, Does, Check)] = &[
         Loses(AssumedEngineeringCrs),
         Cases(&["GeoPackage: the undefined Cartesian system"]),
     ),
+    ("GeoPackage", "feature views that can't be read", Loses(DroppedFeature), Cases(&["GeoPackage: a feature view that can't be read"])),
+    (
+        "GeoPackage",
+        "attribute tables and views that can't be read",
+        Loses(DroppedFeature),
+        Cases(&["GeoPackage: an attribute view that can't be read"]),
+    ),
     ("GeoPackage", "BLOB columns", Loses(DroppedColumn), Gdal(&["GeoPackage: a BLOB column"])),
+    ("GeoPackage", "generated columns", Loses(DroppedColumn), Cases(&["GeoPackage: a generated column"])),
     ("GeoPackage", "dates that aren't dates", Loses(DroppedValue), Gdal(&["GeoPackage: a date that isn't one"])),
     ("GeoPackage", "date-times past the microsecond", Loses(ChangedRounded), Gdal(&["GeoPackage: a date-time past the microsecond"])),
     ("GeoPackage", "text that isn't UTF-8", Loses(ChangedEncoding), Gdal(&["GeoPackage: text that isn't UTF-8"])),
     ("GeoPackage", "rows without geometry", Keeps, Cases(&["GeoPackage: a row without geometry"])),
-    ("GML", "heights or measures", Loses(DroppedZm), Cases(&["GML: a height", "GML: a measure"])),
+    ("GML", "heights and measures", Keeps, Cases(&["GML: a height", "GML: a measure"])),
+    ("GML", "heights or measures that cannot be kept", Loses(DroppedZm), Cases(&[
+        "GML: an infinite height",
+        "GML: an unreadable coord height",
+        "GML: an unreadable pos height",
+        "GML: an unreadable coordinates height",
+        "GML: an envelope with heights",
+        "GML: an envelope with an infinite height",
+    ])),
     ("GML", "curve segments", Loses(ApproximatedCurve), Cases(&["GML: an arc"])),
     ("GML", "curves given by a centre point", Loses(ApproximatedCurve), Cases(&["GML: a curve given by a centre point"])),
-    ("GML", "geometry that can't be read", Loses(DroppedGeometry), Cases(&["GML: an unreadable geometry"])),
+    ("GML", "geometry that can't be read", Loses(DroppedGeometry), Cases(&["GML: an unreadable geometry", "GML: an unsupported position dimension"])),
     ("GML", "rings or surface patches with too few points or of a kind not read", Loses(DroppedRing), Cases(&["GML: a hole of two points"])),
     ("GML", "parts of multi-geometries that can't be read", Loses(DroppedGeometry), Cases(&["GML: a part of a multi-geometry that can't be read"])),
     ("GML", "repeated properties", Loses(DroppedValue), Cases(&["GML: a repeated property"])),
@@ -128,6 +154,8 @@ const TABLE: &[(&str, &str, Does, Check)] = &[
     ("GML", "more than 500 property names", Loses(DroppedOverLimit), Cases(&["GML: more than 500 property names"])),
     ("GML", "more than 64 feature types", Loses(DroppedOverLimit), Unchecked(ZIP_LAYERS)),
     ("GML", "a coordinate system RustGIS doesn't know", Loses(AssumedCrs), Cases(&["GML: a coordinate system RustGIS doesn't know"])),
+    ("GML", "a vertical coordinate system RustGIS can't read", Loses(DroppedVerticalCrs), Cases(&["GML: a vertical system it can't read"])),
+    ("GML", "heights in different vertical systems", Loses(DroppedVerticalCrs), Cases(&["GML: heights in different vertical systems"])),
     ("GML", "no srsName, with coordinates that aren't longitude/latitude", Loses(AssumedCrs), Cases(&["GML: no srsName, with coordinates that aren't longitude/latitude"])),
     ("GML", "text written as Null", Loses(AssumedNullMarker), Cases(&["GML: text written as Null"])),
     ("GML", "features with no place in longitude/latitude", Loses(DroppedGeometry), Cases(&["GML: a feature with no place in longitude/latitude"])),
@@ -145,31 +173,74 @@ macro_rules! data_src {
 #[rustfmt::skip]
 const SOURCES: &[(&str, (&str, &str), &[&str])] = &[
     ("Shapefile", data_src!("source/shp.rs"), &[]),
+    ("Shapefile", data_src!("source/shp/index.rs"), &[]),
     ("Shapefile", data_src!("dbf.rs"), &[]),
     ("Shapefile", data_src!("io.rs"), &["read_shapefile_readers_with_encoding", "shapefile_crs", "kept_unplaced_note", "nonfinite_note"]),
-    ("Shapefile", data_src!("lib.rs"), &["drop_zm"]),
-    ("Shapefile", data_src!("source/mod.rs"), &["drop_zm", "unread_dates_note", "null_text_note", "not_utf8_note"]),
-    ("Shapefile", data_src!("sidecar.rs"), &["duplicates_read_note"]),
+    ("Shapefile", data_src!("source/mod.rs"), &["columns_note", "unread_dates_note", "null_text_note", "not_utf8_note"]),
+    ("Shapefile", data_src!("sidecar.rs"), &["duplicates_read_note", "record_order_note"]),
+    ("Shapefile", data_src!("loss.rs"), &["count_infinite_zm"]),
     ("FileGDB", data_src!("filegdb.rs"), &[]),
     ("FileGDB", data_src!("lib.rs"), &["drop_zm"]),
     ("FileGDB", data_src!("source/mod.rs"), &["columns_note", "unread_dates_note", "rounded_note"]),
     ("FileGDB", data_src!("io.rs"), &["kept_unplaced_note"]),
-    ("FileGDB", data_src!("raster/wkt.rs"), &["vertical_note"]),
+    ("FileGDB", data_src!("raster/wkt.rs"), &["vertical_dropped"]),
     ("GeoParquet", data_src!("source/parquet/declared.rs"), &[]),
     ("GeoParquet", data_src!("source/parquet.rs"), &["new_chosen", "rounded_decimals_note"]),
-    ("GeoParquet", data_src!("source/mod.rs"), &["drop_zm", "columns_note", "part_kept_note", "unlocated_area_note", "epsg_system", "from_crs", "unread_dates_note", "rounded_note"]),
+    ("GeoParquet", data_src!("source/mod.rs"), &["columns_note", "part_kept_note", "unlocated_area_note", "epsg_system", "from_crs", "unread_dates_note", "rounded_note"]),
     ("GeoParquet", data_src!("source/split.rs"), &["lost_note"]),
+    ("GeoParquet", data_src!("loss.rs"), &["count_infinite_zm"]),
+    ("GeoPackage", data_src!("source/gpkg.rs"), &[]),
     ("GeoPackage", data_src!("source/gpkg_mem.rs"), &[]),
-    ("GeoPackage", data_src!("source/mod.rs"), &["drop_zm", "gpkg_reproject", "part_kept_note", "columns_note", "unread_dates_note", "rounded_note", "not_utf8_note"]),
+    ("GeoPackage", data_src!("source/mod.rs"), &["gpkg_reproject", "part_kept_note", "columns_note", "unread_dates_note", "rounded_note", "not_utf8_note"]),
     ("GeoPackage", data_src!("source/split.rs"), &["lost_note"]),
+    ("GeoPackage", data_src!("loss.rs"), &["count_infinite_zm"]),
     ("GML", data_src!("gml.rs"), &[]),
     ("GML", data_src!("source/mod.rs"), &["null_text_note"]),
     ("GML", data_src!("io.rs"), &["kept_unplaced_note"]),
 ];
 
 /// The values a case of a row that keeps something must read back.
-const KEPT: &[(&str, fn() -> rustgis_engine::data::Dataset)] =
-    &[("GeoPackage: a row without geometry", || rows(true)), ("GeoParquet: a row without geometry", || rows(true))];
+const KEPT: &[(&str, fn() -> rustgis_engine::data::Dataset)] = &[
+    ("Shapefile: a point height", || shapefile_row(&[(1.0, 2.0)], Some(&[3.0]), None)),
+    ("Shapefile: a point measure", || shapefile_row(&[(1.0, 2.0)], None, Some(&[7.0]))),
+    ("Shapefile: line heights without measures", || shapefile_row(&[(1.0, 2.0), (3.0, 4.0)], Some(&[5.0, 9.0]), None)),
+    ("Shapefile: line heights and measures", || shapefile_row(&[(1.0, 2.0), (3.0, 4.0)], Some(&[5.0, 9.0]), Some(&[7.0, 11.0]))),
+    ("FileGDB: a height", || {
+        let mut ds = shapefile_row(&[(1.0, 2.0)], Some(&[3.0]), None);
+        ds.fields[0].name = "OBJECTID".into();
+        ds
+    }),
+    ("GML: a height", || gml_line(None)),
+    ("GML: a measure", || gml_line(Some(vec![7.0, 8.0]))),
+    ("GeoPackage: a height", raised),
+    ("GeoPackage: a row without geometry", || rows(true)),
+    ("GeoParquet: a height", raised),
+    ("GeoParquet: a row without geometry", || rows(true)),
+];
+
+fn gml_line(m: Option<Vec<f64>>) -> rustgis_engine::data::Dataset {
+    use rustgis_engine::data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Shape, Value, Zm};
+    let fields = ["gml_id", "name"].map(|n| Field::new(n, FieldType::Text)).to_vec();
+    let mut ds = Dataset::new("a", GeometryType::Polyline, fields);
+    let geometry = Geometry::Line(vec![vec![Coord::new(10.0, 48.0), Coord::new(11.0, 49.0)]]);
+    let zm = Zm::new(Some(vec![5.0, 6.0]), m).unwrap();
+    ds.push_next_shape(Some(Shape::with_zm(geometry, zm).unwrap()), vec![Value::Text("r.1".into()), Value::Text("Main".into())]);
+    ds
+}
+
+/// The one row of a Shapefile case: a point, or a line of two, its heights and measures, and its `ID`.
+fn shapefile_row(at: &[(f64, f64)], z: Option<&[f64]>, m: Option<&[f64]>) -> rustgis_engine::data::Dataset {
+    use rustgis_engine::data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Shape, Value, Zm, ZmDrops};
+    let (kind, geometry) = match at {
+        [(x, y)] => (GeometryType::Point, Geometry::Point(Coord::new(*x, *y))),
+        _ => (GeometryType::Polyline, Geometry::Line(vec![at.iter().map(|(x, y)| Coord::new(*x, *y)).collect()])),
+    };
+    let mut ds = Dataset::new("a", kind, vec![Field::new("ID", FieldType::Integer)]);
+    ds.push(Some(geometry.clone()), vec![Value::Int(1)]);
+    let zm = Zm::new(z.map(<[f64]>::to_vec), m.map(<[f64]>::to_vec)).unwrap();
+    ds.features.set_shape(0, Some(Shape::with_zm(geometry, zm).unwrap()), &mut ZmDrops::default());
+    ds
+}
 
 /// A file's code without its test modules written in it (`#[cfg(test)] mod … {` to the `}` that
 /// closes it).
@@ -265,7 +336,11 @@ fn check_row(dir: &std::path::Path, row: &str, does: Does, c: &Case) -> Vec<Stri
                     let want = value();
                     let fields = |ds: &rustgis_engine::data::Dataset| ds.fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
                     let held = |ds: &rustgis_engine::data::Dataset| {
-                        ds.features.rows().map(|r| r.to_feature().into_parts()).map(|(_, g, a)| (g, a)).collect::<Vec<_>>()
+                        ds.features
+                            .rows()
+                            .map(|r| (r.zm().map(Cow::into_owned), r.to_feature().into_parts()))
+                            .map(|(zm, (_, g, a))| (g, zm, a))
+                            .collect::<Vec<_>>()
                     };
                     if fields(&ds) != fields(&want) || held(&ds) != held(&want) {
                         failures.push(format!("{row}: said kept, but read back changed: {:?}", held(&ds)));

@@ -94,7 +94,9 @@ fn picked_polygons(
         if keep.as_ref().is_some_and(|k| !k.get(row).copied().unwrap_or(false)) || !pick.matches(&l.dataset, row, &env) {
             continue;
         }
-        let Some(lonlat) = ft.geometry().zip(to.as_ref()).and_then(|(g, to)| rustgis_data::Dataset::converted_to_lonlat(to, g)) else {
+        let geometry = ft.geometry();
+        let Some(lonlat) = geometry.as_deref().zip(to.as_ref()).and_then(|(g, to)| rustgis_data::Dataset::converted_to_lonlat(to, g))
+        else {
             continue;
         };
         let Geometry::Polygon(parts) = &*lonlat else { continue };
@@ -299,7 +301,8 @@ impl Rings {
 impl Outline {
     /// The outline of the polygons of `layer` on `map` (as [`super::walls_layer`] takes a layer)
     /// that `filter` picks among the rows its definition query keeps (all of them without one).
-    /// `None` when there is no such layer, the filter doesn't read, or it picks no polygon.
+    /// `None` when there is no such layer, the filter doesn't read, it picks no polygon, or the
+    /// drawing it is for was stopped, whose page and notices nobody wants.
     pub fn of(map: &Map, layer: &str, filter: Option<&str>) -> Option<Arc<Outline>> {
         let l = super::walls_layer(map, layer)?;
         // Its places that can't be given in longitude/latitude are counted and said, as a walls
@@ -312,15 +315,16 @@ impl Outline {
             return o;
         }
         let mut rings = Rings::default();
-        picked_polygons(
-            l,
-            filter,
-            || false,
-            |polygon| {
-                rings.add(polygon, None);
-                ControlFlow::Continue(())
-            },
-        )?;
+        // A drawing's stop alone: a cancelled run says `None` as no polygon, a drawing's is dropped.
+        let stopped = crate::cancel::requested;
+        picked_polygons(l, filter, stopped, |polygon| {
+            rings.add(polygon, None);
+            ControlFlow::Continue(())
+        })?;
+        // Stopped, it may lack the rows after: nobody wants it, and it isn't kept.
+        if stopped() {
+            return None;
+        }
         let o = rings.outline(None).map(Arc::new);
         if let Ok(mut last) = LAST.lock() {
             last.retain(|k| k.0.strong_count() > 0 && !same(k));
