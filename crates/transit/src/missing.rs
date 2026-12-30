@@ -2,6 +2,7 @@
 //! description of PT Assistant, not its code.
 use crate::check::{Fix, Route, live, sources, stop_tags, tag};
 use crate::line::{east, metres, position};
+use crate::stop::VEHICLES;
 use rustgis_data::osm::model::{Element, Member, Object, ObjectId, Position};
 use rustgis_data::osm::pt::{Access, Direction, Place, roads_near};
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,9 +20,6 @@ const SURE: i64 = 5;
 const WIDE: f64 = 60.;
 /// What is looked at around the box of the route, in 1e-7 degrees: about a kilometre.
 const MARGIN: i64 = 100_000;
-
-/// The kinds of vehicle a stop is tagged with.
-const VEHICLES: [&str; 10] = ["bus", "coach", "trolleybus", "share_taxi", "tram", "light_rail", "subway", "train", "monorail", "ferry"];
 
 #[derive(Debug, Default)]
 pub struct Missing {

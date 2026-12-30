@@ -24,8 +24,14 @@ impl Panel {
             }
             let ways = run.ways.iter().map(|way| ObjectId::Way(*way));
             let all = before.iter().copied().chain(ways).chain(rest.iter().copied().filter(|id| !inside.contains(id)));
-            for (n, id) in all.enumerate() {
-                self.pick(id, n > 0, false);
+            let all: Vec<ObjectId> = all.collect();
+            // The first stays selected, with what was typed for it.
+            let stays = self.id.is_some() && all.first() == self.id.as_ref();
+            if stays {
+                self.basic.extra.clear();
+            }
+            for (n, id) in all.into_iter().enumerate() {
+                self.pick(id, stays || n > 0, false);
             }
         }
         self.tool = Tool::Edge;
@@ -68,7 +74,9 @@ mod tests {
             for (n, way) in old.iter().enumerate() {
                 p.pick(ObjectId::Way(*way), n > 0, false);
             }
+            p.key = "surface".into();
             p.select_run(&copy.document().snapshot, 2, 0, true);
+            assert_eq!(p.key.is_empty(), old.first() != new.first(), "what was typed stays with the first: {old:?}");
             assert_eq!(p.selection(), new.iter().map(|w| ObjectId::Way(*w)).collect::<Vec<_>>(), "{old:?}");
             assert!(p.tool == Tool::Edge);
         }

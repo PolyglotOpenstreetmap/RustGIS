@@ -31,6 +31,7 @@ fn vehicle(key: &str) -> &'static str {
         "light_rail" => tl!("Light rail"),
         "subway" => tl!("Metro"),
         "train" => tl!("Train"),
+        "monorail" => tl!("Monorail"),
         _ => tl!("Ferry"),
     }
 }
