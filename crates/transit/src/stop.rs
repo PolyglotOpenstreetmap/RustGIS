@@ -267,7 +267,7 @@ fn shared(data: &Snapshot, stop: ObjectId, ours: &[ObjectId]) -> bool {
 /// `node`, with their places in the routes. The stop position keeps that and its vehicles. `keep` leaves
 /// `public_transport=platform` on the way. A value the node has otherwise stays where it is, and is told.
 /// A stop position that another platform uses too keeps what it has, and its place in the routes that stop
-/// at that one. The node then only gets the vehicles of the routes that now stop there.
+/// at that one. The node then only gets the vehicles of the routes that stop there.
 /// It runs on the interface's thread: it reads the objects at the stop, and goes through all of them once
 /// where the platform is in no stop area.
 pub fn transfer(data: &Snapshot, node: ObjectId, way: Option<ObjectId>, keep: bool) -> Result<Plan, String> {
@@ -404,6 +404,12 @@ pub fn transfer(data: &Snapshot, node: ObjectId, way: Option<ObjectId>, keep: bo
             let member = Member { target: node, role: Some("platform".into()) };
             plan.edits.push(Edit::InsertMember { relation, at: members.len(), member });
         }
+    }
+    if shared {
+        // The routes that had the node before stop there too.
+        let routes = data.parents(node).filter_map(|p| live(data, p.parent)).filter(|o| is(o, "type", "route"));
+        let modes = routes.filter_map(|o| tag(o, "route").and_then(Mode::of_route)).filter(|m| m.public_transport());
+        vehicles.extend(modes.filter_map(vehicle));
     }
     // From the stop position they came along above, unless that is shared.
     for name in vehicles {
@@ -819,12 +825,12 @@ mod tests {
     fn a_shared_stop_tells_the_vehicles_of_the_routes_that_move() -> Result<(), String> {
         let stop = "public_transport=stop_position|bus=yes|name=A|tram=yes|trolleybus=yes";
         let other = "<node id='7' lat='0.0001' lon='0.002'><tag k='public_transport' v='platform'/></node>";
-        // The tram has the stop position in the route, or only the platform.
+        // The tram has the stop position in the route, or only the platform, or the node already.
         for (own, new, differ) in [
             ("bus=yes|name=A", "bus=yes|name=A|public_transport=platform|tram=yes", 0),
             ("name=A|tram=no", "name=A|public_transport=platform|tram=no", 1),
         ] {
-            for tram in [[S, OURS].concat(), OURS.into()] {
+            for tram in [[S, OURS].concat(), OURS.into(), "<member type='node' ref='4' role='platform'/>".into()] {
                 let more = [other, &line(10, "tram", &tram), &line(11, "trolleybus", &[S, THEIRS].concat())].concat();
                 let mut e = town(&[(node(2), stop), (node(4), own), (ObjectId::Way(2), "public_transport=platform")], &more)?;
                 let plan = transfer(&e.document().snapshot, node(4), Some(ObjectId::Way(2)), false)?;

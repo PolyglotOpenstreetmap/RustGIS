@@ -155,7 +155,7 @@ impl Panel {
             let copy = e.clone();
             self.start(ctx, false, move |cancel| {
                 let doc = rustgis_osm_editor::api::download(target, cancel)?;
-                let review = copy.review(&doc)?;
+                let review = copy.review(&doc, &|| !cancel.load(Ordering::Relaxed))?;
                 Ok(Done::Incoming(doc, review))
             });
         }
@@ -255,7 +255,7 @@ mod tests {
         use egui_kittest::kittest::Queryable;
         let mut p = panel("way 1", "<way id='1' version='2' visible='false' action='modify'><tag k='a' v='b'/></way>");
         let doc = xml::read("<osm version='0.6'><way id='1' version='3'/></osm>".as_bytes()).unwrap();
-        let review = p.editor.as_ref().unwrap().review(&doc).unwrap();
+        let review = p.editor.as_ref().unwrap().review(&doc, &|| true).unwrap();
         p.incoming = Some(Incoming::new(doc, review));
         let mut h = harness(p, Panel::merge_form);
         h.run_steps(3);
