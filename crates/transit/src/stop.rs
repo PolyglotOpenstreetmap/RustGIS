@@ -205,9 +205,58 @@ fn stop_position(data: &Snapshot, platforms: &[ObjectId]) -> Result<ObjectId, No
     }
 }
 
+/// Whether what is at `at` of the members is a platform other than `ours`, and at the stop position:
+/// `None` when it isn't loaded where that platform is.
+fn other_platform(data: &Snapshot, members: &[Member], at: Option<usize>, stop: ObjectId, ours: &[ObjectId]) -> Option<bool> {
+    let Some(member) = at.and_then(|at| members.get(at)).filter(|m| !ours.contains(&m.target)) else { return Some(false) };
+    let object = live(data, member.target);
+    if !member.role.as_deref().is_some_and(|r| r.starts_with("platform")) && !object.is_some_and(is_platform) {
+        return Some(false);
+    }
+    Some(metres(position(data, member.target)?, position(data, stop)?) <= BESIDE)
+}
+
+/// Whether the stop position at `at` in a route is for one of our platforms, by what is beside it there.
+/// `None` when nothing tells.
+fn for_ours(data: &Snapshot, members: &[Member], at: usize, ours: &[ObjectId]) -> Option<bool> {
+    let stop = members.get(at)?.target;
+    let beside = [at.checked_sub(1), at.checked_add(1)];
+    if beside.iter().flatten().filter_map(|at| members.get(*at)).any(|m| ours.contains(&m.target)) {
+        return Some(true);
+    }
+    let others = beside.map(|at| other_platform(data, members, at, stop, ours));
+    if others.contains(&Some(true)) { Some(false) } else { None }
+}
+
+/// Whether vehicles at the stop position also stop for another platform, as in the middle of a road with
+/// a platform on each side: a route has it beside another one, or a stop area has only this stop position
+/// and another platform.
+fn shared(data: &Snapshot, stop: ObjectId, ours: &[ObjectId]) -> bool {
+    data.parents(stop).any(|p| {
+        let Some((object, members)) = live(data, p.parent).and_then(|o| match &o.element {
+            Element::Relation { members, .. } => Some((o, members)),
+            _ => None,
+        }) else {
+            return false;
+        };
+        if is(object, "type", "route") {
+            let public = tag(object, "route").and_then(Mode::of_route).is_some_and(Mode::public_transport);
+            return public
+                && members.get(p.position).is_some_and(|m| m.target == stop)
+                && for_ours(data, members, p.position, ours) == Some(false);
+        }
+        let position_node = |m: &Member| live(data, m.target).is_some_and(|o| is(o, "public_transport", "stop_position"));
+        is(object, "public_transport", "stop_area")
+            && members.iter().filter(|m| position_node(m)).count() == 1
+            && (0..members.len()).any(|at| other_platform(data, members, Some(at), stop, ours) != Some(false))
+    })
+}
+
 /// Moves what is about the stop from the platform `way` and from the stop position to the platform
 /// `node`, with their places in the routes. The stop position keeps that and its vehicles. `keep` leaves
 /// `public_transport=platform` on the way. A value the node has otherwise stays where it is, and is told.
+/// A stop position that another platform uses too keeps what it has, and its place in the routes that stop
+/// at that one.
 /// It runs on the interface's thread: it reads the objects at the stop, and goes through all of them once
 /// where the platform is in no stop area.
 pub fn transfer(data: &Snapshot, node: ObjectId, way: Option<ObjectId>, keep: bool) -> Result<Plan, String> {
@@ -266,14 +315,15 @@ pub fn transfer(data: &Snapshot, node: ObjectId, way: Option<ObjectId>, keep: bo
             }
         }
     }
-    if let Some((id, object)) = stop {
+    let shared = stop.is_some_and(|(id, _)| shared(data, id, &platforms));
+    if let Some((id, object)) = stop.filter(|_| !shared) {
         give(id, object, true, &mut plan.edits);
     }
     if !is(to, "public_transport", "platform") {
         plan.edits.push(Edit::Tag(node, "public_transport".into(), Some("platform".into())));
     }
 
-    let mut routes = 0;
+    let (mut routes, mut others, mut unknown) = (0, 0, 0);
     let from: Vec<ObjectId> = way.iter().map(|(id, _)| *id).chain(stop.iter().map(|(id, _)| *id)).collect();
     let mut relations: Vec<i64> = (from.iter().flat_map(|id| data.parents(*id)))
         .filter_map(|p| match p.parent {
@@ -300,8 +350,16 @@ pub fn transfer(data: &Snapshot, node: ObjectId, way: Option<ObjectId>, keep: bo
             // The same object once more is the next visit.
             let mut new: Vec<Member> = vec![];
             let mut visit: BTreeSet<ObjectId> = BTreeSet::new();
-            for member in members {
-                if member.target != node && !from.contains(&member.target) {
+            let (mut other, mut unsure) = (false, false);
+            for (at, member) in members.iter().enumerate() {
+                let mut ours = member.target == node || from.contains(&member.target);
+                if shared && stop.is_some_and(|(id, _)| id == member.target) {
+                    let told = for_ours(data, members, at, &platforms);
+                    ours = told == Some(true);
+                    other |= told == Some(false);
+                    unsure |= told.is_none();
+                }
+                if !ours {
                     visit.clear();
                     new.push(member.clone());
                     continue;
@@ -320,6 +378,11 @@ pub fn transfer(data: &Snapshot, node: ObjectId, way: Option<ObjectId>, keep: bo
                     None => new.push(Member { target: node, role: Some(format!("platform{suffix}")) }),
                 }
             }
+            others += usize::from(other);
+            unknown += usize::from(unsure);
+            if (other || unsure) && new == *members {
+                continue;
+            }
             plan.edits.extend((0..members.len()).rev().map(|at| Edit::RemoveMember { relation, at }));
             plan.edits.extend(new.into_iter().enumerate().map(|(at, member)| Edit::InsertMember { relation, at, member }));
             routes += 1;
@@ -331,6 +394,9 @@ pub fn transfer(data: &Snapshot, node: ObjectId, way: Option<ObjectId>, keep: bo
     }
     let notes: Notes = vec![
         ("Routes that now have the platform node", routes),
+        ("Routes that keep the stop position, as they stop there for another platform", others),
+        ("Routes that keep the stop position, as it isn't known for which platform they stop", unknown),
+        ("Stop positions that keep their details, as another platform uses them too", usize::from(shared)),
         ("Tags left where they were, as the node has another value", differ),
         ("Stop positions left as they are, as they are as near as each other", if let Err(No::Choice(n)) = found { n } else { 0 }),
     ];
@@ -637,6 +703,60 @@ mod tests {
                 })
                 .collect();
             assert_eq!(told.join(" "), new, "{old}");
+        }
+        Ok(())
+    }
+
+    /// One stop position in the middle of the road, with a platform on each side.
+    #[test]
+    fn the_routes_of_the_other_side_keep_their_stop() -> Result<(), String> {
+        let on = [
+            (node(2), "public_transport=stop_position|bus=yes|name=A|ref=1"),
+            (node(4), "highway=bus_stop|name=A"),
+            (ObjectId::Way(2), "public_transport=platform|name=A"),
+        ];
+        let other = "<node id='7' lat='0.0001' lon='0.002'><tag k='public_transport' v='platform'/></node>";
+        let s = "<member type='node' ref='2' role='stop'/>";
+        let ours = "<member type='way' ref='2' role='platform'/>";
+        let theirs = "<member type='node' ref='7' role='platform'/>";
+        let route = |id: i64, members: &str| {
+            format!(
+                "<relation id='{id}'>{members}<member type='way' ref='1' role=''/><tag k='type' v='route'/><tag k='route' v='bus'/></relation>"
+            )
+        };
+        let targets = |e: &Editor, id| match live(&e.document().snapshot, ObjectId::Relation(id)).map(|o| &o.element) {
+            Some(Element::Relation { members, .. }) => members.iter().map(|m| xml::identity(m.target).1).collect(),
+            _ => vec![],
+        };
+        let more = [other, &route(10, &[s, ours].concat()), &route(11, &[s, theirs].concat()), &route(12, s)].concat();
+        let mut e = town(&on, &more)?;
+        let plan = transfer(&e.document().snapshot, node(4), Some(ObjectId::Way(2)), false)?;
+        assert_eq!(
+            plan.notes,
+            [
+                ("Routes that now have the platform node", 1),
+                ("Routes that keep the stop position, as they stop there for another platform", 1),
+                ("Routes that keep the stop position, as it isn't known for which platform they stop", 1),
+                ("Stop positions that keep their details, as another platform uses them too", 1),
+            ]
+        );
+        plan.apply(&mut e)?;
+        assert_eq!((targets(&e, 10), targets(&e, 11), targets(&e, 12)), (vec![4, 1], vec![2, 7, 1], vec![2, 1]));
+        assert_eq!(tags(&e, node(2)), "bus=yes|name=A|public_transport=stop_position|ref=1");
+
+        // The stop area tells it too, unless each platform has a stop position of its own.
+        let area = |more: &str| {
+            format!(
+                "<relation id='8'>{s}{ours}{theirs}{more}<tag k='type' v='public_transport'/><tag k='public_transport' v='stop_area'/></relation>"
+            )
+        };
+        let own = "<member type='node' ref='1' role='stop'/>";
+        for (more, on, new) in
+            [("", on.to_vec(), vec![2, 1]), (own, [&on[..], &[(node(1), "public_transport=stop_position")]].concat(), vec![4, 1])]
+        {
+            let mut e = town(&on, &[other, &route(12, s), &area(more)].concat())?;
+            transfer(&e.document().snapshot, node(4), Some(ObjectId::Way(2)), false)?.apply(&mut e)?;
+            assert_eq!(targets(&e, 12), new, "{more}");
         }
         Ok(())
     }

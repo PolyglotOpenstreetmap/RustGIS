@@ -12,6 +12,9 @@ pub(super) struct Selection {
     pub insert_role: String,
     /// The rows edits apply to, from zero.
     pub(super) rows: BTreeSet<usize>,
+    /// The relation and the members the rows were chosen among. `None` when they were chosen after the
+    /// last edit.
+    pub(super) among: Option<(i64, Vec<Member>)>,
     /// The route in two columns, until the next edit.
     pub(super) beside: Option<(i64, Option<rustgis_transit::beside::Beside>)>,
     /// Where the member ways touch, until the next edit.
@@ -63,6 +66,22 @@ impl Selection {
         self.loaded = None;
         self.joins = None;
         self.beside = None;
+    }
+
+    /// After Undo, Redo or an edit elsewhere a row can have another member: that one isn't chosen, so that
+    /// no button works on what nobody clicked. The slot is then past the end, as for Append.
+    fn track(&mut self, relation: i64, members: &[Member], slot: &mut usize) {
+        if self.among.as_ref().is_some_and(|(own, before)| *own == relation && before == members) {
+            return;
+        }
+        if let Some((_, before)) = self.among.take().filter(|(own, _)| *own == relation) {
+            let same = |row: usize| before.get(row).zip(members.get(row)).is_some_and(|(a, b)| a.target == b.target);
+            self.rows.retain(|row| same(*row));
+            if !same(slot.saturating_sub(1)) {
+                *slot = self.rows.first().map_or(members.len(), |row| *row) + 1;
+            }
+        }
+        self.among = Some((relation, members.to_vec()));
     }
 
     /// Plain clicks choose one row, Ctrl adds or drops one, Shift takes the rows between. Shift
@@ -194,6 +213,7 @@ impl Panel {
             && let Some((rows, slot)) = asked.then
         {
             self.relation.rows = rows;
+            self.relation.among = None;
             self.slot = slot;
         }
         if let Some((target, slot)) = asked.open {
@@ -209,6 +229,7 @@ impl Panel {
     }
 
     fn members(&mut self, ui: &mut egui::Ui, data: &Snapshot, relation: i64, members: &[Member], asked: &mut Asked) {
+        self.relation.track(relation, members, &mut self.slot);
         let before = self.slot;
         let docked = self.layout.item(layout::Which::Relation).is_none_or(|i| i.place == layout::Place::Dock);
         let columns = self.columns_tab(ui, data, relation);
@@ -405,5 +426,37 @@ mod tests {
         h.get_all_by_label_contains("Demo walk · #").last().unwrap().click();
         h.run_steps(3);
         assert_eq!(h.state().id, Some(ObjectId::Relation(-1)));
+    }
+
+    /// Rows 1 and 2 change places, and that is undone: the row that was chosen has the other member.
+    #[test]
+    fn undo_leaves_no_other_member_chosen() {
+        let mut p = Panel::default();
+        let text = "<osm version='0.6'><node id='1' lat='0' lon='0'/><node id='2' lat='0' lon='1'/><node id='3' lat='0' lon='2'/>
+            <relation id='9'><member type='node' ref='1' role='a'/><member type='node' ref='2' role='b'/><member type='node' ref='3' role='c'/></relation></osm>";
+        p.select(&serde_json::json!({"object": "relation 9", "text": text})).unwrap();
+        let mut h = Harness::builder().with_size(egui::vec2(460., 900.)).build_ui_state(
+            |ui, p: &mut Panel| {
+                if let Some(id) = p.id {
+                    p.relation_panel(ui, id);
+                }
+            },
+            p,
+        );
+        h.run_steps(3);
+        h.get_by_label_contains("#1").click();
+        h.run_steps(3);
+        h.get_by_label("Move down").click();
+        h.run_steps(3);
+        assert_eq!((h.state().relation.rows.clone(), h.state().slot, h.state().role.as_str()), (BTreeSet::from([1]), 2, "a"));
+        h.state_mut().history(true);
+        h.run_steps(3);
+        assert!(h.state().relation.rows.is_empty() && h.query_by_label("Remove occurrence").is_none(), "node 2 was never chosen");
+        // A tag doesn't change the rows.
+        h.get_by_label_contains("#3").click();
+        h.run_steps(3);
+        assert!(h.state_mut().commit(vec![Edit::Tag(ObjectId::Node(NodeId(1)), "name".into(), Some("A".into()))]));
+        h.run_steps(3);
+        assert_eq!((h.state().relation.rows.clone(), h.state().slot), (BTreeSet::from([2]), 3));
     }
 }

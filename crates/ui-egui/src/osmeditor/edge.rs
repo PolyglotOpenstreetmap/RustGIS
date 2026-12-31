@@ -9,7 +9,7 @@ impl Panel {
     /// order is that of a vehicle, as the route editor adds what is selected in its order. The tool stays.
     /// A run that would make it too many objects isn't added, and nothing that was selected goes.
     pub(super) fn select_run(&mut self, data: &Snapshot, way: i64, segment: usize, add: bool) {
-        let route = self.route_editor.route;
+        let route = self.edited_route();
         let add = add && !matches!(self.id, None | Some(ObjectId::Relation(_)));
         let old = if add { self.selection() } else { vec![] };
         // Which ways it has doesn't depend on where it goes on from, only their order.

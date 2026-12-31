@@ -197,6 +197,7 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
     // A stop position is always on a road, so there it doesn't depend on Snap.
     let stopping = panel.tool == Tool::Stop;
     let edging = panel.tool == Tool::Edge;
+    let edited = panel.edited_route();
     // The nearest road or track that a run can be of, and the stretch of it.
     let mut run_hit = None;
     let mut run_distance = 6.;
@@ -384,7 +385,7 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
             }
             if let Some(p) = pointer {
                 let d = distance(p, a, b);
-                if edging && d < run_distance && rustgis_transit::edge::suits(data, o, panel.route_editor.route) {
+                if edging && d < run_distance && rustgis_transit::edge::suits(data, o, edited) {
                     run_hit = Some((id, index));
                     run_distance = d;
                 }

@@ -118,6 +118,7 @@ impl Panel {
                 if self.id == Some(ObjectId::Relation(route)) {
                     self.slot = rows.first().map_or(1, |slot| slot + 1);
                     self.relation.rows = rows;
+                    self.relation.among = None;
                     self.relation.reveal = true;
                 }
             }

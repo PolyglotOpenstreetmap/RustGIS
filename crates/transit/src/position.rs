@@ -2,7 +2,7 @@
 //! doc/PTTOOLS.md. Written from the public description of PT Assistant, not its code.
 use crate::check::{is, is_platform, live, tag};
 use crate::line::Notes;
-use crate::stop::VEHICLES;
+use crate::stop::{VEHICLES, serves};
 use rustgis_data::osm::model::{Element, Member, NodeId, Object, ObjectId, Snapshot};
 use rustgis_data::osm::pt::{Mode, Spot, along, passage, places};
 use rustgis_osm_editor::edit::{EdgeSnap, Edit, Editor, Operation, Visit};
@@ -126,12 +126,13 @@ struct End {
 }
 
 /// The routes that end at the node at `index` of `way`, and those that end on the way without it being
-/// known on which part.
+/// known on which part. Only those of a vehicle that stops there: a tram goes on past a bus stop.
 fn ends(data: &Snapshot, way: i64, index: usize) -> (Vec<End>, BTreeSet<i64>) {
     let (mut found, mut unknown) = (vec![], BTreeSet::new());
     let own = nodes(data, way);
     let Some(far) = along(data, own) else { return (found, unknown) };
     let Some(here) = far.get(index).copied() else { return (found, unknown) };
+    let Some(stop) = own.get(index).and_then(|n| live(data, ObjectId::Node(*n))) else { return (found, unknown) };
     let routes: BTreeSet<i64> = (data.parents(ObjectId::Way(way)))
         .filter_map(|p| match p.parent {
             ObjectId::Relation(id) => Some(id),
@@ -140,7 +141,8 @@ fn ends(data: &Snapshot, way: i64, index: usize) -> (Vec<End>, BTreeSet<i64>) {
         .collect();
     for route in routes {
         let Some(object) = live(data, ObjectId::Relation(route)).filter(|o| is(o, "type", "route")) else { continue };
-        if !tag(object, "route").and_then(Mode::of_route).is_some_and(Mode::public_transport) {
+        let mode = tag(object, "route").and_then(Mode::of_route).filter(|m| m.public_transport());
+        if !mode.and_then(vehicle).is_some_and(|v| serves(stop, v)) {
             continue;
         }
         let Element::Relation { members, .. } = &object.element else { continue };
@@ -497,6 +499,19 @@ mod tests {
         e.apply([Edit::Tag(ObjectId::Node(NodeId(2)), "bus".into(), Some("no".into()))])?;
         let (node, notes) = add(&mut e, TWO, Some(90))?;
         assert_eq!((tags(&e, node), notes.len()), (vec!["bus=no".into(), "public_transport=stop_position".into()], 1));
+        Ok(())
+    }
+
+    /// A tram and a bus share the road, and both routes end on it.
+    #[test]
+    fn a_stop_ends_only_the_routes_of_its_vehicle() -> Result<(), String> {
+        let mut e = editor(&[route(90, "bus", &[10, 11]), route(91, "tram", &[10, 11])].concat())?;
+        let rails = [10, 11].map(|way| Edit::Tag(ObjectId::Way(way), "railway".into(), Some("tram".into())));
+        e.apply(rails)?;
+        let (node, _) = add(&mut e, TWO, Some(91))?;
+        assert!(tags(&e, node).contains(&"tram=yes".into()));
+        // The bus still has both parts of the road.
+        assert_eq!((ways(&e, 91).len(), ways(&e, 90).len()), (2, 3));
         Ok(())
     }
 }

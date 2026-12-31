@@ -10,11 +10,12 @@ impl Panel {
         if self.occupied() {
             return;
         }
+        let route = self.edited_route();
         let Some(editor) = self.editor.as_mut().and_then(Arc::get_mut) else {
             self.message = tl!("The working copy is busy").into();
             return;
         };
-        match position::add(editor, at, self.route_editor.route) {
+        match position::add(editor, at, route) {
             Ok((node, notes)) => {
                 self.touched();
                 self.focus(ObjectId::Node(node));
