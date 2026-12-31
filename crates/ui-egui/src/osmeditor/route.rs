@@ -827,7 +827,7 @@ fn columns(ui: &mut egui::Ui, t: &Table<'_>, state: &mut State) -> Option<Ask> {
         area = area.vertical_scroll_offset(center(y, t.height, room, t.found.rows.len()));
     }
     let typed = state.draft.as_ref().map(|(slot, _)| *slot);
-    state.drawn = false;
+    state.drawn = typed.is_none();
     let shown = area.show_rows(ui, t.height, t.found.rows.len(), |ui, range| {
         ui.spacing_mut().item_spacing.y = 0.;
         for at in range {
