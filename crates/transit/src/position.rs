@@ -152,7 +152,11 @@ fn ends(data: &Snapshot, way: i64, index: usize) -> (Vec<End>, BTreeSet<i64>) {
         for at in BTreeSet::from([0, last]) {
             let Some((slot, _)) = path.get(at).copied().filter(|(_, w)| *w == way) else { continue };
             // Where the stops are along the way, for this visit of it.
-            let stops = stops.get_or_insert_with(|| places(data, route).unwrap_or_default());
+            let Ok(stops) = stops.get_or_insert_with(|| places(data, route)) else {
+                // Without its stops it would seem to end at the new one.
+                unknown.insert(route);
+                continue;
+            };
             let spots = |stop: &rustgis_data::osm::pt::Placed| -> Vec<f64> {
                 let place = |spot: Spot| {
                     let a = far.get(spot.index)?;
@@ -455,6 +459,13 @@ mod tests {
             assert_eq!(ways(&e, 90), members);
             assert!(notes.iter().any(|(t, n)| t.contains("which part") && *n == 1), "{notes:?}");
         }
+        // Its stops can't be read. With them it isn't split either, as its first stop is on the other part.
+        let stops = [platform(21, "0.0018"), route(90, "bus", &[21, 10, 11])].concat();
+        let twice = stops.replacen("<tag k='type' v='route'/>", &"<tag k='type' v='route'/>".repeat(2), 1);
+        let mut e = editor(&twice)?;
+        let (_, notes) = add(&mut e, TWO, None)?;
+        assert_eq!((ways(&e, 90), nodes(&e.document().snapshot, 10).len()), (vec![10, 11], 3));
+        assert!(matches!(notes[..], [(t, 1)] if t.contains("which part")), "{notes:?}");
         // The last stop is on a road that isn't in the route.
         let away =
             "<node id='7' lat='0.01' lon='0'><tag k='public_transport' v='stop_position'/></node><node id='8' lat='0.01' lon='0.001'/>

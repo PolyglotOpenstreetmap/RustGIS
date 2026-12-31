@@ -39,7 +39,10 @@ impl State {
             (&mut report.unsupported, new.unsupported),
             (&mut report.too_large, new.too_large),
         ] {
+            // A route that is left out now was checked before, or the other way round.
+            let before = old.len();
             old.retain(|r| !routes.contains(r));
+            report.checked = (report.checked + before - old.len()).saturating_sub(new.len());
             old.extend(new);
         }
         grouped(report);
@@ -336,6 +339,19 @@ mod tests {
             h.step();
         }
         h.run_steps(3);
+    }
+
+    #[test]
+    fn a_route_left_out_after_a_correction_is_no_longer_counted() {
+        let report = |checked, too_large| transit::Report { checked, too_large, ..Default::default() };
+        let mut state = State { routes: Some(report(3, vec![])), ..Default::default() };
+        let routes = BTreeSet::from([7]);
+        state.routes_checked(&routes, report(0, vec![7]));
+        assert_eq!(state.routes, Some(report(2, vec![7])));
+        state.routes_checked(&routes, report(0, vec![7]));
+        assert_eq!(state.routes, Some(report(2, vec![7])));
+        state.routes_checked(&routes, report(1, vec![]));
+        assert_eq!(state.routes, Some(report(3, vec![])));
     }
 
     /// The panel after "Check copy".
