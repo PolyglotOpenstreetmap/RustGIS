@@ -2,7 +2,9 @@
 use crate::extra;
 use crate::travel::{Travel, travel};
 use rustgis_data::osm::model::{Action, Element, Member, NodeId, Object, ObjectId, Snapshot};
-use rustgis_data::osm::pt::{Evidence, Issue, Mode, Passage, Placed, PtStop, Refusal, RouteStops, passage, places, route_stops};
+use rustgis_data::osm::pt::{
+    Evidence, Issue, Mode, Passage, Placed, PtStop, Refusal, RouteError, RouteStops, passage, places, route_stops,
+};
 use rustgis_osm_editor::edit::Edit;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -67,6 +69,9 @@ pub(crate) enum Recipe {
     Members { members: Vec<Member>, sorted: bool },
 }
 
+/// The kinds of public transport route that there are no checks for.
+pub const UNSUPPORTED: [&str; 4] = ["ferry", "funicular", "aerialway", "minibus"];
+
 #[derive(Debug, Default, PartialEq)]
 pub struct Report {
     /// By route, then test, then member.
@@ -78,6 +83,10 @@ pub struct Report {
     pub other_version: Vec<i64>,
     /// Routes on demand, which have no fixed way.
     pub on_demand: Vec<i64>,
+    /// Public transport routes of a kind that there are no checks for, see [`UNSUPPORTED`].
+    pub unsupported: Vec<i64>,
+    /// Routes with too many visits and passes for the memory that is left.
+    pub too_large: Vec<i64>,
     /// Bicycle, foot and horse routes looked at for gaps.
     pub leisure: usize,
     pub areas: usize,
@@ -163,7 +172,12 @@ pub fn check_with(
                 });
             }
         }
-        let Some(mode) = tag(object, "route").and_then(Mode::of_route) else { continue };
+        let Some(mode) = tag(object, "route").and_then(Mode::of_route) else {
+            if tag(object, "route").is_some_and(|kind| UNSUPPORTED.contains(&kind)) {
+                report.unsupported.push(*id);
+            }
+            continue;
+        };
         if !mode.public_transport() {
             if options.leisure {
                 if !next() {
@@ -208,9 +222,16 @@ pub fn check_with(
             report.incomplete.push(*id);
             continue;
         }
-        let (Ok(stops), Ok(places)) = (route_stops(data, *id), places(data, *id)) else {
-            report.incomplete.push(*id);
-            continue;
+        let (stops, places) = match (route_stops(data, *id), places(data, *id)) {
+            (Ok(stops), Ok(places)) => (stops, places),
+            (Err(RouteError::TooLarge), _) | (_, Err(RouteError::TooLarge)) => {
+                report.too_large.push(*id);
+                continue;
+            }
+            _ => {
+                report.incomplete.push(*id);
+                continue;
+            }
         };
         let travel = travel(data, &stops, mode);
         let route = Route { data, id: *id, object, members, mode, stops, places, travel };
@@ -554,6 +575,10 @@ mod tests {
         assert_eq!(check(&demand.snapshot, None, QUIET, &|| true), Some(Report { on_demand: vec![7], ..Report::default() }));
         assert_eq!(check(&doc.snapshot, Some(&BTreeSet::from([8])), QUIET, &|| true), Some(Report::default()));
         assert_eq!(check(&doc.snapshot, None, QUIET, &|| false), None);
+        for (kind, unsupported) in [("ferry", vec![7]), ("aerialway", vec![7]), ("power", vec![])] {
+            let doc = town(&[(r#"k="route" v="bus""#, &format!(r#"k="route" v="{kind}""#))])?;
+            assert_eq!(check(&doc.snapshot, None, QUIET, &|| true), Some(Report { unsupported, ..Report::default() }), "{kind}");
+        }
         Ok(())
     }
 }

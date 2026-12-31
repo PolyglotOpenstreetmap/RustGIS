@@ -36,6 +36,8 @@ impl State {
             (&mut report.incomplete, new.incomplete),
             (&mut report.other_version, new.other_version),
             (&mut report.on_demand, new.on_demand),
+            (&mut report.unsupported, new.unsupported),
+            (&mut report.too_large, new.too_large),
         ] {
             old.retain(|r| !routes.contains(r));
             old.extend(new);
@@ -190,7 +192,11 @@ fn header(title: egui::RichText) -> egui::CollapsingHeader<'static> {
 /// The findings about public transport routes, by test, and the routes that weren't checked.
 fn route_rows(ui: &mut egui::Ui, data: &Snapshot, report: &transit::Report, selected: Option<ObjectId>) -> Option<Ask> {
     let mut asked = None;
-    let left_out = report.incomplete.len() + report.other_version.len() + report.on_demand.len() + report.incomplete_areas.len();
+    let left_out =
+        [&report.incomplete, &report.other_version, &report.on_demand, &report.unsupported, &report.too_large, &report.incomplete_areas]
+            .into_iter()
+            .map(Vec::len)
+            .sum::<usize>();
     if report.checked + report.leisure + report.areas + left_out == 0 && report.findings.is_empty() {
         return None;
     }
@@ -263,6 +269,8 @@ fn route_rows(ui: &mut egui::Ui, data: &Snapshot, report: &transit::Report, sele
         (tl!("Not checked, as not all of the route is loaded"), &report.incomplete),
         (tl!("Not checked, as it isn't tagged public_transport:version=2"), &report.other_version),
         (tl!("Not checked, as it runs on demand"), &report.on_demand),
+        (tl!("Not checked, as there are no checks for this kind of route"), &report.unsupported),
+        (tl!("Not checked, as there isn't enough memory for it"), &report.too_large),
         (tl!("Not checked, as not all of the stop area is loaded"), &report.incomplete_areas),
     ];
     for (text, routes) in left.into_iter().filter(|(_, routes)| !routes.is_empty()) {

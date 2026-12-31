@@ -33,7 +33,7 @@ pub(super) fn command() -> C {
         .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
         .view()
         .params(
-            r#"{"path": "an OpenStreetMap XML file (.osm), as JOSM saves it, with the routes and all their members", "routes"?: [relation ids] (none: every route in the file), "ends"?: bool (true: checks 6 and 7, whether a route starts and ends at a stop position at the end of a way), "stopAreas"?: bool (false: checks 14 to 17, stop areas and the stops in none; not with routes), "leisure"?: bool (false: check 30, gaps in bicycle, foot and horse routes), "limit"?: 0 to 1000000 (the most findings listed; 1000)} → {"checked": number of routes, "counts": {"check number": findings}, "findings": [{"check": PT Assistant's number, "level": "error"|"warning"|"other", "route": relation id, or "object": {"type", "id"} of a stop area or stop, "name"?, "message", "detail"?, "members": [{"position": place in the member list from 1, "type", "id", "name"?}], "fix"?: what the OSM editor can do about it, "choices"?: how many corrections it has to choose from}], "truncated": bool (the list was cut at limit; counts has all), "incomplete": [routes left out as not all of them is in the file], "otherVersion": [routes left out without public_transport:version=2], "onDemand": [routes left out as they are bus=on_demand], "leisureChecked", "stopAreasChecked": numbers, "incompleteStopAreas": [ids]}; the file is never changed"#,
+            r#"{"path": "an OpenStreetMap XML file (.osm), as JOSM saves it, with the routes and all their members", "routes"?: [relation ids] (none: every route in the file), "ends"?: bool (true: checks 6 and 7, whether a route starts and ends at a stop position at the end of a way), "stopAreas"?: bool (false: checks 14 to 17, stop areas and the stops in none; not with routes), "leisure"?: bool (false: check 30, gaps in bicycle, foot and horse routes), "limit"?: 0 to 1000000 (the most findings listed; 1000)} → {"checked": number of routes, "counts": {"check number": findings}, "findings": [{"check": PT Assistant's number, "level": "error"|"warning"|"other", "route": relation id, or "object": {"type", "id"} of a stop area or stop, "name"?, "message", "detail"?, "members": [{"position": place in the member list from 1, "type", "id", "name"?}], "fix"?: what the OSM editor can do about it, "choices"?: how many corrections it has to choose from}], "truncated": bool (the list was cut at limit; counts has all), "incomplete": [routes left out as not all of them is in the file], "otherVersion": [routes left out without public_transport:version=2], "onDemand": [routes left out as they are bus=on_demand], "notSupported": [routes left out as there are no checks for a ferry, funicular, aerialway or minibus], "tooLarge": [routes left out for lack of memory], "leisureChecked", "stopAreasChecked": numbers, "incompleteStopAreas": [ids]}; the file is never changed"#,
         )
 }
 
@@ -210,6 +210,8 @@ fn work(job: &Job) -> Result<(Value, Vec<Note>), String> {
         (&report.incomplete, "not all of their members are in the file (download them in JOSM, or ask for relation/…/full)"),
         (&report.other_version, "they don't have public_transport:version=2"),
         (&report.on_demand, "they run on demand (bus=on_demand) and have no fixed way"),
+        (&report.unsupported, "there are no checks for a ferry, funicular, aerialway or minibus"),
+        (&report.too_large, "they have their stops and ways so often that there isn't enough memory"),
     ] {
         if !left.is_empty() {
             said.push(Note::loss(LossCode::DroppedFeature, format!("{} route(s) were not checked, as {why}: {}", left.len(), few(left))));
@@ -222,7 +224,8 @@ fn work(job: &Job) -> Result<(Value, Vec<Note>), String> {
             format!("{n} stop area(s) were not checked, as not all of their members are in the file: {few}"),
         ));
     }
-    let looked_at = report.checked + report.incomplete.len() + report.other_version.len() + report.on_demand.len() + report.leisure;
+    let left_out = [&report.incomplete, &report.other_version, &report.on_demand, &report.unsupported, &report.too_large];
+    let looked_at = report.checked + report.leisure + left_out.into_iter().map(Vec::len).sum::<usize>();
     let others = job.routes.as_ref().map_or(0, BTreeSet::len).saturating_sub(looked_at);
     if others > 0 {
         said.push(Note::plain(format!("{others} of the routes asked for are not public transport routes: only check 31 looks at them")));
@@ -239,6 +242,8 @@ fn work(job: &Job) -> Result<(Value, Vec<Note>), String> {
         "incomplete": report.incomplete,
         "otherVersion": report.other_version,
         "onDemand": report.on_demand,
+        "notSupported": report.unsupported,
+        "tooLarge": report.too_large,
         "leisureChecked": report.leisure,
         "stopAreasChecked": report.areas,
         "incompleteStopAreas": report.incomplete_areas,

@@ -196,6 +196,7 @@ mod tests {
     fn harness(object: &str) -> Harness<'static, Panel> {
         let mut p = Panel::default();
         p.select(&serde_json::json!({"object": object, "text": TOWN})).unwrap();
+        p.view.shown = true;
         Harness::builder().with_size(egui::vec2(700., 1000.)).allow_missing_glyphs().build_ui_state(
             |ui, p: &mut Panel| {
                 let ctx = ui.ctx().clone();
@@ -224,6 +225,13 @@ mod tests {
         assert_eq!(h.state().stop_form.as_ref().unwrap().stop.texts[0], "AB");
         // Asked for again, it keeps what was typed.
         h.state_mut().act("customizeStop", [0.; 4]).unwrap();
+        h.run_steps(2);
+        assert_eq!(h.state().stop_form.as_ref().unwrap().stop.texts[0], "AB");
+        // Another map is in view: the copy can't be changed there, and what was typed waits.
+        h.state_mut().view.shown = false;
+        h.run_steps(2);
+        assert!(h.query_by_label("Apply tags").is_none());
+        h.state_mut().view.shown = true;
         h.run_steps(2);
         assert_eq!(h.state().stop_form.as_ref().unwrap().stop.texts[0], "AB");
         // While something else is asked, such as a changeset under review, nothing is applied.

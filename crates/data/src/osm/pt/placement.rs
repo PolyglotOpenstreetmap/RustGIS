@@ -73,8 +73,18 @@ fn stop_position(data: &Snapshot, id: ObjectId) -> Option<NodeId> {
     (unique(live(data, id)?, "public_transport") == Some("stop_position")).then_some(node)
 }
 
-/// Places every visit of [`route_stops`] on the ways of the route, in the order of the visits.
+/// The places looked at whatever memory is left: about 60 MB of them.
+const FLOOR: usize = 1 << 20;
+
+/// Places every visit of [`route_stops`] on the ways of the route, in the order of the visits. Refused
+/// when there are more places than there is memory for: a stop and a way that are each many times in a
+/// route have as many as the two multiplied.
 pub fn places(data: &Snapshot, route: i64) -> Result<Vec<Placed>, RouteError> {
+    places_within(data, route, crate::memory::planned(FLOOR, usize::MAX, size_of::<Place>() as u64))
+}
+
+/// [`places`], refused past `limit` of them.
+fn places_within(data: &Snapshot, route: i64, limit: usize) -> Result<Vec<Placed>, RouteError> {
     let stops = route_stops(data, route)?;
     let mut slots: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
     for member in &stops.other {
@@ -84,10 +94,16 @@ pub fn places(data: &Snapshot, route: i64) -> Result<Vec<Placed>, RouteError> {
             slots.entry(way).or_default().push(member.occurrence.position);
         }
     }
-    Ok(stops.visits.iter().map(|visit| place(data, visit, &slots)).collect())
+    let mut left = limit;
+    stops.visits.iter().map(|visit| place(data, visit, &slots, &mut left)).collect()
 }
 
-fn place(data: &Snapshot, visit: &PtStop<'_>, slots: &BTreeMap<i64, Vec<usize>>) -> Placed {
+fn take(left: &mut usize, n: usize) -> Result<(), RouteError> {
+    *left = left.checked_sub(n).ok_or(RouteError::TooLarge)?;
+    Ok(())
+}
+
+fn place(data: &Snapshot, visit: &PtStop<'_>, slots: &BTreeMap<i64, Vec<usize>>, left: &mut usize) -> Result<Placed, RouteError> {
     let (stop, platform) = match visit.evidence {
         Evidence::Stop(s) => (Some(s.member.target), None),
         Evidence::Platform(p) => (None, Some(p.member.target)),
@@ -96,22 +112,24 @@ fn place(data: &Snapshot, visit: &PtStop<'_>, slots: &BTreeMap<i64, Vec<usize>>)
     let own = stop.and_then(|id| if let ObjectId::Node(n) = id { live(data, id).map(|_| n) } else { None });
     let ground = platform.or(stop).map(|id| shape(data, id)).unwrap_or_default();
     let mut placed = Placed::default();
-    let mut on = |way: i64, spot: Spot, metres: f64, why: Why| {
-        for &slot in slots.get(&way).into_iter().flatten() {
-            placed.places.push(Place { way, slot: Some(slot), spot, metres, why });
-        }
+    let mut on = |way: i64, spot: Spot, metres: f64, why: Why, left: &mut usize| {
+        let slots = slots.get(&way).map(Vec::as_slice).unwrap_or_default();
+        // One for the way itself, which may be told as one the route doesn't have.
+        take(left, slots.len().saturating_add(1))?;
+        placed.places.extend(slots.iter().map(|&slot| Place { way, slot: Some(slot), spot, metres, why }));
+        Ok(())
     };
-    let mut at_node = |node: NodeId, why: Why| {
+    let mut at_node = |node: NodeId, why: Why, left: &mut usize| {
         let far =
             point(data, node).and_then(|p| nearest(data, &ground, &[node]).map(|(m, _)| m).or(Some(metres(p, p)))).unwrap_or_default();
         let ways = through(data, node);
         for &(way, index) in &ways {
-            on(way, Spot { index, t: 0. }, far, why);
+            on(way, Spot { index, t: 0. }, far, why, left)?;
         }
-        ways
+        Ok(ways)
     };
     if let Some(node) = own {
-        let ways = at_node(node, Why::StopPosition);
+        let ways = at_node(node, Why::StopPosition, left)?;
         if !ways.is_empty() {
             // It says itself where vehicles stop, so nothing else is looked for.
             placed.places.sort_by_key(|p| (p.slot, p.spot.index));
@@ -119,7 +137,7 @@ fn place(data: &Snapshot, visit: &PtStop<'_>, slots: &BTreeMap<i64, Vec<usize>>)
                 placed.elsewhere = ways.into_iter().map(|(way, _)| way).collect();
                 placed.elsewhere.dedup();
             }
-            return placed;
+            return Ok(placed);
         }
     }
     if let Some(id) = platform {
@@ -128,7 +146,7 @@ fn place(data: &Snapshot, visit: &PtStop<'_>, slots: &BTreeMap<i64, Vec<usize>>)
             let Some(o) = live(data, parent.parent).filter(|o| unique(o, "public_transport") == Some("stop_area")) else { continue };
             let Element::Relation { members, .. } = &o.element else { continue };
             for node in members.iter().filter_map(|m| stop_position(data, m.target)) {
-                at_node(node, Why::StopArea(area));
+                at_node(node, Why::StopArea(area), left)?;
             }
         }
     }
@@ -141,9 +159,9 @@ fn place(data: &Snapshot, visit: &PtStop<'_>, slots: &BTreeMap<i64, Vec<usize>>)
     };
     if !placed.places.is_empty() {
         closest(&mut placed, ALIKE);
-        return placed;
+        return Ok(placed);
     }
-    let Some(&origin) = ground.first().and_then(|run| run.first()) else { return placed };
+    let Some(&origin) = ground.first().and_then(|run| run.first()) else { return Ok(placed) };
     // Long platforms reach beyond the box around their first point.
     let reach = ground.iter().flatten().map(|p| metres(origin, *p)).fold(0., f64::max);
     let plane = Plane::at(origin);
@@ -157,15 +175,15 @@ fn place(data: &Snapshot, visit: &PtStop<'_>, slots: &BTreeMap<i64, Vec<usize>>)
         near.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         for (far, node) in near {
             for (way, index) in through(data, node) {
-                for &slot in slots.get(&way).into_iter().flatten() {
-                    let why = Why::NearbyStop(node);
-                    placed.places.push(Place { way, slot: Some(slot), spot: Spot { index, t: 0. }, metres: far, why });
-                }
+                let slots = slots.get(&way).map(Vec::as_slice).unwrap_or_default();
+                take(left, slots.len())?;
+                let (why, spot) = (Why::NearbyStop(node), Spot { index, t: 0. });
+                placed.places.extend(slots.iter().map(|&slot| Place { way, slot: Some(slot), spot, metres: far, why }));
             }
         }
         if !placed.places.is_empty() {
             closest(&mut placed, ALIKE);
-            return placed;
+            return Ok(placed);
         }
     }
     let area = plane.around(reach + PLATFORM);
@@ -173,10 +191,11 @@ fn place(data: &Snapshot, visit: &PtStop<'_>, slots: &BTreeMap<i64, Vec<usize>>)
     for way in data.ways_in(area) {
         let Some(members) = slots.get(&way) else { continue };
         let Some((far, spot)) = nearest(data, &ground, nodes(data, way)).filter(|(m, _)| *m <= PLATFORM) else { continue };
+        take(left, members.len())?;
         placed.places.extend(members.iter().map(|&slot| Place { way, slot: Some(slot), spot, metres: far, why: Why::Near }));
     }
     closest(&mut placed, ALIKE);
-    placed
+    Ok(placed)
 }
 
 /// Loaded ways `mode` may use within `metres` of an object, the nearest first.
@@ -230,6 +249,21 @@ mod tests {
         assert_eq!(at(&found[0]), [(10, Some(2), 1, own), (11, Some(3), 0, own), (10, Some(4), 1, own)]);
         // On a way the route doesn't have: not served, and no other way is guessed.
         assert_eq!((at(&found[1]), &found[1].elsewhere), (vec![], &vec![12]));
+        Ok(())
+    }
+
+    /// Ten visits of a road that is ten times in the route.
+    #[test]
+    fn more_places_than_there_is_room_for_are_refused() -> Result<(), String> {
+        let platform = "<node id='6' lat='0.0001' lon='0.0004'><tag k='public_transport' v='platform'/></node>";
+        for stop in ["<member type='node' ref='1' role='stop'/>", "<member type='node' ref='6' role='platform'/>"] {
+            let members = [stop.repeat(10), "<member type='way' ref='10' role=''/>".repeat(10)].concat();
+            let text = format!("<osm version='0.6'>{ROADS}{platform}<relation id='9'>{members}<tag k='type' v='route'/></relation></osm>");
+            let data = xml::read(text.as_bytes()).map_err(|e| e.to_string())?.snapshot;
+            assert_eq!(places_within(&data, 9, 99), Err(RouteError::TooLarge), "{stop}");
+            let all = places_within(&data, 9, 110).map_err(|e| format!("{e:?}"))?;
+            assert_eq!(all.iter().map(|p| p.places.len()).sum::<usize>(), 100, "{stop}");
+        }
         Ok(())
     }
 

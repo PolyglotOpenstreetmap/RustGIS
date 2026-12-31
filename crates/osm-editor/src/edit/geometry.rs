@@ -160,7 +160,40 @@ fn complete(data: &Snapshot, way: i64) -> Result<(Object, Vec<NodeId>), String> 
     Ok((obj.clone(), nodes.clone()))
 }
 
+/// The members with `keep` in the place of `source`. Where the two are beside each other with the same
+/// role, they are one from then on: a bus doesn't stop there twice.
+fn redirected(members: &[Member], source: ObjectId, keep: ObjectId) -> Vec<Member> {
+    let mut new: Vec<Member> = Vec::with_capacity(members.len());
+    let mut last = None;
+    for member in members {
+        let target = if member.target == source { keep } else { member.target };
+        let role = |m: &Member| m.role.clone().unwrap_or_default();
+        let one = target == keep
+            && last.is_some_and(|last| last != member.target)
+            && new.last().is_some_and(|l| l.target == keep && role(l) == role(member));
+        last = Some(member.target);
+        if !one {
+            new.push(Member { target, role: member.role.clone() });
+        }
+    }
+    new
+}
+
 impl Editor {
+    /// The relations that have `keep` more often after the node `source` is merged into it than they have
+    /// either now, as the two aren't beside each other or have different roles.
+    pub fn listed_again(&self, source: NodeId, keep: NodeId) -> Vec<ObjectId> {
+        let (source, keep) = (ObjectId::Node(source), ObjectId::Node(keep));
+        let data = &self.document.snapshot;
+        let parents: BTreeSet<ObjectId> = data.parents(source).map(|p| p.parent).filter(|p| active(data, *p)).collect();
+        let more = |id: &ObjectId| {
+            let Some(Element::Relation { members, .. }) = data.get(*id).map(|o| &o.element) else { return false };
+            let count = |members: &[Member], target| members.iter().filter(|m| m.target == target).count();
+            count(&redirected(members, source, keep), keep) > count(members, keep).max(count(members, source))
+        };
+        parents.into_iter().filter(more).collect()
+    }
+
     /// Returns the object to select after a successful operation.
     pub fn geometry(&mut self, op: Operation) -> Result<ObjectId, String> {
         let data = &self.document.snapshot;
@@ -444,11 +477,7 @@ impl Editor {
                             check(nodes)?;
                         }
                         Element::Relation { members, .. } => {
-                            for m in members {
-                                if m.target == id {
-                                    m.target = ObjectId::Node(keep);
-                                }
-                            }
+                            *members = redirected(members, id, ObjectId::Node(keep));
                         }
                         _ => return Err("Unexpected parent".into()),
                     }
@@ -666,6 +695,46 @@ mod tests {
             assert!(e.redo());
         }
         roundtrip(&e)
+    }
+
+    #[test]
+    fn a_merged_stop_is_in_a_route_once() -> Result<(), String> {
+        let route = |id: i64, members: &str| {
+            let members = members.split(' ').filter_map(|m| m.split_once(':'));
+            let members: String = members.map(|(n, role)| format!("<member type='node' ref='{n}' role='{role}'/>")).collect();
+            format!("<relation id='{id}' version='1'>{members}</relation>")
+        };
+        let text = [
+            "<osm version='0.6'>",
+            "<node id='1' version='1' lat='0' lon='0'/><node id='2' version='1' lat='0' lon='1'/><node id='3' version='1' lat='1' lon='1'/>",
+            &route(1, "3:stop 1:stop 2:stop"),
+            &route(2, "1:stop 2:platform"),
+            &route(3, "1:stop 3:stop 2:stop"),
+            // The two visits it has now stay.
+            &route(4, "2:stop 2:stop"),
+            &route(5, "2:stop 1:stop 3:stop 1:stop"),
+            "</osm>",
+        ];
+        let mut e = Editor::new(read(text.concat().as_bytes()).map_err(|e| e.to_string())?)?;
+        let (source, keep) = (NodeId(2), NodeId(1));
+        assert_eq!(e.listed_again(source, keep), [ObjectId::Relation(2), ObjectId::Relation(3)]);
+        let before = write(e.document()).map_err(|e| e.to_string())?;
+        e.geometry(Operation::Merge { source, keep })?;
+        let told = |id| match e.document().snapshot.get(ObjectId::Relation(id)).map(|o| &o.element) {
+            Some(Element::Relation { members, .. }) => {
+                let one =
+                    |m: &Member| format!("{}:{}", rustgis_data::osm::xml::identity(m.target).1, m.role.as_deref().unwrap_or_default());
+                members.iter().map(one).collect::<Vec<_>>().join(" ")
+            }
+            _ => String::new(),
+        };
+        assert_eq!(
+            [1, 2, 3, 4, 5].map(told),
+            ["3:stop 1:stop", "1:stop 1:platform", "1:stop 3:stop 1:stop", "1:stop 1:stop", "1:stop 3:stop 1:stop"]
+        );
+        assert!(e.undo());
+        assert_eq!(write(e.document()).map_err(|e| e.to_string())?, before);
+        Ok(())
     }
 
     #[test]

@@ -95,6 +95,13 @@ fn what_is_left_out_is_told() {
         File::new("demand.osm", &town(&["11 13 1 2 3"]).replacen("<tag k='route'", "<tag k='bus' v='on_demand'/><tag k='route'", 1));
     let (answer, said) = demand.check(json!({"ends": false})).unwrap();
     assert_eq!((&answer["checked"], &answer["onDemand"], said.len()), (&json!(0), &json!([9]), 1), "{said:?}");
+    // Also when it is asked for by its number.
+    let ferry = File::new("ferry.osm", &town(&["11 13 1 2 3"]).replacen("v='bus'", "v='ferry'", 1));
+    for asked in [json!({}), json!({"routes": [9]})] {
+        let (answer, said) = ferry.check(asked).unwrap();
+        assert_eq!((&answer["checked"], &answer["notSupported"], said.len()), (&json!(0), &json!([9]), 1), "{said:?}");
+        assert!(said[0].contains("no checks for a ferry"), "{said:?}");
+    }
     // The counts have what the list leaves out.
     let (answer, said) = file.check(json!({"ends": false, "limit": 0})).unwrap();
     assert_eq!((&answer["findings"], &answer["counts"], &answer["truncated"]), (&json!([]), &json!({"4": 1}), &json!(true)));
