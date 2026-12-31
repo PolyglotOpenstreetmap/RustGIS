@@ -409,7 +409,7 @@ mod tests {
                 }
             }
             reader.read_exact(&mut vec![0; length])?;
-            std::thread::sleep(Duration::from_millis(wait));
+            std::thread::sleep(Duration::from_millis(wait)); // test-wait: a server slower than the other requests may take is what is tested
             write!(socket, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len())?;
         }
         Ok(asked)
