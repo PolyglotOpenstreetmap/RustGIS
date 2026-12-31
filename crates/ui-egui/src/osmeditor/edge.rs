@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 impl Panel {
     /// Selects the run through the stretch of `way` that was clicked, or adds it to the selection. The
     /// order is that of a vehicle, as the route editor adds what is selected in its order. The tool stays.
+    /// A run that would make it too many objects isn't added, and nothing that was selected goes.
     pub(super) fn select_run(&mut self, data: &Snapshot, way: i64, segment: usize, add: bool) {
         let route = self.route_editor.route;
         let add = add && !matches!(self.id, None | Some(ObjectId::Relation(_)));
@@ -25,6 +26,10 @@ impl Panel {
             let ways = run.ways.iter().map(|way| ObjectId::Way(*way));
             let all = before.iter().copied().chain(ways).chain(rest.iter().copied().filter(|id| !inside.contains(id)));
             let all: Vec<ObjectId> = all.collect();
+            if all.len() > basic::MOST {
+                self.message = basic::too_many();
+                return;
+            }
             // The first stays selected, with what was typed for it.
             let stays = self.id.is_some() && all.first() == self.id.as_ref();
             if stays {
@@ -35,13 +40,10 @@ impl Panel {
             }
         }
         self.tool = Tool::Edge;
-        // Else it says that not all could be selected.
-        if self.message.is_empty() {
-            self.message = fmt("{n} selected", &[("n", &self.selection().len().to_string())]);
-            if run.cut {
-                self.message += ". ";
-                self.message += tl!("The road goes on, but no more can be selected at once.");
-            }
+        self.message = fmt("{n} selected", &[("n", &self.selection().len().to_string())]);
+        if run.cut {
+            self.message += ". ";
+            self.message += tl!("The road goes on, but no more can be selected at once.");
         }
     }
 }
@@ -79,6 +81,17 @@ mod tests {
             assert_eq!(p.key.is_empty(), old.first() != new.first(), "what was typed stays with the first: {old:?}");
             assert_eq!(p.selection(), new.iter().map(|w| ObjectId::Way(*w)).collect::<Vec<_>>(), "{old:?}");
             assert!(p.tool == Tool::Edge);
+        }
+        // Way 3 and 1,997 others leave room for the two others of the run; one more doesn't.
+        for (others, fits) in [(1997, true), (1998, false)] {
+            p.pick(ObjectId::Way(3), false, false);
+            p.basic.extra = (100..100 + others).map(ObjectId::Way).collect();
+            let was = p.selection();
+            p.key = "surface".into();
+            p.select_run(&copy.document().snapshot, 2, 0, true);
+            assert_eq!((p.selection().len(), p.selection() != was), (if fits { 2000 } else { 1999 }, fits));
+            assert!(was.iter().all(|id| p.selection().contains(id)) && p.message.contains("at most") != fits, "{}", p.message);
+            assert_eq!(p.key.is_empty(), fits);
         }
         Ok(())
     }
