@@ -3,7 +3,8 @@
 use super::{Feature, Property, Sheet, matches_tests};
 use rustgis_data::osm::model::{Action, Object, ObjectId, Snapshot};
 
-/// How many findings are kept. The rest are counted.
+/// How many findings of each level are kept, so that notes on nodes, which come first, don't take the
+/// place of errors on ways and relations. The rest are counted.
 const MAX_FINDINGS: usize = 5000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -24,8 +25,8 @@ pub struct Finding {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Report {
     pub findings: Vec<Finding>,
-    /// Findings past the limit, which are not listed.
-    pub more: usize,
+    /// Findings past the limit of their level, which are not listed: errors, warnings and others.
+    pub more: [usize; 3],
 }
 
 pub(super) fn live(object: &Object) -> bool {
@@ -54,6 +55,7 @@ impl Sheet {
             })
             .collect();
         let mut report = Report::default();
+        let (mut errors, mut warnings, mut others) = (0, 0, 0);
         if rules.is_empty() {
             return Some(report);
         }
@@ -74,14 +76,19 @@ impl Sheet {
                     continue;
                 }
                 for &(level, message) in thrown {
-                    if report.findings.len() < MAX_FINDINGS {
+                    let kept = match level {
+                        Level::Error => &mut errors,
+                        Level::Warning => &mut warnings,
+                        Level::Other => &mut others,
+                    };
+                    *kept += 1;
+                    if *kept <= MAX_FINDINGS {
                         report.findings.push(Finding { level, message: message.clone(), id: object.id() });
-                    } else {
-                        report.more += 1;
                     }
                 }
             }
         }
+        report.more = [errors, warnings, others].map(|n: usize| n.saturating_sub(MAX_FINDINGS));
         report.findings.sort_by(|a, b| (a.level, &a.message, a.id).cmp(&(b.level, &b.message, b.id)));
         Some(report)
     }

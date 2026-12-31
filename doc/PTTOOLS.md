@@ -23,6 +23,7 @@ Rules for all of them:
   and a second relation is made for the way back, in the same route master. Where the directions run
   apart, the ways of each are followed from where they part to where they meet. Ways neither passes,
   and stops without a direction, go in both and are counted.
+- A way keeps any other role it has, such as `hail_and_ride`, and these are counted.
 
 ## Create the opposite direction
 

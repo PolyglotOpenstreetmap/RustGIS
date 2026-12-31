@@ -109,8 +109,15 @@ impl Panel {
         for group in report.findings.chunk_by(|a, b| (a.level, &a.message) == (b.level, &b.message)) {
             open = rows(ui, data, group, self.id, self.validation.sheet.is_some()).or(open);
         }
-        if report.more > 0 {
-            ui.label(crate::i18n::fmt("and {n} more", &[("n", &report.more.to_string())]));
+        let [errors, warnings, others] = report.more.map(|n| n.to_string());
+        for (n, text) in report.more.into_iter().zip([
+            crate::i18n::fmt("and {n} more errors", &[("n", &errors)]),
+            crate::i18n::fmt("and {n} more warnings", &[("n", &warnings)]),
+            crate::i18n::fmt("and {n} more notes", &[("n", &others)]),
+        ]) {
+            if n > 0 {
+                ui.label(text);
+            }
         }
         let asked = self.validation.routes.as_ref().and_then(|routes| route_rows(ui, data, routes, self.id));
         match asked {

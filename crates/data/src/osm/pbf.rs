@@ -861,34 +861,31 @@ mod tests {
         // With no way leaving the area there is nothing to fetch, and one pass.
         let (empty, opens) = read_counted(&file, area(100.0, 0.0, 101.0, 1.0))?;
         assert_eq!((ids(&empty).as_str(), opens), ("", 1));
-        // A node given again, as a history file does, is kept as it first was.
-        let twice = dense(&[1, 2], &[0, 0], &[0, 0], &[], Some(&dense_info(&[1, 1], &[0, 0], &[0, 0], &[9, 9], &[3, 3], &[])));
-        let again = dense(&[1], &[5], &[5], &[], Some(&dense_info(&[2], &[0], &[0], &[9], &[3], &[])));
-        let doc = read(&self::file(&[(block(&STRINGS, &[twice], &[]), false), (block(&STRINGS, &[again], &[]), false)]), Area::WORLD)?;
-        assert_eq!(
-            (ids(&doc).as_str(), doc.snapshot.objects().map(|o| o.metadata.version).collect::<Vec<_>>()),
-            ("n1 n2", vec![Some(1); 2])
-        );
-        // So is a way, a relation, and a node fetched for a way: each once, as first kept.
+        // A history file is refused: another version of a node, a node fetched for a way, a way or a relation.
         let v = |n| info(n, 0, 0, 0, 0, None);
-        let groups = [
-            dense(
-                &[1, 2, 2],
-                &[0, 900_000_000, 900_000_000],
-                &[0, 0, 0],
-                &[],
-                Some(&dense_info(&[1, 1, 2], &[0; 3], &[0; 3], &[9; 3], &[3; 3], &[])),
-            ),
-            way(1, &[1, 2], &[], Some(&v(1))),
-            way(1, &[1], &[], Some(&v(2))),
-            relation(1, &[(1, 1, 0)], Some(&v(1))),
-            relation(1, &[(1, 1, 4)], Some(&v(2))),
-        ];
-        let doc = read(&self::file(&[(block(&STRINGS, &groups, &[]), false)]), area(-1.0, -1.0, 1.0, 1.0))?;
-        assert_eq!(
-            (ids(&doc).as_str(), doc.snapshot.objects().map(|o| o.metadata.version).collect::<Vec<_>>()),
-            ("n1 n2 w1 r1", vec![Some(1); 4])
-        );
+        let nodes = |ids: &[i64], lats: &[i64]| {
+            let zeros = vec![0; ids.len()];
+            dense(ids, lats, &zeros, &[], None)
+        };
+        let far = 900_000_000;
+        let once = [nodes(&[1, 2], &[0, far]), way(1, &[1, 2], &[], Some(&v(1))), relation(1, &[(1, 1, 0)], Some(&v(1)))];
+        let near = area(-1.0, -1.0, 1.0, 1.0);
+        let all = |groups: &[Vec<u8>]| read(&self::file(&[(block(&STRINGS, groups, &[]), false)]), near);
+        assert_eq!(ids(&all(&once)?), "n1 n2 w1 r1");
+        for (at, group, told) in [
+            (0, nodes(&[1, 1, 2], &[0, 5, far]), "node 1"),
+            (0, nodes(&[1, 2, 2], &[0, far, far]), "node 2"),
+            (2, way(1, &[1], &[], Some(&v(2))), "way 1"),
+            (3, relation(1, &[(1, 1, 4)], Some(&v(2))), "relation 1"),
+        ] {
+            let mut groups = once.to_vec();
+            if at == 0 {
+                groups[0] = group;
+            } else {
+                groups.insert(at, group);
+            }
+            assert!(all(&groups).is_err_and(|e| e.to_string().contains(&format!("{told} is in the file more than once"))), "{told}");
+        }
         // A node that gives no coordinates is nowhere, not at zero; one coordinate is no node.
         let only = |fields: &[(u64, u64)]| {
             let mut n = Vec::new();

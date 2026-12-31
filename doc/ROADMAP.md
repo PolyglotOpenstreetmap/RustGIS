@@ -153,8 +153,8 @@ relations with any of those as a member. A box with no objects in it says so and
 map open for another. Other members stay unresolved references, and the
 copy claims no downloaded bounds. The file must list nodes, then ways, then relations, as
 extracts do, and the area may hold up to 6 million objects and 1 GiB of tags and roles.
-An object the file gives more than once, as a history file does, is kept as it is first
-kept. The file is held open for both passes, and a file changed meanwhile is refused.
+A file that gives an object of the area more than once, as a history file does, is refused:
+the first it gives is the oldest. The file is held open for both passes, and a file changed meanwhile is refused.
 `xml::read_area` and `pbf::read_area` are the library calls, and `xml::whereabouts` and
 `pbf::whereabouts` those that find where a file's data is.
 

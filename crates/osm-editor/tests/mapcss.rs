@@ -152,6 +152,19 @@ fn a_stop_position_names_its_vehicle() -> Result<(), String> {
     Ok(())
 }
 
+/// Notes on nodes, which come first, don't take the place of an error on a relation.
+#[test]
+fn many_notes_leave_room_for_an_error() -> Result<(), String> {
+    use rustgis_osm_editor::mapcss::Level;
+    let sheet = Sheet::parse("node { throwOther: \"note\"; } relation { throwError: \"error\"; }")?;
+    let nodes: String = (1..=5003).map(|id| format!("<node id='{id}' lat='0' lon='0'/>")).collect();
+    let data = xml::read(format!("<osm version='0.6'>{nodes}<relation id='1'/></osm>").as_bytes()).map_err(|e| e.to_string())?.snapshot;
+    let report = sheet.validate(&data, &|| true).ok_or("cancelled")?;
+    assert_eq!(report.findings.first().map(|f| (f.level, f.id)), Some((Level::Error, ObjectId::Relation(1))));
+    assert_eq!((report.findings.len(), report.more), (5001, [0, 0, 3]));
+    Ok(())
+}
+
 #[test]
 fn a_sheet_checks_the_copy_without_styling_it() -> Result<(), String> {
     use rustgis_osm_editor::mapcss::{CHECKS, Level};
@@ -172,7 +185,7 @@ fn a_sheet_checks_the_copy_without_styling_it() -> Result<(), String> {
     let expected =
         [(Level::Error, way), (Level::Error, ObjectId::Relation(5)), (Level::Warning, way), (Level::Other, ObjectId::Node(NodeId(1)))];
     assert_eq!(found, expected);
-    assert_eq!(report.more, 0);
+    assert_eq!(report.more, [0; 3]);
     assert!(sheet.validate(&data, &|| false).is_none());
     let way = data.get(way).ok_or("no way")?;
     assert_eq!(sheet.style_in(&data, way, 15, true), Style::default());

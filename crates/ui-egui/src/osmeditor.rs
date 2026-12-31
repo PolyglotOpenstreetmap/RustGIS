@@ -116,7 +116,12 @@ enum Done {
     Uploaded(rustgis_osm_editor::api::Receipt),
     /// The server saved nothing, and says why.
     Refused(String),
-    Incoming(xml::Document),
+    /// Data of the server, and what it means for the copy.
+    Incoming(xml::Document, rustgis_osm_editor::edit::Review),
+    /// What to take over of it. With the copy, so that it isn't edited before that is done.
+    Merge(Arc<Editor>, rustgis_osm_editor::edit::Merge),
+    /// A changeset to look at, its lines, and the copy it is of, for the same reason.
+    Preview(Arc<Editor>, Box<rustgis_osm_editor::api::Preview>, Vec<std::ops::Range<usize>>),
     /// The copy, what to select in it, and its extent.
     Opened(Editor, Option<ObjectId>, Option<[f64; 4]>, OpenSource),
     /// Where the data of a file is, for a part of it to be chosen.
@@ -174,6 +179,8 @@ pub(super) struct Panel {
     /// The file a part of is being chosen from, in place of the launcher.
     area: Option<files::AreaPick>,
     incoming: Option<download::Incoming>,
+    /// The objects the copy refers to and doesn't have, until the next edit.
+    missing: Option<Vec<ObjectId>>,
     imagery: imagery::Background,
     styles: mapcss::Styles,
     inspector_hidden: bool,
@@ -462,9 +469,21 @@ impl Panel {
                 }
                 Ok(Ok(Done::Uploaded(receipt))) => self.uploaded(receipt),
                 Ok(Ok(Done::Refused(why))) => self.refused(&why),
-                Ok(Ok(Done::Incoming(doc))) => {
+                Ok(Ok(Done::Incoming(doc, review))) => {
                     if !job.cancel.load(Ordering::Relaxed) {
-                        self.review_download(doc);
+                        self.incoming = Some(download::Incoming::new(doc, review));
+                    }
+                }
+                Ok(Ok(Done::Merge(copy, merge))) => {
+                    drop(copy);
+                    if !job.cancel.load(Ordering::Relaxed) {
+                        self.merge(merge);
+                    }
+                }
+                Ok(Ok(Done::Preview(_, preview, lines))) => {
+                    if !job.cancel.load(Ordering::Relaxed) {
+                        self.publish.review(*preview, lines);
+                        self.changes_open = false;
                     }
                 }
                 Ok(Ok(Done::Catalog(rows, status))) if !job.cancel.load(Ordering::Relaxed) => {
@@ -480,6 +499,7 @@ impl Panel {
                 Ok(Ok(Done::Loaded(_))) => self.message = "Cancelled".into(),
                 Ok(Ok(Done::Opened(editor, id, extent, source))) if !job.cancel.load(Ordering::Relaxed) => {
                     self.editor = Some(Arc::new(editor));
+                    self.missing = None;
                     self.choose(id);
                     self.extent = extent;
                     self.home = extent;
@@ -655,7 +675,7 @@ impl Panel {
                 return;
             }
             if self.incoming.is_some() {
-                self.merge_form(ui);
+                self.merge_form(ui, ctx);
                 return;
             }
             if let Some(id) = id {

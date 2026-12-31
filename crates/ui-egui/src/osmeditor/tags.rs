@@ -53,6 +53,7 @@ impl Panel {
     pub(super) fn touched(&mut self) {
         self.session_saved = false;
         self.stops = None;
+        self.missing = None;
         self.relation.edited();
         self.route_editor.edited();
         self.transit.stale = true;
