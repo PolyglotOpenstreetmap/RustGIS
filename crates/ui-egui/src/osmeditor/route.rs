@@ -1223,6 +1223,40 @@ pub(super) mod tests {
         assert_eq!(held(&h), "1 11 2 12");
     }
 
+    /// A new route has another number after its upload. It stays open, what was said about the upload
+    /// stays to be read, and the copy counts as unsaved until a file has the new numbers.
+    #[test]
+    fn a_new_route_stays_open_when_it_is_uploaded() {
+        let mut h = harness(&[1, 11, 2, 12], 1000.);
+        click(&mut h, "Route tools");
+        click(&mut h, "Create the opposite direction");
+        wait(&mut h);
+        assert_eq!((h.state().route_editor.route, h.state().route_editor.from), (Some(-1), Some(9)));
+        h.state_mut().publish.uncertain = true;
+        h.state_mut().refused("Couldn't authenticate you.");
+        assert!(h.state().why_not("changeset").is_none(), "it can be tried again");
+        assert!(h.state().message.contains("Couldn't authenticate you.") && h.state().dirty());
+
+        let text = String::from_utf8(xml::write(h.state().editor.as_ref().unwrap().document()).unwrap()).unwrap();
+        let sent = text.replace("<relation id=\"-1\"", "<relation id=\"77\" version=\"1\"");
+        assert_ne!(sent, text);
+        let editor = Editor::new(xml::read(sent.as_bytes()).unwrap()).unwrap();
+        let remapped = [(ObjectId::Relation(-1), ObjectId::Relation(77))].into();
+        h.state_mut().uploaded(rustgis_osm_editor::api::Receipt { changeset: 123, closed: true, editor, remapped });
+        h.run_steps(4);
+        assert_eq!(h.state().route_editor.route, Some(77));
+        assert!(h.state().message.contains("123"), "{}", h.state().message);
+
+        for saved in [|| Done::Saved, || Done::Session] {
+            h.state_mut().upload_unsaved = true;
+            assert!(h.state().needs_save() && !h.state().dirty());
+            let ctx = h.ctx.clone();
+            h.state_mut().start(&ctx, true, move |_| Ok(saved()));
+            wait(&mut h);
+            assert!(!h.state().needs_save());
+        }
+    }
+
     #[test]
     fn stops_along_the_route_are_added_and_chosen() {
         let mut h = harness(&[11, 13, 1, 2, 3], 1000.);
