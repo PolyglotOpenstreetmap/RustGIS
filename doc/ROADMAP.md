@@ -660,9 +660,11 @@ object or click one unresolved positive ID. Review the counts before applying.
 Older versions are ignored. New objects and newer unedited versions can be
 applied together. An object absent from a response stays in the working copy.
 For each conflict, expand the ID to compare tags, metadata and ordered
-references. Local data wins by default. Check the replacement box only when
-the entire server object should replace the local one. Keeping local edits
-also keeps their original version. A stale version can still fail on upload.
+references, and choose. **Keep my version as it is** is the default and keeps the
+original version, which the server refuses when it has a newer one. **Keep my
+version instead of the server's** makes it an edit of the server's version:
+uploading it replaces what someone else changed. **Take the server's version**
+drops the local edits of that object.
 
 Apply creates one undoable edit, including the topology index updates. Cancel
 discards the response. A missing or deleted server object requires manual
@@ -698,13 +700,20 @@ The client creates one changeset, inserts its ID into the reviewed objects,
 submits one diff and attempts closure even on failure. A complete `diffResult`
 must confirm every typed ID and version. The editor then rebuilds all
 references and the parent index, updates the selection and starts a fresh
-history. Save a new local copy. Older files still contain pending edits.
+history. The copy counts as unsaved until it is saved as a new file or session.
+Older files and sessions still contain the edits as pending: uploading them
+again would make their new objects twice.
 
-On an error, keep the local data, inspect your OSM account and check the
-reported changeset before reopening or retrying. An interrupted response can
-mean the server accepted the edit. The current working copy blocks further
-upload attempts after an error. If closure was unconfirmed, check the open
-changeset. Never replay a previous session blindly.
+OSM saves a diff whole or not at all. When it refuses one, as for a conflict or
+an expired sign-in, nothing was uploaded: the panel shows what the server said,
+and the copy can be uploaded again after another sign-in. For a conflict,
+refresh the object the server names and choose which version to keep.
+
+When the answer is lost or comes from a failing server, the edits may have been
+saved. The working copy then blocks further uploads. Inspect your OSM account
+and check the reported changeset before reopening or retrying. An upload may
+take ten minutes before the editor gives up. If closure was unconfirmed, check
+the open changeset. Never replay a previous session blindly.
 
 The tests use loopback HTTP with simulated credentials and responses. Live
 OAuth provider compatibility and writes have not been verified. See the

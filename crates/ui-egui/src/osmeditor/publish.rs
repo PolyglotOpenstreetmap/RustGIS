@@ -1,5 +1,6 @@
 //! Sign-in and upload are desktop user gestures. No project or command can invoke them.
 use super::*;
+use crate::i18n::fmt;
 use rustgis_osm_editor::api::{Account, Authorization, Preview, Receipt};
 
 #[derive(Default)]
@@ -107,7 +108,7 @@ impl Panel {
         ui.heading(tl!("Review live OpenStreetMap upload"));
         ui.label(format!("{} objects · {}", plan.count(), plan.comment()));
         ui.label(tl!(
-            "Includes pending edits from the source file. Successful upload resets local history. Save a session first to retain it."
+            "Includes pending edits from the source file. Successful upload resets local history. Save a session first to retain it, but don't upload from that session afterwards."
         ));
         let height = ui.text_style_height(&egui::TextStyle::Monospace);
         egui::ScrollArea::both().id_salt("osm-diff").max_height(240.).show_rows(ui, height, p.lines.len(), |ui, rows| {
@@ -129,7 +130,11 @@ impl Panel {
         {
             p.uploading = true;
             p.uncertain = true;
-            self.start(ctx, true, move |_| plan.upload(&account).map(Done::Uploaded));
+            self.start(ctx, true, move |_| match plan.upload(&account) {
+                Ok(receipt) => Ok(Done::Uploaded(receipt)),
+                Err(e) if e.uncertain => Err(e.why),
+                Err(e) => Ok(Done::Refused(e.why)),
+            });
             if self.job.is_none() {
                 self.publish.uploading = false;
                 self.publish.uncertain = false;
@@ -137,18 +142,33 @@ impl Panel {
         }
     }
 
+    /// The server saved nothing, so it can be tried again.
+    pub(super) fn refused(&mut self, why: &str) {
+        self.publish.uncertain = false;
+        self.message = fmt("Nothing was uploaded, and your changes are still here. {why}", &[("why", why)]);
+    }
+
     pub(super) fn uploaded(&mut self, r: Receipt) {
         let snapshot = &r.editor.document().snapshot;
-        let selected = self.id.map(|id| r.remapped.get(&id).copied().unwrap_or(id)).filter(|id| snapshot.get(*id).is_some());
+        let now = |id: ObjectId| r.remapped.get(&id).copied().unwrap_or(id);
+        let selected = self.id.map(now).filter(|id| snapshot.get(*id).is_some());
+        for route in [&mut self.route_editor.route, &mut self.route_editor.from].into_iter().flatten() {
+            if let ObjectId::Relation(id) = now(ObjectId::Relation(*route)) {
+                *route = id;
+            }
+        }
         self.publish = Publish::default();
         self.touched();
         self.changes_open = false;
         self.choose(selected);
         self.editor = Some(Arc::new(r.editor));
-        self.message = format!(
-            "Uploaded changeset {}. {} Save a fresh copy before reusing local data.",
-            r.changeset,
-            if r.closed { "Changeset closed." } else { "Close not confirmed. Check OpenStreetMap." }
+        self.upload_unsaved = true;
+        self.message = fmt(
+            "Uploaded changeset {id}. {closed} Save a new copy now, and don't upload the old file again: its new objects would be made twice.",
+            &[
+                ("id", &r.changeset.to_string()),
+                ("closed", if r.closed { tl!("Changeset closed.") } else { tl!("Close not confirmed. Check OpenStreetMap.") }),
+            ],
         );
     }
 }
@@ -169,8 +189,9 @@ mod tests {
         panel.publish.uncertain = true;
         panel.uploaded(Receipt { changeset: 123, closed: false, editor: Editor::new(doc)?, remapped: BTreeMap::from([(old, new)]) });
         assert_eq!(panel.id, Some(new));
-        assert!(!panel.needs_save() && !panel.publish.uncertain);
         assert!(panel.message.contains("123") && panel.message.contains("not confirmed"));
+        assert!(!panel.dirty() && panel.needs_save() && !panel.publish.uncertain, "the old file would be uploaded twice");
+        assert!(panel.holds_close() && panel.confirm);
         Ok(())
     }
 }
