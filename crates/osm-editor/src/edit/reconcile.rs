@@ -24,17 +24,23 @@ pub enum Choice {
 /// Reviewed server data, ready to be taken over by the copy it was made for.
 pub struct Merge(super::Batch);
 
+fn carry_on(i: usize, go: &dyn Fn() -> bool) -> Result<(), String> {
+    if i.is_multiple_of(1024) && !go() { Err("Cancelled".into()) } else { Ok(()) }
+}
+
 impl Editor {
     pub fn allow_download(&self) -> bool {
         self.document.header().get("download").is_none_or(|v| v == "true")
     }
 
-    pub fn review(&self, remote: &xml::Document) -> Result<Review, String> {
+    /// Asks `go` whether to carry on while it goes through the server's data.
+    pub fn review(&self, remote: &xml::Document, go: &dyn Fn() -> bool) -> Result<Review, String> {
         if !self.allow_download() || remote.lossy() || ["upload", "download", "locked"].iter().any(|k| remote.header().contains_key(*k)) {
             return Err("Restricted or incomplete document".into());
         }
         let mut r = Review::default();
-        for obj in remote.snapshot.objects() {
+        for (i, obj) in remote.snapshot.objects().enumerate() {
+            carry_on(i, go)?;
             let id = obj.id();
             let version = obj.metadata.version;
             if xml::identity(id).1 <= 0
@@ -72,12 +78,13 @@ impl Editor {
     /// What [`Self::merge`] takes over. Disputed objects stay as they are unless chosen otherwise. It goes
     /// through the whole copy to see that the result can still be saved, and asks `go` whether to carry on.
     pub fn reconcile(&self, remote: &xml::Document, choices: &BTreeMap<ObjectId, Choice>, go: &dyn Fn() -> bool) -> Result<Merge, String> {
-        let r = self.review(remote)?;
+        let r = self.review(remote, go)?;
         if !choices.keys().all(|id| r.conflicts.contains(id)) {
             return Err("Review the current conflicts again".into());
         }
         let mut batch = BTreeMap::new();
-        for obj in remote.snapshot.objects() {
+        for (i, obj) in remote.snapshot.objects().enumerate() {
+            carry_on(i, go)?;
             let id = obj.id();
             let local = self.document.snapshot.get(id);
             let new = match (choices.get(&id), local) {
@@ -102,11 +109,9 @@ impl Editor {
             batch.insert(id, Some(new));
         }
         let old = self.document.snapshot.objects().filter(|o| !batch.contains_key(&o.id()));
-        let (mut text, mut size) = (String::new(), 0usize);
+        let (mut text, mut size) = (String::new(), xml::envelope(&self.document).map_err(|e| e.to_string())?);
         for (i, object) in old.chain(batch.values().flatten()).enumerate() {
-            if i % 1024 == 0 && !go() {
-                return Err("Cancelled".into());
-            }
+            carry_on(i, go)?;
             text.clear();
             xml::write_object(&mut text, object, true).map_err(|e| e.to_string())?;
             size = size.saturating_add(text.len());
@@ -138,8 +143,13 @@ mod tests {
         let read = |s: &str| xml::read(s.as_bytes()).map_err(|e| e.to_string());
         let e = Editor::new(read("<osm version='0.6'><way id='1' version='2'/></osm>")?)?;
         let remote = read("<osm version='0.6'><way id='1' version='3'/></osm>")?;
-        let stopped = e.reconcile(&remote, &BTreeMap::new(), &|| false);
-        assert!(stopped.is_err_and(|e| e == "Cancelled") && e.changes().len() == 0);
+        // In the review, in choosing what to take over and in the check that it can be saved.
+        for asked in 0..3 {
+            let left = std::cell::Cell::new(asked);
+            let stopped = e.reconcile(&remote, &BTreeMap::new(), &|| left.replace(left.get() - 1) > 0);
+            assert!(stopped.is_err_and(|e| e == "Cancelled") && left.get() == -1, "{asked}");
+        }
+        assert_eq!(e.changes().len(), 0);
         Ok(())
     }
 
@@ -153,7 +163,7 @@ mod tests {
         let remote = read(
             "<osm version='0.6'><way id='1' version='3'/><way id='2' version='3'/><way id='3' version='2'/><relation id='1' version='1'/></osm>",
         )?;
-        let r = e.review(&remote)?;
+        let r = e.review(&remote, &|| true)?;
         assert_eq!((r.added, r.newer, r.stale), (1, 1, 1));
         assert_eq!(r.conflicts, BTreeSet::from([id]));
         assert_eq!(merge(&mut e, &remote, &BTreeMap::new())?, 2);
@@ -192,7 +202,7 @@ mod tests {
         assert!(change.contains("<delete><way id=\"2\" version=\"3\""), "{change}");
         assert!(change.contains("<way id=\"3\" version=\"2\""), "without a choice it stays as it is: {change}");
         // Asked again there is nothing newer, only what differs here.
-        assert!(e.review(&remote)?.conflicts.contains(&ids[0]) && e.undo());
+        assert!(e.review(&remote, &|| true)?.conflicts.contains(&ids[0]) && e.undo());
         assert!(String::from_utf8_lossy(&e.osm_change()?).contains("<way id=\"1\" version=\"2\""));
         assert!(merge(&mut e, &remote, &BTreeMap::from([(ObjectId::Way(9), Choice::Mine)])).is_err());
         Ok(())

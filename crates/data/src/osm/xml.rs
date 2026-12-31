@@ -933,6 +933,34 @@ pub fn write(doc: &Document) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// What comes before the objects.
+fn start(doc: &Document) -> Result<String> {
+    let mut text = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?><osm");
+    for (key, value) in &doc.header {
+        attr(&mut text, key, value)?;
+    }
+    text.push('>');
+    for b in &doc.bounds {
+        text.push_str("<bounds");
+        for (k, v) in [("minlat", &b.minlat), ("minlon", &b.minlon), ("maxlat", &b.maxlat), ("maxlon", &b.maxlon)] {
+            attr(&mut text, k, v)?;
+        }
+        if let Some(origin) = &b.origin {
+            attr(&mut text, "origin", origin)?;
+        }
+        text.push_str("/>");
+    }
+    Ok(text)
+}
+
+/// What comes after them.
+const END: &str = "</osm>";
+
+/// How many bytes [`write_to`] writes besides the objects.
+pub fn envelope(doc: &Document) -> Result<usize> {
+    Ok(start(doc)?.len() + END.len())
+}
+
 /// Serialize into `out` an object at a time, up to [`MAX_COPY_BYTES`], as [`write`] does. Compact
 /// output: no indentation.
 pub fn write_to(doc: &Document, out: &mut impl Write) -> Result<()> {
@@ -949,28 +977,14 @@ pub fn write_to(doc: &Document, out: &mut impl Write) -> Result<()> {
         text.clear();
         Ok(())
     };
-    let mut text = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?><osm");
-    for (key, value) in &doc.header {
-        attr(&mut text, key, value)?;
-    }
-    text.push('>');
-    for b in &doc.bounds {
-        text.push_str("<bounds");
-        for (k, v) in [("minlat", &b.minlat), ("minlon", &b.minlon), ("maxlat", &b.maxlat), ("maxlon", &b.maxlon)] {
-            attr(&mut text, k, v)?;
-        }
-        if let Some(origin) = &b.origin {
-            attr(&mut text, "origin", origin)?;
-        }
-        text.push_str("/>");
-    }
+    let mut text = start(doc)?;
     for obj in doc.snapshot.objects() {
         write_object(&mut text, obj, true)?;
         if text.len() >= 64 * 1024 {
             flush(&mut text)?;
         }
     }
-    text.push_str("</osm>");
+    text.push_str(END);
     flush(&mut text)
 }
 
@@ -1067,6 +1081,11 @@ mod tests {
         assert_eq!(doc.header()["upload"], "never");
         assert_eq!(doc.bounds().len(), 2);
         assert_eq!(doc.snapshot.objects().len(), 4);
+        let mut objects = String::new();
+        for object in doc.snapshot.objects() {
+            write_object(&mut objects, object, true)?;
+        }
+        assert_eq!(envelope(&doc)? + objects.len(), write(&doc)?.len());
         let point = doc.snapshot.get(ObjectId::Node(NodeId(-1))).ok_or_else(|| bad("missing node"))?;
         assert_eq!(point.element, Element::Node { id: NodeId(-1), position: Some(Position { lat_e7: 508500001, lon_e7: -1 }) });
         assert_eq!(point.tags[0].1, "Liège & \"Nord\"\n\t\r<");
