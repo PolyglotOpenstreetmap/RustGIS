@@ -35,6 +35,8 @@ pub(super) struct State {
     found: Option<Beside>,
     /// The role being typed in a cell, and its member.
     draft: Option<(usize, String)>,
+    /// Whether that cell was drawn. It isn't once its row is scrolled out of view.
+    drawn: bool,
     role: String,
     /// The member to scroll to.
     reveal: Option<usize>,
@@ -128,6 +130,8 @@ enum Ask {
     Reverse,
     AddWays,
     Insert(Put),
+    /// The role typed for a member that went out of view: what is chosen and shown stays.
+    Typed(usize, String),
     Role(BTreeSet<usize>, String),
     /// Selects these members on the map, and shows them there.
     Show(BTreeSet<usize>),
@@ -273,6 +277,12 @@ impl Panel {
         self.choose(None);
         self.route_editor = State { route: Some(route), slot: 1, ..State::default() };
         self.set_open(layout::Which::Route, true);
+    }
+
+    /// The route in the route editor while that is open. Its vehicle is that of the map tools, which a
+    /// route in an editor that was closed has no say in.
+    pub(super) fn edited_route(&self) -> Option<i64> {
+        self.route_editor.route.filter(|_| self.is_open(layout::Which::Route))
     }
 
     pub(super) fn route_panel(&mut self, ui: &mut egui::Ui) {
@@ -422,6 +432,14 @@ impl Panel {
             say(selection(ui, &table, &picked), &mut asked);
         }
 
+        // Out of view a cell can't say that it was left, so the role typed there is taken now.
+        if asked.is_none()
+            && !state.drawn
+            && let Some((slot, text)) = state.draft.take()
+            && members.get(slot).is_some_and(|m| m.role.as_deref().unwrap_or_default() != text)
+        {
+            asked = Some(Ask::Typed(slot, text));
+        }
         state.found = Some(found);
         let members = members.clone();
         self.route_editor = state;
@@ -430,7 +448,7 @@ impl Panel {
         if let Some(asked) = asked {
             // After a button or a member the keys are for the columns, until something else is clicked.
             // Asked again while they have them, egui would take the next arrow for itself.
-            if !matches!(asked, Ask::Role(..)) && !ui.memory(|m| m.has_focus(focus())) {
+            if !matches!(asked, Ask::Role(..) | Ask::Typed(..)) && !ui.memory(|m| m.has_focus(focus())) {
                 ui.memory_mut(|m| m.request_focus(focus()));
             }
             ui.ctx().request_repaint();
@@ -466,6 +484,11 @@ impl Panel {
                 if modifiers.is_none() {
                     state.role = members.get(row).and_then(|m| m.role.clone()).unwrap_or_default();
                 }
+                return;
+            }
+            Ask::Typed(row, role) => {
+                drop(editor);
+                self.commit(members::set_role(route, &BTreeSet::from([row]), &role));
                 return;
             }
             Ask::Go(row) => {
@@ -803,11 +826,15 @@ fn columns(ui: &mut egui::Ui, t: &Table<'_>, state: &mut State) -> Option<Ask> {
     {
         area = area.vertical_scroll_offset(center(y, t.height, room, t.found.rows.len()));
     }
+    let typed = state.draft.as_ref().map(|(slot, _)| *slot);
+    state.drawn = false;
     let shown = area.show_rows(ui, t.height, t.found.rows.len(), |ui, range| {
         ui.spacing_mut().item_spacing.y = 0.;
         for at in range {
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), t.height), egui::Sense::hover());
             asked = row(ui, t, at, rect, &mut state.draft).or(asked.take());
+            state.drawn |=
+                t.wide && t.found.rows.get(at).is_some_and(|r| typed.is_some() && ((r.first && r.way == typed) || r.stop == typed));
         }
     });
     state.view = (shown.state.clamped_offset().y, shown.inner_rect.height());
@@ -1093,7 +1120,7 @@ fn selection(ui: &mut egui::Ui, t: &Table<'_>, picked: &[ObjectId]) -> Option<As
 pub(super) fn paint(app: &crate::RustGisApp, ui: &egui::Ui, rect: Rect) {
     let panel = &app.osm_editor;
     let state = &panel.route_editor;
-    let (Some(route), Some(editor)) = (state.route.filter(|_| panel.is_open(layout::Which::Route)), &panel.editor) else { return };
+    let (Some(route), Some(editor)) = (panel.edited_route(), &panel.editor) else { return };
     let data = &editor.document().snapshot;
     let Some(Element::Relation { members, .. }) = data.get(ObjectId::Relation(route)).map(|o| &o.element) else { return };
     let painter = ui.painter_at(rect);
@@ -1512,6 +1539,34 @@ pub(super) mod tests {
         h.run_steps(3);
         assert_eq!(held(&h), "12 1 2");
         assert_eq!(h.state().route_editor.draft, None, "row 2 is a street now");
+    }
+
+    #[test]
+    fn a_typed_role_is_taken_when_its_row_goes_out_of_view() {
+        let mut h = long(&[11, 13], &[3]);
+        let role = |h: &Harness<'static, Panel>| {
+            let data = &h.state().editor.as_ref().unwrap().document().snapshot;
+            let Some(Element::Relation { members, .. }) = data.get(ObjectId::Relation(9)).map(|o| &o.element) else { return None };
+            members.first().and_then(|m| m.role.clone())
+        };
+        h.get_by_label("Role of #1").click();
+        h.run_steps(2);
+        h.get_by_label("Role of #1").type_text("_exit_only");
+        h.run_steps(2);
+        assert_eq!(role(&h).as_deref(), Some("platform"));
+        h.state_mut().route_editor.reveal = Some(80);
+        h.run_steps(5);
+        assert!(h.query_by_label("Role of #1").is_none());
+        assert_eq!((role(&h).as_deref(), h.state().route_editor.draft.clone()), (Some("platform_exit_only"), None));
+        assert!(h.state().route_editor.view.0 > 0., "it doesn't scroll back");
+    }
+
+    #[test]
+    fn a_closed_route_editor_has_no_say_in_the_map_tools() {
+        let mut h = harness(&[11, 1, 2], 1000.);
+        assert_eq!(h.state().edited_route(), Some(9));
+        h.state_mut().set_open(layout::Which::Route, false);
+        assert_eq!((h.state().edited_route(), h.state().route_editor.route), (None, Some(9)));
     }
 
     #[test]

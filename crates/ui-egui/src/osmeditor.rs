@@ -882,7 +882,10 @@ impl Panel {
                 ui.collapsing(tl!("Insert existing node"), |ui| {
                     ui.horizontal(|ui| {
                         ui.label(tl!("Position"));
-                        ui.add(egui::DragValue::new(&mut self.slot).range(1..=nodes.len() + 1));
+                        // Before the first node or after the last one, a closed way would be open.
+                        let closed = nodes.len() > 1 && nodes.first() == nodes.last();
+                        let range = if closed { 2..=nodes.len() } else { 1..=nodes.len() + 1 };
+                        ui.add(egui::DragValue::new(&mut self.slot).range(range));
                     });
                     ui.label(tl!("Node ID"));
                     ui.text_edit_singleline(&mut self.target);

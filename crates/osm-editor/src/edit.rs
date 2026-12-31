@@ -63,7 +63,12 @@ impl Edit {
                 }
                 *position = Some(p);
             }
-            (Self::InsertNode { at, node, .. }, Element::Way { nodes, .. }) if at <= nodes.len() => nodes.insert(at, node),
+            (Self::InsertNode { at, node, .. }, Element::Way { nodes, .. }) if at <= nodes.len() => {
+                if (at == 0 || at == nodes.len()) && nodes.len() > 1 && nodes.first() == nodes.last() {
+                    return Err("This would open the closed way. Choose a position between its first and its last node.".into());
+                }
+                nodes.insert(at, node);
+            }
             (Self::InsertMember { at, member, .. }, Element::Relation { members, .. }) if at <= members.len() => members.insert(at, member),
             (Self::RemoveMember { at, .. }, Element::Relation { members, .. }) if at < members.len() => {
                 members.remove(at);
@@ -326,6 +331,27 @@ mod tests {
         assert!(editor.undo());
         assert_eq!(write(editor.document()).map_err(|e| format!("{e:?}"))?, original);
         assert_eq!(editor.document().snapshot.parents(ObjectId::Node(NodeId(1))).count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_closed_way_stays_closed() -> Result<(), String> {
+        let doc = read(
+            br#"<osm version="0.6"><node id="1" lat="1" lon="1"/><node id="2" lat="1" lon="2"/><node id="3" lat="2" lon="2"/>
+            <node id="4" lat="2" lon="1"/><way id="1"><nd ref="1"/><nd ref="2"/><nd ref="3"/><nd ref="1"/></way></osm>"#,
+        )
+        .map_err(|e| e.to_string())?;
+        let mut e = Editor::new(doc)?;
+        let put = |at| [Edit::InsertNode { way: 1, at, node: NodeId(4) }];
+        for at in [0, 4] {
+            assert!(e.apply(put(at)).is_err_and(|e| e.contains("closed way")), "{at}");
+        }
+        assert_eq!(e.changes().len(), 0);
+        e.apply(put(3))?;
+        let Some(Element::Way { nodes, .. }) = e.document().snapshot.get(ObjectId::Way(1)).map(|o| &o.element) else {
+            return Err("no way".into());
+        };
+        assert_eq!(nodes[..], [1, 2, 3, 4, 1].map(NodeId));
         Ok(())
     }
 

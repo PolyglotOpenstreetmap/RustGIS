@@ -64,11 +64,11 @@ routes, 98% came back (2,960 of 3,026). It also added 229 that weren't in them.
 - Ctrl+Shift+K or the toolbar. A click makes the nearest node of a road or a track a stop position, or adds
   a node there. Other ways are passed over, whatever Snap is set to. The tool stays for the next stop;
   Esc goes back to selecting.
-- It gets `public_transport=stop_position` and the vehicle of the route in the route editor when that
-  can use the road, else what runs on the road: `bus` or the kind of track. A node that says which
+- It gets `public_transport=stop_position` and the vehicle of the route in the route editor, while that is
+  open, when that can use the road, else what runs on the road: `bus` or the kind of track. A node that says which
   vehicles stop there keeps that when no route is open. A platform is refused.
-- Where a loaded public transport route starts or ends on that road, the road is split there and the
-  route keeps the part it uses. Routes that go on keep both parts, and so do other relations.
+- Where a loaded public transport route of a vehicle that stops there starts or ends on that road, the road is
+  split there and the route keeps the part it uses. Routes that go on keep both parts, and so do other relations.
 - It isn't split where the route still needs the rest: its end stop is on another way or over 60 m along
   the road, or it has another stop over 30 m beyond.
 - Nor where it isn't known which part the route uses, because the next way doesn't join it or its end stop
@@ -82,7 +82,7 @@ routes, 98% came back (2,960 of 3,026). It also added 229 that weren't in them.
   a stop position of the vehicle. Shift or Ctrl adds to the selection. The tool stays; Esc goes back to
   selecting. While an OSM copy is edited, Ctrl+K is this tool and not Command Search, which stays in the title
   bar.
-- It takes the roads or tracks for the vehicle of the route in the route editor, else for what runs on the way
+- It takes the roads or tracks for the vehicle of the route in the route editor while that is open, else for what runs on the way
   clicked. A footpath is then no fork for a bus.
 - Tracks, private roads, driveways, parking aisles and the like are no forks either, unless one of them is
   clicked. Without this most roads would end at every house.
@@ -140,3 +140,6 @@ routes, 98% came back (2,960 of 3,026). It also added 229 that weren't in them.
 - The stop position keeps `public_transport=stop_position` and the vehicles; the way keeps surface,
   `tactile_paving` and `wheelchair`. A value the node has otherwise stays where it is and is counted.
 - In public transport routes the node takes their place, once for each visit. In a stop area it is added.
+- A stop position that another platform uses too, as on the other side of the road, keeps its details. Routes
+  that have it beside that platform keep it, and so do those that don't tell for which platform they stop. Both
+  are counted.
