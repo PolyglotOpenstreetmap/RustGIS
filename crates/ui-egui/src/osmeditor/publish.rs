@@ -66,8 +66,8 @@ impl Panel {
                     p.account = None;
                 }
             } else if p.auth.is_some() {
-                ui.label(tl!("Paste the one-time authorization code from OpenStreetMap."));
-                ui.add(egui::TextEdit::singleline(&mut p.code).password(true));
+                let name = ui.label(tl!("Paste the one-time authorization code from OpenStreetMap."));
+                ui.add(egui::TextEdit::singleline(&mut p.code).password(true)).labelled_by(name.id);
                 if ui.button(tl!("Complete sign-in")).clicked() && !p.code.trim().is_empty() {
                     exchange = p.auth.take().map(|auth| (auth, std::mem::take(&mut p.code)));
                 } else if ui.button(tl!("Cancel sign-in")).clicked() {
@@ -75,8 +75,8 @@ impl Panel {
                     p.code.clear();
                 }
             } else {
-                ui.label(tl!("OSM public OAuth client ID (out-of-band redirect)"));
-                ui.text_edit_singleline(&mut p.client);
+                let name = ui.label(tl!("OSM public OAuth client ID (out-of-band redirect)"));
+                ui.text_edit_singleline(&mut p.client).labelled_by(name.id);
                 if ui.button(tl!("Authorize editing in browser")).clicked() {
                     match Authorization::begin(&p.client) {
                         Ok((auth, url)) => {
@@ -87,8 +87,8 @@ impl Panel {
                     }
                 }
             }
-            ui.label(tl!("Public changeset comment"));
-            ui.add(egui::TextEdit::singleline(&mut p.comment).char_limit(255));
+            let name = ui.label(tl!("Public changeset comment"));
+            ui.add(egui::TextEdit::singleline(&mut p.comment).char_limit(255)).labelled_by(name.id);
             if ui.button(tl!("Preview changeset")).clicked() {
                 preview = Some((editor.clone(), p.comment.clone()));
             }

@@ -480,7 +480,8 @@ impl Panel {
                         self.merge(merge);
                     }
                 }
-                Ok(Ok(Done::Preview(_, preview, lines))) => {
+                Ok(Ok(Done::Preview(copy, preview, lines))) => {
+                    drop(copy);
                     if !job.cancel.load(Ordering::Relaxed) {
                         self.publish.review(*preview, lines);
                         self.changes_open = false;
