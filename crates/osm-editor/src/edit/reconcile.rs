@@ -1,7 +1,7 @@
 //! Recheck the incoming snapshot at commit time. Never infer deletion from absence.
-use super::{Editor, ObjectId};
+use super::{Action, Editor, ObjectId};
 use rustgis_data::osm::xml;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 pub struct Review {
@@ -9,6 +9,16 @@ pub struct Review {
     pub newer: usize,
     pub stale: usize,
     pub conflicts: BTreeSet<ObjectId>,
+}
+
+/// What to do with an object that was edited here and that the server has otherwise. Without a
+/// choice it stays as it is, with its old version: the server refuses an upload of that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Choice {
+    /// The server's object, and the edits here go.
+    Server,
+    /// The object as it is here, as an edit of the server's version: uploading it replaces that.
+    Mine,
 }
 
 impl Editor {
@@ -56,23 +66,30 @@ impl Editor {
         Ok(r)
     }
 
-    /// Keep disputed objects unless explicitly selected to take the server version.
-    pub fn reconcile(&mut self, remote: &xml::Document, take: &BTreeSet<ObjectId>) -> Result<usize, String> {
+    /// Keep disputed objects as they are unless chosen otherwise.
+    pub fn reconcile(&mut self, remote: &xml::Document, choices: &BTreeMap<ObjectId, Choice>) -> Result<usize, String> {
         let r = self.review(remote)?;
-        if !take.is_subset(&r.conflicts) {
+        if !choices.keys().all(|id| r.conflicts.contains(id)) {
             return Err("Review the current conflicts again".into());
         }
         let mut batch = vec![];
         for obj in remote.snapshot.objects() {
             let id = obj.id();
-            let update = if r.conflicts.contains(&id) {
-                take.contains(&id)
-            } else {
-                self.document.snapshot.get(id).is_none_or(|local| local.metadata.version < obj.metadata.version)
+            let local = self.document.snapshot.get(id);
+            let new = match (choices.get(&id), local) {
+                (Some(Choice::Mine), Some(local)) => {
+                    let mut mine = local.clone();
+                    let gone = local.metadata.visible == Some(false);
+                    mine.metadata = obj.metadata.clone();
+                    mine.metadata.action = local.metadata.action.or(Some(if gone { Action::Delete } else { Action::Modify }));
+                    mine
+                }
+                (Some(_), _) => obj.clone(),
+                (None, _) if r.conflicts.contains(&id) => continue,
+                (None, Some(local)) if local.metadata.version >= obj.metadata.version => continue,
+                (None, _) => obj.clone(),
             };
-            if update {
-                batch.push((id, Some(obj.clone())));
-            }
+            batch.push((id, Some(new)));
         }
         // Verify that the combined working copy can still be saved before altering history.
         for (id, o) in &mut batch {
@@ -104,15 +121,45 @@ mod tests {
         let r = e.review(&remote)?;
         assert_eq!((r.added, r.newer, r.stale), (1, 1, 1));
         assert_eq!(r.conflicts, BTreeSet::from([id]));
-        assert_eq!(e.reconcile(&remote, &BTreeSet::new())?, 2);
+        assert_eq!(e.reconcile(&remote, &BTreeMap::new())?, 2);
         assert!(e.osm_change().is_ok());
-        assert_eq!(e.reconcile(&remote, &r.conflicts)?, 1);
+        assert_eq!(e.reconcile(&remote, &BTreeMap::from([(id, Choice::Server)]))?, 1);
         assert!(e.osm_change().is_err());
         e.apply([Edit::Tag(id, "ref".into(), Some("new".into()))])?;
         assert!(String::from_utf8_lossy(&e.osm_change()?).contains("version=\"3\""));
         assert!(e.undo() && e.undo() && e.undo());
         assert!(e.document.snapshot.get(ObjectId::Relation(1)).is_none());
         assert_eq!(e.document.snapshot.get(id).ok_or("lost way")?.tags[0].1, "local");
+        Ok(())
+    }
+
+    #[test]
+    fn an_edit_can_be_kept_on_the_version_of_the_server() -> Result<(), String> {
+        let read = |s: &str| xml::read(s.as_bytes()).map_err(|e| e.to_string());
+        let tag = |v: &str| format!("<tag k='name' v='{v}'/>");
+        let mut e = Editor::new(read(&format!(
+            "<osm version='0.6'><way id='1' version='2'>{}</way><way id='2' version='2' action='delete'/><way id='3' version='2'/></osm>",
+            tag("old")
+        ))?)?;
+        let ids = [1, 2, 3].map(ObjectId::Way);
+        e.apply([Edit::Tag(ids[0], "name".into(), Some("mine".into())), Edit::Tag(ids[2], "ref".into(), Some("3".into()))])?;
+        let remote = read(&format!(
+            "<osm version='0.6'><way id='1' version='5'>{}</way><way id='2' version='3'/><way id='3' version='3'/></osm>",
+            tag("theirs")
+        ))?;
+        let mine = BTreeMap::from([(ids[0], Choice::Mine), (ids[1], Choice::Mine)]);
+        assert_eq!(e.reconcile(&remote, &mine)?, 2);
+        let change = String::from_utf8_lossy(&e.osm_change()?).into_owned();
+        assert!(
+            change.contains("<modify><way id=\"1\" version=\"5\"") && change.contains("mine") && !change.contains("theirs"),
+            "{change}"
+        );
+        assert!(change.contains("<delete><way id=\"2\" version=\"3\""), "{change}");
+        assert!(change.contains("<way id=\"3\" version=\"2\""), "without a choice it stays as it is: {change}");
+        // Asked again there is nothing newer, only what differs here.
+        assert!(e.review(&remote)?.conflicts.contains(&ids[0]) && e.undo());
+        assert!(String::from_utf8_lossy(&e.osm_change()?).contains("<way id=\"1\" version=\"2\""));
+        assert!(e.reconcile(&remote, &BTreeMap::from([(ObjectId::Way(9), Choice::Mine)])).is_err());
         Ok(())
     }
 }

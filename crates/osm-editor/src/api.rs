@@ -9,7 +9,7 @@ use std::{
     io::Read,
     sync::atomic::{AtomicBool, Ordering},
 };
-pub use upload::{Preview, Receipt};
+pub use upload::{Failure, Preview, Receipt};
 
 fn url(id: ObjectId) -> Result<String, String> {
     let (kind, raw) = xml::identity(id);

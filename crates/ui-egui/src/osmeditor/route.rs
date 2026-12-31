@@ -45,7 +45,7 @@ pub(super) struct State {
     /// From where and how far the columns are in view.
     view: (f32, f32),
     /// The route this one was made from, to go back to when that is undone.
-    from: Option<i64>,
+    pub(super) from: Option<i64>,
     /// What is typed in the tag form here, apart from that for the object selected on the map.
     tags: Tags,
 }

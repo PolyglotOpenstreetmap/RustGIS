@@ -1,6 +1,7 @@
 //! Public API reads are initiated here, never from a project or a layer attribute.
 use super::*;
 use rustgis_osm_editor::api;
+use rustgis_osm_editor::edit::{Choice, Review};
 
 pub(super) struct Request {
     kind: &'static str,
@@ -105,8 +106,8 @@ fn identity_positive(id: ObjectId) -> bool {
 
 pub(super) struct Incoming {
     doc: xml::Document,
-    review: rustgis_osm_editor::edit::Review,
-    take: std::collections::BTreeSet<ObjectId>,
+    review: Review,
+    choices: std::collections::BTreeMap<ObjectId, Choice>,
 }
 
 impl Panel {
@@ -148,7 +149,7 @@ impl Panel {
     pub(super) fn review_download(&mut self, doc: xml::Document) {
         let Some(editor) = &self.editor else { return };
         match editor.review(&doc) {
-            Ok(review) => self.incoming = Some(Incoming { doc, review, take: Default::default() }),
+            Ok(review) => self.incoming = Some(Incoming { doc, review, choices: Default::default() }),
             Err(e) => self.message = e,
         }
     }
@@ -158,27 +159,30 @@ impl Panel {
         let r = &p.review;
         ui.heading(tl!("Review server data"));
         ui.label(format!("{} new · {} updated · {} older (ignored) · {} conflicts", r.added, r.newer, r.stale, r.conflicts.len()));
-        ui.label(tl!("Keep local edits unless you select a server replacement below."));
+        ui.label(tl!("Your edits are kept unless you choose otherwise below."));
         for &id in &r.conflicts {
             let (Some(local), Some(remote)) = (e.document().snapshot.get(id), p.doc.snapshot.get(id)) else { continue };
             ui.push_id(id, |ui| {
                 ui.collapsing(crate::i18n::fmt("{text}", &[("text", &names::full(&e.document().snapshot, id))]), |ui| {
                     ui.monospace(format!("Local\n{local:#?}\nServer\n{remote:#?}"));
-                    let mut take = p.take.contains(&id);
-                    if ui.checkbox(&mut take, tl!("Replace local object with server version")).changed() {
-                        if take {
-                            p.take.insert(id);
-                        } else {
-                            p.take.remove(&id);
-                        }
-                    }
+                    let mut choice = p.choices.get(&id).copied();
+                    ui.radio_value(&mut choice, None, tl!("Keep my version as it is"))
+                        .on_hover_text(tl!("OpenStreetMap refuses its upload when it has a newer version."));
+                    ui.radio_value(&mut choice, Some(Choice::Mine), tl!("Keep my version instead of the server's"))
+                        .on_hover_text(tl!("Uploading it replaces what someone else changed. Compare the two first."));
+                    ui.radio_value(&mut choice, Some(Choice::Server), tl!("Take the server's version"))
+                        .on_hover_text(tl!("Your edits of this object go."));
+                    match choice {
+                        Some(choice) => p.choices.insert(id, choice),
+                        None => p.choices.remove(&id),
+                    };
                 });
             });
         }
         if ui.button(tl!("Apply reviewed updates")).clicked() {
-            match e.reconcile(&p.doc, &p.take) {
+            match e.reconcile(&p.doc, &p.choices) {
                 Ok(n) => {
-                    self.message = format!("Applied {n} server objects.");
+                    self.message = crate::i18n::fmt("Objects brought up to date: {n}", &[("n", &n.to_string())]);
                     if n > 0 {
                         self.touched();
                     }

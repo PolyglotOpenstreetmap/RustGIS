@@ -8,7 +8,29 @@ use rustgis_data::osm::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Read,
+    time::Duration,
 };
+
+/// How long sending a diff and waiting for the answer may take. It can be 16 MiB, and the server
+/// answers when it has saved all of it. Giving up sooner leaves it unknown whether it did.
+const UPLOAD: Duration = Duration::from_secs(600);
+
+/// An upload that wasn't confirmed.
+#[derive(Debug)]
+pub struct Failure {
+    /// The changes may have been saved. Else the server saved none of them.
+    pub uncertain: bool,
+    pub why: String,
+}
+
+impl Failure {
+    fn unknown(why: impl Into<String>) -> Self {
+        Self { uncertain: true, why: why.into() }
+    }
+    fn refused(why: impl Into<String>) -> Self {
+        Self { uncertain: false, why: why.into() }
+    }
+}
 
 pub struct Preview {
     diff: String,
@@ -93,28 +115,40 @@ impl Preview {
         out
     }
 
-    /// Consume the exact preview the user approved. Failure after POST may mean it was accepted.
-    pub fn upload(self, account: &Account) -> Result<Receipt, String> {
+    /// Consume the exact preview the user approved. A failure says whether it may have been accepted.
+    pub fn upload(self, account: &Account) -> Result<Receipt, Failure> {
         self.send(super::client(), "https://api.openstreetmap.org/api/0.6/changeset", account)
     }
 
-    fn send(self, agent: &ureq::Agent, base: &str, account: &Account) -> Result<Receipt, String> {
+    fn send(self, agent: &ureq::Agent, base: &str, account: &Account) -> Result<Receipt, Failure> {
         let put = |url: String| agent.put(url).header("Authorization", account.0.as_str()).header("Content-Type", "text/xml");
-        let created = put(format!("{base}/create"))
-            .send(self.create.as_str())
-            .map_err(|_| "Changeset creation uncertain. Check your OSM account.")?;
-        let id = body(created, 64)?.trim().parse::<i64>().ok().filter(|v| *v > 0).ok_or("Invalid changeset ID. Check your account.")?;
+        // Without a changeset none of the changes is sent, whatever became of the request.
+        let created = put(format!("{base}/create")).send(self.create.as_str());
+        let id = created
+            .map_err(|e| format!("No changeset could be opened: {e}."))
+            .and_then(|r| body(r, 64).map_err(|e| e.why))
+            .and_then(|id| id.trim().parse::<i64>().ok().filter(|v| *v > 0).ok_or("The server gave no changeset ID.".into()))
+            .map_err(Failure::refused)?;
         let reply = agent
             .post(format!("{base}/{id}/upload"))
             .header("Authorization", account.0.as_str())
             .header("Content-Type", "text/xml")
+            .config()
+            .timeout_global(Some(UPLOAD))
+            .timeout_connect(Some(Duration::from_secs(30)))
+            .build()
             .send(self.payload(id).as_str());
         let closed = put(format!("{base}/{id}/close")).send_empty().is_ok_and(|r| r.status().as_u16() == 200);
         let result = reply
-            .map_err(|_| "No upload response".to_string())
+            .map_err(|_| Failure::unknown("No upload response."))
             .and_then(|r| body(r, 2 * 1024 * 1024))
-            .and_then(|text| self.accept(id, closed, &text));
-        result.map_err(|e| format!("Changeset {id} (close confirmed: {closed}). {e}. Check OSM before any retry."))
+            .and_then(|text| self.accept(id, closed, &text).map_err(|e| Failure::unknown(format!("{e}."))));
+        result.map_err(|mut e| {
+            if e.uncertain {
+                e.why = format!("Changeset {id} (close confirmed: {closed}). {} Check OSM before any retry.", e.why);
+            }
+            e
+        })
     }
 
     fn accept(self, changeset: i64, closed: bool, text: &str) -> Result<Receipt, String> {
@@ -201,18 +235,47 @@ impl Preview {
     }
 }
 
-fn body(mut r: ureq::http::Response<ureq::Body>, limit: u64) -> Result<String, String> {
-    match r.status().as_u16() {
-        200 => {}
-        409 | 412 => return Err("OSM conflict. Refresh the affected objects and review their versions".into()),
-        status => return Err(format!("OSM returned HTTP {status}")),
+/// The text of a good answer. OSM saves a diff whole or not at all, so a client error means that
+/// nothing was saved. Not so one from the server's side, or a proxy that stopped waiting.
+fn body(mut r: ureq::http::Response<ureq::Body>, limit: u64) -> Result<String, Failure> {
+    let status = r.status().as_u16();
+    if status != 200 {
+        let why = match said(&mut r) {
+            Some(text) => format!("OpenStreetMap answered (HTTP {status}): {text}"),
+            None => format!("OpenStreetMap answered HTTP {status}."),
+        };
+        return Err(match status {
+            409 | 412 => Failure::refused(format!("{why} Refresh what it names and choose which version to keep.")),
+            408 => Failure::unknown(why),
+            400..=499 => Failure::refused(why),
+            _ => Failure::unknown(why),
+        });
     }
     let mut text = String::new();
-    r.body_mut().as_reader().take(limit + 1).read_to_string(&mut text).map_err(|_| "Interrupted response")?;
+    r.body_mut().as_reader().take(limit + 1).read_to_string(&mut text).map_err(|_| Failure::unknown("Interrupted response."))?;
     if text.len() as u64 > limit {
-        return Err("Response too large".into());
+        return Err(Failure::unknown("Response too large."));
     }
     Ok(text)
+}
+
+/// What the server says is wrong, in a line. A web page, as a proxy gives, says nothing here.
+fn said(r: &mut ureq::http::Response<ureq::Body>) -> Option<String> {
+    let mut bytes = vec![];
+    r.body_mut().as_reader().take(4096).read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut line = text.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    if line.is_empty() || line.starts_with('<') {
+        return None;
+    }
+    if let Some((at, _)) = line.char_indices().nth(400) {
+        line.truncate(at);
+        line.push('…');
+    }
+    if !line.ends_with(['.', '…']) {
+        line.push('.');
+    }
+    Some(line)
 }
 
 #[cfg(test)]
@@ -313,9 +376,9 @@ mod tests {
             let account = auth.exchange_at(&client, &format!("{base}/token"), "abc")?;
             let result = plan()?.send(&client, &base, &account);
             if interrupt {
-                assert!(result.is_err_and(|e| e.contains("123") && e.contains("close confirmed: true")));
+                assert!(result.is_err_and(|e| e.uncertain && e.why.contains("123") && e.why.contains("close confirmed: true")));
             } else {
-                let r = result?;
+                let r = result.map_err(|e| e.why)?;
                 assert!(r.closed && r.editor.osm_change().is_err());
                 let data = &r.editor.document().snapshot;
                 assert_eq!(data.parents(ObjectId::Way(77)).count(), 2);
@@ -325,6 +388,80 @@ mod tests {
             }
             server.join().map_err(|_| "mock failed")??;
         }
+        Ok(())
+    }
+
+    /// Answers one request after another with a status, a text and a wait before it.
+    fn answers(listener: TcpListener, replies: Vec<(&'static str, &'static str, u64)>) -> std::io::Result<Vec<String>> {
+        let mut asked = vec![];
+        for (status, reply, wait) in replies {
+            let (mut socket, _) = listener.accept()?;
+            socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let mut reader = BufReader::new(&socket);
+            let (mut line, mut length) = (String::new(), 0);
+            reader.read_line(&mut line)?;
+            asked.push(line.clone());
+            while line != "\r\n" {
+                line.clear();
+                reader.read_line(&mut line)?;
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                    length = n.trim().parse::<usize>().unwrap_or_default();
+                }
+            }
+            reader.read_exact(&mut vec![0; length])?;
+            std::thread::sleep(Duration::from_millis(wait));
+            write!(socket, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len())?;
+        }
+        Ok(asked)
+    }
+
+    #[test]
+    fn a_refusal_is_told_from_an_answer_that_is_lost() -> Result<(), Box<dyn std::error::Error>> {
+        let conflict = "Version mismatch: Provided 3, server had: 4 of Relation 8";
+        let create = ("200 OK", "123", 0);
+        let close = ("200 OK", "", 0);
+        for (replies, uncertain, told) in [
+            (vec![("401 Unauthorized", "Couldn't authenticate you", 0)], false, "Couldn't authenticate you."),
+            (vec![("502 Bad Gateway", "<html>Bad</html>", 0)], false, "HTTP 502."),
+            (vec![create, ("409 Conflict", conflict, 0), close], false, "server had: 4 of Relation 8. Refresh"),
+            (
+                vec![create, ("412 Precondition Failed", "Way 1 is still used\n by relation 2.", 0), close],
+                false,
+                "used by relation 2. Refresh",
+            ),
+            (vec![create, ("413 Payload Too Large", "", 0), close], false, "HTTP 413."),
+            (vec![create, ("408 Request Timeout", "", 0), close], true, "Changeset 123"),
+            (vec![create, ("500 Internal Server Error", "Oops", 0), close], true, "Oops. Check OSM"),
+            (vec![create, ("200 OK", "<diffResult/>", 0), close], true, "Incomplete upload result."),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let base = format!("http://{}", listener.local_addr()?);
+            let count = replies.len();
+            let server = std::thread::Builder::new().spawn(move || answers(listener, replies))?;
+            let client = ureq::Agent::config_builder()
+                .proxy(None)
+                .http_status_as_error(false)
+                .timeout_global(Some(Duration::from_secs(5)))
+                .build()
+                .into();
+            let failure = plan()?.send(&client, &base, &Account("Bearer fake".into())).err().ok_or("accepted")?;
+            assert!(failure.uncertain == uncertain && failure.why.contains(told), "{told}: {failure:?}");
+            assert_eq!(server.join().map_err(|_| "mock failed")??.len(), count);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_slow_upload_is_waited_for() -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let replies = vec![("200 OK", "123", 0), ("200 OK", RESULT, 1500), ("200 OK", "", 0)];
+        let server = std::thread::Builder::new().spawn(move || answers(listener, replies))?;
+        // Other requests have a second.
+        let client = ureq::Agent::config_builder().proxy(None).timeout_global(Some(Duration::from_secs(1))).build().into();
+        let receipt = plan()?.send(&client, &base, &Account("Bearer fake".into())).map_err(|e| e.why)?;
+        assert!(receipt.closed && receipt.changeset == 123);
+        server.join().map_err(|_| "mock failed")??;
         Ok(())
     }
 }

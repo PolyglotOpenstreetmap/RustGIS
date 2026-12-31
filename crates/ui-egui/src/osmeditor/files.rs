@@ -313,7 +313,7 @@ impl Panel {
     }
 
     pub(super) fn needs_save(&self) -> bool {
-        (self.dirty() && !self.session_saved) || !self.vertices.is_empty() || self.proposed.is_some()
+        (self.dirty() && !self.session_saved) || self.upload_unsaved || !self.vertices.is_empty() || self.proposed.is_some()
     }
 
     /// Asks for a session file and reads it when the panel is next shown. `false` is a cancelled

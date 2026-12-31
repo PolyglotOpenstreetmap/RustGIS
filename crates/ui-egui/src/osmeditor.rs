@@ -114,6 +114,8 @@ enum Done {
     Line(rustgis_transit::line::Plan, bool),
     Authorized(rustgis_osm_editor::api::Account),
     Uploaded(rustgis_osm_editor::api::Receipt),
+    /// The server saved nothing, and says why.
+    Refused(String),
     Incoming(xml::Document),
     /// The copy, what to select in it, and its extent.
     Opened(Editor, Option<ObjectId>, Option<[f64; 4]>, OpenSource),
@@ -203,6 +205,9 @@ pub(super) struct Panel {
     message: String,
     changes_open: bool,
     session_saved: bool,
+    /// The copy has what the server made of an upload, and no file has: in the old one its new objects
+    /// are still new, and would be made once more.
+    upload_unsaved: bool,
     pub(super) extent: Option<[f64; 4]>,
     /// The extent of the copy's placed nodes as its opening found it, off the UI thread: what the
     /// view is fitted to again later, without the copy being gone through for it.
@@ -456,6 +461,7 @@ impl Panel {
                     }
                 }
                 Ok(Ok(Done::Uploaded(receipt))) => self.uploaded(receipt),
+                Ok(Ok(Done::Refused(why))) => self.refused(&why),
                 Ok(Ok(Done::Incoming(doc))) => {
                     if !job.cancel.load(Ordering::Relaxed) {
                         self.review_download(doc);
@@ -507,6 +513,7 @@ impl Panel {
                 Ok(Ok(Done::Located(_))) => *self = self.fresh(),
                 Ok(Ok(Done::Session)) => {
                     self.session_saved = true;
+                    self.upload_unsaved = false;
                     self.message = "Session saved. The XML checkpoint is unchanged.".into();
                 }
                 Ok(Ok(Done::Export)) => self.message = "Local change file written. No upload was made.".into(),
@@ -514,6 +521,7 @@ impl Panel {
                     if let Some(editor) = self.editor.as_mut().and_then(Arc::get_mut) {
                         editor.mark_saved();
                     }
+                    self.upload_unsaved = false;
                     self.message = "Copy saved. Open it with Add Data to see the new values.".into();
                 }
                 // A job's own error is worded off the UI thread, where no language is set.
@@ -615,7 +623,11 @@ impl Panel {
         self.confirm &= self.needs_save();
         if self.confirm {
             ui.scroll_to_rect(ui.min_rect(), Some(egui::Align::Min));
-            ui.label(tl!("The working copy has unsaved changes."));
+            ui.label(if self.upload_unsaved {
+                tl!("What was uploaded isn't saved here yet. Save a new copy: uploading the old file again would make its new objects twice.")
+            } else {
+                tl!("The working copy has unsaved changes.")
+            });
             ui.horizontal(|ui| {
                 if ui.button(tl!("Discard changes")).clicked() {
                     *self = self.fresh();
