@@ -366,7 +366,6 @@ pub fn transfer(data: &Snapshot, node: ObjectId, way: Option<ObjectId>, keep: bo
                 if shared && stop.is_some_and(|(id, _)| id == member.target) {
                     let told = for_ours(data, relation, members, at, &platforms);
                     ours = told == Some(true);
-                    vehicles.extend(vehicle(mode).filter(|_| ours));
                     other |= told == Some(false);
                     unsure |= told.is_none();
                 }
@@ -374,6 +373,9 @@ pub fn transfer(data: &Snapshot, node: ObjectId, way: Option<ObjectId>, keep: bo
                     visit.clear();
                     new.push(member.clone());
                     continue;
+                }
+                if shared {
+                    vehicles.extend(vehicle(mode));
                 }
                 if !visit.insert(member.target) {
                     visit = BTreeSet::from([member.target]);
@@ -817,17 +819,20 @@ mod tests {
     fn a_shared_stop_tells_the_vehicles_of_the_routes_that_move() -> Result<(), String> {
         let stop = "public_transport=stop_position|bus=yes|name=A|tram=yes|trolleybus=yes";
         let other = "<node id='7' lat='0.0001' lon='0.002'><tag k='public_transport' v='platform'/></node>";
-        let more = [other, &line(10, "tram", &[S, OURS].concat()), &line(11, "trolleybus", &[S, THEIRS].concat())].concat();
+        // The tram has the stop position in the route, or only the platform.
         for (own, new, differ) in [
             ("bus=yes|name=A", "bus=yes|name=A|public_transport=platform|tram=yes", 0),
             ("name=A|tram=no", "name=A|public_transport=platform|tram=no", 1),
         ] {
-            let mut e = town(&[(node(2), stop), (node(4), own), (ObjectId::Way(2), "public_transport=platform")], &more)?;
-            let plan = transfer(&e.document().snapshot, node(4), Some(ObjectId::Way(2)), false)?;
-            assert_eq!(plan.notes.iter().filter(|(text, _)| text.starts_with("Tags left")).map(|(_, n)| *n).sum::<usize>(), differ);
-            plan.apply(&mut e)?;
-            assert_eq!((tags(&e, node(4)).as_str(), targets(&e, 10), targets(&e, 11)), (new, vec![4], vec![2, 7]));
-            assert_eq!(tags(&e, node(2)), "bus=yes|name=A|public_transport=stop_position|tram=yes|trolleybus=yes");
+            for tram in [[S, OURS].concat(), OURS.into()] {
+                let more = [other, &line(10, "tram", &tram), &line(11, "trolleybus", &[S, THEIRS].concat())].concat();
+                let mut e = town(&[(node(2), stop), (node(4), own), (ObjectId::Way(2), "public_transport=platform")], &more)?;
+                let plan = transfer(&e.document().snapshot, node(4), Some(ObjectId::Way(2)), false)?;
+                assert_eq!(plan.notes.iter().filter(|(text, _)| text.starts_with("Tags left")).map(|(_, n)| *n).sum::<usize>(), differ);
+                plan.apply(&mut e)?;
+                assert_eq!((tags(&e, node(4)).as_str(), targets(&e, 10), targets(&e, 11)), (new, vec![4], vec![2, 7]));
+                assert_eq!(tags(&e, node(2)), "bus=yes|name=A|public_transport=stop_position|tram=yes|trolleybus=yes");
+            }
         }
         Ok(())
     }

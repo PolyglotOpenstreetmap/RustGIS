@@ -21,6 +21,9 @@ pub enum Choice {
     Mine,
 }
 
+/// Reviewed server data, ready to be taken over by the copy it was made for.
+pub struct Merge(super::Batch);
+
 impl Editor {
     pub fn allow_download(&self) -> bool {
         self.document.header().get("download").is_none_or(|v| v == "true")
@@ -66,13 +69,14 @@ impl Editor {
         Ok(r)
     }
 
-    /// Keep disputed objects as they are unless chosen otherwise.
-    pub fn reconcile(&mut self, remote: &xml::Document, choices: &BTreeMap<ObjectId, Choice>) -> Result<usize, String> {
+    /// What [`Self::merge`] takes over. Disputed objects stay as they are unless chosen otherwise. It goes
+    /// through the whole copy to see that the result can still be saved, and asks `go` whether to carry on.
+    pub fn reconcile(&self, remote: &xml::Document, choices: &BTreeMap<ObjectId, Choice>, go: &dyn Fn() -> bool) -> Result<Merge, String> {
         let r = self.review(remote)?;
         if !choices.keys().all(|id| r.conflicts.contains(id)) {
             return Err("Review the current conflicts again".into());
         }
-        let mut batch = vec![];
+        let mut batch = BTreeMap::new();
         for obj in remote.snapshot.objects() {
             let id = obj.id();
             let local = self.document.snapshot.get(id);
@@ -95,18 +99,27 @@ impl Editor {
                 (None, Some(local)) if local.metadata.version >= obj.metadata.version => continue,
                 (None, _) => obj.clone(),
             };
-            batch.push((id, Some(new)));
+            batch.insert(id, Some(new));
         }
-        // Verify that the combined working copy can still be saved before altering history.
-        for (id, o) in &mut batch {
-            self.document.snapshot.exchange(*id, o);
+        let old = self.document.snapshot.objects().filter(|o| !batch.contains_key(&o.id()));
+        let (mut text, mut size) = (String::new(), 0usize);
+        for (i, object) in old.chain(batch.values().flatten()).enumerate() {
+            if i % 1024 == 0 && !go() {
+                return Err("Cancelled".into());
+            }
+            text.clear();
+            xml::write_object(&mut text, object, true).map_err(|e| e.to_string())?;
+            size = size.saturating_add(text.len());
         }
-        let check = xml::write(&self.document);
-        for (id, o) in &mut batch {
-            self.document.snapshot.exchange(*id, o);
+        if size > xml::MAX_COPY_BYTES {
+            return Err(format!("With this data the copy exceeds {} MiB and can't be saved", xml::MAX_COPY_BYTES >> 20));
         }
-        check.map_err(|e| e.to_string())?;
-        Ok(self.commit(batch))
+        Ok(Merge(batch.into_iter().collect()))
+    }
+
+    /// Takes over what [`Self::reconcile`] found for this copy, in one undo step. Gives how many objects.
+    pub fn merge(&mut self, merge: Merge) -> usize {
+        self.commit(merge.0)
     }
 }
 
@@ -114,6 +127,22 @@ impl Editor {
 mod tests {
     use super::super::Edit;
     use super::*;
+
+    fn merge(e: &mut Editor, remote: &xml::Document, choices: &BTreeMap<ObjectId, Choice>) -> Result<usize, String> {
+        let found = e.reconcile(remote, choices, &|| true)?;
+        Ok(e.merge(found))
+    }
+
+    #[test]
+    fn a_merge_can_be_cancelled_and_leaves_the_copy() -> Result<(), String> {
+        let read = |s: &str| xml::read(s.as_bytes()).map_err(|e| e.to_string());
+        let e = Editor::new(read("<osm version='0.6'><way id='1' version='2'/></osm>")?)?;
+        let remote = read("<osm version='0.6'><way id='1' version='3'/></osm>")?;
+        let stopped = e.reconcile(&remote, &BTreeMap::new(), &|| false);
+        assert!(stopped.is_err_and(|e| e == "Cancelled") && e.changes().len() == 0);
+        Ok(())
+    }
+
     #[test]
     fn merge_preserves_edits_and_is_reversible() -> Result<(), String> {
         let read = |s: &str| xml::read(s.as_bytes()).map_err(|e| e.to_string());
@@ -127,9 +156,9 @@ mod tests {
         let r = e.review(&remote)?;
         assert_eq!((r.added, r.newer, r.stale), (1, 1, 1));
         assert_eq!(r.conflicts, BTreeSet::from([id]));
-        assert_eq!(e.reconcile(&remote, &BTreeMap::new())?, 2);
+        assert_eq!(merge(&mut e, &remote, &BTreeMap::new())?, 2);
         assert!(e.osm_change().is_ok());
-        assert_eq!(e.reconcile(&remote, &BTreeMap::from([(id, Choice::Server)]))?, 1);
+        assert_eq!(merge(&mut e, &remote, &BTreeMap::from([(id, Choice::Server)]))?, 1);
         assert!(e.osm_change().is_err());
         e.apply([Edit::Tag(id, "ref".into(), Some("new".into()))])?;
         assert!(String::from_utf8_lossy(&e.osm_change()?).contains("version=\"3\""));
@@ -154,7 +183,7 @@ mod tests {
             tag("theirs")
         ))?;
         let mine = BTreeMap::from([(ids[0], Choice::Mine), (ids[1], Choice::Mine)]);
-        assert_eq!(e.reconcile(&remote, &mine)?, 2);
+        assert_eq!(merge(&mut e, &remote, &mine)?, 2);
         let change = String::from_utf8_lossy(&e.osm_change()?).into_owned();
         assert!(
             change.contains("<modify><way id=\"1\" version=\"5\"") && change.contains("mine") && !change.contains("theirs"),
@@ -165,7 +194,7 @@ mod tests {
         // Asked again there is nothing newer, only what differs here.
         assert!(e.review(&remote)?.conflicts.contains(&ids[0]) && e.undo());
         assert!(String::from_utf8_lossy(&e.osm_change()?).contains("<way id=\"1\" version=\"2\""));
-        assert!(e.reconcile(&remote, &BTreeMap::from([(ObjectId::Way(9), Choice::Mine)])).is_err());
+        assert!(merge(&mut e, &remote, &BTreeMap::from([(ObjectId::Way(9), Choice::Mine)])).is_err());
         Ok(())
     }
 
@@ -178,7 +207,7 @@ mod tests {
             let text = format!("<osm version='0.6'><way id='1' version='2' visible='false' {action}><tag k='a' v='b'/></way></osm>");
             let mut e = Editor::new(read(&text)?)?;
             let before = xml::write(e.document()).map_err(|e| e.to_string())?;
-            assert_eq!(e.reconcile(&remote, &mine).is_ok(), fine, "{action}");
+            assert_eq!(merge(&mut e, &remote, &mine).is_ok(), fine, "{action}");
             assert_eq!(xml::write(e.document()).map_err(|e| e.to_string())? == before, !fine, "{action}");
         }
         Ok(())

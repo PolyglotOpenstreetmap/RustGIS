@@ -90,7 +90,7 @@ mod change;
 mod geometry;
 pub mod members;
 mod reconcile;
-pub use reconcile::{Choice, Review};
+pub use reconcile::{Choice, Merge, Review};
 // A saved session is the desktop editor's, and is checked with a hash the web build does not carry.
 #[cfg(not(target_arch = "wasm32"))]
 mod session;

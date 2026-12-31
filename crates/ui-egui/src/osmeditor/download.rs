@@ -105,12 +105,21 @@ fn identity_positive(id: ObjectId) -> bool {
 }
 
 pub(super) struct Incoming {
-    doc: xml::Document,
+    doc: Arc<xml::Document>,
     review: Review,
     choices: std::collections::BTreeMap<ObjectId, Choice>,
 }
 
+impl Incoming {
+    pub(super) fn new(doc: xml::Document, review: Review) -> Self {
+        Self { doc: Arc::new(doc), review, choices: Default::default() }
+    }
+}
+
 impl Panel {
+    /// The missing objects are looked for when the section is opened, and again after an edit. That goes
+    /// through the references of the whole copy here, once: in the background it would stop editing
+    /// after each edit.
     pub(super) fn update_buttons(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, id: ObjectId) {
         let Some(e) = &self.editor else { return };
         if !e.allow_download()
@@ -129,33 +138,45 @@ impl Panel {
             {
                 get = Some(id);
             }
-            let missing: Vec<_> = e.document().snapshot.unresolved().filter(|id| identity_positive(*id)).collect();
+            let missing =
+                (self.missing).get_or_insert_with(|| e.document().snapshot.unresolved().filter(|id| identity_positive(*id)).collect());
             if !missing.is_empty() {
                 ui.label(format!("{} missing references. Select one to download.", missing.len()));
                 egui::ScrollArea::vertical().id_salt("osm-missing").max_height(120.).show_rows(ui, 22., missing.len(), |ui, range| {
-                    for i in range {
-                        if ui.button(label(missing[i])).clicked() {
-                            get = Some(missing[i]);
+                    for id in missing.get(range).into_iter().flatten() {
+                        if ui.button(label(*id)).clicked() {
+                            get = Some(*id);
                         }
                     }
                 });
             }
         });
         if let Some(target) = get {
-            self.start(ctx, false, move |cancel| rustgis_osm_editor::api::download(target, cancel).map(Done::Incoming));
+            let copy = e.clone();
+            self.start(ctx, false, move |cancel| {
+                let doc = rustgis_osm_editor::api::download(target, cancel)?;
+                let review = copy.review(&doc)?;
+                Ok(Done::Incoming(doc, review))
+            });
         }
     }
 
-    pub(super) fn review_download(&mut self, doc: xml::Document) {
-        let Some(editor) = &self.editor else { return };
-        match editor.review(&doc) {
-            Ok(review) => self.incoming = Some(Incoming { doc, review, choices: Default::default() }),
-            Err(e) => self.message = e,
+    /// Takes over the reviewed data and closes the review.
+    pub(super) fn merge(&mut self, merge: rustgis_osm_editor::edit::Merge) {
+        let Some(editor) = self.editor.as_mut().and_then(Arc::get_mut) else {
+            self.message = "The working copy is busy".into();
+            return;
+        };
+        let n = editor.merge(merge);
+        self.message = crate::i18n::fmt("Objects brought up to date: {n}", &[("n", &n.to_string())]);
+        if n > 0 {
+            self.touched();
         }
+        self.incoming = None;
     }
 
-    pub(super) fn merge_form(&mut self, ui: &mut egui::Ui) {
-        let (Some(p), Some(e)) = (&mut self.incoming, self.editor.as_mut().and_then(Arc::get_mut)) else { return };
+    pub(super) fn merge_form(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let (Some(p), Some(e)) = (&mut self.incoming, &self.editor) else { return };
         let r = &p.review;
         ui.heading(tl!("Review server data"));
         ui.label(format!("{} new · {} updated · {} older (ignored) · {} conflicts", r.added, r.newer, r.stale, r.conflicts.len()));
@@ -180,17 +201,13 @@ impl Panel {
             });
         }
         if ui.button(tl!("Apply reviewed updates")).clicked() {
-            match e.reconcile(&p.doc, &p.choices) {
-                Ok(n) => {
-                    self.message = crate::i18n::fmt("Objects brought up to date: {n}", &[("n", &n.to_string())]);
-                    if n > 0 {
-                        self.touched();
-                    }
-                    self.incoming = None;
-                }
-                // The choices stay, so that another one can be made.
-                Err(err) => self.message = err,
-            }
+            let (copy, doc, choices) = (e.clone(), p.doc.clone(), p.choices.clone());
+            self.message.clear();
+            // The review stays until it is done: after a refusal another choice can be made.
+            self.start(ctx, false, move |cancel| {
+                let merge = copy.reconcile(&doc, &choices, &|| !cancel.load(Ordering::Relaxed))?;
+                Ok(Done::Merge(copy, merge))
+            });
         } else if ui.button(tl!("Cancel")).clicked() {
             self.incoming = None;
         }
@@ -201,27 +218,99 @@ impl Panel {
 mod tests {
     use super::*;
 
+    /// The panel at one of its forms, once no job runs.
+    fn harness(p: Panel, form: fn(&mut Panel, &mut egui::Ui, &egui::Context)) -> egui_kittest::Harness<'static, Panel> {
+        egui_kittest::Harness::builder().with_size(egui::vec2(700., 1600.)).build_ui_state(
+            move |ui, p: &mut Panel| {
+                let ctx = ui.ctx().clone();
+                p.show(&ctx);
+                if !p.busy() {
+                    form(p, ui, &ctx);
+                }
+            },
+            p,
+        )
+    }
+
+    fn wait(h: &mut egui_kittest::Harness<'static, Panel>) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        h.step();
+        while h.state().busy() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+            h.step();
+        }
+        h.run_steps(3);
+    }
+
+    fn panel(object: &str, body: &str) -> Panel {
+        let mut p = Panel::default();
+        p.select(&serde_json::json!({"object": object, "text": format!("<osm version='0.6'>{body}</osm>")})).unwrap();
+        p
+    }
+
     /// A choice that is refused can be changed: the review stays with what was downloaded.
     #[test]
     fn a_refused_choice_keeps_the_review() {
         use egui_kittest::kittest::Queryable;
-        let mut p = Panel::default();
-        let text = "<osm version='0.6'><way id='1' version='2' visible='false' action='modify'><tag k='a' v='b'/></way></osm>";
-        p.select(&serde_json::json!({"object": "way 1", "text": text})).unwrap();
-        p.review_download(xml::read("<osm version='0.6'><way id='1' version='3'/></osm>".as_bytes()).unwrap());
-        let mut h =
-            egui_kittest::Harness::builder().with_size(egui::vec2(700., 1600.)).build_ui_state(|ui, p: &mut Panel| p.merge_form(ui), p);
+        let mut p = panel("way 1", "<way id='1' version='2' visible='false' action='modify'><tag k='a' v='b'/></way>");
+        let doc = xml::read("<osm version='0.6'><way id='1' version='3'/></osm>".as_bytes()).unwrap();
+        let review = p.editor.as_ref().unwrap().review(&doc).unwrap();
+        p.incoming = Some(Incoming::new(doc, review));
+        let mut h = harness(p, Panel::merge_form);
         h.run_steps(3);
         h.state_mut().incoming.as_mut().unwrap().choices.insert(ObjectId::Way(1), Choice::Mine);
         h.get_by_label("Apply reviewed updates").click();
-        h.run_steps(3);
+        wait(&mut h);
         assert!(h.state().message.contains("is hidden"), "{}", h.state().message);
         let kept = h.state().incoming.as_ref().and_then(|i| i.choices.get(&ObjectId::Way(1)).copied());
         assert!(matches!(kept, Some(Choice::Mine)), "the review is gone");
         h.state_mut().incoming.as_mut().unwrap().choices.insert(ObjectId::Way(1), Choice::Server);
+        // Cancelled while it runs, nothing is taken over.
         h.get_by_label("Apply reviewed updates").click();
-        h.run_steps(3);
+        h.step();
+        h.state().job.as_ref().expect("a job").cancel.store(true, Ordering::Relaxed);
+        wait(&mut h);
+        assert!(h.state().incoming.is_some() && !h.state().dirty());
+        h.get_by_label("Apply reviewed updates").click();
+        wait(&mut h);
         assert!(h.state().incoming.is_none() && h.state().message.contains("brought up to date"));
+    }
+
+    #[test]
+    fn a_changeset_is_previewed_in_the_background() {
+        use egui_kittest::kittest::Queryable;
+        let mut p = panel("node 1", "<node id='1' version='2' lat='1' lon='2'/>");
+        p.edit_for_test();
+        p.publish.open = true;
+        let mut h = harness(p, Panel::publish_controls);
+        h.run_steps(3);
+        h.get_by_label("Preview changeset").click();
+        wait(&mut h);
+        assert!(h.state().message.contains("changeset comment") && !h.state().publish.reviewing());
+        h.state_mut().publish.say("Test");
+        h.get_by_label("Preview changeset").click();
+        h.step();
+        assert!(h.state().job.is_some());
+        assert!(!h.state_mut().commit(vec![Edit::Tag(ObjectId::Node(NodeId(1)), "a".into(), Some("b".into()))]), "the copy is in use");
+        wait(&mut h);
+        assert!(h.state().publish.reviewing() && h.state().message.is_empty());
+    }
+
+    #[test]
+    fn the_missing_objects_are_those_after_the_last_edit() {
+        use egui_kittest::kittest::Queryable;
+        let members = "<member type='node' ref='5' role=''/><member type='way' ref='6' role=''/>";
+        let p = panel("relation 9", &format!("<relation id='9' version='1'>{members}</relation>"));
+        let mut h = harness(p, |p, ui, ctx| p.update_buttons(ui, ctx, ObjectId::Relation(9)));
+        h.run_steps(3);
+        assert!(h.state().missing.is_none(), "looked for while the section is closed");
+        h.get_by_label("Update from OpenStreetMap").click();
+        h.run_steps(20);
+        assert!(h.query_by_label_contains("2 missing references").is_some());
+        assert!(h.state_mut().commit(vec![Edit::RemoveMember { relation: 9, at: 0 }]));
+        h.run_steps(3);
+        assert!(h.query_by_label_contains("1 missing references").is_some());
     }
 
     #[test]

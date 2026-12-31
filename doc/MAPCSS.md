@@ -123,7 +123,7 @@ node[highway=bus_stop][!name] { throwOther: "Bus stop without a name"; }
 - Zoom ranges are ignored and `:selected` matches nothing, so the result
   is the same wherever the map is.
 - Only loaded objects are checked. Deleted objects are skipped. The panel
-  lists 5,000 findings and counts the rest.
+  lists 5,000 errors, 5,000 warnings and 5,000 others and counts the rest.
 
 **Check copy** uses the rules of the active sheet when it has any, otherwise
 the [standard rules](../crates/osm-editor/examples/checks.mapcss). A sheet of such rules

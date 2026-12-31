@@ -548,6 +548,8 @@ pub(super) struct Selection {
     relations: HashSet<i64>,
     /// Nodes of the ways kept that lie outside the area.
     missing: HashSet<i64>,
+    /// Those of them that the second pass has found.
+    fetched: HashSet<i64>,
     kept: usize,
     /// Bytes of tags and roles in the objects kept, with what each costs to hold.
     text: usize,
@@ -565,6 +567,7 @@ impl Selection {
             ways: HashSet::new(),
             relations: HashSet::new(),
             missing: HashSet::new(),
+            fetched: HashSet::new(),
             kept: 0,
             text: 0,
             reached: 0,
@@ -616,18 +619,31 @@ impl Selection {
         Ok(())
     }
 
-    /// First pass: whether to keep the node `id`, the first time it is met inside the area.
+    /// Refuses an object that is kept and comes again: the file is a history, and the one kept is not
+    /// its last version.
+    fn once(&self, again: bool, id: ObjectId) -> Result<()> {
+        if !again {
+            return Ok(());
+        }
+        let (kind, id) = identity(id);
+        Err((self.refuse)(format!(
+            "{kind} {id} is in the file more than once, as in a history file; only a file with the current data can be edited"
+        )))
+    }
+
+    /// First pass: whether to keep the node `id`, which is inside the area.
     pub(super) fn node(&mut self, id: i64, position: Option<Position>) -> Result<bool> {
         self.reach(0)?;
+        self.once(self.nodes.contains(&id), ObjectId::Node(NodeId(id)))?;
         let keep = inside(position, &self.area) && self.nodes.insert(id);
         self.count(keep)
     }
 
-    /// First pass: whether to keep the way `id` through `nodes`, any of which was kept. As with a
-    /// node, an object given again (a history file does) is kept as it was first kept.
+    /// First pass: whether to keep the way `id` through `nodes`, any of which was kept.
     pub(super) fn way(&mut self, id: i64, nodes: impl Iterator<Item = i64> + Clone) -> Result<bool> {
         self.reach(1)?;
-        let keep = !self.ways.contains(&id) && nodes.clone().any(|n| self.nodes.contains(&n));
+        self.once(self.ways.contains(&id), ObjectId::Way(id))?;
+        let keep = nodes.clone().any(|n| self.nodes.contains(&n));
         if keep {
             self.ways.insert(id);
             let kept = &self.nodes;
@@ -639,12 +655,12 @@ impl Selection {
     /// First pass: whether to keep the relation `id`, any of whose `members` was kept.
     pub(super) fn relation(&mut self, id: i64, mut members: impl Iterator<Item = ObjectId>) -> Result<bool> {
         self.reach(2)?;
-        let keep = !self.relations.contains(&id)
-            && members.any(|m| match m {
-                ObjectId::Node(n) => self.nodes.contains(&n.0),
-                ObjectId::Way(w) => self.ways.contains(&w),
-                ObjectId::Relation(r) => self.relations.contains(&r),
-            });
+        self.once(self.relations.contains(&id), ObjectId::Relation(id))?;
+        let keep = members.any(|m| match m {
+            ObjectId::Node(n) => self.nodes.contains(&n.0),
+            ObjectId::Way(w) => self.ways.contains(&w),
+            ObjectId::Relation(r) => self.relations.contains(&r),
+        });
         if keep {
             self.relations.insert(id);
         }
@@ -679,10 +695,13 @@ impl Selection {
         !self.missing.is_empty()
     }
 
-    /// Second pass: whether the node `id` is one a kept way goes through outside the area, the
-    /// first time it is met.
+    /// Second pass: whether the node `id` is one a kept way goes through outside the area.
     pub(super) fn fetched(&mut self, id: i64) -> Result<bool> {
+        self.once(self.fetched.contains(&id), ObjectId::Node(NodeId(id)))?;
         let keep = self.missing.remove(&id);
+        if keep {
+            self.fetched.insert(id);
+        }
         self.count(keep)
     }
 
@@ -1348,6 +1367,21 @@ mod tests {
         // What is kept is whole, and written and read again like any snapshot.
         assert_eq!(doc.snapshot.get(ObjectId::Node(NodeId(1))), read(file)?.snapshot.get(ObjectId::Node(NodeId(1))));
         assert_eq!(read(&write(&doc)?)?, doc);
+        // A later version of what is kept is refused: in the area, moved out of it, deleted, a node outside
+        // that a way needs, a way and a relation.
+        let node = "<node id='1' version='2' lat='50.0' lon='4.0'/>";
+        for (before, more, told) in [
+            ("<node id='4'", node, "node 1"),
+            ("<node id='4'", "<node id='1' version='2' lat='0' lon='0'/>", "node 1"),
+            ("<node id='4'", "<node id='1' version='2' visible='false'/>", "node 1"),
+            ("<node id='5'", "<node id='4' version='2' lat='52.0' lon='6.1'/>", "node 4"),
+            ("<way id='2'", "<way id='1' version='2'/>", "way 1"),
+            ("<relation id='2'", "<relation id='1' version='2'/>", "relation 1"),
+        ] {
+            let text = String::from_utf8_lossy(file).replacen(before, &format!("{more}{before}"), 1);
+            let read = read_area(|| Ok(text.as_bytes()), area(3.9, 49.9, 4.1, 50.1), &never);
+            assert!(read.is_err_and(|e| e.to_string().contains(&format!("{told} is in the file more than once"))), "{more}");
+        }
         // The whole world is the whole file, less the node that is nowhere.
         assert_eq!(ids(&read_area(|| Ok(&file[..]), Area::WORLD, &never)?), "n1 n2 n3 n4 n5 w1 w2 w3 r1 r2 r3");
         assert_eq!(ids(&read_area(|| Ok(&file[..]), area(100.0, 0.0, 101.0, 1.0), &never)?), "");

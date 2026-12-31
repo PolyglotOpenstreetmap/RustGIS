@@ -23,6 +23,15 @@ impl Publish {
     pub(super) fn reviewing(&self) -> bool {
         self.preview.is_some()
     }
+    pub(super) fn review(&mut self, preview: Preview, lines: Vec<std::ops::Range<usize>>) {
+        self.preview = Some(preview);
+        self.lines = lines;
+        self.confirmed = false;
+    }
+    #[cfg(test)]
+    pub(super) fn say(&mut self, comment: &str) {
+        self.comment = comment.into();
+    }
     pub(super) fn signed_in(&mut self, account: Account) {
         self.account = Some(account);
     }
@@ -47,7 +56,7 @@ impl Panel {
         if !self.publish.open {
             return;
         }
-        let mut exchange = None;
+        let (mut exchange, mut preview) = (None, None);
         ui.separator();
         ui.strong(tl!("OpenStreetMap changeset"));
         ui.scope(|ui| {
@@ -57,8 +66,8 @@ impl Panel {
                     p.account = None;
                 }
             } else if p.auth.is_some() {
-                ui.label(tl!("Paste the one-time authorization code from OpenStreetMap."));
-                ui.add(egui::TextEdit::singleline(&mut p.code).password(true));
+                let name = ui.label(tl!("Paste the one-time authorization code from OpenStreetMap."));
+                ui.add(egui::TextEdit::singleline(&mut p.code).password(true)).labelled_by(name.id);
                 if ui.button(tl!("Complete sign-in")).clicked() && !p.code.trim().is_empty() {
                     exchange = p.auth.take().map(|auth| (auth, std::mem::take(&mut p.code)));
                 } else if ui.button(tl!("Cancel sign-in")).clicked() {
@@ -66,8 +75,8 @@ impl Panel {
                     p.code.clear();
                 }
             } else {
-                ui.label(tl!("OSM public OAuth client ID (out-of-band redirect)"));
-                ui.text_edit_singleline(&mut p.client);
+                let name = ui.label(tl!("OSM public OAuth client ID (out-of-band redirect)"));
+                ui.text_edit_singleline(&mut p.client).labelled_by(name.id);
                 if ui.button(tl!("Authorize editing in browser")).clicked() {
                     match Authorization::begin(&p.client) {
                         Ok((auth, url)) => {
@@ -78,26 +87,25 @@ impl Panel {
                     }
                 }
             }
-            ui.label(tl!("Public changeset comment"));
-            ui.add(egui::TextEdit::singleline(&mut p.comment).char_limit(255));
+            let name = ui.label(tl!("Public changeset comment"));
+            ui.add(egui::TextEdit::singleline(&mut p.comment).char_limit(255)).labelled_by(name.id);
             if ui.button(tl!("Preview changeset")).clicked() {
-                match Preview::new(editor, &p.comment) {
-                    Ok(preview) => {
-                        p.lines.clear();
-                        let mut start = 0;
-                        for (end, _) in preview.diff().match_indices('>') {
-                            p.lines.push(start..end + 1);
-                            start = end + 1;
-                        }
-                        p.preview = Some(preview);
-                        p.confirmed = false;
-                        self.changes_open = false;
-                    }
-                    Err(e) => self.message = e,
-                }
+                preview = Some((editor.clone(), p.comment.clone()));
             }
         });
-        if let Some((auth, code)) = exchange {
+        if let Some((copy, comment)) = preview {
+            self.message.clear();
+            self.start(ctx, false, move |cancel| {
+                let preview = Preview::new(&copy, &comment, &|| !cancel.load(Ordering::Relaxed))?;
+                let mut lines = vec![];
+                let mut start = 0;
+                for (end, _) in preview.diff().match_indices('>') {
+                    lines.push(start..end + 1);
+                    start = end + 1;
+                }
+                Ok(Done::Preview(copy, Box::new(preview), lines))
+            });
+        } else if let Some((auth, code)) = exchange {
             self.start(ctx, false, move |_| auth.exchange(&code).map(Done::Authorized));
         }
     }

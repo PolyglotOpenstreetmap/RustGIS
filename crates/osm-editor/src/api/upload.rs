@@ -58,8 +58,26 @@ fn typed(kind: &str, value: Option<&str>) -> Result<ObjectId, String> {
     }
 }
 
+/// Text of the copy, which stops growing when `go` says so.
+struct Until<'a>(Vec<u8>, &'a dyn Fn() -> bool);
+
+impl std::io::Write for Until<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if !(self.1)() {
+            return Err(std::io::Error::other("Cancelled"));
+        }
+        self.0.write(bytes)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Preview {
-    pub fn new(editor: &Editor, comment: &str) -> Result<Self, String> {
+    /// It writes out the whole copy, and asks `go` at each part whether to carry on, and between the
+    /// steps after it: finding the changes takes no text, and there are at most 16 MiB of them.
+    pub fn new(editor: &Editor, comment: &str, go: &dyn Fn() -> bool) -> Result<Self, String> {
+        let carry_on = || if go() { Ok(()) } else { Err(String::from("Cancelled")) };
         let comment = comment.trim();
         if comment.is_empty() || comment.chars().count() > 255 || comment.chars().any(char::is_control) {
             return Err("Use a single-line changeset comment of 1–255 characters".into());
@@ -68,8 +86,13 @@ impl Preview {
         if doc.header().get("upload").is_some_and(|s| s != "true") {
             return Err("This document restricts upload".into());
         }
-        let snapshot = xml::write(doc).map_err(|e| e.to_string())?;
+        let mut text = Until(vec![], go);
+        let written = xml::write_to(doc, &mut text);
+        carry_on()?;
+        written.map_err(|e| e.to_string())?;
+        let snapshot = text.0;
         let diff = String::from_utf8(editor.osm_change()?).map_err(|_| "Invalid OSMChange")?;
+        carry_on()?;
         let tree = roxmltree::Document::parse(&diff).map_err(|_| "Invalid OSMChange")?;
         let mut offsets = vec![];
         let mut expected = BTreeMap::new();
@@ -294,13 +317,15 @@ mod tests {
         <node id="9" action="delete" version="4" lat="50" lon="5"/></osm>"#;
     const RESULT: &str = r#"<diffResult version="0.6"><node old_id="-1" new_id="42" new_version="1"/><way old_id="-1" new_id="77" new_version="1"/><relation old_id="8" new_id="8" new_version="4"/><node old_id="9"/></diffResult>"#;
     fn plan() -> Result<Preview, String> {
-        Preview::new(&Editor::new(xml::read(SOURCE.as_bytes()).map_err(|e| e.to_string())?)?, "Fix A & B")
+        Preview::new(&Editor::new(xml::read(SOURCE.as_bytes()).map_err(|e| e.to_string())?)?, "Fix A & B", &|| true)
     }
 
     #[test]
     fn refuses_restricted_and_unconfirmed_changes() -> Result<(), String> {
         let doc = xml::read(SOURCE.replace("<osm ", "<osm upload='never' ").as_bytes()).map_err(|e| e.to_string())?;
-        assert!(Preview::new(&Editor::new(doc)?, "Testing").is_err());
+        assert!(Preview::new(&Editor::new(doc)?, "Testing", &|| true).is_err());
+        let editor = Editor::new(xml::read(SOURCE.as_bytes()).map_err(|e| e.to_string())?)?;
+        assert!(Preview::new(&editor, "Testing", &|| false).is_err_and(|e| e == "Cancelled"));
         for text in [
             "<diffResult/>".to_string(),
             RESULT.replace("77", "-1"),

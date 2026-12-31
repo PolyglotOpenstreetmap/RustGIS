@@ -137,10 +137,20 @@ fn driven(data: &Snapshot, stretch: &[&Member], from: &BTreeSet<NodeId>, to: &BT
     None
 }
 
+/// The role a way keeps in version 2: all but `forward` and `backward`, which that has no use for. What
+/// is added to those stays, as in `forward:hail_and_ride`.
+fn way_role(role: Option<&str>) -> &str {
+    let role = role.unwrap_or_default();
+    match role.strip_prefix("forward").or_else(|| role.strip_prefix("backward")) {
+        Some(rest) => rest.strip_prefix([':', '_', '-', ' ']).unwrap_or_default(),
+        None => role,
+    }
+}
+
 /// The ways there and back of a route that has both directions in one relation, and how many
 /// ways it can't tell.
 fn both_ways(data: &Snapshot, ways: &[Member]) -> (Vec<Member>, Vec<Member>, usize) {
-    let plain = |m: &Member| Member { target: m.target, role: Some(String::new()) };
+    let plain = |m: &Member| Member { target: m.target, role: Some(way_role(m.role.as_deref()).to_owned()) };
     let one_sided = |m: &Member| side(m.role.as_deref()) != Side::Both;
     let blocks: Vec<&[Member]> = ways.chunk_by(|a, b| one_sided(a) == one_sided(b)).collect();
     // Nodes of the shared stretch beside a block.
@@ -312,6 +322,7 @@ pub fn to_version_2(data: &Snapshot, id: i64, go: Go) -> Result<Plan, String> {
     }
     let of = |side: Side| -> Vec<Member> { stops.iter().filter(|(s, _)| *s != side).map(|(_, m)| m.clone()).collect() };
     let two = stops.iter().any(|(s, _)| *s != Side::Both) || ways.iter().any(|m| side(m.role.as_deref()) != Side::Both);
+    let kept = ways.iter().filter(|m| !way_role(m.role.as_deref()).is_empty()).count();
     let (out, back, unsure) = both_ways(data, &ways);
     let mut stops_out = of(Side::Back);
     let mut stops_back = of(Side::Out);
@@ -338,6 +349,7 @@ pub fn to_version_2(data: &Snapshot, id: i64, go: Go) -> Result<Plan, String> {
             ("Ways of which the direction isn't known, now in both routes", unsure),
         ]);
     }
+    plan.notes.push(("Ways that keep a role other than forward and backward", kept));
     stops_out.extend(out);
     plan.edits = replace(object, id, &tags, old, stops_out);
     plan.notes.retain(|(_, n)| *n > 0);
@@ -658,6 +670,24 @@ mod tests {
             to_version_2(&e.document().snapshot, 9, &|| true)?.notes,
             [("Ways of which the direction isn't known, now in both routes", 1)]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_way_keeps_a_role_that_is_not_a_direction() -> Result<(), String> {
+        let note = "Ways that keep a role other than forward and backward";
+        let mut e = town(&relation(9, "1:hail_and_ride 11:stop 2 13 3", BUS))?;
+        let plan = to_version_2(&e.document().snapshot, 9, &|| true)?;
+        assert_eq!(plan.notes, [(note, 1)]);
+        done(&mut e, plan)?;
+        assert_eq!(told(&e, 9), "11:platform 13:platform 1:hail_and_ride 2 3");
+        let mut e =
+            town(&relation(9, "11:forward_stop 21:backward_stop 1:alternate 2 3:forward:hail_and_ride 6:backward 7:forward 4 5", BUS))?;
+        let plan = to_version_2(&e.document().snapshot, 9, &|| true)?;
+        assert_eq!(plan.notes, [(note, 2)]);
+        done(&mut e, plan)?;
+        assert_eq!(told(&e, 9), "11:platform 1:alternate 2 3:hail_and_ride 4 5");
+        assert_eq!(told(&e, -1), "21:platform 5 4 6 7 2 1:alternate");
         Ok(())
     }
 
