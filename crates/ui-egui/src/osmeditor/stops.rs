@@ -261,8 +261,7 @@ impl Panel {
             self.focus(ObjectId::Relation(route));
         }
         if let Some(slot) = slot_chosen {
-            self.slot = slot;
-            self.relation.reveal = true;
+            self.show_member(slot);
         }
     }
 }

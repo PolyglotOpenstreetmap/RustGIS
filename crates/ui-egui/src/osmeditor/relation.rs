@@ -194,6 +194,18 @@ struct Asked {
 }
 
 impl Panel {
+    /// Chooses a member on the map or in the stop list. The panel may not have been drawn since the last
+    /// edit, so the rows chosen before that are looked at first.
+    pub(super) fn show_member(&mut self, slot: usize) {
+        if let Some(editor) = &self.editor
+            && let Some(Element::Relation { id, members }) = self.id.and_then(|id| editor.document().snapshot.get(id)).map(|o| &o.element)
+        {
+            self.relation.track(*id, members, &mut self.slot);
+        }
+        self.slot = slot;
+        self.relation.reveal = true;
+    }
+
     pub(super) fn relation_panel(&mut self, ui: &mut egui::Ui, id: ObjectId) {
         let Some(editor) = self.editor.clone() else { return };
         let data = &editor.document().snapshot;
@@ -452,6 +464,15 @@ mod tests {
         h.state_mut().history(true);
         h.run_steps(3);
         assert!(h.state().relation.rows.is_empty() && h.query_by_label("Remove occurrence").is_none(), "node 2 was never chosen");
+        // One chosen on the map while the panel is closed after Undo stays chosen.
+        h.get_by_label_contains("#1").click();
+        h.run_steps(3);
+        h.get_by_label("Move down").click();
+        h.run_steps(3);
+        h.state_mut().history(true);
+        h.state_mut().show_member(1);
+        h.run_steps(3);
+        assert_eq!((h.state().relation.rows.clone(), h.state().slot, h.state().role.as_str()), (BTreeSet::from([0]), 1, "a"));
         // A tag doesn't change the rows.
         h.get_by_label_contains("#3").click();
         h.run_steps(3);
