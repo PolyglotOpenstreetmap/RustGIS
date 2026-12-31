@@ -79,9 +79,15 @@ impl Editor {
             let new = match (choices.get(&id), local) {
                 (Some(Choice::Mine), Some(local)) => {
                     let mut mine = local.clone();
-                    let gone = local.metadata.visible == Some(false);
+                    // It would be uploaded as an object that is there, which nobody made of it.
+                    if local.metadata.visible == Some(false) && local.metadata.action != Some(Action::Delete) {
+                        let (kind, number) = xml::identity(id);
+                        return Err(format!(
+                            "Your version of {kind} {number} is hidden, so it can't replace the server's. Choose another version."
+                        ));
+                    }
                     mine.metadata = obj.metadata.clone();
-                    mine.metadata.action = local.metadata.action.or(Some(if gone { Action::Delete } else { Action::Modify }));
+                    mine.metadata.action = local.metadata.action.or(Some(Action::Modify));
                     mine
                 }
                 (Some(_), _) => obj.clone(),
@@ -160,6 +166,21 @@ mod tests {
         assert!(e.review(&remote)?.conflicts.contains(&ids[0]) && e.undo());
         assert!(String::from_utf8_lossy(&e.osm_change()?).contains("<way id=\"1\" version=\"2\""));
         assert!(e.reconcile(&remote, &BTreeMap::from([(ObjectId::Way(9), Choice::Mine)])).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_hidden_object_does_not_replace_the_one_of_the_server() -> Result<(), String> {
+        let read = |s: &str| xml::read(s.as_bytes()).map_err(|e| e.to_string());
+        let remote = read("<osm version='0.6'><way id='1' version='3'/><way id='2' version='3'/></osm>")?;
+        let mine = BTreeMap::from([(ObjectId::Way(1), Choice::Mine)]);
+        for (action, fine) in [("", false), ("action='modify'", false), ("action='delete'", true)] {
+            let text = format!("<osm version='0.6'><way id='1' version='2' visible='false' {action}><tag k='a' v='b'/></way></osm>");
+            let mut e = Editor::new(read(&text)?)?;
+            let before = xml::write(e.document()).map_err(|e| e.to_string())?;
+            assert_eq!(e.reconcile(&remote, &mine).is_ok(), fine, "{action}");
+            assert_eq!(xml::write(e.document()).map_err(|e| e.to_string())? == before, !fine, "{action}");
+        }
         Ok(())
     }
 }
