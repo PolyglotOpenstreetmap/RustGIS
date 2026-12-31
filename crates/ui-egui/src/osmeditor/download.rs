@@ -186,10 +186,11 @@ impl Panel {
                     if n > 0 {
                         self.touched();
                     }
+                    self.incoming = None;
                 }
+                // The choices stay, so that another one can be made.
                 Err(err) => self.message = err,
             }
-            self.incoming = None;
         } else if ui.button(tl!("Cancel")).clicked() {
             self.incoming = None;
         }
@@ -199,6 +200,30 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A choice that is refused can be changed: the review stays with what was downloaded.
+    #[test]
+    fn a_refused_choice_keeps_the_review() {
+        use egui_kittest::kittest::Queryable;
+        let mut p = Panel::default();
+        let text = "<osm version='0.6'><way id='1' version='2' visible='false' action='modify'><tag k='a' v='b'/></way></osm>";
+        p.select(&serde_json::json!({"object": "way 1", "text": text})).unwrap();
+        p.review_download(xml::read("<osm version='0.6'><way id='1' version='3'/></osm>".as_bytes()).unwrap());
+        let mut h =
+            egui_kittest::Harness::builder().with_size(egui::vec2(700., 1600.)).build_ui_state(|ui, p: &mut Panel| p.merge_form(ui), p);
+        h.run_steps(3);
+        h.state_mut().incoming.as_mut().unwrap().choices.insert(ObjectId::Way(1), Choice::Mine);
+        h.get_by_label("Apply reviewed updates").click();
+        h.run_steps(3);
+        assert!(h.state().message.contains("is hidden"), "{}", h.state().message);
+        let kept = h.state().incoming.as_ref().and_then(|i| i.choices.get(&ObjectId::Way(1)).copied());
+        assert!(matches!(kept, Some(Choice::Mine)), "the review is gone");
+        h.state_mut().incoming.as_mut().unwrap().choices.insert(ObjectId::Way(1), Choice::Server);
+        h.get_by_label("Apply reviewed updates").click();
+        h.run_steps(3);
+        assert!(h.state().incoming.is_none() && h.state().message.contains("brought up to date"));
+    }
+
     #[test]
     fn download_cannot_replace_the_working_copy() -> Result<(), String> {
         let mut panel = Panel::default();

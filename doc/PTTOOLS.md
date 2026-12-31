@@ -142,4 +142,4 @@ routes, 98% came back (2,960 of 3,026). It also added 229 that weren't in them.
 - In public transport routes the node takes their place, once for each visit. In a stop area it is added.
 - A stop position that another platform uses too, as on the other side of the road, keeps its details. Routes
   that have it beside that platform keep it, and so do those that don't tell for which platform they stop. Both
-  are counted.
+  are counted. The node then only gets the vehicles of the routes that now stop there.

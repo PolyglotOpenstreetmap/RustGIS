@@ -870,8 +870,7 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
                     if resp.double_clicked() || (slot.is_none() && !modifiers.shift) {
                         panel.focus(id);
                     } else if let Some(slot) = slot {
-                        panel.slot = slot;
-                        panel.relation.reveal = true;
+                        panel.show_member(slot);
                         panel.message.clear();
                     } else {
                         panel.target = label(id);
