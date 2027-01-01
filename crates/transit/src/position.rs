@@ -1,6 +1,6 @@
 //! A stop position where the mapper points, and the road split there where a route ends. See
 //! doc/PTTOOLS.md. Written from the public description of PT Assistant, not its code.
-use crate::check::{is, is_platform, live, tag};
+use crate::check::{is, is_platform, tag};
 use crate::line::Notes;
 use crate::stop::{VEHICLES, serves};
 use rustgis_data::osm::model::{Element, Member, NodeId, Object, ObjectId, Snapshot};
@@ -51,18 +51,11 @@ pub fn suits(way: &Object) -> bool {
     runs_on(way).is_some()
 }
 
-pub(crate) fn nodes(data: &Snapshot, way: i64) -> &[NodeId] {
-    match live(data, ObjectId::Way(way)).map(|o| &o.element) {
-        Some(Element::Way { nodes, .. }) => nodes,
-        _ => &[],
-    }
-}
-
 /// The roads and tracks through a node, each once.
 fn roads(data: &Snapshot, node: NodeId) -> BTreeSet<i64> {
     (data.parents(ObjectId::Node(node)))
         .filter_map(|p| match p.parent {
-            ObjectId::Way(way) => live(data, p.parent).filter(|o| suits(o)).map(|_| way),
+            ObjectId::Way(way) => data.live(p.parent).filter(|o| suits(o)).map(|_| way),
             _ => None,
         })
         .collect()
@@ -78,8 +71,7 @@ pub(crate) fn path(data: &Snapshot, members: &[Member]) -> Vec<(usize, i64)> {
     (members.iter().enumerate())
         .filter_map(|(slot, m)| match m.target {
             ObjectId::Way(way) => {
-                let platform =
-                    m.role.as_deref().is_some_and(|r| r.starts_with("platform")) || live(data, m.target).is_some_and(is_platform);
+                let platform = m.role.as_deref().is_some_and(|r| r.starts_with("platform")) || data.live(m.target).is_some_and(is_platform);
                 (!platform).then_some((slot, way))
             }
             _ => None,
@@ -89,7 +81,7 @@ pub(crate) fn path(data: &Snapshot, members: &[Member]) -> Vec<(usize, i64)> {
 
 /// The end of `way` that another way joins, when it is plain which.
 fn joined(data: &Snapshot, way: i64, other: Option<i64>) -> Option<NodeId> {
-    let (own, other) = (nodes(data, way), nodes(data, other?));
+    let (own, other) = (data.way_nodes(way), data.way_nodes(other?));
     let (first, last) = (*own.first()?, *own.last()?);
     match (other.contains(&first), other.contains(&last)) {
         (true, false) => Some(first),
@@ -107,7 +99,7 @@ fn beside(path: &[(usize, i64)], at: usize, after: bool) -> Option<i64> {
 /// Whether the member at `at` of the path runs against the order of its nodes.
 fn against(data: &Snapshot, path: &[(usize, i64)], at: usize) -> Option<bool> {
     let (_, way) = *path.get(at)?;
-    let first = *nodes(data, way).first()?;
+    let first = *data.way_nodes(way).first()?;
     // It comes in at the end it shares with the way before, and leaves by that with the way after.
     let enters = joined(data, way, beside(path, at, false)).map(|n| n != first);
     let leaves = joined(data, way, beside(path, at, true)).map(|n| n == first);
@@ -129,10 +121,10 @@ struct End {
 /// known on which part. Only those of a vehicle that stops there: a tram goes on past a bus stop.
 fn ends(data: &Snapshot, way: i64, index: usize) -> (Vec<End>, BTreeSet<i64>) {
     let (mut found, mut unknown) = (vec![], BTreeSet::new());
-    let own = nodes(data, way);
+    let own = data.way_nodes(way);
     let Some(far) = along(data, own) else { return (found, unknown) };
     let Some(here) = far.get(index).copied() else { return (found, unknown) };
-    let Some(stop) = own.get(index).and_then(|n| live(data, ObjectId::Node(*n))) else { return (found, unknown) };
+    let Some(stop) = own.get(index).and_then(|n| data.live(ObjectId::Node(*n))) else { return (found, unknown) };
     let routes: BTreeSet<i64> = (data.parents(ObjectId::Way(way)))
         .filter_map(|p| match p.parent {
             ObjectId::Relation(id) => Some(id),
@@ -140,7 +132,7 @@ fn ends(data: &Snapshot, way: i64, index: usize) -> (Vec<End>, BTreeSet<i64>) {
         })
         .collect();
     for route in routes {
-        let Some(object) = live(data, ObjectId::Relation(route)).filter(|o| is(o, "type", "route")) else { continue };
+        let Some(object) = data.live(ObjectId::Relation(route)).filter(|o| is(o, "type", "route")) else { continue };
         let mode = tag(object, "route").and_then(Mode::of_route).filter(|m| m.public_transport());
         if !mode.and_then(vehicle).is_some_and(|v| serves(stop, v)) {
             continue;
@@ -196,7 +188,7 @@ pub(crate) fn directions(data: &Snapshot, visits: &mut [Visit]) -> BTreeSet<i64>
     let mut paths: Option<(i64, Vec<(usize, i64)>)> = None;
     for visit in visits.iter_mut().filter(|v| v.backward.is_none()) {
         if paths.as_ref().is_none_or(|(route, _)| *route != visit.relation) {
-            let Some(Element::Relation { members, .. }) = live(data, ObjectId::Relation(visit.relation)).map(|o| &o.element) else {
+            let Some(Element::Relation { members, .. }) = data.live(ObjectId::Relation(visit.relation)).map(|o| &o.element) else {
                 continue;
             };
             paths = Some((visit.relation, path(data, members)));
@@ -217,7 +209,7 @@ pub(crate) fn directions(data: &Snapshot, visits: &mut [Visit]) -> BTreeSet<i64>
 /// Other routes and relations keep both parts.
 fn split(editor: &mut Editor, way: i64, node: NodeId, count: &mut Count) -> Result<(), String> {
     let data = &editor.document().snapshot;
-    let all = nodes(data, way);
+    let all = data.way_nodes(way);
     let mut found = all.iter().enumerate().filter(|(_, n)| **n == node).map(|(i, _)| i);
     // Passed twice, there is no one place to split it.
     let (Some(index), None) = (found.next(), found.next()) else { return Ok(()) };
@@ -246,7 +238,7 @@ fn split(editor: &mut Editor, way: i64, node: NodeId, count: &mut Count) -> Resu
     let mut edits = vec![];
     for (relation, slot, keeps_first) in cuts {
         let beyond = if keeps_first { new } else { ObjectId::Way(way) };
-        let Some(Element::Relation { members, .. }) = live(data, ObjectId::Relation(relation)).map(|o| &o.element) else { continue };
+        let Some(Element::Relation { members, .. }) = data.live(ObjectId::Relation(relation)).map(|o| &o.element) else { continue };
         let at = (slot..=slot + 1).find(|at| members.get(*at).is_some_and(|m| m.target == beyond)).ok_or("The route changed")?;
         edits.push(Edit::RemoveMember { relation, at });
     }
@@ -282,15 +274,15 @@ pub fn add(editor: &mut Editor, at: At, route: Option<i64>) -> Result<(NodeId, N
         };
         let data = &editor.document().snapshot;
         let id = ObjectId::Node(node);
-        let object = live(data, id).ok_or("The node is gone. Click again.")?;
+        let object = data.live(id).ok_or("The node is gone. Click again.")?;
         if is_platform(object) {
             return Err("This node is a platform. Use Customize stop to change what it is.".into());
         }
         let ways = roads(data, node);
-        let on = |mode: Mode| ways.iter().filter_map(|w| live(data, ObjectId::Way(*w))).any(|w| passage(w, mode).any().open());
-        let of_route = route.and_then(|r| tag(live(data, ObjectId::Relation(r))?, "route")).and_then(Mode::of_route).filter(|m| on(*m));
+        let on = |mode: Mode| ways.iter().filter_map(|w| data.live(ObjectId::Way(*w))).any(|w| passage(w, mode).any().open());
+        let of_route = route.and_then(|r| tag(data.live(ObjectId::Relation(r))?, "route")).and_then(Mode::of_route).filter(|m| on(*m));
         let mode = of_route
-            .or_else(|| ways.iter().find_map(|w| runs_on(live(data, ObjectId::Way(*w))?)))
+            .or_else(|| ways.iter().find_map(|w| runs_on(data.live(ObjectId::Way(*w))?)))
             .ok_or("A stop position has to be on a road or a track for public transport")?;
         let mut edits = vec![];
         if !is(object, "public_transport", "stop_position") {
@@ -355,14 +347,14 @@ mod tests {
     }
 
     fn ways(e: &Editor, relation: i64) -> Vec<i64> {
-        let Some(Element::Relation { members, .. }) = live(&e.document().snapshot, ObjectId::Relation(relation)).map(|o| &o.element) else {
+        let Some(Element::Relation { members, .. }) = e.document().snapshot.live(ObjectId::Relation(relation)).map(|o| &o.element) else {
             return vec![];
         };
         members.iter().filter_map(|m| if let ObjectId::Way(w) = m.target { Some(w) } else { None }).collect()
     }
 
     fn tags(e: &Editor, node: NodeId) -> Vec<String> {
-        live(&e.document().snapshot, ObjectId::Node(node)).map_or(vec![], |o| o.tags.iter().map(|(k, v)| format!("{k}={v}")).collect())
+        e.document().snapshot.live(ObjectId::Node(node)).map_or(vec![], |o| o.tags.iter().map(|(k, v)| format!("{k}={v}")).collect())
     }
 
     const TWO: At = At::Node(NodeId(2));
@@ -377,7 +369,7 @@ mod tests {
         assert!(e.undo() && xml::write(e.document()).map_err(|e| e.to_string())? == before && !e.undo());
         let edge = EdgeSnap::new(&e.document().snapshot, 10, 0, 0.5)?;
         let (node, _) = add(&mut e, At::Edge(edge), None)?;
-        assert_eq!(nodes(&e.document().snapshot, 10), [NodeId(1), node, NodeId(2), NodeId(3)]);
+        assert_eq!(e.document().snapshot.way_nodes(10), [NodeId(1), node, NodeId(2), NodeId(3)]);
         assert_eq!(tags(&e, node), ["public_transport=stop_position", "bus=yes"]);
         assert!(e.undo() && xml::write(e.document()).map_err(|e| e.to_string())? == before && !e.undo());
         Ok(())
@@ -425,7 +417,7 @@ mod tests {
         let before = xml::write(e.document()).map_err(|e| e.to_string())?;
         let (_, notes) = add(&mut e, TWO, Some(90))?;
         let data = &e.document().snapshot;
-        assert_eq!((nodes(data, 10), nodes(data, -1)), (&[NodeId(1), NodeId(2)][..], &[NodeId(2), NodeId(3)][..]));
+        assert_eq!((data.way_nodes(10), data.way_nodes(-1)), (&[NodeId(1), NodeId(2)][..], &[NodeId(2), NodeId(3)][..]));
         assert_eq!((ways(&e, 90), ways(&e, 91)), (vec![-1, 11, 12], vec![12, 11, -1]));
         assert_eq!((ways(&e, 92), ways(&e, 93)), (vec![13, 10, -1, 11], vec![11, -1, 10, 13]));
         assert_eq!(ways(&e, 94), [-1, 11]);
@@ -445,7 +437,7 @@ mod tests {
         ] {
             let mut e = editor(&extra)?;
             let (_, notes) = add(&mut e, TWO, None)?;
-            assert!(notes.is_empty() && nodes(&e.document().snapshot, 10).len() == 3, "{why}: {notes:?}");
+            assert!(notes.is_empty() && e.document().snapshot.way_nodes(10).len() == 3, "{why}: {notes:?}");
         }
         Ok(())
     }
@@ -464,7 +456,7 @@ mod tests {
         let twice = stops.replacen("<tag k='type' v='route'/>", &"<tag k='type' v='route'/>".repeat(2), 1);
         let mut e = editor(&twice)?;
         let (_, notes) = add(&mut e, TWO, None)?;
-        assert_eq!((ways(&e, 90), nodes(&e.document().snapshot, 10).len()), (vec![10, 11], 3));
+        assert_eq!((ways(&e, 90), e.document().snapshot.way_nodes(10).len()), (vec![10, 11], 3));
         assert!(matches!(notes[..], [(t, 1)] if t.contains("which part")), "{notes:?}");
         // The last stop is on a road that isn't in the route.
         let away =
@@ -473,7 +465,7 @@ mod tests {
         let stop = route(90, "bus", &[10, 11]).replacen("<member", "<member type='node' ref='7' role='stop'/><member", 1);
         let mut e = editor(&[away, &stop].concat())?;
         let (_, notes) = add(&mut e, TWO, None)?;
-        assert_eq!((ways(&e, 90), nodes(&e.document().snapshot, 10).len()), (vec![10, 11], 3));
+        assert_eq!((ways(&e, 90), e.document().snapshot.way_nodes(10).len()), (vec![10, 11], 3));
         assert!(matches!(notes[..], [(t, 1)] if t.contains("which part")), "{notes:?}");
         // A relation of a kind that isn't known.
         let odd = "<relation id='95'><member type='way' ref='10' role='x'/><tag k='type' v='odd'/></relation>";

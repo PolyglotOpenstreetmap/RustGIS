@@ -3,7 +3,7 @@ use super::*;
 use rustgis_engine::data::osm::model::Object;
 
 pub(super) fn live(object: Option<&Object>) -> bool {
-    object.is_some_and(|o| o.metadata.action != Some(Action::Delete) && o.metadata.visible != Some(false))
+    object.is_some_and(Object::is_live)
 }
 
 fn summary(object: Option<&Object>) -> String {

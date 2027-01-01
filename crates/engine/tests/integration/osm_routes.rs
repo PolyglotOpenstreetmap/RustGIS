@@ -104,7 +104,7 @@ fn what_is_left_out_is_told() {
     for asked in [json!({}), json!({"routes": [9]})] {
         let (answer, said) = ferry.check(asked).unwrap();
         assert_eq!((&answer["checked"], &answer["notSupported"], said.len()), (&json!(0), &json!([9]), 1), "{said:?}");
-        assert!(said[0].contains("no checks for a ferry"), "{said:?}");
+        assert!(said[0].contains("no checks for their kind (ferry, "), "{said:?}");
     }
     // 10 lacks two ways, and 9 can't tell which.
     let large = [["11"].repeat(150), ["1"].repeat(150)].concat().join(" ");

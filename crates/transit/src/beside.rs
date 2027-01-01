@@ -3,7 +3,7 @@
 //!
 //! Ported by its author from PT Assistant's `StopsBesideWays`, `WaysAtStops` and
 //! `UnplacedStopWays`; see doc/PT-ORIGIN.md.
-use crate::check::{Fix, Route, complete, is_platform, live, sources, stop_tags, tag};
+use crate::check::{Fix, Route, complete, is_platform, sources, stop_tags, tag};
 use crate::order::{ground, in_order};
 use crate::travel::{Drive, Way};
 use rustgis_data::osm::model::{Element, Member, NodeId, ObjectId, Snapshot};
@@ -70,7 +70,7 @@ pub struct Added {
 }
 
 pub(crate) fn read(data: &Snapshot, id: i64) -> Result<Route<'_>, RouteError> {
-    let object = live(data, ObjectId::Relation(id)).ok_or(RouteError::Missing)?;
+    let object = data.live(ObjectId::Relation(id)).ok_or(RouteError::Missing)?;
     let Element::Relation { members, .. } = &object.element else { return Err(RouteError::NotRoute) };
     let mode = tag(object, "route").and_then(Mode::of_route).filter(|m| m.public_transport()).ok_or(RouteError::NotRoute)?;
     Route::read(data, id, object, members, mode)
@@ -153,7 +153,7 @@ pub fn insert(data: &Snapshot, route: i64, objects: &[ObjectId], put: Put, chose
     let route = read(data, route).ok()?;
     let found = route.beside_ways();
     let (mut ways, mut stops) = (vec![], vec![]);
-    for object in objects.iter().filter(|id| **id != route.object.id()).filter_map(|id| live(data, *id)) {
+    for object in objects.iter().filter(|id| **id != route.object.id()).filter_map(|id| data.live(*id)) {
         let (platform, node) = (is_platform(object), matches!(object.id(), ObjectId::Node(_)));
         // `public_transport` says which it is, as in the checks. A pole without it is where people wait.
         let role = match () {
@@ -434,7 +434,7 @@ impl Route<'_> {
         let previous = (0..visit).rev().find_map(at);
         let next = (visit + 1..spots.len()).find_map(at);
         let (from, to) = (previous.unwrap_or(0), next.unwrap_or(ways.len().saturating_sub(1)));
-        let nodes: BTreeSet<NodeId> = match live(self.data, ObjectId::Way(way)).map(|o| &o.element) {
+        let nodes: BTreeSet<NodeId> = match self.data.live(ObjectId::Way(way)).map(|o| &o.element) {
             Some(Element::Way { nodes, .. }) => nodes.iter().copied().collect(),
             _ => BTreeSet::new(),
         };
@@ -588,7 +588,7 @@ impl Beside {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::check::{Options, check};
+    use crate::check::{LeftOut, Options, check};
     use rustgis_data::osm::xml;
     use rustgis_osm_editor::edit::Editor;
 
@@ -709,12 +709,12 @@ mod tests {
         let seen =
             |doc: &xml::Document, id| check(&doc.snapshot, Some(&BTreeSet::from([id])), Options::default(), &|| true).ok_or("stopped");
         let report = seen(&doc, 9)?;
-        assert_eq!((report.checked, report.too_large, report.findings), (0, vec![9], vec![]));
+        assert_eq!((report.checked, report.without(LeftOut::TooLarge), &report.findings[..]), (0, &[9][..], &[][..]));
         // Route 9 lacks two ways, and 10 could tell which.
         let large = relation(9, &["11 15 1 2 3 4 5 ", &["11"].repeat(150).join(" "), " ", &["1"].repeat(150).join(" ")].concat());
         let doc = street("11 15 1 4 5", &large.replacen("id='9'", "id='10'", 1))?;
         let report = seen(&doc, 9)?;
-        assert_eq!((report.checked, report.too_large, report.not_compared), (1, vec![], vec![(9, 10)]));
+        assert_eq!((report.checked, report.left_out.len(), report.not_compared), (1, 0, vec![(9, 10)]));
         // The same when it is only passed too often: its stop is placed on way 6 alone.
         let members = [&["s7"].repeat(150).join(" "), " 15 6 ", &["1"].repeat(150).join(" "), " 2 3 4 5"].concat();
         let near = [turn, &relation(10, &members)].concat();
@@ -723,6 +723,14 @@ mod tests {
         let passed = |ways: usize| street(&[["s2"].repeat(128), ["1"].repeat(ways)].concat().join(" "), "");
         assert!(read(&passed(128)?.snapshot, 9).is_ok());
         assert_eq!(read(&passed(129)?.snapshot, 9).err(), Some(RouteError::TooLarge));
+        // One way that comes by its stop 128 times: passed once, and with a place for each.
+        let winding = format!(
+            "<node id='7' lat='0' lon='0.002'/><way id='6'>{}<tag k='highway' v='primary'/></way>",
+            "<nd ref='7'/><nd ref='1'/>".repeat(128)
+        );
+        let winding = |stops: usize| street(&[vec!["s7"; stops], vec!["6"]].concat().join(" "), &winding);
+        assert!(read(&winding(128)?.snapshot, 9).is_ok());
+        assert_eq!(read(&winding(129)?.snapshot, 9).err(), Some(RouteError::TooLarge));
         let added = |doc: &xml::Document| add_ways(&doc.snapshot, 9, &BTreeSet::new(), &|| true).ok_or("stopped");
         assert_eq!(added(&street("11 15 4 5", &large.replacen("id='9'", "id='10'", 1))?)?.unread, 1);
         assert_eq!(added(&street("11 15 4 5", "")?)?.unread, 0);

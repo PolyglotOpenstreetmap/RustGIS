@@ -1,7 +1,7 @@
 //! The run of ways between two forks, for adding a stretch of road to a route in one go. See
 //! doc/PTTOOLS.md. Written from the public description of PT Assistant, not its code.
-use crate::check::{is, live, tag};
-use crate::position::{nodes, path, runs_on, vehicle};
+use crate::check::{is, tag};
+use crate::position::{path, runs_on, vehicle};
 use crate::stop::serves;
 use rustgis_data::osm::model::{Element, NodeId, Object, ObjectId, Snapshot};
 use rustgis_data::osm::pt::{Mode, passage};
@@ -20,7 +20,7 @@ pub struct Run {
 }
 
 fn route_mode(data: &Snapshot, route: i64) -> Option<Mode> {
-    tag(live(data, ObjectId::Relation(route))?, "route").and_then(Mode::of_route)
+    tag(data.live(ObjectId::Relation(route))?, "route").and_then(Mode::of_route)
 }
 
 /// Whether a run can be of this way: one for the vehicle of the route, or for any without a route.
@@ -41,7 +41,7 @@ fn minor(way: &Object) -> bool {
 
 /// Whether the vehicle stops at the node.
 fn stops(data: &Snapshot, node: NodeId, mode: Mode) -> bool {
-    let (Some(node), Some(key)) = (live(data, ObjectId::Node(node)), vehicle(mode)) else { return false };
+    let (Some(node), Some(key)) = (data.live(ObjectId::Node(node)), vehicle(mode)) else { return false };
     is(node, "public_transport", "stop_position") && serves(node, key)
 }
 
@@ -58,7 +58,7 @@ struct Walk<'a> {
 impl Walk<'_> {
     /// Whether the way can be used by index, and against it.
     fn open(&self, way: i64) -> Option<(bool, bool)> {
-        let found = passage(live(self.data, ObjectId::Way(way))?, self.mode);
+        let found = passage(self.data.live(ObjectId::Way(way))?, self.mode);
         Some((found.forward.open(), found.backward.open()))
     }
 
@@ -69,13 +69,13 @@ impl Walk<'_> {
         for visit in self.data.parents(ObjectId::Node(node)) {
             let ObjectId::Way(id) = visit.parent else { continue };
             if id != way {
-                let Some(object) = live(self.data, visit.parent) else { continue };
+                let Some(object) = self.data.live(visit.parent) else { continue };
                 if !passage(object, self.mode).any().open() || !self.all && minor(object) {
                     continue;
                 }
                 other = Some((id, visit.position));
             }
-            let inside = visit.position > 0 && visit.position + 1 < nodes(self.data, id).len();
+            let inside = visit.position > 0 && visit.position + 1 < self.data.way_nodes(id).len();
             arms += if inside { 2 } else { 1 };
             if arms > 2 {
                 return Err(());
@@ -91,7 +91,7 @@ impl Walk<'_> {
         let (mut way, mut at, mut up) = (way, at, up);
         let mut found = vec![];
         loop {
-            let own = nodes(self.data, way);
+            let own = self.data.way_nodes(way);
             let Some(node) = own.get(at).copied() else { break };
             if self.left == 0 {
                 self.cut = true;
@@ -129,7 +129,7 @@ impl Walk<'_> {
             let Some(step) = (if onward { Some(1) } else { place.checked_sub(1) }) else { break };
             (way, at, up) = (next, step, onward);
         }
-        let own = nodes(self.data, way);
+        let own = self.data.way_nodes(way);
         (found, if up { own.last() } else { own.first() }.copied())
     }
 }
@@ -139,7 +139,7 @@ impl Walk<'_> {
 /// on from `after`, a way, when that joins one end of it, else along the way pointed at.
 /// `None` when the vehicle can't use the way.
 pub fn run(data: &Snapshot, way: i64, segment: usize, route: Option<i64>, after: Option<i64>) -> Option<Run> {
-    let object = live(data, ObjectId::Way(way))?;
+    let object = data.live(ObjectId::Way(way))?;
     let mode = match route.and_then(|r| route_mode(data, r)) {
         Some(mode) => mode,
         None => runs_on(object)?,
@@ -150,7 +150,7 @@ pub fn run(data: &Snapshot, way: i64, segment: usize, route: Option<i64>, after:
     let (before, first) = walk.go(way, segment, false, &mut against, &mut along);
     let mut ways: Vec<i64> = before.into_iter().rev().chain([way]).chain(on).collect();
     let joins = |node: Option<NodeId>| {
-        let from = after.filter(|w| !ways.contains(w)).map(|w| nodes(data, w)).unwrap_or_default();
+        let from = after.filter(|w| !ways.contains(w)).map(|w| data.way_nodes(w)).unwrap_or_default();
         node.is_some_and(|n| from.contains(&n))
     };
     if !along || against && joins(last) && !joins(first) {
@@ -161,7 +161,7 @@ pub fn run(data: &Snapshot, way: i64, segment: usize, route: Option<i64>, after:
 
 /// The last way of a route, where it can go on from.
 pub fn last_way(data: &Snapshot, route: i64) -> Option<i64> {
-    let Element::Relation { members, .. } = &live(data, ObjectId::Relation(route))?.element else { return None };
+    let Element::Relation { members, .. } = &data.live(ObjectId::Relation(route))?.element else { return None };
     path(data, members).last().map(|(_, way)| *way)
 }
 
@@ -290,7 +290,7 @@ mod tests {
         let of = |way| run(&data, way, 0, Some(9), last_way(&data, 9)).map(|r| r.ways);
         assert_eq!(of(10), Some(vec![10, 11, 12]));
         assert_eq!(of(13), None);
-        let suits = |way| live(&data, ObjectId::Way(way)).map(|o| (suits(&data, o, Some(9)), suits(&data, o, None)));
+        let suits = |way| data.live(ObjectId::Way(way)).map(|o| (suits(&data, o, Some(9)), suits(&data, o, None)));
         assert_eq!((suits(10), suits(13)), (Some((true, true)), Some((false, true))));
         Ok(())
     }

@@ -1,5 +1,5 @@
 //! MapCSS for this working copy. A draft can be repaired while the last good sheet remains active.
-use super::{Done, Panel, open_guard, write_new};
+use super::{Done, Panel, open_guard, write_bytes};
 use rustgis_osm_editor::mapcss::{CHECKS, EXAMPLE, MAX_BYTES, STANDARD, Sheet, TRANSIT};
 use std::{
     io::Read,
@@ -143,7 +143,7 @@ impl Panel {
                     self.start(ctx, true, move |cancel| {
                         let path = Path::new(&path);
                         let result = if path.extension().is_some_and(|s| s.eq_ignore_ascii_case("mapcss")) {
-                            write_new(path, text.as_bytes(), cancel).map(|()| None)
+                            write_bytes(path, text.as_bytes(), cancel).map(|()| None)
                         } else {
                             Err("Choose a new .mapcss file".into())
                         };

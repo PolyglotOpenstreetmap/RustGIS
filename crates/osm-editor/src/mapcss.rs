@@ -208,7 +208,7 @@ impl<'a> Feature<'a> {
         data.parents(self.object.id())
             .filter(|edge| matches!(edge.parent, ObjectId::Relation(_)))
             .filter_map(|edge| data.get(edge.parent))
-            .filter(|parent| check::live(parent))
+            .filter(|parent| parent.is_live())
             .map(|parent| Self::new(parent, self.zoom, false))
             .collect()
     }

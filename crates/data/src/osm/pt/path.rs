@@ -1,6 +1,6 @@
 //! The cheapest way to drive between two points over the loaded ways. See doc/PTROADS.md.
-use super::near::{Spot, metres, point};
-use super::pairing::{live, unique};
+use super::near::{Spot, metres};
+use super::pairing::unique;
 use super::{super::model::NodeId, *};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -90,19 +90,12 @@ fn way_of(id: &ObjectId) -> Option<i64> {
 }
 
 impl<'a> Search<'a> {
-    fn nodes(&self, way: i64) -> &'a [NodeId] {
-        match live(self.data, ObjectId::Way(way)).map(|o| &o.element) {
-            Some(Element::Way { nodes, .. }) => nodes,
-            _ => &[],
-        }
-    }
-
     /// What a metre costs along a way, `None` where the mode may not drive.
     fn cost(&mut self, way: i64, forward: bool) -> Option<f64> {
         let (data, mode) = (self.data, self.mode);
         let both = *self.passages.entry(way).or_insert_with(|| {
             let no = Passage::No(Refusal::Kind);
-            live(data, ObjectId::Way(way)).map_or(Directions { forward: no, backward: no }, |o| passage(o, mode))
+            data.live(ObjectId::Way(way)).map_or(Directions { forward: no, backward: no }, |o| passage(o, mode))
         });
         match if forward { both.forward } else { both.backward } {
             Passage::Yes => Some(1.),
@@ -112,8 +105,8 @@ impl<'a> Search<'a> {
     }
 
     fn length(&self, way: i64, low: usize) -> Option<f64> {
-        let nodes = self.nodes(way);
-        Some(metres(point(self.data, *nodes.get(low)?)?, point(self.data, *nodes.get(low + 1)?)?))
+        let nodes = self.data.way_nodes(way);
+        Some(metres(self.data.position(*nodes.get(low)?)?, self.data.position(*nodes.get(low + 1)?)?))
     }
 
     fn banned(&mut self, via: NodeId, from: i64, to: i64) -> bool {
@@ -121,7 +114,7 @@ impl<'a> Search<'a> {
         let bans = self.bans.entry(via).or_insert_with(|| {
             let mut bans = vec![];
             for at in data.parents(ObjectId::Node(via)) {
-                let Some(o) = live(data, at.parent).filter(|o| matches!(o.element, Element::Relation { .. })) else { continue };
+                let Some(o) = data.live(at.parent).filter(|o| matches!(o.element, Element::Relation { .. })) else { continue };
                 let Some(kind) = restriction(o, mode) else { continue };
                 if by_role(o, "via") != [ObjectId::Node(via)] {
                     continue;
@@ -145,7 +138,7 @@ impl<'a> Search<'a> {
         for (i, from) in ways.iter().enumerate() {
             for at in self.data.parents(ObjectId::Way(*from)) {
                 let ObjectId::Relation(id) = at.parent else { continue };
-                let Some(o) = live(self.data, at.parent) else { continue };
+                let Some(o) = self.data.live(at.parent) else { continue };
                 let Some(kind) = restriction(o, self.mode) else { continue };
                 let via: Vec<i64> = by_role(o, "via").iter().filter_map(way_of).collect();
                 if via.is_empty() || !by_role(o, "from").contains(&ObjectId::Way(*from)) {
@@ -205,7 +198,7 @@ pub fn path(
         for &(way, spot) in ends {
             all.push((way, spot));
             if spot.t == 0.
-                && let Some(node) = search.nodes(way).get(spot.index)
+                && let Some(node) = search.data.way_nodes(way).get(spot.index)
             {
                 all.extend(
                     data.parents(ObjectId::Node(*node)).filter_map(|at| Some((way_of(&at.parent)?, Spot { index: at.position, t: 0. }))),
@@ -259,7 +252,7 @@ pub fn path(
             offer(if forward { 1. - at } else { at }, false);
         };
     for (way, spot) in starts {
-        let last = search.nodes(way).len().saturating_sub(1);
+        let last = search.data.way_nodes(way).len().saturating_sub(1);
         if spot.index < last {
             drive(&mut search, &mut reached, 0., way, spot.index, true, spot.t, None);
         }
@@ -286,10 +279,10 @@ pub fn path(
         if pieces > limits.pieces {
             return Err(NoPath::Limited);
         }
-        let Some(&node) = search.nodes(state.way).get(state.to) else { continue };
+        let Some(&node) = search.data.way_nodes(state.way).get(state.to) else { continue };
         for at in data.parents(ObjectId::Node(node)) {
             let ObjectId::Way(way) = at.parent else { continue };
-            let last = search.nodes(way).len().saturating_sub(1);
+            let last = search.data.way_nodes(way).len().saturating_sub(1);
             for forward in [true, false] {
                 // Not back along the way it came on.
                 if way == state.way && forward != state.forward {

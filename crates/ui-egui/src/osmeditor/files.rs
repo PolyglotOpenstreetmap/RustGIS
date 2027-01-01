@@ -13,7 +13,7 @@ pub(super) fn resume(path: &Path, cancel: &AtomicBool) -> Result<Done, String> {
     if cancel.load(Ordering::Relaxed) {
         return Err("Cancelled".into());
     }
-    let (editor, id) = Editor::resume(&bytes)?;
+    let (editor, id) = Editor::resume(&bytes, cancel).map_err(|e| if cancel.load(Ordering::Relaxed) { "Cancelled".into() } else { e })?;
     Ok(opened(editor, id, OpenSource::Session))
 }
 
@@ -132,7 +132,7 @@ pub(super) fn bounds(editor: &Editor) -> Option<[f64; 4]> {
     let mut bounds: Option<[f64; 4]> = None;
     for o in data.objects() {
         if let Element::Node { id, .. } = o.element
-            && let Some(p) = node_position(data, id)
+            && let Some(p) = data.position(id)
         {
             let (x, y) = (p.lon_e7 as f64 / 1e7, p.lat_e7 as f64 / 1e7);
             let b = bounds.get_or_insert([x, y, x, y]);
@@ -160,18 +160,15 @@ pub(super) fn output(editor: &Editor, id: Option<ObjectId>, path: &Path, session
     if !path.extension().is_some_and(|s| s.eq_ignore_ascii_case(ext)) {
         return Err(format!("Choose a new .{ext} file"));
     }
-    let bytes = if session {
-        let bytes = editor.session_bytes(id)?;
-        let (other, selected) = Editor::resume(&bytes)?;
-        if selected != id || other.document() != editor.document() {
-            return Err("Session verification failed".into());
-        }
-        bytes
-    } else {
-        editor.osm_change()?
-    };
-    write_new(path, &bytes, cancel)?;
-    Ok(if session { Done::Session } else { Done::Export })
+    if session {
+        let write = |out: &mut std::io::BufWriter<_>| editor.write_session(id, out, cancel).map_err(DataError::Format);
+        write_new(path, cancel, write, |file, written| editor.is_session(&written, file, cancel).map_err(DataError::Format))?;
+        return Ok(Done::Session);
+    }
+    // At most 16 MiB, and no reader for it to be read back with.
+    let bytes = editor.osm_change_while(cancel)?;
+    write_bytes(path, &bytes, cancel)?;
+    Ok(Done::Export)
 }
 
 impl Panel {

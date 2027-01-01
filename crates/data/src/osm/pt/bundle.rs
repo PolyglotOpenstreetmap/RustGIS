@@ -1,6 +1,6 @@
 //! See doc/BUNDLESEGMENT.md. All decisions use way and node identity, never coordinates.
 use super::super::model::NodeId;
-use super::{pairing::live, *};
+use super::*;
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -69,7 +69,7 @@ impl<'a> Way<'a> {
             "backward" => B,
             _ => return Err(Break::Unsupported),
         };
-        let o = live(data, s.member.target).ok_or(if s.state == State::Missing { Break::Missing } else { Break::Deleted })?;
+        let o = data.live(s.member.target).ok_or(if s.state == State::Missing { Break::Missing } else { Break::Deleted })?;
         let Element::Way { nodes, .. } = &o.element else { return Err(Break::Unsupported) };
         if nodes.len() < 2 || nodes.iter().all(|n| *n == nodes[0]) {
             return Err(Break::Degenerate);

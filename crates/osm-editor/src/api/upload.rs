@@ -2,12 +2,13 @@
 use super::Account;
 use crate::edit::Editor;
 use rustgis_data::osm::{
-    model::{Element, Metadata, NodeId, ObjectId, Snapshot},
+    model::{Element, Metadata, NodeId, Object, ObjectId, Snapshot},
     xml,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Read,
+    sync::atomic::AtomicBool,
     time::Duration,
 };
 
@@ -36,7 +37,6 @@ pub struct Preview {
     diff: String,
     comment: String,
     create: String,
-    snapshot: Vec<u8>,
     expected: BTreeMap<ObjectId, Option<u64>>,
     offsets: Vec<usize>,
 }
@@ -44,7 +44,8 @@ pub struct Preview {
 pub struct Receipt {
     pub changeset: i64,
     pub closed: bool,
-    pub editor: Editor,
+    /// What the upload made of the objects, for [`Editor::uploaded`].
+    pub changed: Vec<(ObjectId, Option<Object>)>,
     pub remapped: BTreeMap<ObjectId, ObjectId>,
 }
 
@@ -58,41 +59,18 @@ fn typed(kind: &str, value: Option<&str>) -> Result<ObjectId, String> {
     }
 }
 
-/// Text of the copy, which stops growing when `go` says so.
-struct Until<'a>(Vec<u8>, &'a dyn Fn() -> bool);
-
-impl std::io::Write for Until<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if !(self.1)() {
-            return Err(std::io::Error::other("Cancelled"));
-        }
-        self.0.write(bytes)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 impl Preview {
-    /// It writes out the whole copy, and asks `go` at each part whether to carry on, and between the
-    /// steps after it: finding the changes takes no text, and there are at most 16 MiB of them.
-    pub fn new(editor: &Editor, comment: &str, go: &dyn Fn() -> bool) -> Result<Self, String> {
-        let carry_on = || if go() { Ok(()) } else { Err(String::from("Cancelled")) };
+    /// Setting `cancel` stops looking for the changes. What follows is quick: there are at most 16 MiB
+    /// of them.
+    pub fn new(editor: &Editor, comment: &str, cancel: &AtomicBool) -> Result<Self, String> {
         let comment = comment.trim();
         if comment.is_empty() || comment.chars().count() > 255 || comment.chars().any(char::is_control) {
             return Err("Use a single-line changeset comment of 1–255 characters".into());
         }
-        let doc = editor.document();
-        if doc.header().get("upload").is_some_and(|s| s != "true") {
+        if editor.document().header().get("upload").is_some_and(|s| s != "true") {
             return Err("This document restricts upload".into());
         }
-        let mut text = Until(vec![], go);
-        let written = xml::write_to(doc, &mut text);
-        carry_on()?;
-        written.map_err(|e| e.to_string())?;
-        let snapshot = text.0;
-        let diff = String::from_utf8(editor.osm_change()?).map_err(|_| "Invalid OSMChange")?;
-        carry_on()?;
+        let diff = String::from_utf8(editor.osm_change_while(cancel)?).map_err(|_| "Invalid OSMChange")?;
         let tree = roxmltree::Document::parse(&diff).map_err(|_| "Invalid OSMChange")?;
         let mut offsets = vec![];
         let mut expected = BTreeMap::new();
@@ -112,7 +90,7 @@ impl Preview {
         let mut create = String::from("<osm version=\"0.6\"><changeset><tag k=\"created_by\" v=\"RustGIS\"/><tag k=\"comment\"");
         xml::attr(&mut create, "v", comment).map_err(|e| e.to_string())?;
         create.push_str("/></changeset></osm>");
-        Ok(Self { diff, comment: comment.into(), create, snapshot, expected, offsets })
+        Ok(Self { diff, comment: comment.into(), create, expected, offsets })
     }
 
     pub fn diff(&self) -> &str {
@@ -138,12 +116,16 @@ impl Preview {
         out
     }
 
-    /// Consume the exact preview the user approved. A failure says whether it may have been accepted.
-    pub fn upload(self, account: &Account) -> Result<Receipt, Failure> {
-        self.send(super::client(), "https://api.openstreetmap.org/api/0.6/changeset", account)
+    /// Consume the exact preview the user approved, of `editor` as it still is. A failure says whether
+    /// it may have been accepted.
+    pub fn upload(self, editor: &Editor, account: &Account) -> Result<Receipt, Failure> {
+        self.send(editor, super::client(), "https://api.openstreetmap.org/api/0.6/changeset", account)
     }
 
-    fn send(self, agent: &ureq::Agent, base: &str, account: &Account) -> Result<Receipt, Failure> {
+    fn send(self, editor: &Editor, agent: &ureq::Agent, base: &str, account: &Account) -> Result<Receipt, Failure> {
+        if editor.osm_change().ok().as_deref() != Some(self.diff.as_bytes()) {
+            return Err(Failure::refused("The changes are not those reviewed. Preview the changeset again."));
+        }
         let put = |url: String| agent.put(url).header("Authorization", account.0.as_str()).header("Content-Type", "text/xml");
         // Without a changeset none of the changes is sent, whatever became of the request.
         let created = put(format!("{base}/create")).send(self.create.as_str());
@@ -165,7 +147,7 @@ impl Preview {
         let result = reply
             .map_err(|_| Failure::unknown("No upload response."))
             .and_then(|r| body(r, 2 * 1024 * 1024))
-            .and_then(|text| self.accept(id, closed, &text).map_err(|e| Failure::unknown(format!("{e}."))));
+            .and_then(|text| self.accept(&editor.document().snapshot, id, closed, &text).map_err(|e| Failure::unknown(format!("{e}."))));
         result.map_err(|mut e| {
             if e.uncertain {
                 e.why = format!("Changeset {id} (close confirmed: {closed}). {} Check OSM before any retry.", e.why);
@@ -174,7 +156,7 @@ impl Preview {
         })
     }
 
-    fn accept(self, changeset: i64, closed: bool, text: &str) -> Result<Receipt, String> {
+    fn accept(self, data: &Snapshot, changeset: i64, closed: bool, text: &str) -> Result<Receipt, String> {
         if text.matches('<').count() > 20010 || text.matches('=').count() > 50000 {
             return Err("Oversized upload result".into());
         }
@@ -187,7 +169,7 @@ impl Preview {
         let mut versions = BTreeMap::new();
         let mut remapped = BTreeMap::new();
         let mut deleted = BTreeSet::new();
-        let mut doc = xml::read(&self.snapshot).map_err(|e| e.to_string())?;
+        let mut assigned = BTreeSet::new();
         for n in root.children().filter(|n| n.is_element()) {
             let kind = n.tag_name().name();
             let old = typed(kind, n.attribute("old_id"))?;
@@ -207,7 +189,7 @@ impl Preview {
                         return Err("Unexpected server identity or version".into());
                     }
                     if old != new {
-                        if doc.snapshot.get(new).is_some() || doc.snapshot.parents(new).next().is_some() {
+                        if !assigned.insert(new) || data.get(new).is_some() || data.parents(new).next().is_some() {
                             return Err("Server ID collision".into());
                         }
                         remapped.insert(old, new);
@@ -219,25 +201,31 @@ impl Preview {
         if !pending.is_empty() {
             return Err("Incomplete upload result".into());
         }
-        let mut updated = Snapshot::default();
-        let map = |id: ObjectId| remapped.get(&id).copied().unwrap_or(id);
-        for source in doc.snapshot.objects() {
-            let old = source.id();
-            if deleted.contains(&old) || (xml::identity(old).1 < 0 && !remapped.contains_key(&old)) {
-                continue;
+        // Those with a local number or an edit, whether sent or not, and what refers to a new number.
+        let edited = data.objects().filter(|o| o.metadata.action.is_some() || xml::identity(o.id()).1 < 0).map(Object::id);
+        let parents = remapped.keys().flat_map(|id| data.parents(*id)).map(|p| p.parent);
+        let touched: BTreeSet<ObjectId> = edited.chain(parents).collect();
+        let now = |id: ObjectId| remapped.get(&id).copied().unwrap_or(id);
+        // Everything out first, so that a new number is never one still in use.
+        let mut changed = vec![];
+        let mut kept = vec![];
+        for &old in &touched {
+            let gone = deleted.contains(&old) || (xml::identity(old).1 < 0 && !remapped.contains_key(&old));
+            if gone || now(old) != old {
+                changed.push((old, None));
             }
-            let mut o = source.clone();
+            let Some(mut o) = data.get(old).filter(|_| !gone).cloned() else { continue };
             if let Some(&v) = versions.get(&old) {
                 o.metadata = Metadata { version: Some(v), changeset: Some(changeset), visible: Some(true), ..Default::default() };
             } else {
                 o.metadata.action = None;
             }
-            match (&mut o.element, map(old)) {
+            match (&mut o.element, now(old)) {
                 (Element::Node { id, .. }, ObjectId::Node(n)) => *id = n,
                 (Element::Way { id, nodes }, ObjectId::Way(w)) => {
                     *id = w;
                     for n in nodes {
-                        if let ObjectId::Node(v) = map(ObjectId::Node(*n)) {
+                        if let ObjectId::Node(v) = now(ObjectId::Node(*n)) {
                             *n = v;
                         }
                     }
@@ -245,16 +233,15 @@ impl Preview {
                 (Element::Relation { id, members }, ObjectId::Relation(r)) => {
                     *id = r;
                     for m in members {
-                        m.target = map(m.target);
+                        m.target = now(m.target);
                     }
                 }
                 _ => return Err("Server changed object type".into()),
             }
-            updated.insert(o).map_err(|_| "Duplicate assigned ID")?;
+            kept.push((o.id(), Some(o)));
         }
-        doc.snapshot = updated;
-        xml::write(&doc).map_err(|e| e.to_string())?;
-        Ok(Receipt { changeset, closed, editor: Editor::new(doc)?, remapped })
+        changed.extend(kept);
+        Ok(Receipt { changeset, closed, changed, remapped })
     }
 }
 
@@ -316,16 +303,19 @@ mod tests {
         <relation id="8" version="3" action="modify"><member type="way" ref="-1" role="out"/><member type="way" ref="-1" role="back"/></relation>
         <node id="9" action="delete" version="4" lat="50" lon="5"/></osm>"#;
     const RESULT: &str = r#"<diffResult version="0.6"><node old_id="-1" new_id="42" new_version="1"/><way old_id="-1" new_id="77" new_version="1"/><relation old_id="8" new_id="8" new_version="4"/><node old_id="9"/></diffResult>"#;
+    static GO: AtomicBool = AtomicBool::new(false);
+    fn source() -> Result<Editor, String> {
+        Editor::new(xml::read(SOURCE.as_bytes()).map_err(|e| e.to_string())?)
+    }
     fn plan() -> Result<Preview, String> {
-        Preview::new(&Editor::new(xml::read(SOURCE.as_bytes()).map_err(|e| e.to_string())?)?, "Fix A & B", &|| true)
+        Preview::new(&source()?, "Fix A & B", &GO)
     }
 
     #[test]
     fn refuses_restricted_and_unconfirmed_changes() -> Result<(), String> {
         let doc = xml::read(SOURCE.replace("<osm ", "<osm upload='never' ").as_bytes()).map_err(|e| e.to_string())?;
-        assert!(Preview::new(&Editor::new(doc)?, "Testing", &|| true).is_err());
-        let editor = Editor::new(xml::read(SOURCE.as_bytes()).map_err(|e| e.to_string())?)?;
-        assert!(Preview::new(&editor, "Testing", &|| false).is_err_and(|e| e == "Cancelled"));
+        assert!(Preview::new(&Editor::new(doc)?, "Testing", &GO).is_err());
+        assert!(Preview::new(&source()?, "Testing", &AtomicBool::new(true)).is_err_and(|e| e == "Cancelled"));
         for text in [
             "<diffResult/>".to_string(),
             RESULT.replace("77", "-1"),
@@ -333,7 +323,7 @@ mod tests {
             RESULT.replace("new_version=\"4\"", "new_version=\"6\""),
             RESULT.replace("</diffResult>", "<node old_id='9'/></diffResult>"),
         ] {
-            assert!(plan()?.accept(5, true, &text).is_err());
+            assert!(plan()?.accept(&source()?.document().snapshot, 5, true, &text).is_err());
         }
         Ok(())
     }
@@ -399,17 +389,22 @@ mod tests {
             let (auth, url) = Authorization::begin("client")?;
             assert!(url.contains("code_challenge_method=S256") && !url.contains("code_verifier"));
             let account = auth.exchange_at(&client, &format!("{base}/token"), "abc")?;
-            let result = plan()?.send(&client, &base, &account);
+            let mut editor = source()?;
+            let result = plan()?.send(&editor, &client, &base, &account);
             if interrupt {
                 assert!(result.is_err_and(|e| e.uncertain && e.why.contains("123") && e.why.contains("close confirmed: true")));
             } else {
                 let r = result.map_err(|e| e.why)?;
-                assert!(r.closed && r.editor.osm_change().is_err());
-                let data = &r.editor.document().snapshot;
+                editor.uploaded(r.changed);
+                assert!(r.closed && editor.osm_change().is_err() && !editor.undo() && editor.changes().len() == 0);
+                let data = &editor.document().snapshot;
                 assert_eq!(data.parents(ObjectId::Way(77)).count(), 2);
                 assert_eq!(data.parents(ObjectId::Node(NodeId(42))).count(), 1);
                 assert_eq!(data.get(ObjectId::Relation(8)).ok_or("lost relation")?.metadata.version, Some(4));
                 assert!(data.get(ObjectId::Node(NodeId(9))).is_none());
+                // The same as the copy read anew, indexes included.
+                let text = xml::write(editor.document()).map_err(|e| e.to_string())?;
+                assert_eq!(&xml::read(&text)?, editor.document());
             }
             server.join().map_err(|_| "mock failed")??;
         }
@@ -445,6 +440,7 @@ mod tests {
         let conflict = "Version mismatch: Provided 3, server had: 4 of Relation 8";
         let create = ("200 OK", "123", 0);
         let close = ("200 OK", "", 0);
+        let editor = source()?;
         for (replies, uncertain, told) in [
             (vec![("401 Unauthorized", "Couldn't authenticate you", 0)], false, "Couldn't authenticate you."),
             (vec![("502 Bad Gateway", "<html>Bad</html>", 0)], false, "HTTP 502."),
@@ -469,7 +465,7 @@ mod tests {
                 .timeout_global(Some(Duration::from_secs(5)))
                 .build()
                 .into();
-            let failure = plan()?.send(&client, &base, &Account("Bearer fake".into())).err().ok_or("accepted")?;
+            let failure = plan()?.send(&editor, &client, &base, &Account("Bearer fake".into())).err().ok_or("accepted")?;
             assert!(failure.uncertain == uncertain && failure.why.contains(told), "{told}: {failure:?}");
             assert_eq!(server.join().map_err(|_| "mock failed")??.len(), count);
         }
@@ -482,11 +478,47 @@ mod tests {
         let base = format!("http://{}", listener.local_addr()?);
         let replies = vec![("200 OK", "123", 0), ("200 OK", RESULT, 1500), ("200 OK", "", 0)];
         let server = std::thread::Builder::new().spawn(move || answers(listener, replies))?;
+        let editor = source()?;
         // Other requests have a second.
         let client = ureq::Agent::config_builder().proxy(None).timeout_global(Some(Duration::from_secs(1))).build().into();
-        let receipt = plan()?.send(&client, &base, &Account("Bearer fake".into())).map_err(|e| e.why)?;
+        let receipt = plan()?.send(&editor, &client, &base, &Account("Bearer fake".into())).map_err(|e| e.why)?;
         assert!(receipt.closed && receipt.changeset == 123);
         server.join().map_err(|_| "mock failed")??;
+        Ok(())
+    }
+
+    /// What wasn't uploaded stays as it is, and is not copied; what was edited since isn't sent.
+    #[test]
+    fn an_upload_replaces_only_what_it_changed() -> Result<(), String> {
+        let text = r#"<osm version="0.6"><node id="-1" lat="50" lon="4"/><node id="2" lat="51" lon="4" version="3"/>
+            <node id="3" lat="52" lon="4" version="1"/><node id="-5" action="delete" lat="1" lon="1"/>
+            <way id="7" version="2"><nd ref="-1"/><nd ref="3"/></way><way id="8" version="2"><nd ref="2"/><nd ref="3"/></way></osm>"#;
+        let mut editor = Editor::new(xml::read(text.as_bytes()).map_err(|e| e.to_string())?)?;
+        let plan = || Preview::new(&editor, "Testing", &GO);
+        let result = r#"<diffResult><node old_id="-1" new_id="42" new_version="1"/></diffResult>"#;
+        let receipt = plan()?.accept(&editor.document().snapshot, 5, true, result)?;
+        let node = |id| ObjectId::Node(NodeId(id));
+        let changed: Vec<_> = receipt.changed.iter().map(|(id, o)| (*id, o.is_some())).collect();
+        assert_eq!(changed, [(node(-5), false), (node(-1), false), (node(42), true), (ObjectId::Way(7), true)]);
+        let stale = plan()?;
+        editor.apply([crate::edit::Edit::Tag(node(2), "name".into(), Some("Later".into()))])?;
+        let client = super::super::client();
+        let refused = stale.send(&editor, client, "http://127.0.0.1:1", &Account("Bearer fake".into())).err().ok_or("sent")?;
+        assert!(!refused.uncertain && refused.why.contains("Preview the changeset again"), "{refused:?}");
+        editor.undo();
+        editor.uploaded(receipt.changed);
+        let data = &editor.document().snapshot;
+        assert_eq!(data.parents(node(42)).map(|p| p.parent).collect::<Vec<_>>(), [ObjectId::Way(7)]);
+        assert_eq!(data.get(ObjectId::Way(7)).and_then(|o| o.metadata.version), Some(2));
+        assert_eq!(data.objects().len(), 5);
+        assert!(data.spatial_index_is_current());
+        assert!(data.way_area(7).is_some_and(|a| a.north - a.south == 20_000_000), "{:?}", data.way_area(7));
+        // One number for two new objects is no answer to go by.
+        let two = text.replace(r#"<node id="2""#, r#"<node id="-3""#).replace(r#"ref="2""#, r#"ref="-3""#);
+        let editor = Editor::new(xml::read(two.as_bytes()).map_err(|e| e.to_string())?)?;
+        let result =
+            r#"<diffResult><node old_id="-1" new_id="42" new_version="1"/><node old_id="-3" new_id="42" new_version="1"/></diffResult>"#;
+        assert!(Preview::new(&editor, "Testing", &GO)?.accept(&editor.document().snapshot, 5, true, result).is_err());
         Ok(())
     }
 }

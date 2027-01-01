@@ -1,8 +1,8 @@
 //! A piece cut out of a road between two points, such as a bridge. See doc/PTTOOLS.md. Written from the
 //! public description of PT Assistant, not its code.
-use crate::check::{is, live, tag};
+use crate::check::{is, tag};
 use crate::line::Notes;
-use crate::position::{At, directions, nodes};
+use crate::position::{At, directions};
 use rustgis_data::osm::model::{NodeId, Object, ObjectId, Snapshot};
 use rustgis_data::osm::pt::along;
 use rustgis_osm_editor::edit::{EdgeSnap, Edit, Editor, Operation};
@@ -32,7 +32,7 @@ pub fn ways(data: &Snapshot, at: At) -> Vec<i64> {
         }
     };
     found.dedup();
-    found.retain(|way| live(data, ObjectId::Way(*way)).is_some_and(suits));
+    found.retain(|way| data.live(ObjectId::Way(*way)).is_some_and(suits));
     found
 }
 
@@ -120,7 +120,7 @@ pub fn cut(editor: &mut Editor, points: [At; 2], kind: Kind) -> Result<(ObjectId
     editor.together(|editor| {
         let [a, b] = place(editor, way, points)?;
         let data = &editor.document().snapshot;
-        let all = nodes(data, way);
+        let all = data.way_nodes(way);
         let (i, j) = (index(all, a)?, index(all, b)?);
         let (i, j) = (i.min(j), i.max(j));
         let last = all.len().saturating_sub(1);
@@ -146,11 +146,11 @@ pub fn cut(editor: &mut Editor, points: [At; 2], kind: Kind) -> Result<(ObjectId
             let known: Vec<i64> = ways(data, At::Node(a));
             editor.geometry(Operation::Cuts { way, at: cuts, visits })?;
             let data = &editor.document().snapshot;
-            let part = |id: &i64| (*id == way || !known.contains(id)) && nodes(data, *id) == piece;
+            let part = |id: &i64| (*id == way || !known.contains(id)) && data.way_nodes(*id) == piece;
             found = ways(data, At::Node(a)).into_iter().find(part).ok_or("The piece wasn't found")?;
         }
         let id = ObjectId::Way(found);
-        let object = live(&editor.document().snapshot, id).ok_or("The piece wasn't found")?;
+        let object = editor.document().snapshot.live(id).ok_or("The piece wasn't found")?;
         let edits: Vec<Edit> =
             tags(object, kind).into_iter().map(|(key, value)| Edit::Tag(id, key.into(), value.map(Into::into))).collect();
         editor.apply(edits)?;
@@ -192,7 +192,7 @@ mod tests {
     }
 
     fn has(e: &Editor, id: ObjectId, tags: &[(&str, &str)]) -> bool {
-        live(&e.document().snapshot, id).is_some_and(|o| o.tags.len() == tags.len() && tags.iter().all(|(k, v)| is(o, k, v)))
+        e.document().snapshot.live(id).is_some_and(|o| o.tags.len() == tags.len() && tags.iter().all(|(k, v)| is(o, k, v)))
     }
 
     #[test]
@@ -206,9 +206,9 @@ mod tests {
             }
             let (id, notes) = cut(&mut e, points, Kind::Bridge)?;
             let data = &e.document().snapshot;
-            assert_eq!(nodes(data, 10), [1, 2].map(NodeId));
+            assert_eq!(data.way_nodes(10), [1, 2].map(NodeId));
             let ObjectId::Way(piece) = id else { return Err("Expected a way".into()) };
-            assert_eq!(nodes(data, piece), [2, 3].map(NodeId));
+            assert_eq!(data.way_nodes(piece), [2, 3].map(NodeId));
             assert!(has(&e, id, &[("highway", "primary"), ("bridge", "yes"), ("layer", "1")]) && notes.is_empty());
             assert!(has(&e, ObjectId::Way(10), &[("highway", "primary")]));
             assert!(e.undo() && text(&e)? == before && !e.undo());
@@ -225,12 +225,12 @@ mod tests {
             let (id, _) = cut(&mut e, points, Kind::BusBay("right"))?;
             let ObjectId::Way(piece) = id else { return Err("Expected a way".into()) };
             let data = &e.document().snapshot;
-            let lon = |n: &NodeId| match live(data, ObjectId::Node(*n)).map(|o| &o.element) {
+            let lon = |n: &NodeId| match data.live(ObjectId::Node(*n)).map(|o| &o.element) {
                 Some(Element::Node { position: Some(p), .. }) => p.lon_e7,
                 _ => 0,
             };
-            assert_eq!(nodes(data, piece).iter().map(lon).collect::<Vec<_>>(), [22_500, 27_500]);
-            assert_eq!(nodes(data, 10).len(), 3);
+            assert_eq!(data.way_nodes(piece).iter().map(lon).collect::<Vec<_>>(), [22_500, 27_500]);
+            assert_eq!(data.way_nodes(10).len(), 3);
             assert!(has(&e, id, &[("highway", "primary"), ("bus_bay", "right")]));
             assert!(e.undo() && text(&e)? == before && !e.undo());
         }
@@ -243,7 +243,7 @@ mod tests {
         let points = [node(4), edge(&e, 10, 2, 0.5)?];
         let (id, _) = cut(&mut e, points, Kind::Tunnel)?;
         assert!(has(&e, id, &[("highway", "primary"), ("tunnel", "yes"), ("layer", "-1")]));
-        assert_eq!(nodes(&e.document().snapshot, 10).len(), 4);
+        assert_eq!(e.document().snapshot.way_nodes(10).len(), 4);
         assert!(cut(&mut e, [node(4), node(5)], Kind::Plain).is_err());
         let (id, _) = cut(&mut e, [node(4), node(5)], Kind::Tunnel)?;
         assert!(id == ObjectId::Way(11) && has(&e, id, &[("highway", "primary"), ("tunnel", "yes"), ("layer", "-1")]));
@@ -264,7 +264,7 @@ mod tests {
         };
         let mut e = editor(&[route(90, &[10, 11]), route(91, &[11, 10]), route(92, &[10])].concat())?;
         let (_, notes) = cut(&mut e, [node(2), node(3)], Kind::Plain)?;
-        let members = |id: i64| match live(&e.document().snapshot, ObjectId::Relation(id)).map(|o| &o.element) {
+        let members = |id: i64| match e.document().snapshot.live(ObjectId::Relation(id)).map(|o| &o.element) {
             Some(Element::Relation { members, .. }) => members.iter().map(|m| m.target).collect(),
             _ => vec![],
         };
@@ -281,7 +281,7 @@ mod tests {
             let mut e = editor("")?;
             let (id, _) = cut(&mut e, points, Kind::Bridge)?;
             let ObjectId::Way(piece) = id else { return Err("Expected a way".into()) };
-            assert_eq!(nodes(&e.document().snapshot, piece).len(), 2, "{points:?}");
+            assert_eq!(e.document().snapshot.way_nodes(piece).len(), 2, "{points:?}");
             assert!(has(&e, id, &[("highway", "service"), ("bridge", "yes"), ("layer", "1")]));
         }
         Ok(())

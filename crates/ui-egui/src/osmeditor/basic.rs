@@ -243,7 +243,7 @@ impl Panel {
                 tagged += 1;
             }
             parents.extend(data.parents(id).map(|p| p.parent).filter(|id| !ids.contains(id)));
-            if let Some(q) = node_position(data, n) {
+            if let Some(q) = data.position(n) {
                 let (x, y) = offset(q, p);
                 max = max.max(x.hypot(y));
             }
@@ -298,7 +298,7 @@ impl Panel {
                     return Ok(());
                 }
                 if name == "Delete" && ids.len() == 1 {
-                    if data.objects().filter(|o| o.metadata.action != Some(Action::Delete)).take(2).count() < 2 {
+                    if data.objects().filter(|o| o.is_live()).take(2).count() < 2 {
                         return Err("Keep at least one object in the working copy".into());
                     }
                     self.review = Some((
@@ -530,7 +530,7 @@ pub(super) fn way_review(ui: &mut egui::Ui, data: &Snapshot, way: i64, other: Op
     for id in std::iter::once(way).chain(other) {
         for p in data.parents(ObjectId::Way(id)) {
             let Some(obj) = data.get(p.parent) else { continue };
-            if obj.metadata.action == Some(Action::Delete) || obj.metadata.visible == Some(false) {
+            if !obj.is_live() {
                 continue;
             }
             if let Element::Relation { members, .. } = &obj.element

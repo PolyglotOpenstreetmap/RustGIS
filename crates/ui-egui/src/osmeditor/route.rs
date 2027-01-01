@@ -553,7 +553,7 @@ impl Panel {
                 return;
             }
             Ask::Show(rows) => {
-                let live = |id: &ObjectId| data.get(*id).is_some_and(|o| o.metadata.action != Some(Action::Delete));
+                let live = |id: &ObjectId| data.live(*id).is_some();
                 let targets: Vec<ObjectId> = rows.iter().filter_map(|row| members.get(*row)).map(|m| m.target).filter(live).collect();
                 let extent = extent(data, &targets);
                 self.choose(None);
@@ -697,7 +697,7 @@ fn extent(data: &Snapshot, targets: &[ObjectId]) -> Option<[f64; 4]> {
         (_, Some(Element::Way { nodes, .. })) => nodes.clone(),
         _ => vec![],
     });
-    let at = nodes.filter_map(|n| node_position(data, n)).map(|p| (p.lon_e7 as f64 / 1e7, p.lat_e7 as f64 / 1e7));
+    let at = nodes.filter_map(|n| data.position(n)).map(|p| (p.lon_e7 as f64 / 1e7, p.lat_e7 as f64 / 1e7));
     let around = at.fold(None, |found: Option<[f64; 4]>, (x, y)| {
         let [w, s, e, n] = found.unwrap_or([x, y, x, y]);
         Some([w.min(x), s.min(y), e.max(x), n.max(y)])
@@ -1280,9 +1280,10 @@ pub(super) mod tests {
         let text = String::from_utf8(xml::write(h.state().editor.as_ref().unwrap().document()).unwrap()).unwrap();
         let sent = text.replace("<relation id=\"-1\"", "<relation id=\"77\" version=\"1\"");
         assert_ne!(sent, text);
-        let editor = Editor::new(xml::read(sent.as_bytes()).unwrap()).unwrap();
-        let remapped = [(ObjectId::Relation(-1), ObjectId::Relation(77))].into();
-        h.state_mut().uploaded(rustgis_osm_editor::api::Receipt { changeset: 123, closed: true, editor, remapped });
+        let (old, new) = (ObjectId::Relation(-1), ObjectId::Relation(77));
+        let changed = vec![(old, None), (new, xml::read(sent.as_bytes()).unwrap().snapshot.get(new).cloned())];
+        let remapped = [(old, new)].into();
+        h.state_mut().uploaded(rustgis_osm_editor::api::Receipt { changeset: 123, closed: true, changed, remapped });
         h.run_steps(4);
         assert_eq!(h.state().route_editor.route, Some(77));
         assert!(h.state().message.contains("123"), "{}", h.state().message);

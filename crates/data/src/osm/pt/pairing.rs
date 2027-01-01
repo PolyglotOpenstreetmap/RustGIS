@@ -1,5 +1,5 @@
 //! Evidence local to one consecutive pair of route members.
-use super::super::model::{Action, Object};
+use super::super::model::Object;
 use super::*;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -8,10 +8,6 @@ pub enum Pairing {
     Name,
     Nearby,
     Provisional,
-}
-
-pub(super) fn live(data: &Snapshot, id: ObjectId) -> Option<&Object> {
-    data.get(id).filter(|o| o.metadata.action != Some(Action::Delete) && o.metadata.visible != Some(false))
 }
 
 pub(super) fn unique<'a>(o: &'a Object, key: &str) -> Option<&'a str> {
@@ -32,13 +28,13 @@ pub(super) fn reason(data: &Snapshot, stop: Source<'_>, platform: Source<'_>) ->
             parents.next();
         }
         if parents.peek().is_some_and(|q| q.parent == p.parent)
-            && live(data, p.parent).and_then(|o| unique(o, "public_transport")) == Some("stop_area")
+            && data.live(p.parent).and_then(|o| unique(o, "public_transport")) == Some("stop_area")
         {
             return Some(Pairing::StopArea(id));
         }
     }
-    let platform = live(data, b)?;
-    if let Some(name) = unique(live(data, a)?, "name")
+    let platform = data.live(b)?;
+    if let Some(name) = unique(data.live(a)?, "name")
         && Some(name) == unique(platform, "name")
     {
         return Some(Pairing::Name);
@@ -49,7 +45,7 @@ pub(super) fn reason(data: &Snapshot, stop: Source<'_>, platform: Source<'_>) ->
         Element::Way { nodes, .. } => nodes.as_slice(),
         Element::Relation { .. } => return None,
     };
-    let (metres, _) = near::nearest(data, &[vec![near::point(data, node)?]], vertices)?;
+    let (metres, _) = near::nearest(data, &[vec![data.position(node)?]], vertices)?;
     (metres <= 30.).then_some(Pairing::Nearby)
 }
 

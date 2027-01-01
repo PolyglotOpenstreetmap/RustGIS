@@ -1,7 +1,7 @@
 //! Read-only OSM inspection. A mapped way is a trace of its node sequence,
 //! including closed ways. No area or relation geometry is inferred.
 
-use super::model::{Action, Element, Object, ObjectId, Snapshot};
+use super::model::{Element, Object, ObjectId, Snapshot};
 use super::topology::Occurrence;
 use crate::Geometry;
 use rustgis_geom::Coord;
@@ -37,7 +37,7 @@ pub struct Inspection<'a> {
 
 fn locate(object: Option<&Object>) -> (State, Option<Coord>) {
     let Some(o) = object else { return (State::Missing, None) };
-    if o.metadata.action == Some(Action::Delete) || o.metadata.visible == Some(false) {
+    if !o.is_live() {
         return (State::Deleted, None);
     }
     let Element::Node { position, .. } = &o.element else { return (State::Present, None) };

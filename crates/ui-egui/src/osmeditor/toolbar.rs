@@ -182,7 +182,7 @@ impl Panel {
             return;
         }
         let data = &editor.document().snapshot;
-        let gone = self.id.is_some_and(|id| data.get(id).is_none_or(|o| o.metadata.action == Some(Action::Delete)));
+        let gone = self.id.is_some_and(|id| data.live(id).is_none());
         self.basic = Default::default();
         self.tags = Default::default();
         self.touched();

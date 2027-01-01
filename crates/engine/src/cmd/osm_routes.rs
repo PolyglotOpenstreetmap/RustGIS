@@ -13,7 +13,7 @@ use rustgis_data::loss::{LossCode, Note};
 use rustgis_data::osm::model::{Element, Member, ObjectId, Snapshot};
 use rustgis_data::osm::xml;
 use rustgis_data::progress;
-use rustgis_transit::check::{self, Finding, Level, Options};
+use rustgis_transit::check::{self, Finding, LeftOut, Level, Options};
 use serde_json::{Value, json};
 
 use super::ps;
@@ -206,16 +206,15 @@ fn work(job: &Job) -> Result<(Value, Vec<Note>), String> {
         );
         said.push(Note::loss(LossCode::DroppedElement, left));
     }
-    for (left, why) in [
-        (&report.incomplete, "not all of their members are in the file (download them in JOSM, or ask for relation/…/full)"),
-        (&report.other_version, "they don't have public_transport:version=2"),
-        (&report.on_demand, "they run on demand (bus=on_demand) and have no fixed way"),
-        (&report.unsupported, "there are no checks for a ferry, funicular, aerialway or minibus"),
-        (&report.too_large, "they have their stops and ways too many times"),
-    ] {
-        if !left.is_empty() {
-            said.push(Note::loss(LossCode::DroppedFeature, format!("{} route(s) were not checked, as {why}: {}", left.len(), few(left))));
-        }
+    for (why, left) in &report.left_out {
+        let why = match why {
+            LeftOut::Incomplete => "not all of their members are in the file (download them in JOSM, or ask for relation/…/full)".into(),
+            LeftOut::OtherVersion => "they don't have public_transport:version=2".into(),
+            LeftOut::OnDemand => "they run on demand (bus=on_demand) and have no fixed way".into(),
+            LeftOut::Unsupported => format!("there are no checks for their kind ({})", check::UNSUPPORTED.join(", ")),
+            LeftOut::TooLarge => "they have their stops and ways too many times".into(),
+        };
+        said.push(Note::loss(LossCode::DroppedFeature, format!("{} route(s) were not checked, as {why}: {}", left.len(), few(left))));
     }
     let unread = report.unread();
     if !unread.is_empty() {
@@ -232,8 +231,7 @@ fn work(job: &Job) -> Result<(Value, Vec<Note>), String> {
             format!("{n} stop area(s) were not checked, as not all of their members are in the file: {few}"),
         ));
     }
-    let left_out = [&report.incomplete, &report.other_version, &report.on_demand, &report.unsupported, &report.too_large];
-    let looked_at = report.checked + report.leisure + left_out.into_iter().map(Vec::len).sum::<usize>();
+    let looked_at = report.checked + report.leisure + report.left_out.values().map(Vec::len).sum::<usize>();
     let others = job.routes.as_ref().map_or(0, BTreeSet::len).saturating_sub(looked_at);
     if others > 0 {
         said.push(Note::plain(format!("{others} of the routes asked for are not public transport routes: only check 31 looks at them")));
@@ -247,11 +245,11 @@ fn work(job: &Job) -> Result<(Value, Vec<Note>), String> {
         "counts": counts,
         "findings": report.findings.iter().take(job.limit).map(|f| told(data, f)).collect::<Vec<_>>(),
         "truncated": truncated,
-        "incomplete": report.incomplete,
-        "otherVersion": report.other_version,
-        "onDemand": report.on_demand,
-        "notSupported": report.unsupported,
-        "tooLarge": report.too_large,
+        "incomplete": report.without(LeftOut::Incomplete),
+        "otherVersion": report.without(LeftOut::OtherVersion),
+        "onDemand": report.without(LeftOut::OnDemand),
+        "notSupported": report.without(LeftOut::Unsupported),
+        "tooLarge": report.without(LeftOut::TooLarge),
         "notCompared": unread,
         "leisureChecked": report.leisure,
         "stopAreasChecked": report.areas,

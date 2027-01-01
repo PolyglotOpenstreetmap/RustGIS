@@ -1,5 +1,5 @@
 //! Route variants grouped by their route masters. See doc/LINE.md.
-use super::pairing::{live, unique};
+use super::pairing::unique;
 use super::*;
 
 /// One live `type=route_master` relation and its members in member order.
@@ -37,7 +37,7 @@ pub struct Lines<'a> {
 }
 
 fn is_type(data: &Snapshot, id: i64, kind: &str) -> bool {
-    live(data, ObjectId::Relation(id)).and_then(|o| unique(o, "type")) == Some(kind)
+    data.live(ObjectId::Relation(id)).and_then(|o| unique(o, "type")) == Some(kind)
 }
 
 /// The live route masters listing `route`, each once.

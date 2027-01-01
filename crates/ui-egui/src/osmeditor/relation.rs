@@ -154,7 +154,7 @@ impl Selection {
                 let Some(m) = members.get(i) else { continue };
                 let status = match data.get(m.target) {
                     None => tl_raw!("missing"),
-                    Some(o) if o.metadata.visible == Some(false) || o.metadata.action == Some(Action::Delete) => tl_raw!("deleted"),
+                    Some(o) if !o.is_live() => tl_raw!("deleted"),
                     _ => "",
                 };
                 let role =
@@ -229,8 +229,7 @@ impl Panel {
             self.slot = slot;
         }
         if let Some((target, slot)) = asked.open {
-            let held = self.editor.as_ref().and_then(|e| e.document().snapshot.get(target));
-            if held.is_some_and(|o| o.metadata.action != Some(Action::Delete)) {
+            if self.editor.as_ref().is_some_and(|e| e.document().snapshot.live(target).is_some()) {
                 self.focus(target);
                 self.slot = slot;
                 self.relation.reveal = true;
@@ -439,6 +438,36 @@ mod tests {
         h.get_all_by_label_contains("Demo walk · #").last().unwrap().click();
         h.run_steps(3);
         assert_eq!(h.state().id, Some(ObjectId::Relation(-1)));
+    }
+
+    /// A member the list calls deleted isn't opened, whether deleted here or hidden on the server.
+    #[test]
+    fn a_deleted_member_is_not_opened() {
+        let mut p = Panel::default();
+        let text = "<osm version='0.6'><node id='1' lat='0' lon='0' version='2' visible='false'/><node id='2' lat='0' lon='1' version='2' action='delete'/>
+            <node id='3' lat='0' lon='2'/><relation id='9'><member type='node' ref='1'/><member type='node' ref='2'/><member type='node' ref='3'/></relation></osm>";
+        p.select(&serde_json::json!({"object": "relation 9", "text": text})).unwrap();
+        let mut h = Harness::builder().with_size(egui::vec2(460., 900.)).build_ui_state(
+            |ui, p: &mut Panel| {
+                if let Some(id) = p.id {
+                    p.relation_panel(ui, id);
+                }
+            },
+            p,
+        );
+        for (row, opened) in [("#1  ", false), ("#2  ", false), ("#3  ", true)] {
+            h.run_steps(3);
+            h.get_by_label_contains(row).click();
+            h.run_steps(3);
+            h.state_mut().message.clear();
+            h.get_by_label("Open member").click();
+            h.run_steps(3);
+            assert_eq!(
+                (h.state().id != Some(ObjectId::Relation(9)), h.state().message.contains("Missing node")),
+                (opened, !opened),
+                "{row}"
+            );
+        }
     }
 
     /// Rows 1 and 2 change places, and that is undone: the row that was chosen has the other member.

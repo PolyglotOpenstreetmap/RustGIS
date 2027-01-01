@@ -87,15 +87,13 @@ pub enum Operation {
 }
 
 fn live(data: &Snapshot, id: ObjectId) -> Result<&Object, String> {
-    data.get(id)
-        .filter(|o| o.metadata.visible != Some(false) && o.metadata.action != Some(Action::Delete))
-        .ok_or_else(|| format!("Missing or deleted {id:?}"))
+    data.live(id).ok_or_else(|| format!("Missing or deleted {id:?}"))
 }
 
 /// Whether a parent still counts: a deleted way or relation keeps its references for export,
 /// but shares nothing and is left as it is.
 fn active(data: &Snapshot, id: ObjectId) -> bool {
-    live(data, id).is_ok()
+    data.live(id).is_some()
 }
 
 fn position(data: &Snapshot, node: NodeId) -> Result<Position, String> {
@@ -106,7 +104,7 @@ fn position(data: &Snapshot, node: NodeId) -> Result<Position, String> {
 }
 
 fn valid(p: Position) -> Result<Position, String> {
-    if p.lon_e7.unsigned_abs() > 1_800_000_000 || p.lat_e7.unsigned_abs() > 900_000_000 {
+    if !p.valid() {
         return Err("Invalid coordinates".into());
     }
     Ok(p)

@@ -1,7 +1,7 @@
 //! Edits of several relation members at once, addressed by position: a repeated member is a
 //! member of its own, so its target never identifies it.
 use super::Edit;
-use rustgis_data::osm::model::{Action, Element, Member, NodeId, ObjectId, Snapshot};
+use rustgis_data::osm::model::{Element, Member, NodeId, ObjectId, Snapshot};
 use std::collections::BTreeSet;
 
 /// Removes the members at `rows`, from the last so that the rest keep their positions meanwhile.
@@ -36,11 +36,7 @@ pub enum Join {
 }
 
 fn way(data: &Snapshot, id: ObjectId) -> Option<&[NodeId]> {
-    let object = data.get(id)?;
-    if object.metadata.action == Some(Action::Delete) || object.metadata.visible == Some(false) {
-        return None;
-    }
-    if let Element::Way { nodes, .. } = &object.element { Some(nodes) } else { None }
+    if let Element::Way { nodes, .. } = &data.live(id)?.element { Some(nodes) } else { None }
 }
 
 /// Where the ways of a member list touch. Roles that place an object beside the path, such as a

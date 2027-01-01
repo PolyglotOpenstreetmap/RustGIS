@@ -201,6 +201,8 @@ struct Parser<'l> {
     names: HashSet<Text>,
     /// Asked of each object read, when only some are wanted: whether to keep it.
     keep: Option<&'l mut (dyn FnMut(&Object) -> Result<bool> + 'l)>,
+    /// Whether the bounds are kept. An area claims none: the file's are only checked.
+    bounded: bool,
     header: BTreeMap<String, String>,
     bounds: Vec<Bounds>,
 }
@@ -340,8 +342,7 @@ impl Parser<'_> {
             maxlon: maxlon.ok_or_else(|| missing("maxlon", "bounds"))?,
             origin,
         };
-        // An area claims no bounds: the file's are checked like the rest of it, and not held.
-        if self.keep.is_none() {
+        if self.bounded {
             self.bounds.push(bounds);
         }
         Ok(())
@@ -456,6 +457,23 @@ pub fn read(bytes: &[u8]) -> Result<Document> {
     read_with(bytes, MAX_COPY_BYTES, &mut None, None, false)
 }
 
+/// [`read`] that setting `cancel` stops with an error.
+pub fn read_while(bytes: &[u8], cancel: &AtomicBool) -> Result<Document> {
+    read_with(bytes, MAX_COPY_BYTES, &mut None, Some(cancel), false)
+}
+
+/// Whether `input` is `doc` as [`write_to`] writes it: each object is compared as it is read, so
+/// no second document is held. Setting `cancel` stops it with an error.
+pub fn matches(input: impl BufRead, doc: &Document, cancel: &AtomicBool) -> Result<bool> {
+    let (mut expected, mut same) = (doc.snapshot.objects(), true);
+    let mut compare = |o: &Object| {
+        same &= expected.next() == Some(o);
+        Ok(false)
+    };
+    let (_, header, bounds, _) = scan(input, MAX_COPY_BYTES as u64, &mut None, Some(cancel), Some(&mut compare), true, false)?;
+    Ok(same && expected.next().is_none() && header == doc.header && bounds == doc.bounds)
+}
+
 /// Parse a snapshot as it is read from `input`, up to [`MAX_COPY_BYTES`], without holding its
 /// text: a file is a working copy's source. Setting `cancel` stops the read with an error.
 /// Coordinates past seven decimals are rounded and counted ([`Document::rounded`]): JOSM writes
@@ -501,7 +519,7 @@ fn read_objects_within(input: impl BufRead, cancel: &AtomicBool, budget: usize) 
     let mut lax = Some(Lenient::default());
     // Every object is looked at when it is whole, so the input bounds what a single one can take.
     let limit = MAX_COPY_BYTES.min(budget);
-    let (objects, ..) = scan(input, limit as u64, &mut lax, Some(cancel), Some(&mut keep), false)?;
+    let (objects, ..) = scan(input, limit as u64, &mut lax, Some(cancel), Some(&mut keep), false, false)?;
     Ok((assembled(objects, Some(cancel))?, lax.unwrap_or_default()))
 }
 
@@ -526,7 +544,7 @@ pub fn read_lenient(bytes: &[u8]) -> Result<(Document, Lenient)> {
 }
 
 fn read_with(input: impl BufRead, limit: usize, lax: &mut Option<Lenient>, cancel: Option<&AtomicBool>, round: bool) -> Result<Document> {
-    let (objects, header, bounds, rounded) = scan(input, limit as u64, lax, cancel, None, round)?;
+    let (objects, header, bounds, rounded) = scan(input, limit as u64, lax, cancel, None, true, round)?;
     Ok(Document { snapshot: assembled(objects, cancel)?, header, bounds, lossy: false, rounded })
 }
 
@@ -730,10 +748,10 @@ impl Selection {
 pub fn read_area<R: BufRead>(open: impl Fn() -> std::io::Result<R>, area: Area, cancel: &AtomicBool) -> Result<Document> {
     let mut selection = Selection::new(area, bad);
     let mut first = |o: &Object| selection.first(o);
-    let (mut objects, header, _, mut rounded) = scan(open()?, u64::MAX - 1, &mut None, Some(cancel), Some(&mut first), true)?;
+    let (mut objects, header, _, mut rounded) = scan(open()?, u64::MAX - 1, &mut None, Some(cancel), Some(&mut first), false, true)?;
     if selection.incomplete() {
         let mut second = |o: &Object| selection.second(o);
-        let (more, _, _, also) = scan(open()?, u64::MAX - 1, &mut None, Some(cancel), Some(&mut second), true)?;
+        let (more, _, _, also) = scan(open()?, u64::MAX - 1, &mut None, Some(cancel), Some(&mut second), false, true)?;
         objects.extend(more);
         rounded += also;
     }
@@ -807,13 +825,15 @@ pub fn whereabouts(input: impl BufRead) -> Result<Option<Whereabouts>> {
 
 type Scanned = (Vec<Object>, BTreeMap<String, String>, Vec<Bounds>, usize);
 
-/// Reads up to `limit` bytes of `input`, keeping the objects `keep` asks for (all without one).
+/// Reads up to `limit` bytes of `input`, keeping the objects `keep` asks for (all without one), and
+/// its bounds with `bounded`.
 fn scan<'a>(
     input: impl BufRead,
     limit: u64,
     lax: &'a mut Option<Lenient>,
     cancel: Option<&AtomicBool>,
     keep: Option<&'a mut (dyn FnMut(&Object) -> Result<bool> + 'a)>,
+    bounded: bool,
     round: bool,
 ) -> Result<Scanned> {
     // One byte past the limit says the input is longer, without reading the rest of it.
@@ -830,6 +850,7 @@ fn scan<'a>(
         objects: vec![],
         names: HashSet::new(),
         keep,
+        bounded,
         header: BTreeMap::new(),
         bounds: vec![],
     };
@@ -929,7 +950,7 @@ pub fn identity(id: ObjectId) -> (&'static str, i64) {
 /// Serialize to memory only. Never opens or replaces a source file.
 pub fn write(doc: &Document) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    write_to(doc, &mut out)?;
+    write_to(doc, &mut out, &AtomicBool::new(false))?;
     Ok(out)
 }
 
@@ -962,13 +983,16 @@ pub fn envelope(doc: &Document) -> Result<usize> {
 }
 
 /// Serialize into `out` an object at a time, up to [`MAX_COPY_BYTES`], as [`write`] does. Compact
-/// output: no indentation.
-pub fn write_to(doc: &Document, out: &mut impl Write) -> Result<()> {
+/// output: no indentation. Setting `cancel` stops it with an error.
+pub fn write_to(doc: &Document, out: &mut impl Write, cancel: &AtomicBool) -> Result<()> {
     if doc.lossy {
         return Err(bad("a lenient read left out or rounded content, so the document is not written"));
     }
     let mut written = 0usize;
     let mut flush = |text: &mut String| -> Result<()> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(bad("cancelled"));
+        }
         written += text.len();
         if written > MAX_COPY_BYTES {
             return Err(bad(format!("output exceeds {} MiB", MAX_COPY_BYTES >> 20)));
@@ -1073,6 +1097,28 @@ pub fn write_object(out: &mut String, obj: &Object, snapshot: bool) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_was_written_is_compared_with_the_document() -> Result<()> {
+        let doc = read(include_bytes!("partial.osm"))?;
+        let go = AtomicBool::new(false);
+        let text = String::from_utf8(write(&doc)?).map_err(bad)?;
+        assert!(matches(text.as_bytes(), &doc, &go)?);
+        let last = text.rfind("<relation").ok_or_else(|| bad("no relation"))?;
+        for other in [
+            text.replacen("upload=\"never\"", "upload=\"false\"", 1),
+            text.replacen("minlat=\"", "minlat=\"0", 1),
+            text.replacen(" lat=\"", " lat=\"1", 1),
+            format!("{}</osm>", &text[..last]),
+            text.replace("</osm>", "<node id=\"999\"/></osm>"),
+        ] {
+            assert!(other != text && !matches(other.as_bytes(), &doc, &go)?, "{other}");
+        }
+        go.store(true, Ordering::Relaxed);
+        assert!(matches(text.as_bytes(), &doc, &go).is_err() && write_to(&doc, &mut Vec::new(), &go).is_err());
+        assert!(read_while(text.as_bytes(), &go).is_err());
+        Ok(())
+    }
 
     #[test]
     fn partial_edit_round_trip() -> Result<()> {
@@ -1210,7 +1256,7 @@ mod tests {
         assert_eq!(read_from(std::io::BufReader::with_capacity(7, body.as_bytes()), &never)?, doc);
         let bytes = write(&doc)?;
         let mut streamed = Vec::new();
-        write_to(&doc, &mut streamed)?;
+        write_to(&doc, &mut streamed, &never)?;
         assert!(bytes == streamed && read(&bytes)? == doc);
         assert!(read_from(body.as_bytes(), &AtomicBool::new(true)).is_err_and(|e| e.to_string().contains("cancelled")));
         Ok(())
