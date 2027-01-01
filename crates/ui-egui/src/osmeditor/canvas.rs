@@ -713,7 +713,7 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
                     } else if let Some(keep) = merge_target {
                         let [node, into] = [n, keep].map(|n| names::full(data, ObjectId::Node(n)));
                         let text = crate::i18n::fmt("Merge {node} into {keep}?", &[("node", &node), ("keep", &into)]);
-                        panel.review = Some((Operation::Merge { source: n, keep }, text));
+                        panel.review = Some(basic::merging(&editor, n, keep, text));
                     } else if let (Some(edge), Some(original)) = (edge, original) {
                         panel.review = Some((
                             Operation::Connect { node: n, original, edge },

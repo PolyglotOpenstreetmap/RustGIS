@@ -161,7 +161,8 @@ fn complete(data: &Snapshot, way: i64) -> Result<(Object, Vec<NodeId>), String> 
 }
 
 /// The members with `keep` in the place of `source`. Where the two are beside each other with the same
-/// role, they are one from then on: a bus doesn't stop there twice.
+/// role, they are one from then on: a bus doesn't stop there twice, and no kind of relation has a use for
+/// the same member twice in a row. [`Editor::relisted`] tells which relations that is about.
 fn redirected(members: &[Member], source: ObjectId, keep: ObjectId) -> Vec<Member> {
     let mut new: Vec<Member> = Vec::with_capacity(members.len());
     let mut last = None;
@@ -179,19 +180,34 @@ fn redirected(members: &[Member], source: ObjectId, keep: ObjectId) -> Vec<Membe
     new
 }
 
+/// What merging two nodes does to the relations that have both.
+#[derive(Debug, Default, PartialEq)]
+pub struct Relisted {
+    /// Those where two members become one.
+    pub joined: Vec<ObjectId>,
+    /// Those that have the node more often than they have either now, as the two aren't beside each other or
+    /// have different roles.
+    pub again: Vec<ObjectId>,
+}
+
 impl Editor {
-    /// The relations that have `keep` more often after the node `source` is merged into it than they have
-    /// either now, as the two aren't beside each other or have different roles.
-    pub fn listed_again(&self, source: NodeId, keep: NodeId) -> Vec<ObjectId> {
+    pub fn relisted(&self, source: NodeId, keep: NodeId) -> Relisted {
         let (source, keep) = (ObjectId::Node(source), ObjectId::Node(keep));
         let data = &self.document.snapshot;
         let parents: BTreeSet<ObjectId> = data.parents(source).map(|p| p.parent).filter(|p| active(data, *p)).collect();
-        let more = |id: &ObjectId| {
-            let Some(Element::Relation { members, .. }) = data.get(*id).map(|o| &o.element) else { return false };
+        let mut result = Relisted::default();
+        for id in parents {
+            let Some(Element::Relation { members, .. }) = data.get(id).map(|o| &o.element) else { continue };
+            let new = redirected(members, source, keep);
+            if new.len() < members.len() {
+                result.joined.push(id);
+            }
             let count = |members: &[Member], target| members.iter().filter(|m| m.target == target).count();
-            count(&redirected(members, source, keep), keep) > count(members, keep).max(count(members, source))
-        };
-        parents.into_iter().filter(more).collect()
+            if count(&new, keep) > count(members, keep).max(count(members, source)) {
+                result.again.push(id);
+            }
+        }
+        result
     }
 
     /// Returns the object to select after a successful operation.
@@ -717,7 +733,8 @@ mod tests {
         ];
         let mut e = Editor::new(read(text.concat().as_bytes()).map_err(|e| e.to_string())?)?;
         let (source, keep) = (NodeId(2), NodeId(1));
-        assert_eq!(e.listed_again(source, keep), [ObjectId::Relation(2), ObjectId::Relation(3)]);
+        let relations = |ids: [i64; 2]| ids.map(ObjectId::Relation).to_vec();
+        assert_eq!(e.relisted(source, keep), Relisted { joined: relations([1, 5]), again: relations([2, 3]) });
         let before = write(e.document()).map_err(|e| e.to_string())?;
         e.geometry(Operation::Merge { source, keep })?;
         let told = |id| match e.document().snapshot.get(ObjectId::Relation(id)).map(|o| &o.element) {

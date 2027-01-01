@@ -705,7 +705,9 @@ position at both ends. `"stopAreas": true` adds checks 14 to 17, on stop areas a
 none; it looks at the whole file, so leave out `"routes"` with it. `"leisure": true` adds check 30, on gaps in bicycle, foot
 and horse routes. Routes that aren't wholly in the file are not checked, nor are public transport
 routes without `public_transport:version=2`, those on demand (`bus=on_demand`) and ferry, funicular,
-aerialway and minibus routes: the answer lists them and a notice says so.
+aerialway and minibus routes, nor a broken route that has its stops and ways thousands of times
+(`tooLarge`): the answer lists them and a notice says so. `notCompared` has the routes that couldn't be
+read when looking for a way to close a gap in another.
 
 ## NASA
 

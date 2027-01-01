@@ -22,7 +22,7 @@ pub use leg::{Edge, Legs, Unresolved, legs};
 pub use line::{Line, LineIssue, Lines, Variant, line, lines, masters};
 pub use near::{Spot, along};
 pub use path::{Hop, Limits, NoPath, Path, path};
-pub use placement::{Place, Placed, Why, places, roads_near};
+pub use placement::{Place, Placed, Why, places, places_within, roads_near};
 pub use trip::{Shape, Trip, trip};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

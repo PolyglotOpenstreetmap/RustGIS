@@ -84,7 +84,7 @@ pub fn places(data: &Snapshot, route: i64) -> Result<Vec<Placed>, RouteError> {
 }
 
 /// [`places`], refused past `limit` of them.
-fn places_within(data: &Snapshot, route: i64, limit: usize) -> Result<Vec<Placed>, RouteError> {
+pub fn places_within(data: &Snapshot, route: i64, limit: usize) -> Result<Vec<Placed>, RouteError> {
     let stops = route_stops(data, route)?;
     let mut slots: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
     for member in &stops.other {

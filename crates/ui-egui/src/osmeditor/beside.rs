@@ -2,6 +2,7 @@
 use super::relation::paint_join;
 use super::*;
 use egui::Color32;
+use rustgis_engine::data::osm::pt::RouteError;
 use rustgis_osm_editor::edit::members::Join;
 use rustgis_transit::beside::{self, Added, Beside, Problem, Row};
 use std::collections::BTreeSet;
@@ -20,7 +21,10 @@ impl Panel {
         if self.relation.beside.as_ref().is_none_or(|(own, _)| *own != route) {
             self.relation.beside = Some((route, beside::beside(data, route)));
         }
-        if !matches!(self.relation.beside, Some((_, Some(_)))) {
+        if let Some((_, Err(why))) = self.relation.beside {
+            if why == RouteError::TooLarge {
+                ui.weak(crate::i18n::t(beside::refusal(why)));
+            }
             return false;
         }
         let mut edit = false;
@@ -40,7 +44,7 @@ impl Panel {
     /// The columns, and the edits a button in them asks for.
     pub(super) fn columns(&mut self, ui: &mut egui::Ui, data: &Snapshot, route: i64, members: &[Member], docked: bool) -> Vec<Edit> {
         // Out of the panel, so that rows can be chosen while it is read.
-        let Some((own, Some(found))) = self.relation.beside.take() else { return vec![] };
+        let Some((own, Ok(found))) = self.relation.beside.take() else { return vec![] };
         self.slot = self.slot.clamp(1, members.len() + 1);
         self.relation.follow(self.slot, members.len());
         let asked = buttons(ui, &found, &self.relation.rows);
@@ -71,7 +75,7 @@ impl Panel {
                 });
             }
         });
-        self.relation.beside = Some((own, Some(found)));
+        self.relation.beside = Some((own, Ok(found)));
         match asked {
             Some(Ask::Go(slot)) => {
                 self.relation.choose(slot, &mut self.slot, egui::Modifiers::NONE);
@@ -129,6 +133,9 @@ impl Panel {
         }
         if !added.without.is_empty() {
             text.push(crate::i18n::fmt("Stops without a suitable way within 30 m: {n}", &[("n", &added.without.len().to_string())]));
+        }
+        if added.unread > 0 {
+            text.push(crate::i18n::fmt("Other routes here that are too large to look at: {n}", &[("n", &added.unread.to_string())]));
         }
         self.message = names::line(&text.iter().map(String::as_str).collect::<Vec<_>>());
     }

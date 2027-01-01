@@ -1,6 +1,7 @@
 //! `osm.checkRoutes`: the public transport routes of an OSM file, checked without changing it.
 
 use rustgis_engine::analysis::{control::Control, run_under};
+use rustgis_engine::data::loss::LossCode;
 use rustgis_engine::{Project, Session};
 use serde_json::{Value, json};
 
@@ -46,7 +47,10 @@ impl File {
         let mark = s.notice_mark();
         let answer = s.run("osm.checkRoutes", &more).map_err(|e| e.to_string())?;
         assert!(s.map().layers.is_empty(), "nothing is added to the map");
-        let said = s.notices_since(mark).iter().filter(|n| n.loss().is_some()).map(|n| n.text.clone()).collect();
+        let losses = s.notices_since(mark).iter().filter_map(|n| Some((n.loss()?, n.text.clone()))).collect::<Vec<_>>();
+        let left_out = |text: &str| text.contains("were not checked") || text.contains("could not be read");
+        assert!(losses.iter().all(|(code, text)| !left_out(text) || *code == LossCode::DroppedFeature), "{losses:?}");
+        let said = losses.into_iter().map(|(_, text)| text).collect();
         Ok((answer, said))
     }
 }
@@ -102,6 +106,12 @@ fn what_is_left_out_is_told() {
         assert_eq!((&answer["checked"], &answer["notSupported"], said.len()), (&json!(0), &json!([9]), 1), "{said:?}");
         assert!(said[0].contains("no checks for a ferry"), "{said:?}");
     }
+    // 10 lacks two ways, and 9 can't tell which.
+    let large = [["11"].repeat(150), ["1"].repeat(150)].concat().join(" ");
+    let large = File::new("large.osm", &town(&[&large, "11 15 1 4 5"]));
+    let (answer, said) = large.check(json!({"ends": false})).unwrap();
+    assert_eq!((&answer["checked"], &answer["tooLarge"], &answer["notCompared"]), (&json!(1), &json!([9]), &json!([9])));
+    assert!(said.len() == 2 && said[0].contains("too many times") && said[1].contains("close a gap"), "{said:?}");
     // The counts have what the list leaves out.
     let (answer, said) = file.check(json!({"ends": false, "limit": 0})).unwrap();
     assert_eq!((&answer["findings"], &answer["counts"], &answer["truncated"]), (&json!([]), &json!({"4": 1}), &json!(true)));

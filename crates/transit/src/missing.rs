@@ -96,7 +96,7 @@ impl Route<'_> {
                 if !go() {
                     return None;
                 }
-                left += crate::beside::read(self.data, id).filter(|r| !r.mode.rail()).map_or(0, |r| r.on_the_left());
+                left += crate::beside::read(self.data, id).ok().filter(|r| !r.mode.rail()).map_or(0, |r| r.on_the_left());
                 if left.abs() >= 2 * SURE {
                     break;
                 }

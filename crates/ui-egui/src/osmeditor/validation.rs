@@ -32,6 +32,11 @@ impl State {
         let Some(report) = &mut self.routes else { return };
         report.findings.retain(|f| !matches!(f.about, ObjectId::Relation(id) if routes.contains(&id)));
         report.findings.extend(new.findings);
+        // A route that was corrected had findings, so it was checked. By now it can be left out or deleted.
+        report.checked = report.checked.saturating_sub(routes.len()) + new.checked;
+        report.not_compared.extend(new.not_compared);
+        report.not_compared.sort_unstable();
+        report.not_compared.dedup();
         for (old, new) in [
             (&mut report.incomplete, new.incomplete),
             (&mut report.other_version, new.other_version),
@@ -39,10 +44,7 @@ impl State {
             (&mut report.unsupported, new.unsupported),
             (&mut report.too_large, new.too_large),
         ] {
-            // A route that is left out now was checked before, or the other way round.
-            let before = old.len();
             old.retain(|r| !routes.contains(r));
-            report.checked = (report.checked + before - old.len()).saturating_sub(new.len());
             old.extend(new);
         }
         grouped(report);
@@ -273,7 +275,8 @@ fn route_rows(ui: &mut egui::Ui, data: &Snapshot, report: &transit::Report, sele
         (tl!("Not checked, as it isn't tagged public_transport:version=2"), &report.other_version),
         (tl!("Not checked, as it runs on demand"), &report.on_demand),
         (tl!("Not checked, as there are no checks for this kind of route"), &report.unsupported),
-        (tl!("Not checked, as there isn't enough memory for it"), &report.too_large),
+        (tl!("Not checked, as it has its stops and ways too many times"), &report.too_large),
+        (tl!("Not looked at to close a gap in another route, as it can't be read"), &report.not_compared),
         (tl!("Not checked, as not all of the stop area is loaded"), &report.incomplete_areas),
     ];
     for (text, routes) in left.into_iter().filter(|(_, routes)| !routes.is_empty()) {
@@ -346,12 +349,13 @@ mod tests {
         let report = |checked, too_large| transit::Report { checked, too_large, ..Default::default() };
         let mut state = State { routes: Some(report(3, vec![])), ..Default::default() };
         let routes = BTreeSet::from([7]);
-        state.routes_checked(&routes, report(0, vec![7]));
-        assert_eq!(state.routes, Some(report(2, vec![7])));
-        state.routes_checked(&routes, report(0, vec![7]));
-        assert_eq!(state.routes, Some(report(2, vec![7])));
         state.routes_checked(&routes, report(1, vec![]));
         assert_eq!(state.routes, Some(report(3, vec![])));
+        state.routes_checked(&routes, report(0, vec![7]));
+        assert_eq!(state.routes, Some(report(2, vec![7])));
+        // Deleted since: it is in no list.
+        state.routes_checked(&BTreeSet::from([8]), report(0, vec![]));
+        assert_eq!(state.routes, Some(report(1, vec![7])));
     }
 
     /// The panel after "Check copy".
