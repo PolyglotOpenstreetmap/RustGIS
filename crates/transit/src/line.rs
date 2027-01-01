@@ -446,7 +446,7 @@ pub fn opposite(data: &Snapshot, id: i64, go: Go) -> Result<Plan, String> {
     let mut plan = Plan::default();
     let taken: BTreeSet<ObjectId> = stops.iter().map(|m| m.target).collect();
     let names = by_name(data, go)?;
-    let path = crate::beside::read(data, id);
+    let path = crate::beside::read(data, id).ok();
     let is_left = |id| path.as_ref().and_then(|path| path.is_left(id));
     let (mut new, mut missing, mut kept, mut unsure, mut used) = (vec![], 0, 0, 0, BTreeSet::new());
     // A stop the route passes twice has the same one across the road both times.

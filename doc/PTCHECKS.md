@@ -10,13 +10,19 @@ and changes nothing.
 
 ## Which routes
 
-A `type=route` relation with a public transport mode and `public_transport:version=2`. Three
-kinds are left out and listed in the report, never passed over in silence:
+A `type=route` relation with a public transport mode and `public_transport:version=2`. These
+are left out and listed in the report, never passed over in silence:
 
 - **incomplete**: a member isn't loaded, or a way lacks a node or a node its position. A check would call
   what isn't loaded an error.
 - **other version**: a public transport route without `public_transport:version=2`.
 - **on demand**: `bus=on_demand`, which has no fixed way.
+- **not supported**: a ferry, funicular, aerialway or minibus route.
+- **too large**: a route that passes its stops more than 16384 times, all of them together. No real one does,
+  and comparing them would take the memory and the time of a much larger file.
+
+A route that is too large, or can't be read, is also listed when it could have told how to close a gap in
+another route.
 
 ## Findings
 

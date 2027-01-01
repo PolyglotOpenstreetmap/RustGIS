@@ -16,7 +16,7 @@ pub(super) struct Selection {
     /// last edit.
     pub(super) among: Option<(i64, Vec<Member>)>,
     /// The route in two columns, until the next edit.
-    pub(super) beside: Option<(i64, Option<rustgis_transit::beside::Beside>)>,
+    pub(super) beside: Option<(i64, Result<rustgis_transit::beside::Beside, rustgis_engine::data::osm::pt::RouteError>)>,
     /// Where the member ways touch, until the next edit.
     joins: Option<(i64, Vec<Join>)>,
     /// The relation to add the selected object to.
@@ -266,7 +266,8 @@ impl Panel {
                 }
                 for (up, title) in [(true, tl!("Move up")), (false, tl!("Move down"))] {
                     // A way doesn't go among the stops, where it can't be seen.
-                    let stays = !columns || self.relation.beside.as_ref().and_then(|b| b.1.as_ref()).is_none_or(|b| b.can_move(&rows, up));
+                    let stays =
+                        !columns || self.relation.beside.as_ref().and_then(|b| b.1.as_ref().ok()).is_none_or(|b| b.can_move(&rows, up));
                     let shifted = members::shift(relation, &rows, members.len(), up).filter(|_| stays);
                     if ui.add_enabled(shifted.is_some(), egui::Button::new(title)).clicked()
                         && let Some((edits, moved)) = shifted

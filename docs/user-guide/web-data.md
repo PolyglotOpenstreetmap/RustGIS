@@ -704,8 +704,10 @@ else has `object` instead, with its `type` and `id`. `counts` has the number of 
 position at both ends. `"stopAreas": true` adds checks 14 to 17, on stop areas and the stops that are in
 none; it looks at the whole file, so leave out `"routes"` with it. `"leisure": true` adds check 30, on gaps in bicycle, foot
 and horse routes. Routes that aren't wholly in the file are not checked, nor are public transport
-routes without `public_transport:version=2` and those on demand (`bus=on_demand`): the answer lists
-them and a notice says so.
+routes without `public_transport:version=2`, those on demand (`bus=on_demand`) and ferry, funicular,
+aerialway and minibus routes, nor a broken route that has its stops and ways thousands of times
+(`tooLarge`): the answer lists them and a notice says so. `notCompared` has the routes that couldn't be
+read when looking for a way to close a gap in another.
 
 ## NASA
 

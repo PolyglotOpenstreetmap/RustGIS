@@ -339,7 +339,9 @@ the entire edit in one step. With snapping off, overlapping points retain
 distinct IDs. For a demonstration run [the snapping walkthrough](osm-edge-snap.jsonl).
 
 **Merge into another node** retains the entered target’s position and redirects
-loaded references, including repeated relation members in their original slots.
+loaded references. Relation members stay in their slots, except that two next to
+each other with the same role become one. The review names those relations, and
+the ones that then have the node more often.
 Conflicting tags and ways containing both nodes block the merge. Check the
 reference count before applying. In **Way geometry**, **Disconnect** replaces
 the chosen shared occurrence with an untagged node at the same position.

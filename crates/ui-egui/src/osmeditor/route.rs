@@ -9,6 +9,7 @@ use super::relation::Selection;
 use super::*;
 use crate::i18n::fmt;
 use egui::{Align, Color32, Layout, Rect, UiBuilder, pos2, vec2};
+use rustgis_engine::data::osm::pt::RouteError;
 use rustgis_osm_editor::edit::members;
 use rustgis_transit::beside::{self, Added, Beside, Missing, Problem, Put};
 use rustgis_transit::check::Fix;
@@ -291,20 +292,32 @@ impl Panel {
         let mut state = std::mem::take(&mut self.route_editor);
         let edited = state.found.is_none();
         if edited {
-            state.found = state.route.and_then(|route| beside::beside(data, route));
+            state.found = state.route.and_then(|route| match beside::beside(data, route) {
+                Ok(found) => Some(found),
+                Err(why) => {
+                    if why == RouteError::TooLarge {
+                        self.message = crate::i18n::t(beside::refusal(why)).into();
+                    }
+                    None
+                }
+            });
         }
         let object = state.route.and_then(|route| Some((route, data.get(ObjectId::Relation(route))?)));
         let (Some((route, object)), Some(found)) = (object, state.found.take()) else {
             // Made here, and that was undone.
-            if let Some(from) = state.from.filter(|from| beside::beside(data, *from).is_some()) {
+            if let Some(from) = state.from.filter(|from| beside::beside(data, *from).is_ok()) {
                 self.edit_route(from);
                 ui.ctx().request_repaint();
                 return;
             }
             // Opened by its button, or the route was deleted.
             state = State::default();
-            let own = self.route().filter(|route| beside::beside(data, *route).is_some());
-            ui.label(tl!("Select a public transport route on the map or in a list, then edit it here."));
+            let own = self.route().map(|route| (route, beside::beside(data, route).err()));
+            ui.label(match own {
+                Some((_, Some(why @ RouteError::TooLarge))) => crate::i18n::t(beside::refusal(why)),
+                _ => tl!("Select a public transport route on the map or in a list, then edit it here."),
+            });
+            let own = own.and_then(|(route, why)| why.is_none().then_some(route));
             if ui.add_enabled(own.is_some(), egui::Button::new(tl!("Edit this route"))).clicked()
                 && let Some(route) = own
             {

@@ -396,8 +396,11 @@ impl Panel {
             return;
         }
         self.place_stop(ctx);
-        self.piece_window(ctx);
-        self.stop_window(ctx);
+        // They change the copy, so they wait while another map is in view.
+        if self.active() {
+            self.piece_window(ctx);
+            self.stop_window(ctx);
+        }
         match self.queued.take() {
             Some(Queued::Open(path)) => self.start(ctx, false, move |cancel| files::open(Path::new(&path), cancel)),
             Some(Queued::Locate(path)) => self.start(ctx, false, move |_| files::locate(Path::new(&path))),
@@ -839,7 +842,7 @@ impl Panel {
                         ui.text_edit_singleline(&mut self.other);
                         if ui.button(tl!("Merge into node ID")).clicked() {
                             match self.other.trim().parse() {
-                                Ok(n) => self.review = Some((Operation::Merge { source: *node, keep: NodeId(n) },crate::i18n::fmt("Redirect {count} loaded references to {keep} and retire {node}. Unloaded references cannot be checked.", &[("count", &data.parents(id).count().to_string()), ("keep", &names::full(data, ObjectId::Node(NodeId(n)))), ("node", &names::full(data, id))]))),
+                                Ok(n) => self.review = Some(basic::merging(editor, *node, NodeId(n), crate::i18n::fmt("Redirect {count} loaded references to {keep} and retire {node}. Unloaded references cannot be checked.", &[("count", &data.parents(id).count().to_string()), ("keep", &names::full(data, ObjectId::Node(NodeId(n)))), ("node", &names::full(data, id))]))),
                                 Err(_) => self.message = tl!("Enter a numeric target node ID").into(),
                             }
                         }
@@ -1054,6 +1057,35 @@ mod tests {
             h.step();
         }
         h.step();
+    }
+
+    /// Merging two stops of a route, beside each other or not: it is said before it is applied.
+    #[test]
+    fn a_merge_tells_what_it_does_to_a_route() {
+        use egui_kittest::kittest::Queryable;
+        let member = |n: i64| format!("<member type='node' ref='{n}' role='stop'/>");
+        for (order, joined) in [([1, 3, 2], false), ([1, 2, 3], true)] {
+            let text = format!(
+                "<osm version='0.6'><node id='1' lat='0' lon='0'/><node id='2' lat='0' lon='1'/><node id='3' lat='1' lon='1'/>
+                <relation id='9'>{}<tag k='name' v='Line 7'/></relation></osm>",
+                order.map(member).concat()
+            );
+            let mut p = Panel::default();
+            p.select(&serde_json::json!({"object": "node 1", "text": text})).unwrap();
+            p.review = Some(basic::merging(p.editor.as_ref().unwrap(), NodeId(2), NodeId(1), "Merge?".into()));
+            let mut h =
+                egui_kittest::Harness::builder().with_size(egui::vec2(700., 700.)).build_ui_state(|ui, p: &mut Panel| p.form(ui, None), p);
+            h.run_steps(3);
+            assert_eq!(h.query_by_label_contains("more than once here: Line 7").is_some(), !joined);
+            assert_eq!(h.query_by_label_contains("become one here: Line 7").is_some(), joined);
+        }
+        // More than are named: how many there are is told.
+        let routes: String = (1..=7).map(|id| format!("<relation id='{id}'>{}{}</relation>", member(1), member(2))).collect();
+        let text = format!("<osm version='0.6'><node id='1' lat='0' lon='0'/><node id='2' lat='0' lon='1'/>{routes}</osm>");
+        let mut p = Panel::default();
+        p.select(&serde_json::json!({"object": "node 1", "text": text})).unwrap();
+        let (_, told) = basic::merging(p.editor.as_ref().unwrap(), NodeId(2), NodeId(1), "Merge?".into());
+        assert!(told.contains("become one here") && told.contains("… (7 in all)"), "{told}");
     }
 
     #[test]

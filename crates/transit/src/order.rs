@@ -2,7 +2,7 @@
 use crate::check::{Finding, Level, Options, Recipe, Route, is, live, sources, tag};
 use crate::travel::{Travel, Way, follow};
 use rustgis_data::osm::model::{Element, Member, NodeId, ObjectId};
-use rustgis_data::osm::pt::{Direction, Evidence, Mode, Place, Spot, Why, along, passage, roads_near};
+use rustgis_data::osm::pt::{Direction, Evidence, Mode, Place, RouteError, Spot, Why, along, passage, roads_near};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A stop is passed on every way of the route this close to it, besides those it is placed on: the
@@ -153,19 +153,26 @@ impl<'a> Route<'a> {
             || !roads_near(self.data, ground(visit.evidence), self.mode, metres / 2.).iter().any(|p| p.metres < metres / 2.)
     }
 
-    /// For each visit the ways of the route it can be served from.
-    pub(crate) fn beside(&self) -> Vec<Vec<(i64, Spot)>> {
-        let ways: BTreeSet<i64> = self.travel.ways.iter().map(|w| w.id).collect();
+    /// For each visit the ways of the route it can be served from. Refused when the route passes
+    /// more than `limit` stops on them.
+    pub(crate) fn beside(&self, limit: usize) -> Result<Vec<Vec<(i64, Spot)>>, RouteError> {
+        let mut ways: BTreeMap<i64, usize> = BTreeMap::new();
+        for way in &self.travel.ways {
+            *ways.entry(way.id).or_default() += 1;
+        }
+        let mut left = limit;
         (self.stops.visits.iter().zip(&self.places))
             .map(|(visit, placed)| {
                 let mut found: BTreeMap<i64, Spot> = BTreeMap::new();
                 if !placed.places.is_empty() {
                     let target = ground(visit.evidence);
                     let near = roads_near(self.data, target, self.mode, PASSED);
-                    found.extend(near.iter().filter(|p| ways.contains(&p.way)).map(|p| (p.way, p.spot)));
+                    found.extend(near.iter().filter(|p| ways.contains_key(&p.way)).map(|p| (p.way, p.spot)));
                 }
                 found.extend(placed.places.iter().map(|p| (p.way, p.spot)));
-                found.into_iter().collect()
+                let passes = found.keys().filter_map(|way| ways.get(way)).sum();
+                left = left.checked_sub(passes).ok_or(RouteError::TooLarge)?;
+                Ok(found.into_iter().collect())
             })
             .collect()
     }
@@ -212,14 +219,14 @@ impl<'a> Route<'a> {
     /// Sorts the ways on request: all, or those after the member `below`.
     pub(crate) fn sort_ways(&self, below: Option<usize>) -> Option<crate::check::Fix> {
         let from = below.map_or(0, |slot| self.travel.ways.iter().take_while(|w| w.slot <= slot).count());
-        let (left, members) = self.sorted(from, &self.beside())?;
+        let (left, members) = self.sorted(from, &self.near)?;
         self.members_fix("Sorts the ways of the route", members, left == 0)
     }
 
     /// Sorts the stops on request. `None` when they are in order, or when that isn't known.
     pub(crate) fn sort_stops(&self) -> Option<crate::check::Fix> {
         let mut found = vec![];
-        self.stop_order(&self.passes(&self.travel, &self.beside())?, &mut found);
+        self.stop_order(&self.passes(&self.travel, &self.near)?, &mut found);
         found.into_iter().find_map(|f| f.fix)
     }
 
@@ -227,9 +234,8 @@ impl<'a> Route<'a> {
         let ways = &self.travel.ways;
         let gaps = self.travel.gaps.len();
         let tagged = is(self.object, "fixme:relation", "order members");
-        let beside = self.beside();
         let slots: Vec<usize> = ways.iter().map(|w| w.slot).collect();
-        let sorted = self.sorted(0, &beside);
+        let sorted = self.sorted(0, &self.near);
         let left = sorted.as_ref().map(|(left, _)| *left);
         let fix = sorted.and_then(|(left, members)| self.members_fix("Sorts the ways of the route", members, left == 0));
         if tagged {
@@ -257,7 +263,7 @@ impl<'a> Route<'a> {
             self.gaps(go, out);
         }
         if gaps == 0
-            && let Some(passes) = self.passes(&self.travel, &beside)
+            && let Some(passes) = self.passes(&self.travel, &self.near)
         {
             self.stop_order(&passes, out);
         }
@@ -415,20 +421,29 @@ impl<'a> Route<'a> {
         let (mut stops, mut platforms) = (vec![], vec![]);
         for (v, visit) in self.stops.visits.iter().enumerate() {
             match visit.evidence {
-                Evidence::Stop(s) => stops.push((v, s.member.target)),
-                Evidence::Platform(s) => platforms.push((v, s.member.target)),
+                Evidence::Stop(s) => stops.push((v, areas(s.member.target), name(s.member.target))),
+                Evidence::Platform(s) => platforms.push((v, areas(s.member.target), name(s.member.target))),
                 Evidence::Pair { .. } => {}
             }
         }
-        let same = |(v, stop): &(usize, ObjectId), (w, platform): &(usize, ObjectId)| {
-            let near = passes.get(*v).into_iter().flatten().any(|a| passes.get(*w).into_iter().flatten().any(|b| (a - b).abs() <= 50.));
-            near && (!areas(*stop).is_disjoint(&areas(*platform)) || name(*stop).is_some() && name(*stop) == name(*platform))
+        type Half<'a> = (usize, BTreeSet<ObjectId>, Option<&'a str>);
+        let same = |(v, stop_areas, stop): &Half<'_>, (w, platform_areas, platform): &Half<'_>| {
+            let near = || passes.get(*v).into_iter().flatten().any(|a| passes.get(*w).into_iter().flatten().any(|b| (a - b).abs() <= 50.));
+            (!stop_areas.is_disjoint(platform_areas) || stop.is_some() && stop == platform) && near()
         };
-        let pairs: Vec<(usize, usize)> =
-            stops.iter().flat_map(|s| platforms.iter().filter(move |p| same(s, p)).map(move |p| (s.0, p.0))).collect();
+        // For each stop how many platforms go with it, and the last of them; for each platform how many stops.
+        let mut pairs: Vec<(usize, usize, usize)> = vec![];
+        let mut taken: BTreeMap<usize, usize> = BTreeMap::new();
+        for stop in &stops {
+            let mut pair = (stop.0, 0, 0);
+            for platform in platforms.iter().filter(|p| same(stop, p)) {
+                pair = (stop.0, platform.0, pair.2 + 1);
+                *taken.entry(platform.0).or_default() += 1;
+            }
+            pairs.push(pair);
+        }
         // Only where neither could belong to another.
-        let alone = |pair: &&(usize, usize)| pairs.iter().filter(|q| q.0 == pair.0 || q.1 == pair.1).count() == 1;
-        pairs.iter().filter(alone).copied().collect()
+        pairs.iter().filter(|(_, p, count)| *count == 1 && taken.get(p) == Some(&1)).map(|(s, p, _)| (*s, *p)).collect()
     }
 
     pub(crate) fn ends(&self, options: Options, out: &mut Vec<Finding>) {

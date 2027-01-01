@@ -32,10 +32,16 @@ impl State {
         let Some(report) = &mut self.routes else { return };
         report.findings.retain(|f| !matches!(f.about, ObjectId::Relation(id) if routes.contains(&id)));
         report.findings.extend(new.findings);
+        // A route that was corrected had findings, so it was checked. By now it can be left out or deleted.
+        report.checked = report.checked.saturating_sub(routes.len()) + new.checked;
+        report.not_compared.retain(|(route, _)| !routes.contains(route));
+        report.not_compared.extend(new.not_compared);
         for (old, new) in [
             (&mut report.incomplete, new.incomplete),
             (&mut report.other_version, new.other_version),
             (&mut report.on_demand, new.on_demand),
+            (&mut report.unsupported, new.unsupported),
+            (&mut report.too_large, new.too_large),
         ] {
             old.retain(|r| !routes.contains(r));
             old.extend(new);
@@ -190,7 +196,11 @@ fn header(title: egui::RichText) -> egui::CollapsingHeader<'static> {
 /// The findings about public transport routes, by test, and the routes that weren't checked.
 fn route_rows(ui: &mut egui::Ui, data: &Snapshot, report: &transit::Report, selected: Option<ObjectId>) -> Option<Ask> {
     let mut asked = None;
-    let left_out = report.incomplete.len() + report.other_version.len() + report.on_demand.len() + report.incomplete_areas.len();
+    let left_out =
+        [&report.incomplete, &report.other_version, &report.on_demand, &report.unsupported, &report.too_large, &report.incomplete_areas]
+            .into_iter()
+            .map(Vec::len)
+            .sum::<usize>();
     if report.checked + report.leisure + report.areas + left_out == 0 && report.findings.is_empty() {
         return None;
     }
@@ -259,10 +269,14 @@ fn route_rows(ui: &mut egui::Ui, data: &Snapshot, report: &transit::Report, sele
         });
     }
     // Left out isn't the same as good.
+    let unread = report.unread();
     let left = [
         (tl!("Not checked, as not all of the route is loaded"), &report.incomplete),
         (tl!("Not checked, as it isn't tagged public_transport:version=2"), &report.other_version),
         (tl!("Not checked, as it runs on demand"), &report.on_demand),
+        (tl!("Not checked, as there are no checks for this kind of route"), &report.unsupported),
+        (tl!("Not checked, as it has its stops and ways too many times"), &report.too_large),
+        (tl!("Not looked at to close a gap in another route, as it can't be read"), &unread),
         (tl!("Not checked, as not all of the stop area is loaded"), &report.incomplete_areas),
     ];
     for (text, routes) in left.into_iter().filter(|(_, routes)| !routes.is_empty()) {
@@ -328,6 +342,33 @@ mod tests {
             h.step();
         }
         h.run_steps(3);
+    }
+
+    #[test]
+    fn a_route_left_out_after_a_correction_is_no_longer_counted() {
+        let report = |checked, too_large| transit::Report { checked, too_large, ..Default::default() };
+        let mut state = State { routes: Some(report(3, vec![])), ..Default::default() };
+        let routes = BTreeSet::from([7]);
+        state.routes_checked(&routes, report(1, vec![]));
+        assert_eq!(state.routes, Some(report(3, vec![])));
+        state.routes_checked(&routes, report(0, vec![7]));
+        assert_eq!(state.routes, Some(report(2, vec![7])));
+        // Deleted since: it is in no list.
+        state.routes_checked(&BTreeSet::from([8]), report(0, vec![]));
+        assert_eq!(state.routes, Some(report(1, vec![7])));
+    }
+
+    #[test]
+    fn a_route_is_named_as_not_compared_while_a_gap_needs_it() {
+        let report = |not_compared| transit::Report { not_compared, ..Default::default() };
+        let mut state = State { routes: Some(report(vec![(7, 10), (8, 10)])), ..Default::default() };
+        let unread = |state: &State| state.routes.as_ref().unwrap().unread();
+        state.routes_checked(&BTreeSet::from([7]), report(vec![]));
+        assert_eq!(unread(&state), [10], "8 still has its gap");
+        state.routes_checked(&BTreeSet::from([8]), report(vec![(8, 11)]));
+        assert_eq!(unread(&state), [11]);
+        state.routes_checked(&BTreeSet::from([8]), report(vec![]));
+        assert!(unread(&state).is_empty());
     }
 
     /// The panel after "Check copy".

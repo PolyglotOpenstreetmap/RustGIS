@@ -81,6 +81,26 @@ pub(super) fn too_many() -> String {
     tl!("Select at most 2000 objects.").into()
 }
 
+/// The review of a merge: `text`, and what it does to the relations with both nodes. Looked up once.
+pub(super) fn merging(editor: &Editor, source: NodeId, keep: NodeId, mut text: String) -> (Operation, String) {
+    let data = &editor.document().snapshot;
+    let relisted = editor.relisted(source, keep);
+    for (relations, about) in [
+        (relisted.joined, "Both nodes are next to each other as members, and become one here: {relations}."),
+        (relisted.again, "The node is then a member more than once here: {relations}. Look whether that is right."),
+    ] {
+        if !relations.is_empty() {
+            let mut names = relations.iter().take(5).map(|id| names::short(data, *id)).collect::<Vec<_>>().join(", ");
+            if relations.len() > 5 {
+                names = crate::i18n::fmt("{names} … ({n} in all)", &[("names", &names), ("n", &relations.len().to_string())]);
+            }
+            text.push('\n');
+            text += &crate::i18n::fmt(about, &[("relations", &names)]);
+        }
+    }
+    (Operation::Merge { source, keep }, text)
+}
+
 impl Panel {
     /// Whether a question or running work holds the map's gestures back.
     pub(super) fn held(&self) -> bool {
@@ -266,8 +286,10 @@ impl Panel {
                     && let [keep, source] = nodes.as_slice()
                     && ways.is_empty()
                 {
-                    self.review = Some((
-                        Operation::Merge { keep: *keep, source: *source },
+                    self.review = Some(merging(
+                        editor,
+                        *source,
+                        *keep,
                         crate::i18n::fmt(
                             "Merge {node} into {keep} and redirect loaded references?",
                             &[("node", &names::full(data, ObjectId::Node(*source))), ("keep", &names::full(data, ObjectId::Node(*keep)))],

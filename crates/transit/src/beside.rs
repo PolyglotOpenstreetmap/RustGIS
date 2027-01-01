@@ -5,9 +5,9 @@
 //! `UnplacedStopWays`; see doc/PT-ORIGIN.md.
 use crate::check::{Fix, Route, complete, is_platform, live, sources, stop_tags, tag};
 use crate::order::{ground, in_order};
-use crate::travel::{Drive, Way, travel};
+use crate::travel::{Drive, Way};
 use rustgis_data::osm::model::{Element, Member, NodeId, ObjectId, Snapshot};
-use rustgis_data::osm::pt::{Direction, Mode, Place, places, roads_near, route_stops};
+use rustgis_data::osm::pt::{Direction, Mode, Place, RouteError, roads_near};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
@@ -65,15 +65,23 @@ pub struct Added {
     pub guesses: usize,
     /// Stops without a suitable way near them, by visit.
     pub without: Vec<usize>,
+    /// How many other routes at the stops are too large to look at.
+    pub unread: usize,
 }
 
-pub(crate) fn read(data: &Snapshot, id: i64) -> Option<Route<'_>> {
-    let object = live(data, ObjectId::Relation(id))?;
-    let Element::Relation { members, .. } = &object.element else { return None };
-    let mode = tag(object, "route").and_then(Mode::of_route).filter(|m| m.public_transport())?;
-    let (stops, places) = (route_stops(data, id).ok()?, places(data, id).ok()?);
-    let travel = travel(data, &stops, mode);
-    Some(Route { data, id, object, members, mode, stops, places, travel })
+pub(crate) fn read(data: &Snapshot, id: i64) -> Result<Route<'_>, RouteError> {
+    let object = live(data, ObjectId::Relation(id)).ok_or(RouteError::Missing)?;
+    let Element::Relation { members, .. } = &object.element else { return Err(RouteError::NotRoute) };
+    let mode = tag(object, "route").and_then(Mode::of_route).filter(|m| m.public_transport()).ok_or(RouteError::NotRoute)?;
+    Route::read(data, id, object, members, mode)
+}
+
+/// Why a route can't be laid out or worked on, to be translated.
+pub fn refusal(why: RouteError) -> &'static str {
+    match why {
+        RouteError::TooLarge => "This route has its stops and ways too many times to look at them beside each other",
+        _ => "Choose a public transport route",
+    }
 }
 
 /// How far through the way a spot is, 0 where the route enters it.
@@ -87,16 +95,16 @@ pub(crate) fn through(way: &Way<'_>, drive: Option<Drive>, place: &Place) -> f64
     (if on < 0. { on + last } else { on }) / last
 }
 
-/// Lays out a public transport route. `None` for any other object.
-pub fn beside(data: &Snapshot, route: i64) -> Option<Beside> {
+/// Lays out a public transport route. Refused for any other object, and for one that is too large.
+pub fn beside(data: &Snapshot, route: i64) -> Result<Beside, RouteError> {
     read(data, route).map(|r| r.beside_ways())
 }
 
 /// Finds ways for the stops without one: those of `selected`, by member, or all when none of them is.
 /// It reads the other routes at these stops, and asks `go` before each whether to carry on. `None`
-/// when it said no, and for an object that isn't a public transport route.
+/// when it said no, and for a route that [`beside`] refuses.
 pub fn add_ways(data: &Snapshot, route: i64, selected: &BTreeSet<usize>, go: &dyn Fn() -> bool) -> Option<Added> {
-    read(data, route)?.ways_to_add(selected, go)
+    read(data, route).ok()?.ways_to_add(selected, go)
 }
 
 pub use crate::missing::Missing;
@@ -106,13 +114,13 @@ pub use crate::missing::Missing;
 /// a stop follow from the others.
 pub fn missing_stops(data: &Snapshot, route: i64, reach: f64, go: &dyn Fn() -> bool) -> Result<Missing, String> {
     crate::line::route(data, route)?;
-    read(data, route).ok_or("Choose a public transport route")?.missing(reach, go).ok_or_else(|| "Cancelled".into())
+    read(data, route).map_err(refusal)?.missing(reach, go).ok_or_else(|| "Cancelled".into())
 }
 
 /// Reverses the chosen members, or all when fewer than two are chosen: the ways and the stops each
 /// among themselves.
 pub fn reverse(data: &Snapshot, route: i64, chosen: &BTreeSet<usize>) -> Option<Fix> {
-    let route = read(data, route)?;
+    let route = read(data, route).ok()?;
     let members = route.beside_ways().reversed(route.members, chosen);
     (members != route.members).then(|| route.members_fix("Reverses the ways and the stops", members, false)).flatten()
 }
@@ -120,12 +128,12 @@ pub fn reverse(data: &Snapshot, route: i64, chosen: &BTreeSet<usize>) -> Option<
 /// Sorts the ways so that fewer gaps are left: all, or those after the member `below`. The stops stay.
 /// `None` when that doesn't help.
 pub fn sort_ways(data: &Snapshot, route: i64, below: Option<usize>) -> Option<Fix> {
-    read(data, route)?.sort_ways(below)
+    read(data, route).ok()?.sort_ways(below)
 }
 
 /// Puts the stops in the order in which the route passes them. `None` when they are, or when it isn't known.
 pub fn sort_stops(data: &Snapshot, route: i64) -> Option<Fix> {
-    read(data, route)?.sort_stops()
+    read(data, route).ok()?.sort_stops()
 }
 
 /// Where new members go in their own column.
@@ -142,7 +150,7 @@ pub enum Put {
 /// Adds objects to the route, the ways among the ways and the stops among the stops, with the rows
 /// they get. `None` when none of them can be a member.
 pub fn insert(data: &Snapshot, route: i64, objects: &[ObjectId], put: Put, chosen: &BTreeSet<usize>) -> Option<(Fix, BTreeSet<usize>)> {
-    let route = read(data, route)?;
+    let route = read(data, route).ok()?;
     let found = route.beside_ways();
     let (mut ways, mut stops) = (vec![], vec![]);
     for object in objects.iter().filter(|id| **id != route.object.id()).filter_map(|id| live(data, *id)) {
@@ -227,7 +235,7 @@ impl Route<'_> {
 
         let spots = self.spots();
         // Which way a stop is at when its place in the order is wrong is still known.
-        let late: BTreeSet<usize> = (self.passes(&self.travel, &self.beside()))
+        let late: BTreeSet<usize> = (self.passes(&self.travel, &self.near))
             .map(|passes| {
                 let kept = in_order(&passes, crate::order::SLACK);
                 kept.iter().zip(&passes).enumerate().filter(|(_, (k, p))| k.is_none() && !p.is_empty()).map(|(v, _)| v).collect()
@@ -363,16 +371,21 @@ impl Route<'_> {
         // Each of the other routes once, as most stop at several of these.
         let at: Vec<(usize, ObjectId)> = wanted.iter().filter_map(|v| self.stops.visits.get(*v)).flat_map(sources).collect();
         let mut others: BTreeMap<i64, Other<'_>> = BTreeMap::new();
+        let mut unread = 0;
         for id in self.others_at(&at) {
             if !go() {
                 return None;
             }
-            if let Some(other) = read(self.data, id).filter(|o| o.mode == self.mode) {
-                let spots = other.spots();
-                others.insert(id, (other, spots));
+            match read(self.data, id) {
+                Ok(other) if other.mode == self.mode => {
+                    let spots = other.spots();
+                    others.insert(id, (other, spots));
+                }
+                Err(RouteError::TooLarge) => unread += 1,
+                _ => {}
             }
         }
-        let mut added = Added { fix: None, ways: vec![], guesses: 0, without: vec![] };
+        let mut added = Added { fix: None, ways: vec![], guesses: 0, without: vec![], unread };
         let (mut before, mut after) = (BTreeMap::<usize, Vec<i64>>::new(), BTreeMap::<usize, Vec<i64>>::new());
         let mut at_end = vec![];
         for visit in wanted {
@@ -575,6 +588,7 @@ impl Beside {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::check::{Options, check};
     use rustgis_data::osm::xml;
     use rustgis_osm_editor::edit::Editor;
 
@@ -622,7 +636,7 @@ mod tests {
     /// The rows as `way:stop`, with `!` for a stop without a way, `?` for one that isn't known and `~`
     /// for one out of order.
     fn rows(doc: &xml::Document) -> Result<(String, Beside), String> {
-        let found = beside(&doc.snapshot, 9).ok_or("no route")?;
+        let found = beside(&doc.snapshot, 9).map_err(refusal)?;
         let names = names(&members(&doc.snapshot));
         let name = |slot: Option<usize>| slot.and_then(|s| names.get(s)).cloned().unwrap_or_default();
         let row = |r: &Row| {
@@ -677,7 +691,41 @@ mod tests {
         let (text, found) = rows(&street("11 16 15 1 2 99 4 5", "")?)?;
         assert_eq!(text, "1:11 :16? 2: 99: 4: 5:15");
         assert!(found.gaps.is_empty() && !found.complete && !found.whole());
-        assert!(beside(&street("11 1", "")?.snapshot, 8).is_none());
+        assert_eq!(beside(&street("11 1", "")?.snapshot, 8), Err(RouteError::Missing));
+        Ok(())
+    }
+
+    /// A small file with a route that would take a lot of memory and time, on its own and beside another.
+    #[test]
+    fn a_route_that_is_too_large_is_told() -> Result<(), String> {
+        // Stop 7 is only on way 6, a few metres past way 1: its own place is one, but it is passed on both.
+        let turn = "<node id='7' lat='0' lon='0.0021'/><node id='8' lat='0.001' lon='0.0021'/>
+            <way id='6'><nd ref='2'/><nd ref='7'/><nd ref='8'/><tag k='highway' v='primary'/></way>";
+        let times = |n: usize| [["s7"].repeat(n), ["1"].repeat(n), vec!["6"]].concat().join(" ");
+        assert!(beside(&street(&times(100), turn)?.snapshot, 9).is_ok());
+        let doc = street(&times(150), turn)?;
+        assert_eq!(beside(&doc.snapshot, 9), Err(RouteError::TooLarge));
+        assert!(missing_stops(&doc.snapshot, 9, 30., &|| true).is_err_and(|e| e.contains("too many times")));
+        let seen =
+            |doc: &xml::Document, id| check(&doc.snapshot, Some(&BTreeSet::from([id])), Options::default(), &|| true).ok_or("stopped");
+        let report = seen(&doc, 9)?;
+        assert_eq!((report.checked, report.too_large, report.findings), (0, vec![9], vec![]));
+        // Route 9 lacks two ways, and 10 could tell which.
+        let large = relation(9, &["11 15 1 2 3 4 5 ", &["11"].repeat(150).join(" "), " ", &["1"].repeat(150).join(" ")].concat());
+        let doc = street("11 15 1 4 5", &large.replacen("id='9'", "id='10'", 1))?;
+        let report = seen(&doc, 9)?;
+        assert_eq!((report.checked, report.too_large, report.not_compared), (1, vec![], vec![(9, 10)]));
+        // The same when it is only passed too often: its stop is placed on way 6 alone.
+        let members = [&["s7"].repeat(150).join(" "), " 15 6 ", &["1"].repeat(150).join(" "), " 2 3 4 5"].concat();
+        let near = [turn, &relation(10, &members)].concat();
+        assert_eq!(seen(&street("s7 15 6 4 5", &near)?, 9)?.not_compared, [(9, 10)]);
+        // Exactly as often as it may, and once more.
+        let passed = |ways: usize| street(&[["s2"].repeat(128), ["1"].repeat(ways)].concat().join(" "), "");
+        assert!(read(&passed(128)?.snapshot, 9).is_ok());
+        assert_eq!(read(&passed(129)?.snapshot, 9).err(), Some(RouteError::TooLarge));
+        let added = |doc: &xml::Document| add_ways(&doc.snapshot, 9, &BTreeSet::new(), &|| true).ok_or("stopped");
+        assert_eq!(added(&street("11 15 4 5", &large.replacen("id='9'", "id='10'", 1))?)?.unread, 1);
+        assert_eq!(added(&street("11 15 4 5", "")?)?.unread, 0);
         Ok(())
     }
 

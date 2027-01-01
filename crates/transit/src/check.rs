@@ -2,8 +2,11 @@
 use crate::extra;
 use crate::travel::{Travel, travel};
 use rustgis_data::osm::model::{Action, Element, Member, NodeId, Object, ObjectId, Snapshot};
-use rustgis_data::osm::pt::{Evidence, Issue, Mode, Passage, Placed, PtStop, Refusal, RouteStops, passage, places, route_stops};
+use rustgis_data::osm::pt::{
+    Evidence, Issue, Mode, Passage, Placed, PtStop, Refusal, RouteError, RouteStops, Spot, passage, places_within, route_stops,
+};
 use rustgis_osm_editor::edit::Edit;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -67,6 +70,9 @@ pub(crate) enum Recipe {
     Members { members: Vec<Member>, sorted: bool },
 }
 
+/// The kinds of public transport route that there are no checks for.
+pub const UNSUPPORTED: [&str; 4] = ["ferry", "funicular", "aerialway", "minibus"];
+
 #[derive(Debug, Default, PartialEq)]
 pub struct Report {
     /// By route, then test, then member.
@@ -78,11 +84,24 @@ pub struct Report {
     pub other_version: Vec<i64>,
     /// Routes on demand, which have no fixed way.
     pub on_demand: Vec<i64>,
+    /// Public transport routes of a kind that there are no checks for, see [`UNSUPPORTED`].
+    pub unsupported: Vec<i64>,
+    /// Routes that pass their stops more than [`PASSES`] times.
+    pub too_large: Vec<i64>,
+    /// A route with a gap between two stops, and another that could tell how to go on but couldn't be read.
+    pub not_compared: Vec<(i64, i64)>,
     /// Bicycle, foot and horse routes looked at for gaps.
     pub leisure: usize,
     pub areas: usize,
     /// Stop areas of which a member that isn't loaded could be the stop position or platform.
     pub incomplete_areas: Vec<i64>,
+}
+
+impl Report {
+    /// The routes that couldn't be read when looking for a way to close a gap in another, each once.
+    pub fn unread(&self) -> Vec<i64> {
+        self.not_compared.iter().map(|(_, other)| *other).collect::<BTreeSet<_>>().into_iter().collect()
+    }
 }
 
 pub(crate) fn live(data: &Snapshot, id: ObjectId) -> Option<&Object> {
@@ -97,6 +116,10 @@ pub(crate) fn is(o: &Object, key: &str, value: &str) -> bool {
     tag(o, key) == Some(value)
 }
 
+/// How often a route can pass its stops, all of them together. No real one comes near it. The order of
+/// the stops compares each pass with every other, so the time and the memory go up with the square.
+pub const PASSES: usize = 1 << 14;
+
 /// What a check looks at, read once.
 pub(crate) struct Route<'a> {
     pub(crate) data: &'a Snapshot,
@@ -107,6 +130,10 @@ pub(crate) struct Route<'a> {
     pub(crate) stops: RouteStops<'a>,
     pub(crate) places: Vec<Placed>,
     pub(crate) travel: Travel<'a>,
+    /// For each visit the ways of the route it can be served from.
+    pub(crate) near: Vec<Vec<(i64, Spot)>>,
+    /// Other routes that couldn't be read for a comparison.
+    pub(crate) unread: RefCell<BTreeSet<i64>>,
 }
 
 /// Whether everything the relation needs for a check is loaded.
@@ -163,7 +190,12 @@ pub fn check_with(
                 });
             }
         }
-        let Some(mode) = tag(object, "route").and_then(Mode::of_route) else { continue };
+        let Some(mode) = tag(object, "route").and_then(Mode::of_route) else {
+            if tag(object, "route").is_some_and(|kind| UNSUPPORTED.contains(&kind)) {
+                report.unsupported.push(*id);
+            }
+            continue;
+        };
         if !mode.public_transport() {
             if options.leisure {
                 if !next() {
@@ -208,12 +240,17 @@ pub fn check_with(
             report.incomplete.push(*id);
             continue;
         }
-        let (Ok(stops), Ok(places)) = (route_stops(data, *id), places(data, *id)) else {
-            report.incomplete.push(*id);
-            continue;
+        let route = match Route::read(data, *id, object, members, mode) {
+            Ok(route) => route,
+            Err(RouteError::TooLarge) => {
+                report.too_large.push(*id);
+                continue;
+            }
+            Err(_) => {
+                report.incomplete.push(*id);
+                continue;
+            }
         };
-        let travel = travel(data, &stops, mode);
-        let route = Route { data, id: *id, object, members, mode, stops, places, travel };
         report.checked += 1;
         let start = report.findings.len();
         route.roads(&mut report.findings);
@@ -222,6 +259,7 @@ pub fn check_with(
         route.tags(&mut report.findings);
         route.lines(&mut report.findings);
         route.order(go, &mut report.findings);
+        report.not_compared.extend(route.unread.take().into_iter().map(|other| (*id, other)));
         route.ends(options, &mut report.findings);
         report.findings[start..].sort_by(|a, b| (a.test, &a.slots).cmp(&(b.test, &b.slots)));
     }
@@ -232,6 +270,15 @@ pub fn check_with(
 }
 
 impl<'a> Route<'a> {
+    pub(crate) fn read(data: &'a Snapshot, id: i64, object: &'a Object, members: &'a [Member], mode: Mode) -> Result<Self, RouteError> {
+        // This only bounds the memory: it also counts the ways at a stop that the route doesn't have.
+        let (stops, places) = (route_stops(data, id)?, places_within(data, id, 4 * PASSES)?);
+        let travel = travel(data, &stops, mode);
+        let mut route = Self { data, id, object, members, mode, stops, places, travel, near: vec![], unread: RefCell::default() };
+        route.near = route.beside(PASSES)?;
+        Ok(route)
+    }
+
     pub(crate) fn finding(&self, test: u8, level: Level, slots: Vec<usize>, text: &'static str) -> Finding {
         Finding { test, level, about: self.object.id(), slots, text, detail: String::new(), fix: None, choices: vec![] }
     }
@@ -554,6 +601,10 @@ mod tests {
         assert_eq!(check(&demand.snapshot, None, QUIET, &|| true), Some(Report { on_demand: vec![7], ..Report::default() }));
         assert_eq!(check(&doc.snapshot, Some(&BTreeSet::from([8])), QUIET, &|| true), Some(Report::default()));
         assert_eq!(check(&doc.snapshot, None, QUIET, &|| false), None);
+        for (kind, unsupported) in [("ferry", vec![7]), ("aerialway", vec![7]), ("power", vec![])] {
+            let doc = town(&[(r#"k="route" v="bus""#, &format!(r#"k="route" v="{kind}""#))])?;
+            assert_eq!(check(&doc.snapshot, None, QUIET, &|| true), Some(Report { unsupported, ..Report::default() }), "{kind}");
+        }
         Ok(())
     }
 }
