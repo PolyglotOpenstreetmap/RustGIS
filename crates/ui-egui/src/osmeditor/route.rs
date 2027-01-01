@@ -553,7 +553,7 @@ impl Panel {
                 return;
             }
             Ask::Show(rows) => {
-                let live = |id: &ObjectId| data.get(*id).is_some_and(|o| o.metadata.action != Some(Action::Delete));
+                let live = |id: &ObjectId| data.live(*id).is_some();
                 let targets: Vec<ObjectId> = rows.iter().filter_map(|row| members.get(*row)).map(|m| m.target).filter(live).collect();
                 let extent = extent(data, &targets);
                 self.choose(None);
@@ -697,7 +697,7 @@ fn extent(data: &Snapshot, targets: &[ObjectId]) -> Option<[f64; 4]> {
         (_, Some(Element::Way { nodes, .. })) => nodes.clone(),
         _ => vec![],
     });
-    let at = nodes.filter_map(|n| node_position(data, n)).map(|p| (p.lon_e7 as f64 / 1e7, p.lat_e7 as f64 / 1e7));
+    let at = nodes.filter_map(|n| data.position(n)).map(|p| (p.lon_e7 as f64 / 1e7, p.lat_e7 as f64 / 1e7));
     let around = at.fold(None, |found: Option<[f64; 4]>, (x, y)| {
         let [w, s, e, n] = found.unwrap_or([x, y, x, y]);
         Some([w.min(x), s.min(y), e.max(x), n.max(y)])

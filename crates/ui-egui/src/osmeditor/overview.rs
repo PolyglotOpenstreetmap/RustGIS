@@ -20,14 +20,6 @@ pub(super) fn size(app: &crate::RustGisApp, rect: Rect, area: Area) -> Option<f3
     Some(at(area.west, area.south)?.distance(at(area.east, area.north)?))
 }
 
-/// The nodes of a way that isn't deleted.
-fn nodes(data: &Snapshot, way: i64) -> Option<&[NodeId]> {
-    match data.get(ObjectId::Way(way)).filter(|o| changes::live(Some(o))).map(|o| &o.element) {
-        Some(Element::Way { nodes, .. }) => Some(nodes),
-        _ => None,
-    }
-}
-
 /// The parts of a line between the points that aren't there.
 fn parts(points: impl Iterator<Item = Option<Pos2>>) -> Vec<(f32, Vec<Pos2>)> {
     let mut found = vec![(0., vec![])];
@@ -55,7 +47,7 @@ fn choose(app: &crate::RustGisApp, rect: Rect, data: &Snapshot, view: Area) -> V
     for rank in 0..RANKS {
         let mut ways = vec![];
         for (id, area) in data.main_ways(view, rank) {
-            let Some(nodes) = nodes(data, id) else { continue };
+            let nodes = data.way_nodes(id);
             let step = size(app, rect, area).map_or(1, |s| stride(nodes.len(), s));
             points += nodes.len().saturating_sub(1).div_ceil(step) + 1;
             if points > POINTS {
@@ -90,7 +82,7 @@ pub(super) fn paint(
     let zoom = crate::mapmenu::web_zoom(map.ground_res(), map.center_lonlat().y).floor() as u8;
     let sheet = panel.styles.drawn();
     let line = |id: i64, step: usize| -> Vec<(f32, Vec<Pos2>)> {
-        let nodes = nodes(data, id).unwrap_or_default();
+        let nodes = data.way_nodes(id);
         let last = nodes.len().saturating_sub(1);
         let kept = nodes.iter().enumerate().filter(|(i, _)| i % step == 0 || *i == last);
         // A node that is missing breaks the line. One left out hides less than can be seen.
@@ -107,7 +99,7 @@ pub(super) fn paint(
     for (at, id) in picked.enumerate() {
         match id {
             ObjectId::Way(way) => {
-                let count = nodes(data, way).map_or(0, <[_]>::len);
+                let count = data.way_nodes(way).len();
                 let step = data.way_area(way).and_then(|a| size(app, rect, a)).map_or(1, |s| stride(count, s));
                 lines.way(rect, (chosen.len() + at) as f32, None, Stroke::new(WIDEST + 1., accent), None, line(way, step));
             }

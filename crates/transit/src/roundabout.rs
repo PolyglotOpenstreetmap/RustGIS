@@ -1,9 +1,9 @@
 //! A roundabout drawn as one way, split where the routes enter and leave it, so that each route has only
 //! the parts it drives. See doc/PTTOOLS.md. Written from the public description of PT Assistant, not its
 //! code.
-use crate::check::{is, live, tag};
+use crate::check::{is, tag};
 use crate::line::Notes;
-use crate::position::{nodes, path};
+use crate::position::path;
 use crate::travel::{Drive, travel};
 use rustgis_data::osm::model::{Element, Member, NodeId, Object, ObjectId, Snapshot};
 use rustgis_data::osm::pt::{Direction, Mode, passage, route_stops};
@@ -27,13 +27,13 @@ const MEMBERS: usize = 32_000;
 /// How a route drives the way, for each visit of it by slot. Nothing for a visit where that isn't plain.
 fn drives(data: &Snapshot, route: i64, way: i64) -> BTreeMap<usize, Drive> {
     let id = ObjectId::Relation(route);
-    let mode = live(data, id).and_then(|o| tag(o, "route")).and_then(Mode::of_route).unwrap_or(Mode::Bus);
-    let (Ok(stops), Some(Element::Relation { members, .. })) = (route_stops(data, route), live(data, id).map(|o| &o.element)) else {
+    let mode = data.live(id).and_then(|o| tag(o, "route")).and_then(Mode::of_route).unwrap_or(Mode::Bus);
+    let (Ok(stops), Some(Element::Relation { members, .. })) = (route_stops(data, route), data.live(id).map(|o| &o.element)) else {
         return BTreeMap::new();
     };
     let path = path(data, members);
     // Next to a way that isn't loaded, where it is entered or left isn't known.
-    let loaded = |at: Option<usize>| at.and_then(|at| path.get(at)).is_some_and(|(_, way)| !nodes(data, *way).is_empty());
+    let loaded = |at: Option<usize>| at.and_then(|at| path.get(at)).is_some_and(|(_, way)| !data.way_nodes(*way).is_empty());
     let known: BTreeSet<usize> = (path.iter().enumerate())
         .filter(|(at, (_, id))| *id == way && loaded(at.checked_sub(1)) && loaded(at.checked_add(1)))
         .map(|(_, (slot, _))| *slot)
@@ -64,15 +64,15 @@ fn parts(cuts: &[usize], drive: Drive, last: usize) -> Option<Vec<usize>> {
 pub fn split(editor: &mut Editor, way: i64) -> Result<(Vec<ObjectId>, Notes), String> {
     let id = ObjectId::Way(way);
     let data = &editor.document().snapshot;
-    if !live(data, id).is_some_and(suits) {
+    if !data.live(id).is_some_and(suits) {
         return Err("Select a roundabout that is one closed way".into());
     }
-    let ring = nodes(data, way).to_vec();
+    let ring = data.way_nodes(way).to_vec();
     let last = ring.len().saturating_sub(1);
     let mut held: BTreeMap<i64, Vec<(usize, Member)>> = BTreeMap::new();
     for parent in data.parents(id) {
         let ObjectId::Relation(relation) = parent.parent else { continue };
-        let Some(object) = live(data, parent.parent) else {
+        let Some(object) = data.live(parent.parent) else {
             return Err("The roundabout is in a deleted relation, which would lose it".into());
         };
         if !is(object, "type", "route") {
@@ -106,7 +106,7 @@ pub fn split(editor: &mut Editor, way: i64) -> Result<(Vec<ObjectId>, Notes), St
             for start in &starts {
                 let part = (data.parents(ObjectId::Node(*start)))
                     .filter_map(|p| if let ObjectId::Way(way) = p.parent { Some(way) } else { None })
-                    .find(|w| (*w == way || !known.contains(&ObjectId::Way(*w))) && nodes(data, *w).first() == Some(start));
+                    .find(|w| (*w == way || !known.contains(&ObjectId::Way(*w))) && data.way_nodes(*w).first() == Some(start));
                 ids.push(ObjectId::Way(part.ok_or("A part of the roundabout wasn't found")?));
             }
             let mut edits = vec![];
@@ -127,7 +127,7 @@ pub fn split(editor: &mut Editor, way: i64) -> Result<(Vec<ObjectId>, Notes), St
                     }
                     added += driven.len();
                 }
-                let kept = match live(data, ObjectId::Relation(*relation)).map(|o| &o.element) {
+                let kept = match data.live(ObjectId::Relation(*relation)).map(|o| &o.element) {
                     Some(Element::Relation { members, .. }) => members.len(),
                     _ => 0,
                 };
@@ -182,10 +182,10 @@ mod tests {
     /// The nodes of the parts a route has of the ring.
     fn driven(e: &Editor, id: i64) -> Vec<Vec<i64>> {
         let data = &e.document().snapshot;
-        let Some(Element::Relation { members, .. }) = live(data, ObjectId::Relation(id)).map(|o| &o.element) else { return vec![] };
+        let Some(Element::Relation { members, .. }) = data.live(ObjectId::Relation(id)).map(|o| &o.element) else { return vec![] };
         (path(data, members).iter())
             .filter(|(_, way)| !(11..=14).contains(way))
-            .map(|(_, way)| nodes(data, *way).iter().map(|n| n.0).collect())
+            .map(|(_, way)| data.way_nodes(*way).iter().map(|n| n.0).collect())
             .collect()
     }
 

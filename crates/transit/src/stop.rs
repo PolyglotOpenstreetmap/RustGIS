@@ -1,10 +1,10 @@
 //! Tags of a stop under version 2 of the scheme, and moving them to the platform node. See
 //! doc/PTTOOLS.md. Written from the public description of PT Assistant, not its code.
-use crate::check::{is, is_platform, live, stop_tags, tag};
-use crate::line::{Notes, Plan, metres, position};
+use crate::check::{is, is_platform, stop_tags, tag};
+use crate::line::{Notes, Plan, position};
 use crate::position::vehicle;
 use rustgis_data::osm::model::{Element, Member, Object, ObjectId, Snapshot};
-use rustgis_data::osm::pt::{Evidence, Mode, route_stops};
+use rustgis_data::osm::pt::{Evidence, Mode, metres, route_stops};
 use rustgis_osm_editor::edit::Edit;
 use std::collections::BTreeSet;
 
@@ -31,7 +31,7 @@ pub struct Stop {
 
 /// Whether the node is part of a road or a track.
 fn on_a_way(data: &Snapshot, id: ObjectId) -> bool {
-    let way = |id| live(data, id).is_some_and(|o| !is_platform(o) && ["highway", "railway", "route"].iter().any(|k| tag(o, k).is_some()));
+    let way = |id| data.live(id).is_some_and(|o| !is_platform(o) && ["highway", "railway", "route"].iter().any(|k| tag(o, k).is_some()));
     matches!(id, ObjectId::Node(_)) && data.parents(id).any(|p| matches!(p.parent, ObjectId::Way(_)) && way(p.parent))
 }
 
@@ -65,7 +65,7 @@ pub(crate) fn serves(object: &Object, vehicle: &str) -> bool {
 /// Reads a node or a way for the dialog, the tags of before version 2 too. `None` for a relation and
 /// for a road or a track.
 pub fn read(data: &Snapshot, id: ObjectId) -> Option<Stop> {
-    let object = live(data, id).filter(|o| !matches!(o.element, Element::Relation { .. }))?;
+    let object = data.live(id).filter(|o| !matches!(o.element, Element::Relation { .. }))?;
     let road = matches!(id, ObjectId::Way(_)) && !is_platform(object);
     if road && (tag(object, "highway").is_some() || tag(object, "railway").is_some()) {
         return None;
@@ -86,7 +86,7 @@ pub fn read(data: &Snapshot, id: ObjectId) -> Option<Stop> {
 /// `highway=bus_stop` when it is a node, as most maps draw that. One without buses keeps the one it has
 /// while its vehicles stay the same. A vehicle that isn't chosen but that another old tag tells gets `no`.
 pub fn write(data: &Snapshot, id: ObjectId, stop: &Stop) -> Result<Vec<Edit>, String> {
-    let (object, was) = live(data, id).zip(read(data, id)).ok_or("Select a stop, or a node or platform to make one")?;
+    let (object, was) = data.live(id).zip(read(data, id)).ok_or("Select a stop, or a node or platform to make one")?;
     if stop.position && !on_a_way(data, id) {
         return Err("A stop position has to be a node of a road or a track".into());
     }
@@ -165,12 +165,12 @@ enum No {
 
 /// The stop position of a platform: the one of its stop area, or the nearest with its name.
 fn stop_position(data: &Snapshot, platforms: &[ObjectId]) -> Result<ObjectId, No> {
-    let position_node = |id: ObjectId| live(data, id).is_some_and(|o| is(o, "public_transport", "stop_position"));
+    let position_node = |id: ObjectId| data.live(id).is_some_and(|o| is(o, "public_transport", "stop_position"));
     let near = |id| platforms.iter().filter_map(|p| Some(metres(position(data, *p)?, position(data, id)?))).min_by(f64::total_cmp);
     let mut found = vec![];
     for area in platforms.iter().flat_map(|p| data.parents(*p)).map(|p| p.parent) {
         let Some(Element::Relation { members, .. }) =
-            live(data, area).filter(|o| is(o, "public_transport", "stop_area")).map(|o| &o.element)
+            data.live(area).filter(|o| is(o, "public_transport", "stop_area")).map(|o| &o.element)
         else {
             continue;
         };
@@ -180,7 +180,7 @@ fn stop_position(data: &Snapshot, platforms: &[ObjectId]) -> Result<ObjectId, No
         }
         found.extend(members.iter().map(|m| m.target).filter(|id| position_node(*id)));
     }
-    let names: Vec<&str> = platforms.iter().filter_map(|p| tag(live(data, *p)?, "name")).filter(|n| !n.is_empty()).collect();
+    let names: Vec<&str> = platforms.iter().filter_map(|p| tag(data.live(*p)?, "name")).filter(|n| !n.is_empty()).collect();
     // Those of the stop area belong to it however far they are.
     let within = if found.is_empty() { BESIDE } else { f64::INFINITY };
     if found.is_empty() {
@@ -210,7 +210,7 @@ fn stop_position(data: &Snapshot, platforms: &[ObjectId]) -> Result<ObjectId, No
 /// `None` when it isn't loaded where that platform is.
 fn other_platform(data: &Snapshot, members: &[Member], at: Option<usize>, stop: ObjectId, ours: &[ObjectId]) -> Option<bool> {
     let Some(member) = at.and_then(|at| members.get(at)).filter(|m| !ours.contains(&m.target)) else { return Some(false) };
-    let object = live(data, member.target);
+    let object = data.live(member.target);
     if !member.role.as_deref().is_some_and(|r| r.starts_with("platform")) && !object.is_some_and(is_platform) {
         return Some(false);
     }
@@ -244,7 +244,7 @@ fn for_ours(data: &Snapshot, route: i64, members: &[Member], at: usize, ours: &[
 /// and another platform.
 fn shared(data: &Snapshot, stop: ObjectId, ours: &[ObjectId]) -> bool {
     data.parents(stop).any(|p| {
-        let Some((object, id, members)) = live(data, p.parent).and_then(|o| match &o.element {
+        let Some((object, id, members)) = data.live(p.parent).and_then(|o| match &o.element {
             Element::Relation { id, members } => Some((o, *id, members)),
             _ => None,
         }) else {
@@ -256,7 +256,7 @@ fn shared(data: &Snapshot, stop: ObjectId, ours: &[ObjectId]) -> bool {
                 && members.get(p.position).is_some_and(|m| m.target == stop)
                 && for_ours(data, id, members, p.position, ours) == Some(false);
         }
-        let position_node = |m: &Member| live(data, m.target).is_some_and(|o| is(o, "public_transport", "stop_position"));
+        let position_node = |m: &Member| data.live(m.target).is_some_and(|o| is(o, "public_transport", "stop_position"));
         is(object, "public_transport", "stop_area")
             && members.iter().filter(|m| position_node(m)).count() == 1
             && (0..members.len()).any(|at| other_platform(data, members, Some(at), stop, ours) != Some(false))
@@ -271,19 +271,20 @@ fn shared(data: &Snapshot, stop: ObjectId, ours: &[ObjectId]) -> bool {
 /// It runs on the interface's thread: it reads the objects at the stop, and goes through all of them once
 /// where the platform is in no stop area.
 pub fn transfer(data: &Snapshot, node: ObjectId, way: Option<ObjectId>, keep: bool) -> Result<Plan, String> {
-    let to = live(data, node)
+    let to = data
+        .live(node)
         .filter(|_| matches!(node, ObjectId::Node(_)) && !on_a_way(data, node))
         .ok_or("Select the platform node, beside the road")?;
     let way = match way {
         Some(id) => Some((
             id,
-            live(data, id).filter(|o| matches!(id, ObjectId::Way(_)) && is_platform(o)).ok_or("The selected way isn't a platform")?,
+            data.live(id).filter(|o| matches!(id, ObjectId::Way(_)) && is_platform(o)).ok_or("The selected way isn't a platform")?,
         )),
         None => None,
     };
     let platforms: Vec<ObjectId> = way.iter().map(|(id, _)| *id).chain([node]).collect();
     let found = stop_position(data, &platforms);
-    let stop = found.ok().and_then(|id| Some((id, live(data, id)?)));
+    let stop = found.ok().and_then(|id| Some((id, data.live(id)?)));
     if found == Err(No::Loaded) {
         return Err("Not all of the stop area is loaded. Download its members first.".into());
     }
@@ -346,7 +347,7 @@ pub fn transfer(data: &Snapshot, node: ObjectId, way: Option<ObjectId>, keep: bo
     relations.sort_unstable();
     relations.dedup();
     for relation in relations {
-        let Some((object, members)) = live(data, ObjectId::Relation(relation)).and_then(|o| match &o.element {
+        let Some((object, members)) = data.live(ObjectId::Relation(relation)).and_then(|o| match &o.element {
             Element::Relation { members, .. } => Some((o, members)),
             _ => None,
         }) else {
@@ -407,7 +408,7 @@ pub fn transfer(data: &Snapshot, node: ObjectId, way: Option<ObjectId>, keep: bo
     }
     if shared {
         // The routes that had the node before stop there too.
-        let routes = data.parents(node).filter_map(|p| live(data, p.parent)).filter(|o| is(o, "type", "route"));
+        let routes = data.parents(node).filter_map(|p| data.live(p.parent)).filter(|o| is(o, "type", "route"));
         let modes = routes.filter_map(|o| tag(o, "route").and_then(Mode::of_route)).filter(|m| m.public_transport());
         vehicles.extend(modes.filter_map(vehicle));
     }
@@ -435,7 +436,7 @@ pub fn transfer(data: &Snapshot, node: ObjectId, way: Option<ObjectId>, keep: bo
 
 /// Whether the dialog should offer to fill in this object: it is a stop already, or a node.
 pub fn suits(data: &Snapshot, id: ObjectId) -> bool {
-    read(data, id).is_some() && live(data, id).is_some_and(|o| matches!(id, ObjectId::Node(_)) || stop_tags(o))
+    read(data, id).is_some() && data.live(id).is_some_and(|o| matches!(id, ObjectId::Node(_)) || stop_tags(o))
 }
 
 #[cfg(test)]
@@ -468,8 +469,7 @@ mod tests {
     }
 
     fn tags(e: &Editor, id: ObjectId) -> String {
-        let mut all: Vec<_> =
-            (live(&e.document().snapshot, id).into_iter()).flat_map(|o| &o.tags).map(|(k, v)| format!("{k}={v}")).collect();
+        let mut all: Vec<_> = (e.document().snapshot.live(id).into_iter()).flat_map(|o| &o.tags).map(|(k, v)| format!("{k}={v}")).collect();
         all.sort();
         all.join("|")
     }
@@ -533,7 +533,7 @@ mod tests {
         assert_eq!(tags(&e, node(4)), "bus=yes|highway=bus_stop|name=A|public_transport=platform|ref=1|shelter=yes|zone=3");
         assert_eq!(tags(&e, node(2)), "bus=yes|public_transport=stop_position");
         assert_eq!(tags(&e, ObjectId::Way(2)), "highway=platform|ref=2|tactile_paving=yes|wheelchair=no");
-        let members = |e: &Editor, id| match live(&e.document().snapshot, ObjectId::Relation(id)).map(|o| &o.element) {
+        let members = |e: &Editor, id| match e.document().snapshot.live(ObjectId::Relation(id)).map(|o| &o.element) {
             Some(Element::Relation { members, .. }) => {
                 members.iter().map(|m| format!("{}:{}", xml::identity(m.target).1, m.role.as_deref().unwrap_or_default())).collect()
             }
@@ -578,7 +578,7 @@ mod tests {
             let data = &e.document().snapshot;
             let stop = read(data, node(4)).ok_or("not read")?;
             let on: Vec<&str> = VEHICLES.into_iter().zip(stop.vehicles).filter(|(_, on)| *on).map(|(v, _)| v).collect();
-            let object = live(data, node(4)).ok_or("gone")?;
+            let object = data.live(node(4)).ok_or("gone")?;
             assert_eq!(VEHICLES.into_iter().filter(|v| serves(object, v)).collect::<Vec<_>>(), on, "{old}");
             assert_eq!(on.into_iter().collect::<BTreeSet<_>>(), named.split(' ').collect(), "{old}");
             let edits = write(data, node(4), &stop)?;
@@ -593,7 +593,7 @@ mod tests {
     fn without_a_vehicle_an_old_stop_may_be_for_any() -> Result<(), String> {
         for (old, all) in [("highway=bus_stop", true), ("railway=stop", true), ("highway=bus_stop|tram=yes", false)] {
             let e = town(&[(node(4), old)], "")?;
-            let object = live(&e.document().snapshot, node(4)).ok_or("gone")?;
+            let object = e.document().snapshot.live(node(4)).ok_or("gone")?;
             assert!(serves(object, "bus") && serves(object, "coach") == all && serves(object, "subway") == all, "{old}");
         }
         Ok(())
@@ -717,7 +717,7 @@ mod tests {
             let relation = format!("<relation id='9'>{members}<tag k='type' v='route'/><tag k='route' v='bus'/></relation>");
             let mut e = town(&on, &relation)?;
             transfer(&e.document().snapshot, node(4), Some(ObjectId::Way(2)), false)?.apply(&mut e)?;
-            let Some(Element::Relation { members, .. }) = live(&e.document().snapshot, ObjectId::Relation(9)).map(|o| &o.element) else {
+            let Some(Element::Relation { members, .. }) = e.document().snapshot.live(ObjectId::Relation(9)).map(|o| &o.element) else {
                 return Err("gone".into());
             };
             let told: Vec<&str> = (members.iter())
@@ -753,7 +753,7 @@ mod tests {
                 "<relation id='{id}'>{members}<member type='way' ref='1' role=''/><tag k='type' v='route'/><tag k='route' v='bus'/></relation>"
             )
         };
-        let targets = |e: &Editor, id| match live(&e.document().snapshot, ObjectId::Relation(id)).map(|o| &o.element) {
+        let targets = |e: &Editor, id| match e.document().snapshot.live(ObjectId::Relation(id)).map(|o| &o.element) {
             Some(Element::Relation { members, .. }) => members.iter().map(|m| xml::identity(m.target).1).collect(),
             _ => vec![],
         };
@@ -799,7 +799,7 @@ mod tests {
     }
 
     fn targets(e: &Editor, id: i64) -> Vec<i64> {
-        match live(&e.document().snapshot, ObjectId::Relation(id)).map(|o| &o.element) {
+        match e.document().snapshot.live(ObjectId::Relation(id)).map(|o| &o.element) {
             Some(Element::Relation { members, .. }) => members.iter().map(|m| xml::identity(m.target).1).collect(),
             _ => vec![],
         }

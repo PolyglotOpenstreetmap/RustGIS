@@ -1,10 +1,11 @@
 //! Adds the stops a route passes and doesn't have. See doc/PTTOOLS.md. Written from the public
 //! description of PT Assistant, not its code.
-use crate::check::{Fix, Route, live, sources, stop_tags, tag};
-use crate::line::{east, metres, position};
+use crate::check::{Fix, Route, sources, stop_tags, tag};
+use crate::extra::stop_position;
+use crate::line::{east, position};
 use crate::stop::serves;
 use rustgis_data::osm::model::{Element, Member, Object, ObjectId, Position};
-use rustgis_data::osm::pt::{Access, Direction, Place, roads_near};
+use rustgis_data::osm::pt::{Access, Direction, Place, metres, roads_near};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Roads no more than this much nearer to a stop than the route's own can't be told from it.
@@ -39,10 +40,6 @@ struct New {
     unsure: bool,
 }
 
-fn stop_position(o: &Object) -> bool {
-    tag(o, "public_transport") == Some("stop_position")
-}
-
 impl Route<'_> {
     /// Above 0 when a point is left of the way as the route drives it, below 0 when right of it; `None`
     /// when the direction isn't known.
@@ -73,7 +70,7 @@ impl Route<'_> {
     fn on_the_left(&self) -> i64 {
         let mut left = 0;
         for (visit, placed) in self.stops.visits.iter().zip(&self.places) {
-            let platform = sources(visit).into_iter().map(|(_, id)| id).find(|id| live(self.data, *id).is_some_and(|o| !stop_position(o)));
+            let platform = sources(visit).into_iter().map(|(_, id)| id).find(|id| self.data.live(*id).is_some_and(|o| !stop_position(o)));
             let Some(p) = platform.and_then(|id| position(self.data, id)) else { continue };
             // One at several ways would count for each, and a bus station has many.
             let [place] = placed.places[..] else { continue };
@@ -112,7 +109,7 @@ impl Route<'_> {
         let data = self.data;
         let has: BTreeSet<ObjectId> = self.members.iter().map(|m| m.target).collect();
         let mine: Vec<(ObjectId, &Object)> =
-            has.iter().filter_map(|id| Some((*id, live(data, *id)?))).filter(|(_, o)| stop_tags(o)).collect();
+            has.iter().filter_map(|id| Some((*id, data.live(*id)?))).filter(|(_, o)| stop_tags(o)).collect();
         let positions = mine.iter().any(|(_, o)| stop_position(o));
         let platforms = !positions || mine.iter().any(|(_, o)| !stop_position(o));
         let vehicle = tag(self.object, "route").unwrap_or_default();
@@ -131,7 +128,7 @@ impl Route<'_> {
 
         // One stop: the same name, or side by side where one has none, such as a platform's area.
         let near = |a: ObjectId, b: ObjectId| {
-            let name = |id| live(data, id).and_then(|o| tag(o, "name")).filter(|n| !n.is_empty());
+            let name = |id| data.live(id).and_then(|o| tag(o, "name")).filter(|n| !n.is_empty());
             let far = match (name(a), name(b)) {
                 (Some(a), Some(b)) if a == b => SAME,
                 (Some(_), Some(_)) => return false,
@@ -142,7 +139,7 @@ impl Route<'_> {
         let mut found: Vec<New> = vec![];
         for o in data.objects().filter(|o| !matches!(o.element, Element::Relation { .. }) && stop_tags(o)) {
             let (id, platform) = (o.id(), !stop_position(o));
-            if has.contains(&id) || live(data, id).is_none() || !(if platform { platforms } else { positions }) || !serves(o, vehicle) {
+            if has.contains(&id) || data.live(id).is_none() || !(if platform { platforms } else { positions }) || !serves(o, vehicle) {
                 continue;
             }
             let Some(p) = position(data, id).filter(|p| inside(*p)) else { continue };

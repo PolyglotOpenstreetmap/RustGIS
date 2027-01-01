@@ -1,18 +1,9 @@
 //! Distances in metres on a local plane, over the known parts of a shape. Nothing bridges a node
 //! without a position.
 use super::super::model::{NodeId, Position};
-use super::{pairing::live, *};
+use super::*;
 
 const METRES: f64 = 6_371_008.8 * std::f64::consts::PI / 1.8e9;
-
-pub(super) fn point(data: &Snapshot, id: NodeId) -> Option<Position> {
-    match live(data, ObjectId::Node(id))?.element {
-        Element::Node { position: Some(p), .. } if p.lat_e7.unsigned_abs() <= 900_000_000 && p.lon_e7.unsigned_abs() <= 1_800_000_000 => {
-            Some(p)
-        }
-        _ => None,
-    }
-}
 
 /// A plane touching the globe at one point, good for a few kilometres around it.
 #[derive(Clone, Copy)]
@@ -53,14 +44,15 @@ pub fn along(data: &Snapshot, nodes: &[NodeId]) -> Option<Vec<f64>> {
     nodes
         .iter()
         .map(|n| {
-            let at = point(data, *n)?;
+            let at = data.position(*n)?;
             sum += before.replace(at).map_or(0., |b| metres(b, at));
             Some(sum)
         })
         .collect()
 }
 
-pub(super) fn metres(a: Position, b: Position) -> f64 {
+/// How far apart two points are, for a few kilometres at most.
+pub fn metres(a: Position, b: Position) -> f64 {
     let (x, y) = Plane::at(a).xy(b);
     x.hypot(y)
 }
@@ -70,19 +62,19 @@ pub(super) fn shape(data: &Snapshot, id: ObjectId) -> Vec<Vec<Position>> {
     fn runs(data: &Snapshot, nodes: &[NodeId]) -> Vec<Vec<Position>> {
         nodes
             .iter()
-            .map(|n| point(data, *n))
+            .map(|n| data.position(*n))
             .collect::<Vec<_>>()
             .split(Option::is_none)
             .map(|r| r.iter().flatten().copied().collect())
             .filter(|r: &Vec<_>| !r.is_empty())
             .collect()
     }
-    match live(data, id).map(|o| &o.element) {
+    match data.live(id).map(|o| &o.element) {
         Some(Element::Node { id, .. }) => runs(data, &[*id]),
         Some(Element::Way { nodes, .. }) => runs(data, nodes),
         Some(Element::Relation { members, .. }) => members
             .iter()
-            .filter_map(|m| match live(data, m.target).map(|o| &o.element) {
+            .filter_map(|m| match data.live(m.target).map(|o| &o.element) {
                 Some(Element::Way { nodes, .. }) => Some(runs(data, nodes)),
                 _ => None,
             })
@@ -133,7 +125,7 @@ pub(super) fn nearest(data: &Snapshot, shape: &[Vec<Position>], nodes: &[NodeId]
     };
     let mut previous: Option<Xy> = None;
     for (i, node) in nodes.iter().enumerate() {
-        let Some(here) = point(data, *node).map(|p| plane.xy(p)) else {
+        let Some(here) = data.position(*node).map(|p| plane.xy(p)) else {
             previous = None;
             continue;
         };

@@ -132,7 +132,7 @@ pub(super) fn bounds(editor: &Editor) -> Option<[f64; 4]> {
     let mut bounds: Option<[f64; 4]> = None;
     for o in data.objects() {
         if let Element::Node { id, .. } = o.element
-            && let Some(p) = node_position(data, id)
+            && let Some(p) = data.position(id)
         {
             let (x, y) = (p.lon_e7 as f64 / 1e7, p.lat_e7 as f64 / 1e7);
             let b = bounds.get_or_insert([x, y, x, y]);

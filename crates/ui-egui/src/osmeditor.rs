@@ -4,7 +4,7 @@
 use rustgis_engine::data::{
     DataError, io, open_guard,
     osm::{
-        model::{Action, Element, Member, NodeId, ObjectId, Position, Snapshot},
+        model::{Element, Member, NodeId, ObjectId, Position, Snapshot},
         pbf, xml,
     },
 };
@@ -991,7 +991,7 @@ impl Panel {
             }
         }
         let data = &editor.document().snapshot;
-        let there = next.is_some_and(|n| data.get(n).is_some_and(|o| o.metadata.action != Some(Action::Delete)));
+        let there = next.is_some_and(|n| data.live(n).is_some());
         if changed {
             self.touched();
         }
@@ -1003,15 +1003,6 @@ impl Panel {
             None => {}
         }
     }
-}
-
-fn node_position(data: &Snapshot, id: NodeId) -> Option<Position> {
-    let obj = data.get(ObjectId::Node(id))?;
-    if obj.metadata.action == Some(Action::Delete) || obj.metadata.visible == Some(false) {
-        return None;
-    }
-    let Element::Node { position: Some(p), .. } = obj.element else { return None };
-    (p.lon_e7.unsigned_abs() <= 1_800_000_000 && p.lat_e7.unsigned_abs() <= 900_000_000).then_some(p)
 }
 
 mod areapicker;

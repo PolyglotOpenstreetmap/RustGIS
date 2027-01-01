@@ -1,8 +1,8 @@
 //! Tools for the routes of a line: version 2 of the scheme, the opposite direction and the route
 //! master. See doc/PTTOOLS.md. Written from the public description of PT Assistant, not its code.
-use crate::check::{is, is_platform, live, stop_tags, tag};
+use crate::check::{is, is_platform, stop_tags, tag};
 use rustgis_data::osm::model::{Element, Member, NodeId, Object, ObjectId, Position, Snapshot};
-use rustgis_data::osm::pt::{Mode, passage};
+use rustgis_data::osm::pt::{Mode, metres, passage};
 use rustgis_osm_editor::edit::{Edit, Editor, Operation};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -45,7 +45,7 @@ impl Plan {
 }
 
 fn members(data: &Snapshot, relation: i64) -> Option<&[Member]> {
-    match &live(data, ObjectId::Relation(relation))?.element {
+    match &data.live(ObjectId::Relation(relation))?.element {
         Element::Relation { members, .. } => Some(members),
         _ => None,
     }
@@ -53,7 +53,7 @@ fn members(data: &Snapshot, relation: i64) -> Option<&[Member]> {
 
 /// A public transport route with its members, all of them loaded.
 pub(crate) fn route(data: &Snapshot, id: i64) -> Result<(&Object, &[Member], Mode), String> {
-    let object = live(data, ObjectId::Relation(id)).filter(|o| is(o, "type", "route")).ok_or("Choose a route")?;
+    let object = data.live(ObjectId::Relation(id)).filter(|o| is(o, "type", "route")).ok_or("Choose a route")?;
     let mode = tag(object, "route").and_then(Mode::of_route).filter(|m| m.public_transport()).ok_or("Choose a public transport route")?;
     let members = members(data, id).ok_or("Choose a route")?;
     if !crate::check::complete(data, members) {
@@ -63,16 +63,13 @@ pub(crate) fn route(data: &Snapshot, id: i64) -> Result<(&Object, &[Member], Mod
 }
 
 fn way_nodes(data: &Snapshot, id: ObjectId) -> &[NodeId] {
-    match live(data, id).map(|o| &o.element) {
-        Some(Element::Way { nodes, .. }) => nodes,
-        _ => &[],
-    }
+    if let ObjectId::Way(way) = id { data.way_nodes(way) } else { &[] }
 }
 
 /// The role a stop has in version 2, or `None` for what isn't one.
 fn stop_role(data: &Snapshot, member: &Member) -> Option<String> {
     let role = member.role.as_deref().unwrap_or_default();
-    let object = live(data, member.target)?;
+    let object = data.live(member.target)?;
     let named = role.contains("stop") || role.contains("platform");
     if !named && !stop_tags(object) {
         return None;
@@ -201,7 +198,7 @@ fn relations<'a>(data: &'a Snapshot, go: Go) -> Result<Vec<&'a Object>, String> 
     let mut found = vec![];
     for o in data.objects() {
         carry_on(go)?;
-        if matches!(o.element, Element::Relation { .. }) && live(data, o.id()).is_some() {
+        if matches!(o.element, Element::Relation { .. }) && data.live(o.id()).is_some() {
             found.push(o);
         }
     }
@@ -246,7 +243,7 @@ fn full_name(data: &Snapshot, object: &Object, from: Option<&str>, to: Option<&s
 
 /// The names of the first and the last of the stops.
 fn end_names<'a>(data: &'a Snapshot, stops: &[Member]) -> (Option<&'a str>, Option<&'a str>) {
-    let name = |m: &Member| live(data, m.target).and_then(|o| tag(o, "name")).filter(|n| !n.is_empty());
+    let name = |m: &Member| data.live(m.target).and_then(|o| tag(o, "name")).filter(|n| !n.is_empty());
     (stops.iter().find_map(name), stops.iter().rev().find_map(name))
 }
 
@@ -276,7 +273,7 @@ fn replace(object: &Object, id: i64, tags: &[(String, String)], old: &[Member], 
 /// The route master of a route, when it is loaded.
 fn master_of(data: &Snapshot, route: i64) -> Option<i64> {
     data.parents(ObjectId::Relation(route)).find_map(|p| match p.parent {
-        ObjectId::Relation(id) => live(data, p.parent).filter(|o| is(o, "type", "route_master")).map(|_| id),
+        ObjectId::Relation(id) => data.live(p.parent).filter(|o| is(o, "type", "route_master")).map(|_| id),
         _ => None,
     })
 }
@@ -361,21 +358,12 @@ pub(crate) fn position(data: &Snapshot, id: ObjectId) -> Option<Position> {
         ObjectId::Node(node) => node,
         _ => *way_nodes(data, id).first()?,
     };
-    match live(data, ObjectId::Node(node))?.element {
-        Element::Node { position, .. } => position,
-        _ => None,
-    }
+    data.position(node)
 }
 
 /// How far east of `a` a point is, in 1e-7 degrees, across the date line the short way round.
 pub(crate) fn east(a: Position, b: Position) -> i64 {
     (b.lon_e7 - a.lon_e7 + 1_800_000_000).rem_euclid(3_600_000_000) - 1_800_000_000
-}
-
-pub(crate) fn metres(a: Position, b: Position) -> f64 {
-    let lat = |p: Position| p.lat_e7 as f64 / 1e7;
-    let east = east(a, b) as f64 / 1e7 * lat(a).to_radians().cos();
-    (lat(a) - lat(b)).hypot(east) * 111_195.
 }
 
 /// The loaded stops by name.
@@ -386,7 +374,7 @@ fn by_name<'a>(data: &'a Snapshot, go: Go) -> Result<BTreeMap<&'a str, Vec<&'a O
         if matches!(o.element, Element::Relation { .. }) || !stop_tags(o) {
             continue;
         }
-        if let (Some(name), Some(_)) = (tag(o, "name").filter(|n| !n.is_empty()), live(data, o.id())) {
+        if let (Some(name), Some(_)) = (tag(o, "name").filter(|n| !n.is_empty()), data.live(o.id())) {
             found.entry(name).or_default().push(o);
         }
     }
@@ -455,7 +443,7 @@ pub fn opposite(data: &Snapshot, id: i64, go: Go) -> Result<Plan, String> {
     for (at, member) in stops.into_iter().rev().enumerate() {
         carry_on(go)?;
         let across = chosen.get(&member.target).copied().or_else(|| {
-            let (stop, here) = (live(data, member.target)?, position(data, member.target)?);
+            let (stop, here) = (data.live(member.target)?, position(data, member.target)?);
             let kind = |o: &Object| is(o, "public_transport", "stop_position");
             // A second object for the same platform isn't the one across. Between tracks one may be on the
             // same side, and stop positions have none.
@@ -502,7 +490,7 @@ pub fn opposite(data: &Snapshot, id: i64, go: Go) -> Result<Plan, String> {
     for member in ways.into_iter().rev() {
         let nodes = way_nodes(data, member.target);
         let closed = nodes.len() > 2 && nodes.first() == nodes.last();
-        let oneway = live(data, member.target).is_some_and(|o| {
+        let oneway = data.live(member.target).is_some_and(|o| {
             let open = passage(o, mode);
             open.forward.open() != open.backward.open()
         });
@@ -526,7 +514,7 @@ pub fn opposite(data: &Snapshot, id: i64, go: Go) -> Result<Plan, String> {
 /// Puts the loaded routes of a line in a route master: the one that is there, or a new one. `go` is
 /// asked at each object gone through whether to carry on.
 pub fn master(data: &Snapshot, id: i64, go: Go) -> Result<Plan, String> {
-    let object = live(data, ObjectId::Relation(id)).filter(|o| is(o, "type", "route")).ok_or("Choose a route")?;
+    let object = data.live(ObjectId::Relation(id)).filter(|o| is(o, "type", "route")).ok_or("Choose a route")?;
     let Some(kind) = tag(object, "route").filter(|k| Mode::of_route(k).is_some_and(Mode::public_transport)) else {
         return Err("Choose a public transport route".into());
     };
@@ -621,7 +609,7 @@ mod tests {
     }
 
     fn value(e: &Editor, id: i64, key: &str) -> String {
-        live(&e.document().snapshot, ObjectId::Relation(id)).and_then(|o| tag(o, key)).unwrap_or("-").to_owned()
+        e.document().snapshot.live(ObjectId::Relation(id)).and_then(|o| tag(o, key)).unwrap_or("-").to_owned()
     }
 
     /// Applies it, and shows that one undo takes all of it back.
@@ -840,7 +828,7 @@ mod tests {
         assert_eq!(plan.notes, [("Routes put in the route master", 2)]);
         done(&mut e, plan)?;
         assert_eq!(told(&e, -1), "9 10");
-        let made = live(&e.document().snapshot, ObjectId::Relation(-1)).ok_or("no route master")?;
+        let made = e.document().snapshot.live(ObjectId::Relation(-1)).ok_or("no route master")?;
         let tags: Vec<_> = made.tags.iter().map(|(k, v)| format!("{k}={v}")).collect();
         assert_eq!(tags.join("|"), "type=route_master|route_master=bus|name=Bus 7|ref=7|network=N|operator=O|ref:x=5");
         assert!(master(&e.document().snapshot, 9, &|| true).is_err_and(|e| e.contains("already")));

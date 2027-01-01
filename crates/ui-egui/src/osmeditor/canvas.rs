@@ -87,14 +87,14 @@ pub(crate) fn begin_drag(app: &mut crate::RustGisApp, ui: &egui::Ui, rect: egui:
         return;
     }
     let selected = |id: ObjectId| panel.id == Some(id) || panel.basic.extra.contains(&id);
-    let locate = |n: NodeId| project(app, rect, node_position(data, n)?);
+    let locate = |n: NodeId| project(app, rect, data.position(n)?);
     let mut over_selection = false;
     let mut vertex = None;
     let mut midpoint = None;
     for id in data.ways_in(view).into_iter().filter(|id| selected(ObjectId::Way(*id))) {
         let Some(o) = data.get(ObjectId::Way(id)) else { continue };
         let Element::Way { nodes, .. } = &o.element else { continue };
-        if o.metadata.action == Some(Action::Delete) || o.metadata.visible == Some(false) {
+        if !o.is_live() {
             continue;
         }
         for (index, pair) in nodes.windows(2).enumerate() {
@@ -147,7 +147,7 @@ pub(crate) fn begin_drag(app: &mut crate::RustGisApp, ui: &egui::Ui, rect: egui:
 
 /// Where a node is on the map, if the copy has it.
 pub(super) fn place(app: &crate::RustGisApp, data: &Snapshot, rect: egui::Rect, id: NodeId) -> Option<Pos2> {
-    project(app, rect, node_position(data, id)?)
+    project(app, rect, data.position(id)?)
 }
 
 pub(crate) fn handle(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: &egui::Response) {
@@ -227,7 +227,7 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
         if let Some(&pos) = panel.basic.moves.get(&n) {
             return project(pos);
         }
-        let pos = node_position(data, n)?;
+        let pos = data.position(n)?;
         project(if panel.id == Some(ObjectId::Node(n)) { panel.proposed.unwrap_or(pos) } else { pos })
     };
     let mut node = None;
@@ -306,7 +306,7 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
     for id in ways {
         let Some(o) = data.get(ObjectId::Way(id)) else { continue };
         let Element::Way { nodes, .. } = &o.element else { continue };
-        if o.metadata.action == Some(Action::Delete) || o.metadata.visible == Some(false) {
+        if !o.is_live() {
             continue;
         }
         let selected = selected_id == Some(o.id()) || panel.basic.extra.contains(&o.id());
@@ -648,7 +648,7 @@ fn draw(app: &mut crate::RustGisApp, ui: &mut egui::Ui, rect: egui::Rect, resp: 
     if let Some(p) = panel.basic.drop_point.and_then(project) {
         painter.circle_filled(p, 6., accent);
     }
-    let original = dragged.and_then(|n| node_position(data, n));
+    let original = dragged.and_then(|n| data.position(n));
     let merge_target = node.filter(|_| dragged.is_some() && if josm { modifiers.command } else { snapping });
     if let Some(p) = merge_target.and_then(locate) {
         painter.circle_stroke(p, 9., Stroke::new(2., accent));
@@ -1084,7 +1084,7 @@ mod tests {
     fn enter_applies_a_move_and_undo_stays_in_the_copy() {
         let mut h = harness(TWO);
         let place = |h: &Harness<'static, crate::RustGisApp>| {
-            h.state().osm_editor.editor.as_ref().and_then(|e| node_position(&e.document().snapshot, NodeId(1)))
+            h.state().osm_editor.editor.as_ref().and_then(|e| e.document().snapshot.position(NodeId(1)))
         };
         h.state_mut().run("layer.rename", serde_json::json!({"layer": "Rivers", "name": "Own rivers"})).unwrap();
         h.run_steps(2);

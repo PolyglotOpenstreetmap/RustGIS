@@ -1,7 +1,7 @@
 //! The checks of a route, by the numbers PT Assistant's users know. See doc/PTCHECKS.md.
 use crate::extra;
 use crate::travel::{Travel, travel};
-use rustgis_data::osm::model::{Action, Element, Member, NodeId, Object, ObjectId, Snapshot};
+use rustgis_data::osm::model::{Element, Member, NodeId, Object, ObjectId, Snapshot};
 use rustgis_data::osm::pt::{
     Evidence, Issue, Mode, Passage, Placed, PtStop, Refusal, RouteError, RouteStops, Spot, passage, places_within, route_stops,
 };
@@ -73,21 +73,28 @@ pub(crate) enum Recipe {
 /// The kinds of public transport route that there are no checks for.
 pub const UNSUPPORTED: [&str; 4] = ["ferry", "funicular", "aerialway", "minibus"];
 
+/// Why a route wasn't checked, in the order it is told.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum LeftOut {
+    /// Not all of it is loaded.
+    Incomplete,
+    /// It has another version of the scheme than 2.
+    OtherVersion,
+    /// It has no fixed way.
+    OnDemand,
+    /// There are no checks for its kind, see [`UNSUPPORTED`].
+    Unsupported,
+    /// It passes its stops more than [`PASSES`] times.
+    TooLarge,
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub struct Report {
     /// By route, then test, then member.
     pub findings: Vec<Finding>,
     pub checked: usize,
-    /// Routes left out as not all of them is loaded.
-    pub incomplete: Vec<i64>,
-    /// Routes of another version of the scheme than 2.
-    pub other_version: Vec<i64>,
-    /// Routes on demand, which have no fixed way.
-    pub on_demand: Vec<i64>,
-    /// Public transport routes of a kind that there are no checks for, see [`UNSUPPORTED`].
-    pub unsupported: Vec<i64>,
-    /// Routes that pass their stops more than [`PASSES`] times.
-    pub too_large: Vec<i64>,
+    /// The routes that weren't checked, by why not.
+    pub left_out: BTreeMap<LeftOut, Vec<i64>>,
     /// A route with a gap between two stops, and another that could tell how to go on but couldn't be read.
     pub not_compared: Vec<(i64, i64)>,
     /// Bicycle, foot and horse routes looked at for gaps.
@@ -98,14 +105,19 @@ pub struct Report {
 }
 
 impl Report {
+    fn leave_out(&mut self, route: i64, why: LeftOut) {
+        self.left_out.entry(why).or_default().push(route);
+    }
+
+    /// The routes left out for a reason.
+    pub fn without(&self, why: LeftOut) -> &[i64] {
+        self.left_out.get(&why).map(Vec::as_slice).unwrap_or_default()
+    }
+
     /// The routes that couldn't be read when looking for a way to close a gap in another, each once.
     pub fn unread(&self) -> Vec<i64> {
         self.not_compared.iter().map(|(_, other)| *other).collect::<BTreeSet<_>>().into_iter().collect()
     }
-}
-
-pub(crate) fn live(data: &Snapshot, id: ObjectId) -> Option<&Object> {
-    data.get(id).filter(|o| o.metadata.action != Some(Action::Delete) && o.metadata.visible != Some(false))
 }
 
 pub(crate) fn tag<'a>(o: &'a Object, key: &str) -> Option<&'a str> {
@@ -138,8 +150,8 @@ pub(crate) struct Route<'a> {
 
 /// Whether everything the relation needs for a check is loaded.
 pub(crate) fn complete(data: &Snapshot, members: &[Member]) -> bool {
-    let placed = |n: &NodeId| matches!(live(data, ObjectId::Node(*n)).map(|o| &o.element), Some(Element::Node { position: Some(_), .. }));
-    members.iter().all(|m| match live(data, m.target).map(|o| &o.element) {
+    let placed = |n: &NodeId| matches!(data.live(ObjectId::Node(*n)).map(|o| &o.element), Some(Element::Node { position: Some(_), .. }));
+    members.iter().all(|m| match data.live(m.target).map(|o| &o.element) {
         Some(Element::Node { id, .. }) => placed(id),
         Some(Element::Way { nodes, .. }) => nodes.len() > 1 && nodes.iter().all(placed),
         Some(Element::Relation { .. }) => true,
@@ -169,7 +181,7 @@ pub fn check_with(
     let all = named.is_none().then(|| data.objects());
     for object in named.into_iter().flatten().chain(all.into_iter().flatten()) {
         let Element::Relation { id, members } = &object.element else { continue };
-        if live(data, object.id()).is_none() || !is(object, "type", "route") {
+        if data.live(object.id()).is_none() || !is(object, "type", "route") {
             continue;
         }
         if let Some(kind @ ("bicycle" | "foot" | "horse")) = tag(object, "route") {
@@ -192,7 +204,7 @@ pub fn check_with(
         }
         let Some(mode) = tag(object, "route").and_then(Mode::of_route) else {
             if tag(object, "route").is_some_and(|kind| UNSUPPORTED.contains(&kind)) {
-                report.unsupported.push(*id);
+                report.leave_out(*id, LeftOut::Unsupported);
             }
             continue;
         };
@@ -203,7 +215,7 @@ pub fn check_with(
                 }
                 match extra::pieces(data, members, go) {
                     Err(extra::No::Stopped) => return None,
-                    Err(extra::No::NotLoaded) => report.incomplete.push(*id),
+                    Err(extra::No::NotLoaded) => report.leave_out(*id, LeftOut::Incomplete),
                     Ok(slots) => {
                         report.leisure += 1;
                         if !slots.is_empty() {
@@ -226,28 +238,24 @@ pub fn check_with(
             continue;
         }
         if is(object, "bus", "on_demand") {
-            report.on_demand.push(*id);
+            report.leave_out(*id, LeftOut::OnDemand);
             continue;
         }
         if !next() {
             return None;
         }
         if !is(object, "public_transport:version", "2") {
-            report.other_version.push(*id);
+            report.leave_out(*id, LeftOut::OtherVersion);
             continue;
         }
         if !complete(data, members) {
-            report.incomplete.push(*id);
+            report.leave_out(*id, LeftOut::Incomplete);
             continue;
         }
         let route = match Route::read(data, *id, object, members, mode) {
             Ok(route) => route,
-            Err(RouteError::TooLarge) => {
-                report.too_large.push(*id);
-                continue;
-            }
-            Err(_) => {
-                report.incomplete.push(*id);
+            Err(why) => {
+                report.leave_out(*id, if why == RouteError::TooLarge { LeftOut::TooLarge } else { LeftOut::Incomplete });
                 continue;
             }
         };
@@ -318,7 +326,7 @@ impl<'a> Route<'a> {
         for visit in &self.stops.visits {
             for source in sources(visit) {
                 // A stop without a role, or a role on something that isn't a stop.
-                let tagged = live(self.data, source.1).is_some_and(stop_tags);
+                let tagged = self.data.live(source.1).is_some_and(stop_tags);
                 if visit.inferred_from_tag && self.members.get(source.0).and_then(|m| m.role.as_deref()).unwrap_or_default().is_empty()
                     || !tagged
                 {
@@ -327,7 +335,7 @@ impl<'a> Route<'a> {
             }
         }
         for other in &self.stops.other {
-            let fits = match live(self.data, other.member.target).map(|o| &o.element) {
+            let fits = match self.data.live(other.member.target).map(|o| &o.element) {
                 Some(Element::Way { .. }) => true,
                 Some(Element::Relation { members, .. }) => members.iter().all(|m| matches!(m.target, ObjectId::Way(_))),
                 _ => false,
@@ -343,7 +351,7 @@ impl<'a> Route<'a> {
 
     /// Whether a road or track runs through the node.
     fn on_road(&self, node: ObjectId) -> bool {
-        self.data.parents(node).filter_map(|at| live(self.data, at.parent)).any(|o| {
+        self.data.parents(node).filter_map(|at| self.data.live(at.parent)).any(|o| {
             matches!(o.element, Element::Way { .. })
                 && !is_platform(o)
                 && (tag(o, "highway").is_some() || tag(o, "railway").is_some() || is(o, "route", "ferry"))
@@ -358,7 +366,7 @@ impl<'a> Route<'a> {
                 unserved.extend(sources(visit).first().map(|s| s.0));
             }
             for (slot, target) in sources(visit) {
-                let Some(o) = live(self.data, target).filter(|o| matches!(o.element, Element::Node { .. })) else { continue };
+                let Some(o) = self.data.live(target).filter(|o| matches!(o.element, Element::Node { .. })) else { continue };
                 let on_road = self.on_road(target);
                 if is(o, "public_transport", "stop_position") && !on_road {
                     loose.push(slot);
@@ -385,7 +393,7 @@ impl<'a> Route<'a> {
         for (visit, key, text) in [(self.stops.visits.first(), "from", first), (self.stops.visits.last(), "to", last)] {
             let (Some(visit), Some(value)) = (visit, tag(self.object, key)) else { continue };
             let at = sources(visit);
-            let named: Vec<&Object> = at.iter().filter_map(|s| live(self.data, s.1)).collect();
+            let named: Vec<&Object> = at.iter().filter_map(|s| self.data.live(s.1)).collect();
             let names: Vec<&str> = named
                 .iter()
                 .flat_map(|o| &o.tags)
@@ -442,7 +450,7 @@ impl Fix {
     /// The edits on the snapshot of now. Refused when the route has other members than it had.
     pub fn edits(&self, data: &Snapshot) -> Result<Vec<Edit>, String> {
         let changed = || "The route changed since it was checked. Check it again.".to_owned();
-        let object = live(data, ObjectId::Relation(self.route)).ok_or_else(changed)?;
+        let object = data.live(ObjectId::Relation(self.route)).ok_or_else(changed)?;
         let Element::Relation { members, .. } = &object.element else { return Err(changed()) };
         if *members != self.seen {
             return Err(changed());
@@ -463,11 +471,11 @@ impl Fix {
             }
             Recipe::StopPosition(slot) => {
                 let member = members.get(*slot).ok_or_else(changed)?;
-                live(data, member.target).filter(|o| is(o, "public_transport", "platform")).ok_or_else(changed)?;
+                data.live(member.target).filter(|o| is(o, "public_transport", "platform")).ok_or_else(changed)?;
                 let mut edits = vec![Edit::Tag(member.target, "public_transport".into(), Some("stop_position".into()))];
                 // The node is the platform of other routes too.
                 for at in data.parents(member.target) {
-                    let (ObjectId::Relation(relation), Some(o)) = (at.parent, live(data, at.parent)) else { continue };
+                    let (ObjectId::Relation(relation), Some(o)) = (at.parent, data.live(at.parent)) else { continue };
                     let Element::Relation { members, .. } = &o.element else { continue };
                     let role = members.get(at.position).and_then(|m| m.role.as_deref()).unwrap_or_default();
                     if let Some(rest) = role.strip_prefix("platform")
@@ -598,16 +606,21 @@ mod tests {
     fn routes_left_out_are_named() -> Result<(), String> {
         let doc = town(&[(r#"<nd ref="2"/><nd ref="3"/>"#, r#"<nd ref="2"/><nd ref="99"/>"#)])?;
         let report = check(&doc.snapshot, None, QUIET, &|| true).ok_or("stopped")?;
-        assert_eq!((report.checked, &report.incomplete[..], &report.findings[..]), (0, &[7][..], &[][..]));
+        assert_eq!((report.checked, report.without(LeftOut::Incomplete), &report.findings[..]), (0, &[7][..], &[][..]));
         let doc = town(&[(r#"k="public_transport:version" v="2""#, r#"k="public_transport:version" v="1""#)])?;
-        assert_eq!(check(&doc.snapshot, None, QUIET, &|| true).ok_or("stopped")?.other_version, [7]);
+        assert_eq!(check(&doc.snapshot, None, QUIET, &|| true).ok_or("stopped")?.without(LeftOut::OtherVersion), [7]);
         let demand = town(&[(r#"k="public_transport:version" v="2""#, r#"k="bus" v="on_demand""#)])?;
-        assert_eq!(check(&demand.snapshot, None, QUIET, &|| true), Some(Report { on_demand: vec![7], ..Report::default() }));
+        assert_eq!(
+            check(&demand.snapshot, None, QUIET, &|| true),
+            Some(Report { left_out: BTreeMap::from([(LeftOut::OnDemand, vec![7])]), ..Report::default() })
+        );
         assert_eq!(check(&doc.snapshot, Some(&BTreeSet::from([8])), QUIET, &|| true), Some(Report::default()));
         assert_eq!(check(&doc.snapshot, None, QUIET, &|| false), None);
         for (kind, unsupported) in [("ferry", vec![7]), ("aerialway", vec![7]), ("power", vec![])] {
             let doc = town(&[(r#"k="route" v="bus""#, &format!(r#"k="route" v="{kind}""#))])?;
-            assert_eq!(check(&doc.snapshot, None, QUIET, &|| true), Some(Report { unsupported, ..Report::default() }), "{kind}");
+            let report = check(&doc.snapshot, None, QUIET, &|| true).ok_or("stopped")?;
+            assert_eq!(report.without(LeftOut::Unsupported), unsupported, "{kind}");
+            assert_eq!((report.checked, report.left_out.len()), (0, unsupported.len()), "{kind}");
         }
         Ok(())
     }

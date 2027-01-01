@@ -58,7 +58,7 @@ impl Edit {
             (Self::Tag(_, key, value), _) => *obj = tags::set_tag(obj, &key, value.as_deref())?,
             (Self::ResolveDuplicates(_, key, value), _) => *obj = tags::resolve_duplicates(obj, &key, value.as_deref())?,
             (Self::Move(_, p), Element::Node { position, .. }) => {
-                if p.lon_e7.unsigned_abs() > 1_800_000_000 || p.lat_e7.unsigned_abs() > 900_000_000 {
+                if !p.valid() {
                     return Err("Position outside WGS84 bounds".into());
                 }
                 *position = Some(p);
@@ -131,7 +131,7 @@ impl Editor {
         for edit in edits {
             let id = edit.id();
             let original = data.get(id).ok_or_else(|| format!("Missing {id:?}"))?;
-            if original.metadata.action == Some(Action::Delete) || original.metadata.visible == Some(false) {
+            if !original.is_live() {
                 return Err(format!("Deleted {id:?}"));
             }
             let target = match &edit {
@@ -141,7 +141,7 @@ impl Editor {
             };
             if let Some(target) = target {
                 let linked = data.get(target).ok_or_else(|| format!("Missing {target:?}"))?;
-                if linked.metadata.visible == Some(false) || linked.metadata.action == Some(Action::Delete) {
+                if !linked.is_live() {
                     return Err(format!("Deleted {target:?}"));
                 }
             }

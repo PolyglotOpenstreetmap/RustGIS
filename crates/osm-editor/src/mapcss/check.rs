@@ -1,7 +1,7 @@
 //! The validation: which loaded objects a sheet's `throwError`, `throwWarning` and `throwOther`
 //! rules match. It reads the working copy and changes nothing.
 use super::{Feature, Property, Sheet, matches_tests};
-use rustgis_data::osm::model::{Action, Object, ObjectId, Snapshot};
+use rustgis_data::osm::model::{ObjectId, Snapshot};
 
 /// How many findings of each level are kept, so that notes on nodes, which come first, don't take the
 /// place of errors on ways and relations. The rest are counted.
@@ -27,10 +27,6 @@ pub struct Report {
     pub findings: Vec<Finding>,
     /// Findings past the limit of their level, which are not listed: errors, warnings and others.
     pub more: [usize; 3],
-}
-
-pub(super) fn live(object: &Object) -> bool {
-    object.metadata.visible != Some(false) && object.metadata.action != Some(Action::Delete)
 }
 
 impl Sheet {
@@ -63,7 +59,7 @@ impl Sheet {
             if i % 1024 == 0 && !go() {
                 return None;
             }
-            if !live(object) {
+            if !object.is_live() {
                 continue;
             }
             let feature = Feature::new(object, None, false);

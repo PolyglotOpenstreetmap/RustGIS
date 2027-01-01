@@ -73,7 +73,7 @@ impl Editor {
             let raw = xml::identity(id).1;
             let action = o.metadata.action;
             if raw < 0 {
-                if action != Some(Action::Delete) && o.metadata.visible != Some(false) {
+                if o.is_live() {
                     create.insert(id, o);
                 }
                 continue;

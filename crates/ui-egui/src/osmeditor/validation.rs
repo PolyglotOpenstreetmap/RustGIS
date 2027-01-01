@@ -3,7 +3,7 @@
 use super::*;
 use layout::Which;
 use rustgis_osm_editor::mapcss::{CHECKS, Finding, Level, Report, Sheet};
-use rustgis_transit::check as transit;
+use rustgis_transit::check::{self as transit, LeftOut};
 use std::collections::BTreeSet;
 
 #[derive(Default)]
@@ -36,16 +36,13 @@ impl State {
         report.checked = report.checked.saturating_sub(routes.len()) + new.checked;
         report.not_compared.retain(|(route, _)| !routes.contains(route));
         report.not_compared.extend(new.not_compared);
-        for (old, new) in [
-            (&mut report.incomplete, new.incomplete),
-            (&mut report.other_version, new.other_version),
-            (&mut report.on_demand, new.on_demand),
-            (&mut report.unsupported, new.unsupported),
-            (&mut report.too_large, new.too_large),
-        ] {
-            old.retain(|r| !routes.contains(r));
-            old.extend(new);
+        for left in report.left_out.values_mut() {
+            left.retain(|r| !routes.contains(r));
         }
+        for (why, left) in new.left_out {
+            report.left_out.entry(why).or_default().extend(left);
+        }
+        report.left_out.retain(|_, left| !left.is_empty());
         grouped(report);
     }
 }
@@ -142,7 +139,7 @@ impl Panel {
             None => {}
         }
         if let Some(id) = open {
-            if data.get(id).is_some_and(|o| o.metadata.action != Some(Action::Delete)) {
+            if data.live(id).is_some() {
                 self.focus(id);
             } else {
                 self.message = crate::i18n::fmt("Missing {object}", &[("object", &label(id))]);
@@ -196,12 +193,8 @@ fn header(title: egui::RichText) -> egui::CollapsingHeader<'static> {
 /// The findings about public transport routes, by test, and the routes that weren't checked.
 fn route_rows(ui: &mut egui::Ui, data: &Snapshot, report: &transit::Report, selected: Option<ObjectId>) -> Option<Ask> {
     let mut asked = None;
-    let left_out =
-        [&report.incomplete, &report.other_version, &report.on_demand, &report.unsupported, &report.too_large, &report.incomplete_areas]
-            .into_iter()
-            .map(Vec::len)
-            .sum::<usize>();
-    if report.checked + report.leisure + report.areas + left_out == 0 && report.findings.is_empty() {
+    let nothing = report.left_out.is_empty() && report.incomplete_areas.is_empty() && report.findings.is_empty();
+    if report.checked + report.leisure + report.areas == 0 && nothing {
         return None;
     }
     ui.separator();
@@ -270,16 +263,21 @@ fn route_rows(ui: &mut egui::Ui, data: &Snapshot, report: &transit::Report, sele
     }
     // Left out isn't the same as good.
     let unread = report.unread();
-    let left = [
-        (tl!("Not checked, as not all of the route is loaded"), &report.incomplete),
-        (tl!("Not checked, as it isn't tagged public_transport:version=2"), &report.other_version),
-        (tl!("Not checked, as it runs on demand"), &report.on_demand),
-        (tl!("Not checked, as there are no checks for this kind of route"), &report.unsupported),
-        (tl!("Not checked, as it has its stops and ways too many times"), &report.too_large),
+    let routes = report.left_out.iter().map(|(why, routes)| {
+        let text = match why {
+            LeftOut::Incomplete => tl!("Not checked, as not all of the route is loaded"),
+            LeftOut::OtherVersion => tl!("Not checked, as it isn't tagged public_transport:version=2"),
+            LeftOut::OnDemand => tl!("Not checked, as it runs on demand"),
+            LeftOut::Unsupported => tl!("Not checked, as there are no checks for this kind of route"),
+            LeftOut::TooLarge => tl!("Not checked, as it has its stops and ways too many times"),
+        };
+        (text, routes)
+    });
+    let others = [
         (tl!("Not looked at to close a gap in another route, as it can't be read"), &unread),
         (tl!("Not checked, as not all of the stop area is loaded"), &report.incomplete_areas),
     ];
-    for (text, routes) in left.into_iter().filter(|(_, routes)| !routes.is_empty()) {
+    for (text, routes) in routes.chain(others).filter(|(_, routes)| !routes.is_empty()) {
         header(egui::RichText::new(format!("{text} ({})", routes.len()))).id_salt(text).show(ui, |ui| {
             area(text).show_rows(ui, height, routes.len(), |ui, range| {
                 for route in routes.get(range).unwrap_or_default() {
@@ -332,6 +330,7 @@ fn rows(ui: &mut egui::Ui, data: &Snapshot, group: &[Finding], selected: Option<
 mod tests {
     use super::*;
     use egui_kittest::{Harness, kittest::Queryable};
+    use std::collections::BTreeMap;
 
     fn wait(h: &mut Harness<'static, Panel>) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
@@ -346,7 +345,10 @@ mod tests {
 
     #[test]
     fn a_route_left_out_after_a_correction_is_no_longer_counted() {
-        let report = |checked, too_large| transit::Report { checked, too_large, ..Default::default() };
+        let report = |checked, too_large: Vec<i64>| {
+            let left_out = if too_large.is_empty() { BTreeMap::new() } else { BTreeMap::from([(LeftOut::TooLarge, too_large)]) };
+            transit::Report { checked, left_out, ..Default::default() }
+        };
         let mut state = State { routes: Some(report(3, vec![])), ..Default::default() };
         let routes = BTreeSet::from([7]);
         state.routes_checked(&routes, report(1, vec![]));

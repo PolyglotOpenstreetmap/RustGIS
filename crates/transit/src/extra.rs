@@ -1,6 +1,6 @@
 //! The checks somebody asks for: stop areas (14 to 17), and gaps in bicycle, foot and horse routes
 //! (30). See doc/PTCHECKS.md.
-use crate::check::{Finding, Level, Report, is, is_platform, live, stop_tags, tag};
+use crate::check::{Finding, Level, Report, is, is_platform, stop_tags, tag};
 use rustgis_data::osm::model::{Element, Member, Object, ObjectId, Snapshot};
 use rustgis_data::osm::pt::Mode;
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,7 +12,7 @@ fn finding(test: u8, about: ObjectId, slots: Vec<usize>, text: &'static str) -> 
     Finding { test, level: Level::Warning, about, slots, text, detail: String::new(), fix: None, choices: vec![] }
 }
 
-fn stop_position(o: &Object) -> bool {
+pub(crate) fn stop_position(o: &Object) -> bool {
     is(o, "public_transport", "stop_position")
 }
 
@@ -37,7 +37,7 @@ enum Part {
 
 fn part(data: &Snapshot, member: &Member) -> Part {
     let role = member.role.as_deref().unwrap_or_default();
-    match live(data, member.target) {
+    match data.live(member.target) {
         // The tags say it, whatever the role; a role helps where they don't.
         Some(o) if stop_position(o) => Part::Stop,
         Some(o) if is_platform(o) => Part::Platform,
@@ -51,7 +51,7 @@ fn part(data: &Snapshot, member: &Member) -> Part {
 /// The loaded public transport routes an object is a member of.
 fn routes(data: &Snapshot, id: ObjectId) -> impl Iterator<Item = ObjectId> + '_ {
     data.parents(id).map(|p| p.parent).filter(|p| {
-        live(data, *p)
+        data.live(*p)
             .is_some_and(|o| is(o, "type", "route") && tag(o, "route").and_then(Mode::of_route).is_some_and(Mode::public_transport))
     })
 }
@@ -105,7 +105,7 @@ fn area(data: &Snapshot, id: ObjectId, members: &[Member], go: &dyn Fn() -> bool
     let names: BTreeSet<String> = (differing.iter())
         .filter_map(|r| {
             let ObjectId::Relation(id) = r else { return None };
-            Some(live(data, *r).and_then(|o| tag(o, "ref")).filter(|r| !r.is_empty()).map_or_else(|| id.to_string(), str::to_owned))
+            Some(data.live(*r).and_then(|o| tag(o, "ref")).filter(|r| !r.is_empty()).map_or_else(|| id.to_string(), str::to_owned))
         })
         .collect();
     let mut slots = vec![];
@@ -134,13 +134,13 @@ pub(crate) fn stop_areas(data: &Snapshot, next: &dyn Fn() -> bool, go: &dyn Fn()
             return None;
         }
         let id = object.id();
-        if live(data, id).is_none() {
+        if data.live(id).is_none() {
             continue;
         }
         match &object.element {
             Element::Relation { members, .. } if stop_area(object) => area(data, id, members, go, report)?,
             _ => {
-                if stop_tags(object) && !data.parents(id).any(|p| live(data, p.parent).is_some_and(stop_area)) {
+                if stop_tags(object) && !data.parents(id).any(|p| data.live(p.parent).is_some_and(stop_area)) {
                     report.findings.push(finding(16, id, vec![], "Stop position or platform is in no stop area"));
                 }
             }
@@ -180,7 +180,7 @@ fn nodes_of(data: &Snapshot, member: ObjectId, go: &dyn Fn() -> bool) -> Result<
         if !go() {
             return Err(No::Stopped);
         }
-        let object = live(data, id).ok_or(No::NotLoaded)?;
+        let object = data.live(id).ok_or(No::NotLoaded)?;
         match &object.element {
             Element::Node { .. } => {}
             Element::Way { nodes, .. } => {
@@ -399,7 +399,10 @@ mod tests {
                 let report = report(&format!("{land}{}", relation(9, members, &[("type", "route"), ("route", kind)])))?;
                 let expected = found.iter().filter(|slots| !slots.is_empty()).map(|slots| (30, ObjectId::Relation(9), slots.clone()));
                 assert_eq!(tests(&report), expected.collect::<Vec<_>>(), "{members:?}");
-                assert_eq!((report.leisure, report.incomplete.len()), if found.is_some() { (1, 0) } else { (0, 1) });
+                assert_eq!(
+                    (report.leisure, report.without(crate::check::LeftOut::Incomplete).len()),
+                    if found.is_some() { (1, 0) } else { (0, 1) }
+                );
             }
         }
         // A gap inside a stage that is a route is the stage's own, also where a way of it is a member too.

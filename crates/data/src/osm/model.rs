@@ -181,7 +181,19 @@ pub struct Object {
     pub metadata: Metadata,
 }
 
+impl Position {
+    /// Whether it is on the globe.
+    pub fn valid(self) -> bool {
+        self.lon_e7.unsigned_abs() <= 1_800_000_000 && self.lat_e7.unsigned_abs() <= 900_000_000
+    }
+}
+
 impl Object {
+    /// Whether it is there: neither deleted here nor hidden on the server.
+    pub fn is_live(&self) -> bool {
+        self.metadata.action != Some(Action::Delete) && self.metadata.visible != Some(false)
+    }
+
     pub fn id(&self) -> ObjectId {
         match &self.element {
             Element::Node { id, .. } => ObjectId::Node(*id),
@@ -280,6 +292,27 @@ impl Snapshot {
         self.objects.get(&id)
     }
 
+    /// The object unless it is deleted, which it stays here for, or hidden.
+    pub fn live(&self, id: ObjectId) -> Option<&Object> {
+        self.get(id).filter(|o| o.is_live())
+    }
+
+    /// The nodes of a way, and none of one that isn't there.
+    pub fn way_nodes(&self, way: i64) -> &[NodeId] {
+        match self.live(ObjectId::Way(way)).map(|o| &o.element) {
+            Some(Element::Way { nodes, .. }) => nodes,
+            _ => &[],
+        }
+    }
+
+    /// Where a node is, when it is there and its position is known and on the globe.
+    pub fn position(&self, node: NodeId) -> Option<Position> {
+        match self.live(ObjectId::Node(node))?.element {
+            Element::Node { position, .. } => position.filter(|p| p.valid()),
+            _ => None,
+        }
+    }
+
     /// Deterministic typed ID order. Member and node order stay inside each object.
     pub fn objects(&self) -> impl ExactSizeIterator<Item = &Object> {
         self.objects.values()
@@ -292,6 +325,29 @@ mod tests {
 
     fn object(element: Element) -> Object {
         Object { element, tags: vec![], metadata: Metadata::default() }
+    }
+
+    #[test]
+    fn what_is_deleted_or_hidden_is_not_there() -> Result<(), ObjectId> {
+        let at = |lat_e7| Some(Position { lon_e7: 1_800_000_000, lat_e7 });
+        let node = |id, position| object(Element::Node { id: NodeId(id), position });
+        let mut data = Snapshot::default();
+        data.insert(node(1, at(900_000_000)))?;
+        data.insert(node(2, at(900_000_001)))?;
+        data.insert(node(3, None))?;
+        data.insert(Object { metadata: Metadata { visible: Some(false), ..Default::default() }, ..node(4, at(0)) })?;
+        data.insert(Object { metadata: Metadata { action: Some(Action::Delete), ..Default::default() }, ..node(5, at(0)) })?;
+        assert_eq!((1..=6).map(|n| data.position(NodeId(n)).is_some()).collect::<Vec<_>>(), [true, false, false, false, false, false]);
+        assert_eq!((1..=6).filter(|n| data.live(ObjectId::Node(NodeId(*n))).is_some()).collect::<Vec<_>>(), [1, 2, 3]);
+        let way = object(Element::Way { id: 7, nodes: vec![NodeId(1)] });
+        data.insert(way.clone())?;
+        data.insert(Object {
+            element: Element::Way { id: 8, nodes: vec![NodeId(1)] },
+            metadata: Metadata { action: Some(Action::Delete), ..Default::default() },
+            ..way
+        })?;
+        assert_eq!([7, 8, 9].map(|w| data.way_nodes(w).len()), [1, 0, 0]);
+        Ok(())
     }
 
     #[test]

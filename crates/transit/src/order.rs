@@ -1,5 +1,5 @@
 //! The order of ways and stops, the gaps and both ends of a route, and what line it belongs to.
-use crate::check::{Finding, Level, Options, Recipe, Route, is, live, sources, tag};
+use crate::check::{Finding, Level, Options, Recipe, Route, is, sources, tag};
 use crate::travel::{Travel, Way, follow};
 use rustgis_data::osm::model::{Element, Member, NodeId, ObjectId};
 use rustgis_data::osm::pt::{Direction, Evidence, Mode, Place, RouteError, Spot, Why, along, passage, roads_near};
@@ -324,7 +324,7 @@ impl<'a> Route<'a> {
 
     /// Whether the route's vehicles can drive a way from one of `from` to one of `to`.
     fn links(&self, id: i64, from: &BTreeSet<NodeId>, to: &BTreeSet<NodeId>) -> bool {
-        let Some(object) = live(self.data, ObjectId::Way(id)) else { return false };
+        let Some(object) = self.data.live(ObjectId::Way(id)) else { return false };
         let Element::Way { nodes, .. } = &object.element else { return false };
         let open = passage(object, self.mode);
         let (Some(first), Some(last)) = (nodes.first(), nodes.last()) else { return false };
@@ -414,10 +414,10 @@ impl<'a> Route<'a> {
     /// A stop position and a platform that belong together but are visits of their own.
     fn halves(&self, passes: &[Vec<f64>]) -> Vec<(usize, usize)> {
         let areas = |id: ObjectId| -> BTreeSet<ObjectId> {
-            let area = |p: &ObjectId| live(self.data, *p).is_some_and(|o| is(o, "public_transport", "stop_area"));
+            let area = |p: &ObjectId| self.data.live(*p).is_some_and(|o| is(o, "public_transport", "stop_area"));
             self.data.parents(id).map(|p| p.parent).filter(area).collect()
         };
-        let name = |id: ObjectId| live(self.data, id).and_then(|o| tag(o, "name")).filter(|n| !n.is_empty());
+        let name = |id: ObjectId| self.data.live(id).and_then(|o| tag(o, "name")).filter(|n| !n.is_empty());
         let (mut stops, mut platforms) = (vec![], vec![]);
         for (v, visit) in self.stops.visits.iter().enumerate() {
             match visit.evidence {
@@ -475,7 +475,7 @@ impl<'a> Route<'a> {
                 let near = roads_near(self.data, ground(visit.evidence), self.mode, 100.);
                 // The way of the stop, by preference one that joins the route.
                 let ends = way.through(None);
-                let joins = |p: &&Place| matches!(live(self.data, ObjectId::Way(p.way)).map(|o| &o.element), Some(Element::Way { nodes, .. }) if nodes.first().into_iter().chain(nodes.last()).any(|n| ends.contains(n)));
+                let joins = |p: &&Place| matches!(self.data.live(ObjectId::Way(p.way)).map(|o| &o.element), Some(Element::Way { nodes, .. }) if nodes.first().into_iter().chain(nodes.last()).any(|n| ends.contains(n)));
                 if let Some(add) = near.iter().find(joins).or(near.first()) {
                     let mut members = self.members.to_vec();
                     members.insert(way.slot + usize::from(last), Member { target: ObjectId::Way(add.way), role: Some(String::new()) });
@@ -514,7 +514,7 @@ impl<'a> Route<'a> {
             .filter(|(_, target)| {
                 // An operator's own lines are in a tag of their own where several operators
                 // stop: route_ref:De_Lijn beside the route_ref of another.
-                let Some(stop) = live(self.data, *target) else { return false };
+                let Some(stop) = self.data.live(*target) else { return false };
                 let mut refs = stop.tags.iter().filter(|(k, _)| k == "route_ref" || k.starts_with("route_ref:")).peekable();
                 refs.peek().is_some() && !refs.any(|(_, refs)| refs.split([';', ',']).any(|r| plain(r) == own))
             })
@@ -526,7 +526,7 @@ impl<'a> Route<'a> {
             out.push(finding);
         }
         let masters: BTreeSet<ObjectId> = self.data.parents(self.object.id()).map(|p| p.parent).collect();
-        for master in masters.into_iter().filter_map(|m| live(self.data, m)).filter(|m| is(m, "type", "route_master")) {
+        for master in masters.into_iter().filter_map(|m| self.data.live(m)).filter(|m| is(m, "type", "route_master")) {
             let differs = |a: Option<&str>, b: Option<&str>| matches!((a, b), (Some(a), Some(b)) if plain(a) != plain(b));
             // 43b runs in the line 43.
             let variant = |r: &str| {

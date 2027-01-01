@@ -1,5 +1,5 @@
 //! Gaps between two stops: how other routes and the loaded roads get from the one to the other.
-use crate::check::{Finding, Fix, Level, Route, is, live, sources, tag};
+use crate::check::{Finding, Fix, Level, Route, is, sources, tag};
 use crate::travel::{Way, follow};
 use rustgis_data::osm::model::{Element, Member, ObjectId};
 use rustgis_data::osm::pt::{Limits, Placed, Spot, path};
@@ -81,7 +81,7 @@ impl Route<'_> {
 
     fn stop_name(&self, visit: usize) -> String {
         let targets = self.stops.visits.get(visit).map(sources).unwrap_or_default();
-        targets.iter().find_map(|(_, t)| live(self.data, *t).and_then(|o| tag(o, "name"))).unwrap_or("?").to_owned()
+        targets.iter().find_map(|(_, t)| self.data.live(*t).and_then(|o| tag(o, "name"))).unwrap_or("?").to_owned()
     }
 
     /// The ways of other routes of the same kind from one stop to the next, with the route's ref.
@@ -95,8 +95,7 @@ impl Route<'_> {
             .flat_map(|t| self.data.parents(*t))
             .filter_map(|p| if let ObjectId::Relation(id) = p.parent { Some(id) } else { None })
             .filter(|id| {
-                *id != self.id
-                    && live(self.data, ObjectId::Relation(*id)).is_some_and(|o| is(o, "type", "route") && tag(o, "route") == kind)
+                *id != self.id && self.data.live(ObjectId::Relation(*id)).is_some_and(|o| is(o, "type", "route") && tag(o, "route") == kind)
             })
             .collect();
         let mut found = vec![];
@@ -116,7 +115,7 @@ impl Route<'_> {
                 if same && !there.gaps.iter().any(|g| g > start && g <= end) {
                     let ids = there.ways.get(*start..=*end).unwrap_or_default().iter().map(|w| w.id).collect();
                     let name =
-                        live(self.data, ObjectId::Relation(id)).and_then(|o| tag(o, "ref")).map_or_else(|| id.to_string(), str::to_owned);
+                        self.data.live(ObjectId::Relation(id)).and_then(|o| tag(o, "ref")).map_or_else(|| id.to_string(), str::to_owned);
                     found.push((ids, name));
                 }
             }
@@ -184,7 +183,7 @@ impl Route<'_> {
         let ways = &self.travel.ways;
         let mut new: Vec<Way<'_>> = ways.get(..start)?.to_vec();
         for id in ids {
-            let object = live(self.data, ObjectId::Way(*id))?;
+            let object = self.data.live(ObjectId::Way(*id))?;
             let Element::Way { nodes, .. } = &object.element else { return None };
             new.push(Way { slot: 0, id: *id, nodes, object });
         }
