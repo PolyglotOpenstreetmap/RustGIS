@@ -1,7 +1,10 @@
 //! Local OSMChange 0.6 export. A saved working copy is not a server acknowledgement.
 use super::{Action, Editor, Element, Object, ObjectId};
 use rustgis_data::osm::xml;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 fn dependencies(o: &Object) -> impl Iterator<Item = ObjectId> + '_ {
     let (nodes, members) = match &o.element {
@@ -47,6 +50,11 @@ fn ordered<'a>(items: &BTreeMap<ObjectId, &'a Object>) -> Result<Vec<&'a Object>
 
 impl Editor {
     pub fn osm_change(&self) -> Result<Vec<u8>, String> {
+        self.osm_change_while(&AtomicBool::new(false))
+    }
+
+    /// [`Self::osm_change`] that setting `cancel` stops with an error, as it looks at every object.
+    pub fn osm_change_while(&self, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
         let data = &self.document.snapshot;
         let mut original = BTreeMap::new();
         for (id, o) in self.undo.iter().flatten() {
@@ -57,7 +65,10 @@ impl Editor {
         let mut create = BTreeMap::new();
         let mut modify = vec![];
         let mut delete = BTreeMap::new();
-        for o in data.objects() {
+        for (n, o) in data.objects().enumerate() {
+            if n.is_multiple_of(4096) && cancel.load(Ordering::Relaxed) {
+                return Err("Cancelled".into());
+            }
             let id = o.id();
             let raw = xml::identity(id).1;
             let action = o.metadata.action;

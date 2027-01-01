@@ -2,7 +2,7 @@
 //! attribute can suggest an ID but never grant access to a file: a copy is read from a file the user
 //! picked, or from the source of a layer the user chose to edit ([`Panel::open_file`]).
 use rustgis_engine::data::{
-    io, open_guard,
+    DataError, io, open_guard,
     osm::{
         model::{Action, Element, Member, NodeId, ObjectId, Position, Snapshot},
         pbf, xml,
@@ -71,25 +71,35 @@ fn save(editor: &Editor, path: &Path, cancel: &AtomicBool) -> Result<(), String>
     if !path.extension().is_some_and(|s| s.eq_ignore_ascii_case("osm")) {
         return Err("Choose a new .osm file".into());
     }
-    let bytes = xml::write(editor.document()).map_err(|e| e.to_string())?;
-    if cancel.load(Ordering::Relaxed) {
-        return Err("Cancelled".into());
-    }
-    if &xml::read(&bytes).map_err(|e| e.to_string())? != editor.document() {
-        return Err("OSM verification failed".into());
-    }
-    write_new(path, &bytes, cancel)
+    let doc = editor.document();
+    let same = |file, ()| xml::matches(std::io::BufReader::with_capacity(1 << 16, file), doc, cancel);
+    write_new(path, cancel, |out| xml::write_to(doc, out, cancel), same)
 }
 
-fn write_new(path: &Path, bytes: &[u8], cancel: &AtomicBool) -> Result<(), String> {
-    if cancel.load(Ordering::Relaxed) {
-        return Err("Cancelled".into());
-    }
-    let (file, ()) = io::stage_streamed_new(path, None, |w| w.write_all(bytes)).map_err(|e| e.to_string())?;
-    if cancel.load(Ordering::Relaxed) {
-        return Err("Cancelled".into());
-    }
-    file.commit().map_err(|e| e.to_string())
+/// Writes a new file, and puts it in its place once `same` has read back what `write` wrote. Nothing
+/// is left of it otherwise.
+fn write_new<T>(
+    path: &Path,
+    cancel: &AtomicBool,
+    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<T, DataError>,
+    same: impl FnOnce(std::fs::File, T) -> Result<bool, DataError>,
+) -> Result<(), String> {
+    let put = || {
+        let stopped = || if cancel.load(Ordering::Relaxed) { Err(DataError::Format("Cancelled".into())) } else { Ok(()) };
+        stopped()?;
+        let (file, value) = io::stage_streamed_new(path, None, write)?;
+        if !same(file.open_output()?, value)? {
+            return Err(DataError::Format("OSM verification failed".into()));
+        }
+        stopped()?;
+        Ok(file.commit()?)
+    };
+    put().map_err(|e| if cancel.load(Ordering::Relaxed) { "Cancelled".into() } else { e.to_string() })
+}
+
+/// A new file of `bytes`, which are not read back.
+fn write_bytes(path: &Path, bytes: &[u8], cancel: &AtomicBool) -> Result<(), String> {
+    write_new(path, cancel, |out| Ok(out.write_all(bytes)?), |_, ()| Ok(true))
 }
 
 enum OpenSource {
@@ -1196,7 +1206,7 @@ mod tests {
         let id = ObjectId::Node(NodeId(2));
         let mut editor = Editor::new(doc).unwrap();
         editor.apply([Edit::Tag(id, "name".into(), Some("Local edit".into()))]).unwrap();
-        std::fs::write(&path, editor.session_bytes(Some(id)).unwrap()).unwrap();
+        editor.write_session(Some(id), std::fs::File::create(&path).unwrap(), &AtomicBool::new(false)).unwrap();
         pick();
         h.get_by_label("Open OSM session…").click();
         settle(&mut h);
@@ -1468,6 +1478,8 @@ mod tests {
         assert!(!path.exists());
         assert_eq!(editor.changes().len(), 1);
         let cancel = AtomicBool::new(false);
+        // What can't be read back as it was written is not put in place.
+        assert!(write_new(&path, &cancel, |out| Ok(out.write_all(b"cut off")?), |_, ()| Ok(false)).is_err() && !path.exists());
         save(&editor, &path, &cancel)?;
         editor.mark_saved();
         assert_eq!(editor.changes().len(), 0);

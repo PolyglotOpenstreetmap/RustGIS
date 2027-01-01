@@ -1,9 +1,13 @@
 //! Versioned local recovery files. Each line contains a strict, compact OSM XML
 //! document. Batch prefixes identify absent objects, which XML cannot represent.
-use super::{Batch, Editor, NodeId, ObjectId};
+use super::{Batch, Editor, NodeId, Object, ObjectId};
 use rustgis_data::osm::xml;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    io::{BufReader, Error, Read, Write, copy, sink},
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 /// A working copy at its largest, and half as much again of history (within a 32-bit size).
 pub const MAX_SESSION_BYTES: usize = xml::MAX_COPY_BYTES / 2 * 3;
@@ -49,10 +53,12 @@ fn parse_selected(text: &str) -> Result<(ObjectId, bool), String> {
     Ok((id, token(id) == text))
 }
 
-fn encode<'a>(out: &mut Vec<u8>, kind: char, entries: impl Iterator<Item = (ObjectId, Option<&'a super::Object>)>) -> Result<(), String> {
+/// Writes a step of the history, once it reads back as it is.
+fn encode(out: &mut impl Write, kind: char, step: &BTreeMap<ObjectId, Option<&Object>>, cancel: &AtomicBool) -> Result<(), String> {
+    go_on(cancel)?;
     let mut prefix = String::from(kind);
     let mut objects = String::from("<osm version=\"0.6\">");
-    for (id, value) in entries {
+    for (&id, value) in step {
         if let Some(o) = value {
             xml::write_object(&mut objects, o, true).map_err(|e| e.to_string())?;
         } else {
@@ -60,14 +66,60 @@ fn encode<'a>(out: &mut Vec<u8>, kind: char, entries: impl Iterator<Item = (Obje
             prefix.push_str(&token(id));
         }
     }
-    out.extend_from_slice(prefix.as_bytes());
-    out.push(b'\t');
-    out.extend_from_slice(objects.as_bytes());
-    out.extend_from_slice(b"</osm>\n");
-    if out.len() > MAX_SESSION_BYTES {
-        return Err("Session exceeds its size limit".into());
+    let line = format!("{prefix}\t{objects}</osm>");
+    let back = decode(&line, &mut step.len())?;
+    if !back.iter().map(|(id, o)| (id, o.as_ref())).eq(step.iter().map(|(id, o)| (id, *o))) {
+        return Err("Session verification failed".into());
     }
-    Ok(())
+    writeln!(out, "{line}").map_err(|e| e.to_string())
+}
+
+fn go_on(cancel: &AtomicBool) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) { Err("Cancelled".into()) } else { Ok(()) }
+}
+
+/// Passes on what is written to it or read from it, and keeps its digest and size.
+struct Digested<T> {
+    with: T,
+    digest: Sha256,
+    size: usize,
+}
+
+impl<T> Digested<T> {
+    fn new(with: T) -> Self {
+        Self { with, digest: Sha256::new(), size: 0 }
+    }
+    fn count(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.digest.update(bytes);
+        self.size = self.size.saturating_add(bytes.len());
+        if self.size > MAX_SESSION_BYTES { Err(Error::other("Session exceeds its size limit")) } else { Ok(()) }
+    }
+}
+
+impl<W: Write> Write for Digested<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.count(bytes)?;
+        self.with.write_all(bytes)?;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.with.flush()
+    }
+}
+
+impl<R: Read> Read for Digested<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.with.read(buf)?;
+        self.count(buf.get(..n).unwrap_or_default())?;
+        Ok(n)
+    }
+}
+
+/// What a session was written as, to read it back with.
+pub struct Written {
+    /// Where the working copy is in it.
+    copy: std::ops::Range<usize>,
+    digest: [u8; 32],
 }
 
 fn decode(line: &str, left: &mut usize) -> Result<Batch, String> {
@@ -92,7 +144,8 @@ fn decode(line: &str, left: &mut usize) -> Result<Batch, String> {
 impl Editor {
     /// Contains no file paths, imagery credentials or commands. The digest detects
     /// accidental corruption. All records must still pass the ordinary XML reader.
-    pub fn session_bytes(&self, selected: Option<ObjectId>) -> Result<Vec<u8>, String> {
+    /// It goes to `to` as it is written, so its text isn't held. Setting `cancel` stops it.
+    pub fn write_session(&self, selected: Option<ObjectId>, to: impl Write, cancel: &AtomicBool) -> Result<Written, String> {
         if selected.is_some_and(|id| self.document.snapshot.get(id).is_none()) {
             return Err("Select an existing object first".into());
         }
@@ -102,25 +155,36 @@ impl Editor {
         {
             return Err("Session history too large. Save an OSM copy instead.".into());
         }
-        // The snapshot is written straight into the session's bytes: its text is held once.
-        let mut out = format!("{MAGIC} {}\n", selected_token(selected, first)).into_bytes();
-        xml::write_to(&self.document, &mut out).map_err(|e| e.to_string())?;
-        out.push(b'\n');
-        encode(&mut out, 'B', self.baseline.iter().map(|(id, o)| (*id, o.as_ref())))?;
+        let text = |e: Error| e.to_string();
+        let mut out = Digested::new(to);
+        writeln!(out, "{MAGIC} {}", selected_token(selected, first)).map_err(text)?;
+        let start = out.size;
+        xml::write_to(&self.document, &mut out, cancel).map_err(|e| e.to_string())?;
+        let copy = start..out.size;
+        out.write_all(b"\n").map_err(text)?;
+        encode(&mut out, 'B', &self.baseline.iter().map(|(id, o)| (*id, o.as_ref())).collect(), cancel)?;
         for (kind, batches) in [('U', &self.undo), ('R', &self.redo)] {
             for batch in batches {
-                encode(&mut out, kind, batch.iter().map(|(id, o)| (*id, o.as_ref())))?;
+                encode(&mut out, kind, &batch.iter().map(|(id, o)| (*id, o.as_ref())).collect(), cancel)?;
             }
         }
-        let mut bytes = out;
-        bytes.extend_from_slice(&Sha256::digest(&bytes));
-        if bytes.len() > MAX_SESSION_BYTES {
-            return Err("Session exceeds its size limit".into());
-        }
-        Ok(bytes)
+        let seal = out.digest.clone().finalize();
+        out.write_all(&seal).map_err(text)?;
+        Ok(Written { copy, digest: out.digest.finalize().into() })
     }
 
-    pub fn resume(bytes: &[u8]) -> Result<(Self, Option<ObjectId>), String> {
+    /// Whether `from` is the session `written`, and the working copy in it is this one. The copy is
+    /// compared an object at a time, and each step of the history was when it was written.
+    pub fn is_session(&self, written: &Written, from: impl Read, cancel: &AtomicBool) -> Result<bool, String> {
+        let mut from = BufReader::with_capacity(1 << 16, Digested::new(from));
+        copy(&mut from.by_ref().take(written.copy.start as u64), &mut sink()).map_err(|e| e.to_string())?;
+        let same = xml::matches(from.by_ref().take(written.copy.len() as u64), &self.document, cancel).map_err(|e| e.to_string())?;
+        copy(&mut from, &mut sink()).map_err(|e| e.to_string())?;
+        Ok(same && from.into_inner().digest.finalize()[..] == written.digest)
+    }
+
+    /// Setting `cancel` stops it with an error.
+    pub fn resume(bytes: &[u8], cancel: &AtomicBool) -> Result<(Self, Option<ObjectId>), String> {
         if !(32..=MAX_SESSION_BYTES).contains(&bytes.len()) {
             return Err("Invalid session length".into());
         }
@@ -135,7 +199,7 @@ impl Editor {
             return Err("Unsupported OSM session version".into());
         }
         let (named, chosen) = parse_selected(id)?;
-        let doc = xml::read(lines.next().ok_or("Missing snapshot")?.as_bytes()).map_err(|e| e.to_string())?;
+        let doc = xml::read_while(lines.next().ok_or("Missing snapshot")?.as_bytes(), cancel).map_err(|e| e.to_string())?;
         if doc.snapshot.get(named).is_none() {
             return Err("Session selection is missing".into());
         }
@@ -150,6 +214,7 @@ impl Editor {
             if index >= MAX_STEPS {
                 return Err("Too many history steps".into());
             }
+            go_on(cancel)?;
             let batch = decode(line, &mut left)?;
             if batch.is_empty() {
                 return Err("Empty history step".into());
@@ -169,6 +234,37 @@ mod tests {
     use super::super::{Edit, Operation};
     use super::*;
 
+    static GO: AtomicBool = AtomicBool::new(false);
+
+    fn bytes_of(e: &Editor, selected: Option<ObjectId>) -> Result<Vec<u8>, String> {
+        let mut bytes = vec![];
+        let written = e.write_session(selected, &mut bytes, &GO)?;
+        assert!(e.is_session(&written, &bytes[..], &GO)?);
+        Ok(bytes)
+    }
+
+    /// A session that was not written as it is, anywhere in it, is not put in place.
+    #[test]
+    fn a_session_is_read_back() -> Result<(), String> {
+        let mut e = Editor::new(xml::read(include_bytes!("../../../data/src/osm/walk.osm")).map_err(|e| e.to_string())?)?;
+        e.apply([Edit::Tag(ObjectId::Way(-2), "name".into(), Some("a\nb".into()))])?;
+        let mut bytes = vec![];
+        let written = e.write_session(None, &mut bytes, &GO)?;
+        for at in [0, written.copy.end + 3, bytes.len() - 1] {
+            let mut bad = bytes.clone();
+            bad[at] ^= 1;
+            assert!(!e.is_session(&written, &bad[..], &GO)?, "{at}");
+        }
+        assert!(!e.is_session(&written, &bytes[..bytes.len() - 1], &GO)?);
+        let stop = AtomicBool::new(true);
+        assert!(e.write_session(None, std::io::sink(), &stop).is_err() && e.is_session(&written, &bytes[..], &stop).is_err());
+        assert!(Editor::resume(&bytes, &stop).is_err());
+        // The same bytes, and another copy by now.
+        e.undo();
+        assert!(!e.is_session(&written, &bytes[..], &GO)?);
+        Ok(())
+    }
+
     #[test]
     fn restart_preserves_history_checkpoint_and_route_order() -> Result<(), String> {
         let mut e = Editor::new(xml::read(include_bytes!("../../../data/src/osm/walk.osm")).map_err(|e| e.to_string())?)?;
@@ -180,8 +276,8 @@ mod tests {
         e.apply([Edit::Tag(id, "note".into(), Some("test &\ncopy".into()))])?;
         e.apply([Edit::Tag(id, "ref".into(), Some("R1".into()))])?;
         assert!(e.undo());
-        let bytes = e.session_bytes(Some(id))?;
-        let (mut restored, selected) = Editor::resume(&bytes)?;
+        let bytes = bytes_of(&e, Some(id))?;
+        let (mut restored, selected) = Editor::resume(&bytes, &GO)?;
         assert_eq!(selected, Some(id));
         assert_eq!(restored.document(), e.document());
         assert_eq!(restored.changes().len(), 1);
@@ -205,9 +301,9 @@ mod tests {
             let first = parse_id(chosen)?;
             assert_eq!(e.document().snapshot.objects().next().map(|o| o.id()), Some(first));
             for (selected, header) in [(Some(first), chosen), (None, none), (Some(ObjectId::Node(NodeId(9))), "n9")] {
-                let bytes = e.session_bytes(selected)?;
+                let bytes = bytes_of(&e, selected)?;
                 assert!(bytes.starts_with(format!("{MAGIC} {header}\n").as_bytes()), "{header}");
-                assert_eq!(Editor::resume(&bytes)?.1, selected);
+                assert_eq!(Editor::resume(&bytes, &GO)?.1, selected);
                 assert_eq!(parse_id(header)?, selected.unwrap_or(first), "as older versions read it");
             }
         }
@@ -222,13 +318,13 @@ mod tests {
         ] {
             let mut bytes = body.as_bytes().to_vec();
             bytes.extend_from_slice(&Sha256::digest(&bytes));
-            assert!(Editor::resume(&bytes).is_err());
+            assert!(Editor::resume(&bytes, &GO).is_err());
         }
         let e = Editor::new(xml::read(include_bytes!("../../../data/src/osm/walk.osm")).map_err(|e| e.to_string())?)?;
-        let mut bytes = e.session_bytes(Some(ObjectId::Way(-2)))?;
+        let mut bytes = bytes_of(&e, Some(ObjectId::Way(-2)))?;
         bytes[20] ^= 1;
-        assert!(Editor::resume(&bytes).is_err());
-        assert!(Editor::resume(&bytes[..22]).is_err());
+        assert!(Editor::resume(&bytes, &GO).is_err());
+        assert!(Editor::resume(&bytes[..22], &GO).is_err());
         Ok(())
     }
 }

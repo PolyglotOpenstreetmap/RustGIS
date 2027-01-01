@@ -96,7 +96,7 @@ impl Panel {
         if let Some((copy, comment)) = preview {
             self.message.clear();
             self.start(ctx, false, move |cancel| {
-                let preview = Preview::new(&copy, &comment, &|| !cancel.load(Ordering::Relaxed))?;
+                let preview = Preview::new(&copy, &comment, cancel)?;
                 let mut lines = vec![];
                 let mut start = 0;
                 for (end, _) in preview.diff().match_indices('>') {
@@ -134,11 +134,11 @@ impl Panel {
         }
         ui.checkbox(&mut p.confirmed, tl!("I reviewed these edits and have permission to publish them."));
         if ui.add_enabled(p.confirmed, egui::Button::new(tl!("Upload to live OpenStreetMap"))).clicked()
-            && let (Some(plan), Some(account)) = (p.preview.take(), p.account.take())
+            && let (Some(plan), Some(account), Some(copy)) = (p.preview.take(), p.account.take(), self.editor.clone())
         {
             p.uploading = true;
             p.uncertain = true;
-            self.start(ctx, true, move |_| match plan.upload(&account) {
+            self.start(ctx, true, move |_| match plan.upload(&copy, &account) {
                 Ok(receipt) => Ok(Done::Uploaded(receipt)),
                 Err(e) if e.uncertain => Err(e.why),
                 Err(e) => Ok(Done::Refused(e.why)),
@@ -157,7 +157,16 @@ impl Panel {
     }
 
     pub(super) fn uploaded(&mut self, r: Receipt) {
-        let snapshot = &r.editor.document().snapshot;
+        let Some(editor) = self.editor.as_mut().and_then(Arc::get_mut) else {
+            // Still marked as not known, so it can't be uploaded again.
+            self.message = fmt(
+                "Uploaded changeset {id}, but this copy could not take over the new numbers. Close it and download the area again.",
+                &[("id", &r.changeset.to_string())],
+            );
+            return;
+        };
+        editor.uploaded(r.changed);
+        let snapshot = &editor.document().snapshot;
         let now = |id: ObjectId| r.remapped.get(&id).copied().unwrap_or(id);
         let selected = self.id.map(now).filter(|id| snapshot.get(*id).is_some());
         for route in [&mut self.route_editor.route, &mut self.route_editor.from].into_iter().flatten() {
@@ -169,7 +178,6 @@ impl Panel {
         self.touched();
         self.changes_open = false;
         self.choose(selected);
-        self.editor = Some(Arc::new(r.editor));
         self.upload_unsaved = true;
         self.message = fmt(
             "Uploaded changeset {id}. {closed} Save a new copy now, and don't upload the old file again: its new objects would be made twice.",
@@ -193,9 +201,18 @@ mod tests {
         panel.edit_for_test();
         let old = ObjectId::Node(NodeId(-1));
         let new = ObjectId::Node(NodeId(55));
-        let doc = xml::read(b"<osm version='0.6'><node id='55' lat='1' lon='2' version='1'/></osm>").map_err(|e| e.to_string())?;
+        let uploaded = || -> Result<Receipt, String> {
+            let doc = xml::read(b"<osm version='0.6'><node id='55' lat='1' lon='2' version='1'/></osm>").map_err(|e| e.to_string())?;
+            let changed = vec![(old, None), (new, doc.snapshot.get(new).cloned())];
+            Ok(Receipt { changeset: 123, closed: false, changed, remapped: BTreeMap::from([(old, new)]) })
+        };
         panel.publish.uncertain = true;
-        panel.uploaded(Receipt { changeset: 123, closed: false, editor: Editor::new(doc)?, remapped: BTreeMap::from([(old, new)]) });
+        // Held elsewhere it can't be changed: then it isn't uploaded again either.
+        let held = panel.editor.clone();
+        panel.uploaded(uploaded()?);
+        assert!(panel.publish.uncertain && panel.message.contains("123") && panel.id == Some(old));
+        drop(held);
+        panel.uploaded(uploaded()?);
         assert_eq!(panel.id, Some(new));
         assert!(panel.message.contains("123") && panel.message.contains("not confirmed"));
         assert!(!panel.dirty() && panel.needs_save() && !panel.publish.uncertain, "the old file would be uploaded twice");

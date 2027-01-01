@@ -1280,9 +1280,10 @@ pub(super) mod tests {
         let text = String::from_utf8(xml::write(h.state().editor.as_ref().unwrap().document()).unwrap()).unwrap();
         let sent = text.replace("<relation id=\"-1\"", "<relation id=\"77\" version=\"1\"");
         assert_ne!(sent, text);
-        let editor = Editor::new(xml::read(sent.as_bytes()).unwrap()).unwrap();
-        let remapped = [(ObjectId::Relation(-1), ObjectId::Relation(77))].into();
-        h.state_mut().uploaded(rustgis_osm_editor::api::Receipt { changeset: 123, closed: true, editor, remapped });
+        let (old, new) = (ObjectId::Relation(-1), ObjectId::Relation(77));
+        let changed = vec![(old, None), (new, xml::read(sent.as_bytes()).unwrap().snapshot.get(new).cloned())];
+        let remapped = [(old, new)].into();
+        h.state_mut().uploaded(rustgis_osm_editor::api::Receipt { changeset: 123, closed: true, changed, remapped });
         h.run_steps(4);
         assert_eq!(h.state().route_editor.route, Some(77));
         assert!(h.state().message.contains("123"), "{}", h.state().message);

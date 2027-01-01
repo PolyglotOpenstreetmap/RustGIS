@@ -608,6 +608,10 @@ restores the working data, selected object, XML checkpoint and undo/redo stacks.
 **Changes** still compares against the last opened or saved XML copy.
 The session excludes imagery, project settings and interaction preferences.
 
+A copy or a session is written to a new file directly and then read back and compared an object at a
+time, so saving holds no second copy. The file appears under its name only when it is the same.
+**Cancel** stops both steps and leaves nothing behind.
+
 Keep session files private. They contain original object metadata and prior
 edits. A checksum detects accidental damage. The reader limits files to 1.5 GiB,
 10,000 history steps and 250,000 batch entries. Recovery is manual and covers

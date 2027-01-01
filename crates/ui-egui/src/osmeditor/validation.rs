@@ -371,6 +371,48 @@ mod tests {
         assert!(unread(&state).is_empty());
     }
 
+    /// The correction itself closes the gap, and the list is that of a check of all routes.
+    #[test]
+    fn after_a_correction_the_routes_not_compared_are_those_of_a_new_check() {
+        let mut text = String::from("<osm version='0.6'>");
+        for n in 1..=6 {
+            text += &format!("<node id='{n}' lat='0' lon='0.00{n}'/>");
+        }
+        for n in 1..=5 {
+            text += &format!("<node id='1{n}' lat='0.0001' lon='0.00{n}5'><tag k='public_transport' v='platform'/></node>");
+            text += &format!("<way id='{n}'><nd ref='{n}'/><nd ref='{}'/><tag k='highway' v='primary'/></way>", n + 1);
+        }
+        let platform = |n: i64| format!("<member type='node' ref='{n}' role='platform'/>");
+        let way = |n: i64| format!("<member type='way' ref='{n}' role=''/>");
+        let gap = [platform(11), platform(15), way(1), way(4), way(5)].concat();
+        // It has the ways the others lack, and its stop and way too many times to be read.
+        let large = [&platform(11), &platform(15), &(1..=5).map(way).collect::<String>(), &platform(11).repeat(150), &way(1).repeat(150)];
+        for (id, members) in [(7, gap.as_str()), (8, &gap), (10, &large.map(String::as_str).concat())] {
+            text += &format!(
+                "<relation id='{id}'>{members}<tag k='type' v='route'/><tag k='route' v='bus'/><tag k='public_transport:version' v='2'/></relation>"
+            );
+        }
+        text += "</osm>";
+        let mut h = checked(&text);
+        for left in [vec![(7, 10), (8, 10)], vec![(8, 10)], vec![]] {
+            let panel = h.state();
+            let snapshot = &panel.editor.as_ref().unwrap().document().snapshot;
+            let fresh = transit::check(snapshot, None, panel.validation.options, &|| true).unwrap();
+            let shown = &panel.validation.routes.as_ref().unwrap().not_compared;
+            assert_eq!((shown, &fresh.not_compared), (&left, &left));
+            if left.is_empty() {
+                break;
+            }
+            let title = format!("11 · Problem between two stops, with one automatic fix ({})", left.len());
+            if h.query_by_label("Fix").is_none() {
+                h.get_by_label(&title).click();
+                h.run_steps(20);
+            }
+            h.get_all_by_label("Fix").next().unwrap().click();
+            wait(&mut h);
+        }
+    }
+
     /// The panel after "Check copy".
     fn checked(text: &str) -> Harness<'static, Panel> {
         checked_at(text, 700.)

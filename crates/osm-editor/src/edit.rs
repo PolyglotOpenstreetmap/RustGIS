@@ -96,7 +96,7 @@ pub use reconcile::{Choice, Merge, Review};
 mod session;
 pub use geometry::{EdgeSnap, Operation, Reversal, TagChange, Transform, Vertex, Visit, transform};
 #[cfg(not(target_arch = "wasm32"))]
-pub use session::MAX_SESSION_BYTES;
+pub use session::{MAX_SESSION_BYTES, Written};
 type Batch = Vec<(ObjectId, Option<Object>)>;
 
 /// Exclusive ownership keeps the history synchronized with the document.
@@ -220,6 +220,16 @@ impl Editor {
 
     /// Call only after a successful durable copy operation. Keep both history stacks.
     pub fn mark_saved(&mut self) {
+        self.baseline.clear();
+    }
+
+    /// Takes over what an upload changed: for each object what it is by now, or none. What it was
+    /// before is not to be gone back to, so the history starts anew.
+    pub fn uploaded(&mut self, changed: impl IntoIterator<Item = (ObjectId, Option<Object>)>) {
+        for (id, mut object) in changed {
+            self.document.snapshot.exchange(id, &mut object);
+        }
+        (self.undo, self.redo) = (vec![], vec![]);
         self.baseline.clear();
     }
 

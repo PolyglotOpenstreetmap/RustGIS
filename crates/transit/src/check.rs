@@ -273,6 +273,10 @@ impl<'a> Route<'a> {
     pub(crate) fn read(data: &'a Snapshot, id: i64, object: &'a Object, members: &'a [Member], mode: Mode) -> Result<Self, RouteError> {
         // This only bounds the memory: it also counts the ways at a stop that the route doesn't have.
         let (stops, places) = (route_stops(data, id)?, places_within(data, id, 4 * PASSES)?);
+        // A way may come by the same stop many times, which `beside` counts as once.
+        if places.iter().map(|placed| placed.places.len()).sum::<usize>() > PASSES {
+            return Err(RouteError::TooLarge);
+        }
         let travel = travel(data, &stops, mode);
         let mut route = Self { data, id, object, members, mode, stops, places, travel, near: vec![], unread: RefCell::default() };
         route.near = route.beside(PASSES)?;

@@ -723,6 +723,14 @@ mod tests {
         let passed = |ways: usize| street(&[["s2"].repeat(128), ["1"].repeat(ways)].concat().join(" "), "");
         assert!(read(&passed(128)?.snapshot, 9).is_ok());
         assert_eq!(read(&passed(129)?.snapshot, 9).err(), Some(RouteError::TooLarge));
+        // One way that comes by its stop 128 times: passed once, and with a place for each.
+        let winding = format!(
+            "<node id='7' lat='0' lon='0.002'/><way id='6'>{}<tag k='highway' v='primary'/></way>",
+            "<nd ref='7'/><nd ref='1'/>".repeat(128)
+        );
+        let winding = |stops: usize| street(&[vec!["s7"; stops], vec!["6"]].concat().join(" "), &winding);
+        assert!(read(&winding(128)?.snapshot, 9).is_ok());
+        assert_eq!(read(&winding(129)?.snapshot, 9).err(), Some(RouteError::TooLarge));
         let added = |doc: &xml::Document| add_ways(&doc.snapshot, 9, &BTreeSet::new(), &|| true).ok_or("stopped");
         assert_eq!(added(&street("11 15 4 5", &large.replacen("id='9'", "id='10'", 1))?)?.unread, 1);
         assert_eq!(added(&street("11 15 4 5", "")?)?.unread, 0);

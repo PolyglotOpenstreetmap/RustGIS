@@ -18,7 +18,8 @@ are left out and listed in the report, never passed over in silence:
 - **other version**: a public transport route without `public_transport:version=2`.
 - **on demand**: `bus=on_demand`, which has no fixed way.
 - **not supported**: a ferry, funicular, aerialway or minibus route.
-- **too large**: a route that passes its stops more than 16384 times, all of them together. No real one does,
+- **too large**: a route that passes its stops more than 16384 times, all of them together, or has more
+  places for them on its ways, as when a way comes by the same stop many times. No real one does,
   and comparing them would take the memory and the time of a much larger file.
 
 A route that is too large, or can't be read, is also listed when it could have told how to close a gap in
