@@ -206,7 +206,7 @@ fn touched<T>(map: &BTreeMap<Cell, Vec<T>>, area: Area) -> impl Iterator<Item = 
 impl Snapshot {
     /// Where a node is drawn and picked. A node deleted or not visible stays in the snapshot,
     /// for inspection and undo, and is nowhere here: not counted, dotted, or part of a way's box.
-    fn node_place(&self, id: NodeId) -> Option<(i32, i32)> {
+    pub(super) fn node_place(&self, id: NodeId) -> Option<(i32, i32)> {
         match self.live(ObjectId::Node(id))?.element {
             Element::Node { position, .. } => position.and_then(place),
             _ => None,

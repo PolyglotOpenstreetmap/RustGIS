@@ -226,7 +226,12 @@ impl Editor {
     /// Takes over what an upload changed: for each object what it is by now, or none. What it was
     /// before is not to be gone back to, so the history starts anew.
     pub fn uploaded(&mut self, changed: impl IntoIterator<Item = (ObjectId, Option<Object>)>) {
-        for (id, mut object) in changed {
+        let (nodes, others): (Vec<_>, Vec<_>) = changed.into_iter().partition(|(id, _)| matches!(id, ObjectId::Node(_)));
+        // Out while their nodes change, or the box of a long way would be worked out for each of them.
+        for (id, _) in &others {
+            self.document.snapshot.exchange(*id, &mut None);
+        }
+        for (id, mut object) in nodes.into_iter().chain(others) {
             self.document.snapshot.exchange(id, &mut object);
         }
         (self.undo, self.redo) = (vec![], vec![]);

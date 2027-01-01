@@ -5,7 +5,7 @@ use rustgis_data::osm::xml;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    io::{BufReader, Error, Read, Write, copy, sink},
+    io::{BufRead, BufReader, Error, Read, Write, copy, sink},
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -179,7 +179,14 @@ impl Editor {
         let mut from = BufReader::with_capacity(1 << 16, Digested::new(from));
         copy(&mut from.by_ref().take(written.copy.start as u64), &mut sink()).map_err(|e| e.to_string())?;
         let same = xml::matches(from.by_ref().take(written.copy.len() as u64), &self.document, cancel).map_err(|e| e.to_string())?;
-        copy(&mut from, &mut sink()).map_err(|e| e.to_string())?;
+        loop {
+            go_on(cancel)?;
+            let n = from.fill_buf().map_err(|e| e.to_string())?.len();
+            if n == 0 {
+                break;
+            }
+            from.consume(n);
+        }
         Ok(same && from.into_inner().digest.finalize()[..] == written.digest)
     }
 
@@ -259,6 +266,22 @@ mod tests {
         let stop = AtomicBool::new(true);
         assert!(e.write_session(None, std::io::sink(), &stop).is_err() && e.is_session(&written, &bytes[..], &stop).is_err());
         assert!(Editor::resume(&bytes, &stop).is_err());
+        // Cancelled once the copy in it was compared, as the history is read.
+        struct Slow<'a> {
+            bytes: &'a [u8],
+            left: usize,
+            cancel: &'a AtomicBool,
+        }
+        impl Read for Slow<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.cancel.store(self.bytes.len() < self.left, Ordering::Relaxed);
+                let n = buf.len().min(8);
+                self.bytes.read(&mut buf[..n])
+            }
+        }
+        let asked = AtomicBool::new(false);
+        let slow = Slow { bytes: &bytes, left: bytes.len() - written.copy.end - 32, cancel: &asked };
+        assert_eq!(e.is_session(&written, slow, &asked).err().as_deref(), Some("Cancelled"));
         // The same bytes, and another copy by now.
         e.undo();
         assert!(!e.is_session(&written, &bytes[..], &GO)?);

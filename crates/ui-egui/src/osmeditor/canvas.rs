@@ -1390,6 +1390,14 @@ mod tests {
         let road = project(h.state(), road, Position { lon_e7: 40_000_000, lat_e7: 500_010_000 }).expect("on the map");
         click(&mut h, road);
         assert_ne!(h.state().osm_editor.id, Some(ObjectId::Way(10)));
+
+        // Deleted, it isn't a road that is shown: where the data lies is.
+        assert!(text.contains("<way id='10'"));
+        let doc = xml::read(text.replace("<way id='10'", "<way id='10' action='delete'").as_bytes()).unwrap();
+        h.state_mut().osm_editor.editor = Some(Arc::new(Editor::new(doc).unwrap()));
+        h.run_steps(4);
+        let said = |s: &egui::epaint::ClippedShape| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().ends_with("view. Zoom in to see and edit them."));
+        assert!(h.output().shapes.iter().any(said));
     }
 
     /// Zoomed in on one end of a way, the arrow is on the part in view.

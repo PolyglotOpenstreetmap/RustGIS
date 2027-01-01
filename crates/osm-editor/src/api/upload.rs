@@ -511,6 +511,8 @@ mod tests {
         assert_eq!(data.parents(node(42)).map(|p| p.parent).collect::<Vec<_>>(), [ObjectId::Way(7)]);
         assert_eq!(data.get(ObjectId::Way(7)).and_then(|o| o.metadata.version), Some(2));
         assert_eq!(data.objects().len(), 5);
+        assert!(data.spatial_index_is_current());
+        assert!(data.way_area(7).is_some_and(|a| a.north - a.south == 20_000_000), "{:?}", data.way_area(7));
         // One number for two new objects is no answer to go by.
         let two = text.replace(r#"<node id="2""#, r#"<node id="-3""#).replace(r#"ref="2""#, r#"ref="-3""#);
         let editor = Editor::new(xml::read(two.as_bytes()).map_err(|e| e.to_string())?)?;

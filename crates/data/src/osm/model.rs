@@ -271,6 +271,8 @@ impl Snapshot {
     /// Swap an object with its undo entry, updating topology and the spatial index.
     /// A replacement must have the same ID. A missing value represents creation or removal.
     pub fn exchange(&mut self, id: ObjectId, value: &mut Option<Object>) {
+        let place = |data: &Self| if let ObjectId::Node(node) = id { data.node_place(node) } else { None };
+        let before = place(self);
         self.displaced(id);
         let old = self.objects.remove(&id);
         if let Some(obj) = &old {
@@ -282,7 +284,9 @@ impl Snapshot {
             self.placed(id);
         }
         // A node that moved, came or went changes the box of each way through it.
-        if let ObjectId::Node(node) = id {
+        if let ObjectId::Node(node) = id
+            && place(self) != before
+        {
             self.node_changed(node);
         }
         *value = old;

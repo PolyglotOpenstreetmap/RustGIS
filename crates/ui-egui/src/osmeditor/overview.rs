@@ -47,7 +47,11 @@ fn choose(app: &crate::RustGisApp, rect: Rect, data: &Snapshot, view: Area) -> V
     for rank in 0..RANKS {
         let mut ways = vec![];
         for (id, area) in data.main_ways(view, rank) {
+            // A deleted way is still in the index, and would stand for a road that isn't drawn.
             let nodes = data.way_nodes(id);
+            if nodes.is_empty() {
+                continue;
+            }
             let step = size(app, rect, area).map_or(1, |s| stride(nodes.len(), s));
             points += nodes.len().saturating_sub(1).div_ceil(step) + 1;
             if points > POINTS {
