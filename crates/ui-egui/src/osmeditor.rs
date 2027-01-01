@@ -1079,6 +1079,13 @@ mod tests {
             assert_eq!(h.query_by_label_contains("more than once here: Line 7").is_some(), !joined);
             assert_eq!(h.query_by_label_contains("become one here: Line 7").is_some(), joined);
         }
+        // More than are named: how many there are is told.
+        let routes: String = (1..=7).map(|id| format!("<relation id='{id}'>{}{}</relation>", member(1), member(2))).collect();
+        let text = format!("<osm version='0.6'><node id='1' lat='0' lon='0'/><node id='2' lat='0' lon='1'/>{routes}</osm>");
+        let mut p = Panel::default();
+        p.select(&serde_json::json!({"object": "node 1", "text": text})).unwrap();
+        let (_, told) = basic::merging(p.editor.as_ref().unwrap(), NodeId(2), NodeId(1), "Merge?".into());
+        assert!(told.contains("become one here") && told.contains("… (7 in all)"), "{told}");
     }
 
     #[test]

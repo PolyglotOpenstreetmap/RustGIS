@@ -90,10 +90,12 @@ pub(super) fn merging(editor: &Editor, source: NodeId, keep: NodeId, mut text: S
         (relisted.again, "The node is then a member more than once here: {relations}. Look whether that is right."),
     ] {
         if !relations.is_empty() {
-            let names: Vec<String> = relations.iter().take(5).map(|id| names::short(data, *id)).collect();
-            let more = if relations.len() > names.len() { " …" } else { "" };
+            let mut names = relations.iter().take(5).map(|id| names::short(data, *id)).collect::<Vec<_>>().join(", ");
+            if relations.len() > 5 {
+                names = crate::i18n::fmt("{names} … ({n} in all)", &[("names", &names), ("n", &relations.len().to_string())]);
+            }
             text.push('\n');
-            text += &crate::i18n::fmt(about, &[("relations", &format!("{}{more}", names.join(", ")))]);
+            text += &crate::i18n::fmt(about, &[("relations", &names)]);
         }
     }
     (Operation::Merge { source, keep }, text)

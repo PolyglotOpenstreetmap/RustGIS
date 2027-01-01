@@ -217,8 +217,9 @@ fn work(job: &Job) -> Result<(Value, Vec<Note>), String> {
             said.push(Note::loss(LossCode::DroppedFeature, format!("{} route(s) were not checked, as {why}: {}", left.len(), few(left))));
         }
     }
-    if !report.not_compared.is_empty() {
-        let (n, few) = (report.not_compared.len(), few(&report.not_compared));
+    let unread = report.unread();
+    if !unread.is_empty() {
+        let (n, few) = (unread.len(), few(&unread));
         said.push(Note::loss(
             LossCode::DroppedFeature,
             format!("{n} route(s) could not be read when looking for a way to close a gap in another route: {few}"),
@@ -251,7 +252,7 @@ fn work(job: &Job) -> Result<(Value, Vec<Note>), String> {
         "onDemand": report.on_demand,
         "notSupported": report.unsupported,
         "tooLarge": report.too_large,
-        "notCompared": report.not_compared,
+        "notCompared": unread,
         "leisureChecked": report.leisure,
         "stopAreasChecked": report.areas,
         "incompleteStopAreas": report.incomplete_areas,

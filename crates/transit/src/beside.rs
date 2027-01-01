@@ -714,7 +714,15 @@ mod tests {
         let large = relation(9, &["11 15 1 2 3 4 5 ", &["11"].repeat(150).join(" "), " ", &["1"].repeat(150).join(" ")].concat());
         let doc = street("11 15 1 4 5", &large.replacen("id='9'", "id='10'", 1))?;
         let report = seen(&doc, 9)?;
-        assert_eq!((report.checked, report.too_large, report.not_compared), (1, vec![], vec![10]));
+        assert_eq!((report.checked, report.too_large, report.not_compared), (1, vec![], vec![(9, 10)]));
+        // The same when it is only passed too often: its stop is placed on way 6 alone.
+        let members = [&["s7"].repeat(150).join(" "), " 15 6 ", &["1"].repeat(150).join(" "), " 2 3 4 5"].concat();
+        let near = [turn, &relation(10, &members)].concat();
+        assert_eq!(seen(&street("s7 15 6 4 5", &near)?, 9)?.not_compared, [(9, 10)]);
+        // Exactly as often as it may, and once more.
+        let passed = |ways: usize| street(&[["s2"].repeat(128), ["1"].repeat(ways)].concat().join(" "), "");
+        assert!(read(&passed(128)?.snapshot, 9).is_ok());
+        assert_eq!(read(&passed(129)?.snapshot, 9).err(), Some(RouteError::TooLarge));
         let added = |doc: &xml::Document| add_ways(&doc.snapshot, 9, &BTreeSet::new(), &|| true).ok_or("stopped");
         assert_eq!(added(&street("11 15 4 5", &large.replacen("id='9'", "id='10'", 1))?)?.unread, 1);
         assert_eq!(added(&street("11 15 4 5", "")?)?.unread, 0);

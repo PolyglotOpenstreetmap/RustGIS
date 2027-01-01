@@ -88,13 +88,20 @@ pub struct Report {
     pub unsupported: Vec<i64>,
     /// Routes that pass their stops more than [`PASSES`] times.
     pub too_large: Vec<i64>,
-    /// Routes that couldn't be read when looking how others go between two stops with a gap.
-    pub not_compared: Vec<i64>,
+    /// A route with a gap between two stops, and another that could tell how to go on but couldn't be read.
+    pub not_compared: Vec<(i64, i64)>,
     /// Bicycle, foot and horse routes looked at for gaps.
     pub leisure: usize,
     pub areas: usize,
     /// Stop areas of which a member that isn't loaded could be the stop position or platform.
     pub incomplete_areas: Vec<i64>,
+}
+
+impl Report {
+    /// The routes that couldn't be read when looking for a way to close a gap in another, each once.
+    pub fn unread(&self) -> Vec<i64> {
+        self.not_compared.iter().map(|(_, other)| *other).collect::<BTreeSet<_>>().into_iter().collect()
+    }
 }
 
 pub(crate) fn live(data: &Snapshot, id: ObjectId) -> Option<&Object> {
@@ -112,11 +119,6 @@ pub(crate) fn is(o: &Object, key: &str, value: &str) -> bool {
 /// How often a route can pass its stops, all of them together. No real one comes near it. The order of
 /// the stops compares each pass with every other, so the time and the memory go up with the square.
 pub const PASSES: usize = 1 << 14;
-
-/// The stops of a route and where they are on its ways, refused past [`PASSES`] places.
-pub(crate) fn placed(data: &Snapshot, id: i64) -> Result<(RouteStops<'_>, Vec<Placed>), RouteError> {
-    Ok((route_stops(data, id)?, places_within(data, id, PASSES)?))
-}
 
 /// What a check looks at, read once.
 pub(crate) struct Route<'a> {
@@ -161,7 +163,6 @@ pub fn check_with(
     go: &dyn Fn() -> bool,
 ) -> Option<Report> {
     let mut report = Report::default();
-    let mut unread = BTreeSet::new();
     let mut leisure: BTreeMap<(&str, Vec<ObjectId>), i64> = BTreeMap::new();
     // Named routes are looked up; else all objects are gone through.
     let named = routes.map(|r| r.iter().filter_map(|id| data.get(ObjectId::Relation(*id))).collect::<Vec<_>>());
@@ -258,11 +259,10 @@ pub fn check_with(
         route.tags(&mut report.findings);
         route.lines(&mut report.findings);
         route.order(go, &mut report.findings);
-        unread.append(&mut route.unread.take());
+        report.not_compared.extend(route.unread.take().into_iter().map(|other| (*id, other)));
         route.ends(options, &mut report.findings);
         report.findings[start..].sort_by(|a, b| (a.test, &a.slots).cmp(&(b.test, &b.slots)));
     }
-    report.not_compared = unread.into_iter().collect();
     if options.stop_areas && routes.is_none() {
         extra::stop_areas(data, next, go, &mut report)?;
     }
@@ -271,7 +271,8 @@ pub fn check_with(
 
 impl<'a> Route<'a> {
     pub(crate) fn read(data: &'a Snapshot, id: i64, object: &'a Object, members: &'a [Member], mode: Mode) -> Result<Self, RouteError> {
-        let (stops, places) = placed(data, id)?;
+        // This only bounds the memory: it also counts the ways at a stop that the route doesn't have.
+        let (stops, places) = (route_stops(data, id)?, places_within(data, id, 4 * PASSES)?);
         let travel = travel(data, &stops, mode);
         let mut route = Self { data, id, object, members, mode, stops, places, travel, near: vec![], unread: RefCell::default() };
         route.near = route.beside(PASSES)?;

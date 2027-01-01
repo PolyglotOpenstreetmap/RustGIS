@@ -1,6 +1,6 @@
 //! Gaps between two stops: how other routes and the loaded roads get from the one to the other.
-use crate::check::{Finding, Fix, Level, Route, is, live, placed, sources, tag};
-use crate::travel::{Way, follow, travel};
+use crate::check::{Finding, Fix, Level, Route, is, live, sources, tag};
+use crate::travel::{Way, follow};
 use rustgis_data::osm::model::{Element, Member, ObjectId};
 use rustgis_data::osm::pt::{Limits, Placed, Spot, path};
 use std::collections::{BTreeMap, BTreeSet};
@@ -104,11 +104,10 @@ impl Route<'_> {
             if !go() {
                 break;
             }
-            let Ok((stops, places)) = placed(self.data, id) else {
+            let Ok(Route { stops, places, travel: there, .. }) = crate::beside::read(self.data, id) else {
                 self.unread.borrow_mut().insert(id);
                 continue;
             };
-            let there = travel(self.data, &stops, self.mode);
             let at = stations(&there.ways, &places);
             let visits: Vec<BTreeSet<ObjectId>> = stops.visits.iter().map(|v| sources(v).iter().map(|s| s.1).collect()).collect();
             for (v, visits) in visits.windows(wanted.len()).enumerate() {
